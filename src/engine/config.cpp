@@ -237,6 +237,7 @@ Json config_to_json(const Config& c) {
   json.set("capture_mode", Json(c.capture_mode));
   json.set("display_id", Json(c.display_id));
   json.set("display_name", Json(c.display_name));
+  json.set("capture_all_displays", Json(c.capture_all_displays));
   json.set("window_id", Json(c.window_id));
   json.set("window_name", Json(c.window_name));
   json.set("game_title", Json(c.game_title));
@@ -397,6 +398,7 @@ void config_from_json(const Json& j, Config& c) {
   }
   if (j.has("display_id")) c.display_id = static_cast<int>(j["display_id"].as_int(c.display_id));
   if (j.has("display_name")) c.display_name = j["display_name"].as_string(c.display_name);
+  if (j.has("capture_all_displays")) c.capture_all_displays = j["capture_all_displays"].as_bool(c.capture_all_displays);
   if (j.has("window_id")) c.window_id = j["window_id"].as_string(c.window_id);
   if (j.has("window_name")) c.window_name = j["window_name"].as_string(c.window_name);
   if (j.has("game_title")) c.game_title = j["game_title"].as_string(c.game_title);
