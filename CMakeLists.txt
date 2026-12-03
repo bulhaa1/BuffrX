@@ -96,6 +96,7 @@ add_executable(buffrx-engine
   src/engine/stitch_plan.cpp
   src/engine/mp4_edit.cpp
   src/engine/obs_host.cpp
+  src/engine/multi_monitor_layout.cpp
   src/engine/audio_sessions.cpp
   src/engine/audio_watch.cpp
   src/engine/process_audio_source.cpp
