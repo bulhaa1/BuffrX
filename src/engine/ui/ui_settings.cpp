@@ -263,7 +263,8 @@ void capture_section(ViewEnv& env) {
       const ImVec2 min(origin.x + px(slot.x), origin.y + px(slot.y));
       ImGui::SetCursorScreenPos(min);
       ImGui::PushID(id);
-      const bool chosen = config["capture_mode"].as_string() != "window" && !captured_device.empty() &&
+      const bool chosen = !config["capture_all_displays"].as_bool() &&
+                          config["capture_mode"].as_string() != "window" && !captured_device.empty() &&
                           display["device"].as_string() == captured_device;
       if (ImGui::InvisibleButton("display", ImVec2(card_w, card_h))) {
         Json args = Json::object();
@@ -272,6 +273,7 @@ void capture_section(ViewEnv& env) {
         // The card's device travels with its number: the engine refuses the pair if a rearrange made it
         // stale instead of capturing whatever is at that index now.
         args.set("display_name", Json(display["device"].as_string()));
+        args.set("capture_all_displays", Json(false));
         panel.displays_at = 0;  // the list is redrawn from the desk as it is now, even after a refusal
         env.store.attempt("capture.set", args, "Display not selected", [&store = env.store](const Json&) { store.refresh_config(); });
       }
@@ -429,6 +431,8 @@ void capture_section(ViewEnv& env) {
     }
   }
   end_row();
+  if (source != 3) switch_row(env, "capture_all_displays", "Capture all displays side by side",
+                               "Combines every connected display into one wide capture. Displays are ordered left to right and scaled to a common height.");
   switch_row(env, "capture_cursor", "Capture the cursor");
   if (env.store.status["game"]["capturing_game"].as_bool()) {
     note("Capturing " + env.store.status["capture"]["target"].as_string() + " now. It goes back to the display when the game closes.");

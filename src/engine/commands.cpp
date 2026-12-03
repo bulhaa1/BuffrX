@@ -1,4 +1,4 @@
-﻿#include "commands.h"
+#include "commands.h"
 #include "protocol_commands.h"
 #include "update_feed.h"
 #include "update_math.h"
@@ -2665,6 +2665,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     if (args.has("mode")) patch.set("capture_mode", Json(args["mode"].as_string("display")));
     if (args.has("display_id")) patch.set("display_id", Json(static_cast<int64_t>(args["display_id"].as_int(0))));
     if (args.has("display_name")) patch.set("display_name", Json(args["display_name"].as_string()));
+    if (args.has("capture_all_displays")) patch.set("capture_all_displays", Json(args["capture_all_displays"].as_bool()));
     if (args.has("window_id")) patch.set("window_id", Json(args["window_id"].as_string()));
     if (args.has("window_name")) patch.set("window_name", Json(args["window_name"].as_string()));
     if (args.has("game_title")) patch.set("game_title", Json(args["game_title"].as_string()));

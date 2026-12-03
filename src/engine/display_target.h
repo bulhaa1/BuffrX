@@ -231,4 +231,14 @@ inline bool display_switch_needs_replan(const Config& before, const Config& afte
   return target_width != canvas_width || target_height != canvas_height;
 }
 
+inline bool display_all_toggle_needs_replan(bool all_displays_toggled, bool display_mode, int target_width,
+                                            int target_height, int canvas_width, int canvas_height,
+                                            bool canvas_is_output, bool output_configured) {
+  if (!all_displays_toggled || !display_mode) return false;
+  if (canvas_is_output) return false;
+  if (target_width <= 0 || target_height <= 0) return false;
+  if (output_configured) return !same_picture_shape(target_width, target_height, canvas_width, canvas_height);
+  return target_width != canvas_width || target_height != canvas_height;
+}
+
 }  // namespace bx

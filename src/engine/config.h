@@ -46,6 +46,7 @@ struct Config {
   std::string capture_mode = "display";  // display | window | game
   int display_id = 0;
   std::string display_name;              // device name from the capture source, e.g. \\.\DISPLAY1
+  bool capture_all_displays = false;     // stitch up all monitor feeds into one capture side-by-side :p
   std::string window_id;                 // window handle as a decimal string
   std::string window_name;
   std::string game_title;                // empty = any fullscreen game

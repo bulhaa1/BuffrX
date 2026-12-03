@@ -59,6 +59,7 @@
 #include "ring_spill.h"
 #include "saved_replay.h"
 #include "screenshot.h"
+#include "multi_monitor_layout.h"
 #include "timeline_pins.h"
 
 // Live level meters: volmeters report peak and RMS dB from the audio thread.
@@ -270,6 +271,113 @@ int display_refresh_hz(const Config& config) {
   return mode.dmDisplayFrequency > 1 ? static_cast<int>(mode.dmDisplayFrequency) : 0;
 }
 
+// Physical monitor geometry for the stitched capture path. The layout is deliberately independent
+// of OBS so its sizing rules can be tested without a graphics device.
+std::vector<buffrx::mm::MonitorRect> multi_monitor_rects() {
+  std::vector<buffrx::mm::MonitorRect> result;
+  EnumDisplayMonitors(nullptr, nullptr,
+      [](HMONITOR monitor, HDC, LPRECT, LPARAM parameter) -> BOOL {
+        auto* output = reinterpret_cast<std::vector<buffrx::mm::MonitorRect>*>(parameter);
+        MONITORINFOEXA info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoA(monitor, &info)) return TRUE;
+        DEVMODEA mode{};
+        mode.dmSize = sizeof(mode);
+        if (!EnumDisplaySettingsA(info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) return TRUE;
+        buffrx::mm::MonitorRect rect;
+        rect.id = info.szDevice;
+        rect.enum_index = static_cast<int>(output->size());
+        rect.x = info.rcMonitor.left;
+        rect.y = info.rcMonitor.top;
+        rect.width = mode.dmPelsWidth;
+        rect.height = mode.dmPelsHeight;
+        rect.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        output->push_back(std::move(rect));
+        return TRUE;
+      }, reinterpret_cast<LPARAM>(&result));
+  return result;
+}
+
+bool multi_monitor_canvas_size(int& width, int& height) {
+  buffrx::mm::LayoutOptions options;
+  options.height = buffrx::mm::HeightPolicy::Tallest;
+  options.max_width = 7680;
+  options.max_height = 4320;
+  const auto monitors = multi_monitor_rects();
+  const auto layout = buffrx::mm::compute_layout(monitors, options);
+  if (layout.empty()) return false;
+  width = static_cast<int>(layout.canvas_width);
+  height = static_cast<int>(layout.canvas_height);
+  return true;
+}
+
+// One nested scene is used as a single capture source in BuffrX's existing scene graph. That keeps
+// capture_item_ ownership, source retirement and idle release unchanged while each monitor remains
+// independently captured and positioned inside the child scene.
+obs_source_t* create_multi_monitor_source(const Config& config, std::string& error, size_t& monitor_count) {
+  auto monitors = multi_monitor_rects();
+  buffrx::mm::LayoutOptions options;
+  options.height = buffrx::mm::HeightPolicy::Tallest;
+  options.max_width = 7680;
+  options.max_height = 4320;
+  const auto layout = buffrx::mm::compute_layout(monitors, options);
+  if (layout.empty()) {
+    error = "No displays are available to capture.";
+    return nullptr;
+  }
+
+  obs_scene_t* scene = obs_scene_create("BuffrX all displays");
+  if (!scene) {
+    error = "The combined display scene could not be created.";
+    return nullptr;
+  }
+  bool failed = false;
+  for (const auto& tile : layout.tiles) {
+    const auto& monitor = monitors[tile.monitor];
+    obs_data_t* settings = obs_data_create();
+    obs_data_set_int(settings, "monitor", monitor.enum_index);
+    obs_data_set_string(settings, "monitor_id", monitor.id.c_str());
+    obs_data_set_int(settings, "method", capture_method_for(config.display_method));
+    obs_data_set_bool(settings, "capture_cursor", config.capture_cursor);
+    const std::string name = "BuffrX display " + std::to_string(monitor.enum_index + 1);
+    obs_source_t* source = obs_source_create("monitor_capture", name.c_str(), settings, nullptr);
+    obs_data_release(settings);
+    if (!source) {
+      failed = true;
+      break;
+    }
+    obs_sceneitem_t* item = obs_scene_add(scene, source);
+    obs_source_release(source);
+    if (!item) {
+      failed = true;
+      break;
+    }
+    vec2 position{}, bounds{};
+    vec2_set(&position, static_cast<float>(tile.x), static_cast<float>(tile.y));
+    vec2_set(&bounds, static_cast<float>(tile.width), static_cast<float>(tile.height));
+    obs_sceneitem_set_alignment(item, OBS_ALIGN_LEFT | OBS_ALIGN_TOP);
+    obs_sceneitem_set_pos(item, &position);
+    obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_STRETCH);
+    obs_sceneitem_set_bounds(item, &bounds);
+    obs_sceneitem_set_scale_filter(item, OBS_SCALE_LANCZOS);
+  }
+  if (failed) {
+    obs_scene_release(scene);
+    error = "One or more display capture sources could not be created.";
+    return nullptr;
+  }
+  obs_source_t* result = obs_source_get_ref(obs_scene_get_source(scene));
+  obs_scene_release(scene);
+  if (!result) {
+    error = "The combined display scene could not be kept.";
+    return nullptr;
+  }
+  monitor_count = layout.tiles.size();
+  BX_LOG_INFO("combined display scene: %zu displays, canvas %ux%u%s", monitor_count, layout.canvas_width,
+              layout.canvas_height, layout.shrunk_to_fit ? " (scaled to encoder limits)" : "");
+  return result;
+}
+
 // The window_capture and game_capture sources identify a window as "title:class:exe" (see
 // capture_enum.h for the escaping). Learning the target's size from Win32 before the capture source
 // exists is what keeps the first (and only) obs_reset_video honest.
@@ -283,6 +391,9 @@ bool win32_target_size(const Config& config, int& width, int& height) {
   const std::string wanted = capture_window_target(config);
   if (!wanted.empty() && find_window_size(wanted, width, height)) return true;
 
+  if (config.capture_mode == "display" && config.capture_all_displays) {
+    return multi_monitor_canvas_size(width, height);
+  }
   if (config.capture_mode == "display") {
     const std::string device = monitor_device_name(config);
     DEVMODEA mode{};
@@ -796,8 +907,9 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
   // display refuses the capture and leaves what is running alone, and the resolved index/device (never the
   // saved index) are the ones the source is given.
   const DisplayPick display =
-      config.capture_mode == "display" ? resolve_display(config, &display_warned_name_) : DisplayPick{};
-  if (config.capture_mode == "display" && !display.found) {
+      config.capture_mode == "display" && !config.capture_all_displays
+          ? resolve_display(config, &display_warned_name_) : DisplayPick{};
+  if (config.capture_mode == "display" && !config.capture_all_displays && !display.found) {
     error = "No display to capture. Connect a display, then choose it on the Video page.";
     BX_LOG_WARN("%s", error.c_str());
     return false;
@@ -860,6 +972,13 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     obs_data_set_bool(settings, "capture_cursor", config.capture_cursor);
     obs_data_set_bool(settings, "client_area", true);
     target = config.window_name.empty() ? "window" : config.window_name;
+  } else if (config.capture_all_displays) {
+    size_t monitor_count = 0;
+    obs_data_release(settings);
+    settings = nullptr;
+    capture_ = create_multi_monitor_source(config, error, monitor_count);
+    if (!capture_) return false;
+    target = "All displays (" + std::to_string(monitor_count) + ")";
   } else {
     // The bundled duplicator (monitor_capture on this platform) resolves the display from "monitor_id": it first
     // matches the monitor's device interface id, then the GDI device name. Both are the resolved monitor's, never
@@ -874,8 +993,10 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     target = display.name.empty() ? "display" : display.name;
   }
 
-  capture_ = obs_source_create(source_id, "BuffrX capture", settings, nullptr);
-  obs_data_release(settings);
+  if (!capture_) {
+    capture_ = obs_source_create(source_id, "BuffrX capture", settings, nullptr);
+    obs_data_release(settings);
+  }
   if (!capture_) {
     error = std::string("capture source could not be created: ") + source_id;
     return false;
@@ -903,7 +1024,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
   capture_item_ = item;
   // Which display this source actually resolved to, so the tick can tell when the choice moved. Set only
   // once the source is in the scene: a failed configure leaves the old value, and the tick retries.
-  capture_display_device_ = config.capture_mode == "display" ? display.device : std::string();
+  capture_display_device_ = config.capture_mode == "display" && !config.capture_all_displays ? display.device : std::string();
   obs_source_release(capture_);
   capture_ = nullptr;
   // A new source starts unlimited.
@@ -1099,7 +1220,7 @@ void ObsHost::check_display_present() {
   const uint32_t now = GetTickCount();
   if (now - display_check_at_ < kDisplayCheckMs) return;
   display_check_at_ = now;
-  if (capture_mode_now() != "display" || rebuild_gate_.busy()) return;
+  if (capture_mode_now() != "display" || config_.capture_all_displays || rebuild_gate_.busy()) return;
   const std::string wanted = monitor_device_name(config_, &display_warned_name_);
   if (wanted.empty()) {
     reset_display_replan();
@@ -5393,13 +5514,14 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   bool video_changed = next.scale_filter != running.scale_filter || next.capture_fps != running.capture_fps ||
                        next.output_width != running.output_width ||
                        next.output_height != running.output_height || force_video_rebuild_;
+  const bool all_displays_changed = config.capture_all_displays != config_.capture_all_displays;
   const bool capture_changed = config.capture_mode != config_.capture_mode ||
                                config.display_id != config_.display_id ||
                                config.display_name != config_.display_name ||
                                config.window_id != config_.window_id ||
                                config.game_title != config_.game_title ||
                                config.display_method != config_.display_method ||
-                               config.capture_cursor != config_.capture_cursor;
+                               config.capture_cursor != config_.capture_cursor || all_displays_changed;
   // A different display is very often a different native size. Swapping the source under the old canvas
   // scales the picture to a canvas it does not belong to; a display switch that changes the size re-plans
   // the canvas once, at the new display's own resolution. A switch to another card re-plans it even at the
@@ -5418,10 +5540,11 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   int display_target_height = 0;
   if (after_display.capture_mode == "display") win32_target_size(after_display, display_target_width, display_target_height);
   const std::string wanted_display =
-      after_display.capture_mode == "display" ? monitor_device_name(after_display) : std::string();
+      after_display.capture_mode == "display" && !after_display.capture_all_displays
+          ? monitor_device_name(after_display) : std::string();
   // A person who chose Windows Graphics Capture explicitly needs no card: it crosses cards by itself, so only the
   // canvas rule below can ask for a rebuild.
-  const bool device_sees_display =
+  const bool device_sees_display = after_display.capture_all_displays ||
       !display_capture_needs_card(config.display_method) ||
       device_can_duplicate(device_outputs_, device_outputs_known_, wanted_display);
   // Whether the canvas already has the configured output's shape. Then the video output scale is even whatever the
@@ -5434,9 +5557,13 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   // running ring (set_capture_follow) and does not come through here with different modes.
   const bool explicit_display_switch = config.capture_mode == "display" && config_.capture_mode != "display";
   const bool display_replan =
-      display_switch_needs_replan(before_display, after_display, display_target_width, display_target_height, canvas_width_,
-                                  canvas_height_, canvas_is_output, device_sees_display, output_configured,
-                                  explicit_display_switch);
+      (!after_display.capture_all_displays &&
+       display_switch_needs_replan(before_display, after_display, display_target_width, display_target_height,
+                                   canvas_width_, canvas_height_, canvas_is_output, device_sees_display,
+                                   output_configured, explicit_display_switch)) ||
+      display_all_toggle_needs_replan(all_displays_changed, after_display.capture_mode == "display", display_target_width,
+                                      display_target_height, canvas_width_, canvas_height_, canvas_is_output,
+                                      output_configured);
   if (display_replan) {
     video_changed = true;
     if (!device_sees_display) {
