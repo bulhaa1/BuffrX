@@ -5514,13 +5514,14 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   bool video_changed = next.scale_filter != running.scale_filter || next.capture_fps != running.capture_fps ||
                        next.output_width != running.output_width ||
                        next.output_height != running.output_height || force_video_rebuild_;
+  const bool all_displays_changed = config.capture_all_displays != config_.capture_all_displays;
   const bool capture_changed = config.capture_mode != config_.capture_mode ||
                                config.display_id != config_.display_id ||
                                config.display_name != config_.display_name ||
                                config.window_id != config_.window_id ||
                                config.game_title != config_.game_title ||
                                config.display_method != config_.display_method ||
-                               config.capture_cursor != config_.capture_cursor;
+                               config.capture_cursor != config_.capture_cursor || all_displays_changed;
   // A different display is very often a different native size. Swapping the source under the old canvas
   // scales the picture to a canvas it does not belong to; a display switch that changes the size re-plans
   // the canvas once, at the new display's own resolution. A switch to another card re-plans it even at the
@@ -5555,10 +5556,14 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   // The person's own change to a display, never the follow layer's alt-tab swap: that one is a source swap under the
   // running ring (set_capture_follow) and does not come through here with different modes.
   const bool explicit_display_switch = config.capture_mode == "display" && config_.capture_mode != "display";
-  const bool display_replan = !after_display.capture_all_displays &&
-      display_switch_needs_replan(before_display, after_display, display_target_width, display_target_height, canvas_width_,
-                                  canvas_height_, canvas_is_output, device_sees_display, output_configured,
-                                  explicit_display_switch);
+  const bool display_replan =
+      (!after_display.capture_all_displays &&
+       display_switch_needs_replan(before_display, after_display, display_target_width, display_target_height,
+                                   canvas_width_, canvas_height_, canvas_is_output, device_sees_display,
+                                   output_configured, explicit_display_switch)) ||
+      display_all_toggle_needs_replan(all_displays_changed, after_display.capture_mode == "display", display_target_width,
+                                      display_target_height, canvas_width_, canvas_height_, canvas_is_output,
+                                      output_configured);
   if (display_replan) {
     video_changed = true;
     if (!device_sees_display) {
