@@ -14,7 +14,7 @@ No account. No ads. No watermark. No telemetry.
 [![Download for Windows](https://img.shields.io/badge/Download-for%20Windows-ff6b2c?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/bulhaa1/BuffrX/releases/latest)
 [![Try the demo](https://img.shields.io/badge/Try-the%20demo-1c1e21?style=for-the-badge)](https://bulhaa1.github.io/BuffrX/)
 [![Website](https://img.shields.io/badge/buffrx.app-website-1c1e21?style=for-the-badge)](https://buffrx.app)
-[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/73Js632Ba)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/Tce2cPmyPD)
 
 ![Release](https://img.shields.io/github/v/release/bulhaa1/BuffrX?style=flat-square&color=ff6a1a)
 ![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue?style=flat-square)
