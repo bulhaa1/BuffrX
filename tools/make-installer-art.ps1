@@ -1,7 +1,7 @@
 ﻿# Draws the installer's wizard art from the site's own logo files, so the setup wears the wordmark that
 # buffrx.app shows instead of a lookalike. Run by tools/installer.ps1; output is tools/installer-art/*.png.
 #
-# The wordmark is site-main/buffrx-logo.svg (mark + letters + the custom X), the corner mark is
+# The wordmark is brand/buffrx-logo.svg (mark + letters + the custom X), the corner mark is
 # brand/buffrx-mark.svg. Both are filled verbatim: the X keeps its chrome gradient across its own bounds.
 # Colours are Clutch's (src/engine/themes.h): the ground it is drawn on.
 #
@@ -116,7 +116,7 @@ function New-Panel {
     $mh = $b.Height * ($mw / $b.Width)
     Draw-Logo $g $script:markShapes ((55 * $Scale - $mw) / 2.0) ((55 * $Scale - $mh) / 2.0) $mw | Out-Null
   } else {
-    # site-main/buffrx-logo.svg is 1542x418: the mark and the letters in one piece, as the site shows it
+    # brand/buffrx-logo.svg is 1542x418: the mark and the letters in one piece, as the site shows it
     $logoWidth = 138 * $Scale
     $logoHeight = $script:logoBounds.Height * ($logoWidth / $script:logoBounds.Width)
     Draw-Logo $g $script:logoShapes ((164 * $Scale - $logoWidth) / 2.0) ((314 * $Scale - $logoHeight) / 2.0) $logoWidth | Out-Null
@@ -127,7 +127,7 @@ function New-Panel {
   Write-Host ('  ' + $File)
 }
 
-$logoShapes = Read-Svg (Join-Path $root 'site-main\buffrx-logo.svg')
+$logoShapes = Read-Svg (Join-Path $root 'brand\buffrx-logo.svg')
 $markShapes = Read-Svg (Join-Path $root 'brand\buffrx-mark.svg')
 
 $logoBounds = $logoShapes[0].Shape.GetBounds()

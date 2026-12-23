@@ -115,6 +115,12 @@ img.preview-media {
 .preview-chip-quiet {
   color: var(--bx-muted);
 }
+.preview-chip-hdr {
+  padding: 0 4px;
+  border: 1px solid var(--bx-accent);
+  line-height: 16px;
+  color: var(--bx-fg);
+}
 .preview-name {
   min-width: 0;
   overflow: hidden;

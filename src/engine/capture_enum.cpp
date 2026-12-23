@@ -1,5 +1,7 @@
 #include "capture_enum.h"
 
+#include "app_paths.h"
+#include "fullscreen_math.h"
 #include "game_watch.h"
 #include "process_cache.h"
 
@@ -43,6 +45,7 @@ std::string process_image_name(DWORD pid) {
     const std::wstring full(path, length);
     const size_t slash = full.find_last_of(L"\\/");
     name = utf8(slash == std::wstring::npos ? full : full.substr(slash + 1));
+    app_path_remember(name, utf8(full));
   }
   CloseHandle(process);
   return name;
@@ -140,11 +143,13 @@ bool window_capturable(HWND window, bool allow_minimized = false) {
   return true;
 }
 
-// Lower is better, -1 is no match: class and exe must agree, and the title only breaks the tie — the
-// same shape of match libobs performs when it resolves a configured window id.
+// Lower is better, -1 is no match: a nonempty configured exe must agree, class and exe must agree
+// unless a title fallback applies (a legacy title-only id or the same executable), and the title only
+// breaks the tie — the same shape of match libobs performs when it resolves a configured window id.
 int window_rating(HWND window, const WindowIdentity& wanted) {
   WindowIdentity current;
   if (!window_identity(window, current)) return -1;
+  if (!wanted.exe.empty() && !equal_ci(wanted.exe, current.exe)) return -1;
   if (!wanted.window_class.empty() && equal_ci(wanted.window_class, current.window_class) &&
       equal_ci(wanted.exe, current.exe)) {
     return equal_ci(wanted.title, current.title) ? 0 : 1;
@@ -173,60 +178,87 @@ HWND best_window_match(const WindowIdentity& wanted) {
   return lookup.best;
 }
 
-// Fullscreen normally means the window's client area fills the monitor it sits on, 0.9 on both axes — the
-// ratio and the containing-monitor comparison Rewind uses, which handles multi-monitor setups and
-// taskbar-inset windows. Exclusive Direct3D may instead leave a smaller client at the game's resolution.
-bool window_is_fullscreen(HWND window) {
+// The facts the fullscreen rules need (fullscreen_math.h), read without blocking: rectangles and styles for every window,
+// and the shell's D3D state for the foreground window only. The display modes are read lazily (classify_fullscreen_lazy):
+// a window that fills its monitor reads none, and the desktop's own mode (a registry read) only when the window could
+// still be an exclusive window at another resolution.
+FullscreenVerdict fullscreen_verdict(HWND window, bool* capturable = nullptr) {
   const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-  if (!monitor) return false;
   MONITORINFOEXW info{};
   info.cbSize = sizeof(info);
-  if (!GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info))) return false;
-  const int monitor_width = info.rcMonitor.right - info.rcMonitor.left;
-  const int monitor_height = info.rcMonitor.bottom - info.rcMonitor.top;
-  if (monitor_width <= 0 || monitor_height <= 0) return false;
   RECT client{};
-  if (!GetClientRect(window, &client)) return false;
-  const double ratio_x = static_cast<double>(client.right - client.left) / monitor_width;
-  const double ratio_y = static_cast<double>(client.bottom - client.top) / monitor_height;
-  const bool maximized_with_frame =
-      IsZoomed(window) && (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
-  if (game_fullscreen_rule(ratio_x, ratio_y, maximized_with_frame)) return true;
-  // This shell state is system-wide, so it must never promote a background window to a game. The
-  // foreground window must also be a visible capture candidate; presentation mode and QUNS_BUSY are
-  // deliberately not treated as exclusive Direct3D.
-  if (maximized_with_frame || window != GetForegroundWindow() || !window_capturable(window)) return false;
-  // Some exclusive games switch the active display mode while monitor bounds still describe the desktop.
-  // Compare with that mode too, but only when it is genuinely smaller than the reported monitor.
-  DEVMODEW mode{};
-  mode.dmSize = sizeof(mode);
-  if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0 &&
-      (mode.dmPelsWidth < static_cast<DWORD>(monitor_width) || mode.dmPelsHeight < static_cast<DWORD>(monitor_height)) &&
-      game_fullscreen_rule(static_cast<double>(client.right - client.left) / mode.dmPelsWidth,
-                           static_cast<double>(client.bottom - client.top) / mode.dmPelsHeight, false)) return true;
-  QUERY_USER_NOTIFICATION_STATE state{};
-  const bool exclusive = SUCCEEDED(SHQueryUserNotificationState(&state)) && state == QUNS_RUNNING_D3D_FULL_SCREEN;
-  return game_fullscreen_rule(ratio_x, ratio_y, maximized_with_frame, exclusive);
+  RECT frame{};
+  if (!monitor || !GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info)) || !GetClientRect(window, &client) ||
+      !GetWindowRect(window, &frame)) {
+    return FullscreenVerdict{};
+  }
+  FullscreenFacts facts;
+  facts.client_w = client.right - client.left;
+  facts.client_h = client.bottom - client.top;
+  facts.win_x = frame.left;
+  facts.win_y = frame.top;
+  facts.win_w = frame.right - frame.left;
+  facts.win_h = frame.bottom - frame.top;
+  facts.mon_left = info.rcMonitor.left;
+  facts.mon_top = info.rcMonitor.top;
+  facts.mon_w = info.rcMonitor.right - info.rcMonitor.left;
+  facts.mon_h = info.rcMonitor.bottom - info.rcMonitor.top;
+  const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+  facts.has_caption = (style & WS_CAPTION) == WS_CAPTION;
+  facts.has_thick_frame = (style & WS_THICKFRAME) != 0;
+  facts.zoomed = IsZoomed(window) != FALSE;
+  facts.capturable = window_capturable(window);
+  if (capturable) *capturable = facts.capturable;
+  facts.foreground = window == GetForegroundWindow();
+  if (facts.foreground) {
+    // Presentation mode and QUNS_BUSY are deliberately not treated as exclusive Direct3D.
+    QUERY_USER_NOTIFICATION_STATE state{};
+    facts.qun_exclusive = SUCCEEDED(SHQueryUserNotificationState(&state)) && state == QUNS_RUNNING_D3D_FULL_SCREEN;
+  }
+  return classify_fullscreen_lazy(
+      facts,
+      [&](FullscreenFacts& f) {
+        // The current mode: a game that switched it differs from the desktop's own mode, read only when that can matter.
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) {
+          f.mode_w = static_cast<int>(mode.dmPelsWidth);
+          f.mode_h = static_cast<int>(mode.dmPelsHeight);
+        }
+      },
+      [&](FullscreenFacts& f) {
+        DEVMODEW desktop{};
+        desktop.dmSize = sizeof(desktop);
+        if (EnumDisplaySettingsW(info.szDevice, ENUM_REGISTRY_SETTINGS, &desktop)) {
+          f.native_w = static_cast<int>(desktop.dmPelsWidth);
+          f.native_h = static_cast<int>(desktop.dmPelsHeight);
+        }
+      });
 }
 
-std::vector<WindowInfo> enumerate(bool games_only) {
+bool window_is_fullscreen(HWND window) { return fullscreen_verdict(window).fullscreen; }
+
+std::vector<WindowInfo> enumerate(bool games_only, const std::vector<std::string>* included = nullptr) {
   std::vector<WindowInfo> out;
   struct EnumState {
     bool games_only;
+    const std::vector<std::string>* included;
     std::vector<WindowInfo>* out;
-  } state{games_only, &out};
+  } state{games_only, included, &out};
   EnumWindows(
       [](HWND window, LPARAM parameter) -> BOOL {
         auto* state = reinterpret_cast<EnumState*>(parameter);
         const bool games_only = state->games_only;
         auto* out = state->out;
         if (!window_capturable(window, !games_only)) return TRUE;
+        bool fullscreen = false;
         if (games_only) {
           // OBS synthesizes this window for some sources; never a real capture target.
           wchar_t title[64] = {0};
           InternalGetWindowText(window, title, 64);  // sends nothing; see window_identity
           if (equal_ci(utf8(title), "d3dproxywindow")) return TRUE;
-          if (!window_is_fullscreen(window)) return TRUE;
+          fullscreen = window_is_fullscreen(window);
+          if (!fullscreen && !state->included) return TRUE;
         }
         DWORD pid = 0;
         GetWindowThreadProcessId(window, &pid);
@@ -237,13 +269,15 @@ std::vector<WindowInfo> enumerate(bool games_only) {
           if (pid == 0) return TRUE;
           // One denylist for the whole engine (game_watch.cpp). This file used to carry a second copy that had
           // drifted: it lacked the product's own process names, so a maximised BuffrX panel was offered as a game.
-          if (game_process_excluded(identity.exe)) return TRUE;
+          if (fullscreen ? game_process_excluded(identity.exe)
+                         : !game_windowed_eligible(identity.exe, *state->included, {})) return TRUE;
         }
         WindowInfo info;
         info.title = make_window_id(identity.title, identity.window_class, identity.exe);
         info.label = identity.title;
         info.exe = identity.exe;
         info.minimized = IsIconic(window) != FALSE;
+        info.included_windowed = games_only && !fullscreen;
         info.hwnd = reinterpret_cast<uintptr_t>(window);
         out->push_back(info);
         return TRUE;
@@ -291,18 +325,39 @@ bool foreground_window(ForegroundWindow& out) {
   out.id = make_window_id(identity.title, identity.window_class, identity.exe);
   out.title = identity.title;
   out.exe = identity.exe == "unknown" ? "" : identity.exe;
-  out.fullscreen = window_is_fullscreen(window);
+  // One verdict for both flags, so exclusive is only ever set on a window the rules accept as fullscreen.
+  const FullscreenVerdict verdict = fullscreen_verdict(window, &out.capturable);
+  out.capturable = out.capturable && !out.title.empty() && !equal_ci(out.title, "d3dproxywindow");
+  out.fullscreen = verdict.fullscreen;
+  out.exclusive = verdict.exclusive;
   return true;
 }
 
 std::vector<WindowInfo> enumerate_windows() { return enumerate(false); }
 
+bool game_picker_window_allowed(const WindowInfo& window, const std::vector<std::string>& exclusions) {
+  return window.hwnd != 0 && !window.minimized && !window.title.empty() && !window.label.empty() &&
+         !equal_ci(window.label, "d3dproxywindow") && !window.exe.empty() && !equal_ci(window.exe, "unknown") &&
+         !game_process_excluded(window.exe, exclusions);
+}
+
 std::vector<WindowInfo> enumerate_game_windows() { return enumerate(true); }
+
+std::vector<WindowInfo> enumerate_game_windows(const std::vector<std::string>& included) {
+  return enumerate(true, &included);
+}
 
 bool window_id_exists(const std::string& id) {
   WindowIdentity wanted;
   if (!split_window_key(id, wanted)) return false;
   return best_window_match(wanted) != nullptr;
+}
+
+bool window_id_available(const std::string& id) {
+  WindowIdentity wanted;
+  if (!split_window_key(id, wanted)) return false;
+  const HWND window = best_window_match(wanted);
+  return window && IsWindowVisible(window) && !IsIconic(window);
 }
 
 bool capture_target_alive(const std::string& id, bool process_matters) {
@@ -383,7 +438,11 @@ bool validate_capture_target(Config& config, std::string& reason) {
 
   reason = own ? "the saved capture target resolves to BuffrX itself"
                : "the saved capture target is not on screen right now";
-  config.capture_mode = "display";
+  // A missing pinned window may be about to open. Keep its source so WGC can attach when it returns.
+  WindowIdentity pinned;
+  if (config.capture_mode != "window" || own || !split_window_key(saved_id, pinned) || pinned.exe.empty()) {
+    config.capture_mode = "display";
+  }
   return false;
 }
 

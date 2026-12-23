@@ -6,12 +6,11 @@ import clsx from 'clsx'
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../components/icons'
 import { Thumb } from '../components/thumb'
-import { Button, ContextMenu, DialogBox, IconButton, Segmented, Spinner } from '../components/ui'
+import { Button, ContextMenu, DialogBox, IconButton, Slider, Spinner } from '../components/ui'
 import { engine, type MediaItem } from '../lib/api'
 import { onEngine } from '../lib/bridge'
 import { simpleTitle, stampOf, stampText } from '../lib/clip_label'
-import { bytes, duration, stem } from '../lib/format'
-import { type SequenceClip } from '../lib/sequence'
+import { duration, stem } from '../lib/format'
 import { attempt, toast } from '../lib/store'
 
 /** What BuffrX has saved of one kind, newest first, kept current while the editor is open. */
@@ -20,7 +19,7 @@ function useLibrary(kind: 'clip' | 'screenshot'): MediaItem[] | null {
   useEffect(() => {
     let live = true
     const load = () =>
-      void (kind === 'clip' ? engine.clips() : engine.screenshots())
+      void (kind === 'clip' ? engine.videos() : engine.screenshots())
         .then((list) => live && setItems(list))
         .catch(() => live && setItems((current) => current ?? []))
     load()
@@ -117,7 +116,7 @@ function useDragSource(onAdd: (paths: string[]) => void, onDragging?: (dragging:
 type RowState = 'idle' | 'added' | 'reading' | 'open'
 
 /** One file of the library: a picture, a short title, when it was made, and how long and how big it is. */
-function LibraryRow({ item, state, returnable = false, fresh = false, onPress, onDown, onMenu }: {
+function LibraryRow({ item, state, returnable = false, fresh = false, onPress, onRemove, onDown, onMenu }: {
   /** G2: a file that arrived while the rail was open rises in (a file that was there on the first list does not). */
   fresh?: boolean
   item: MediaItem
@@ -127,42 +126,56 @@ function LibraryRow({ item, state, returnable = false, fresh = false, onPress, o
   /** A clip already in the sequence can be pressed to go back to the sequence (while a screenshot hides it). */
   returnable?: boolean
   onPress: () => void
+  /** Take the clip out of the sequence again; the file stays. */
+  onRemove: () => void
   onDown: (event: React.PointerEvent) => void
 }) {
   const made = stampOf(item.name) ?? (item.mtime ? new Date(item.mtime * 1000) : null)
-  const figures = [item.kind === 'clip' && item.duration > 0 ? duration(item.duration) : '', item.size > 0 ? bytes(item.size) : ''].filter(Boolean).join(' · ')
   const idle = state === 'idle'
-  const quiet = state === 'open' ? 'text-on-accent/80' : 'text-muted'
+  const added = state === 'added'
   return (
-    <button
-      type="button"
-      disabled={(state === 'added' && !returnable) || state === 'reading'}
-      title={`${item.name}${item.folder ? ` · ${item.folder}` : ''}`}
-      onPointerDown={idle ? onDown : undefined}
-      onClick={onPress}
+    <div
+      className={clsx('group relative mb-1', fresh && 'bx-tab-enter')}
       onContextMenu={(event) => {
         event.preventDefault()
         onMenu(event.clientX, event.clientY)
       }}
-      onDragStart={(event) => event.preventDefault()}
-      className={clsx(
-        fresh && 'bx-tab-enter',
-        'group mb-px flex w-full items-center gap-2.5 p-1.5 text-left transition-[background-color,transform,opacity] [transition-duration:var(--bx-dur-fast)]',
-        // G1: a row being picked up lifts on the frame of the press (scale 1.02, opacity 0.9).
-        state === 'open' ? 'bg-accent text-on-accent' : idle ? 'cursor-grab hover:bg-raised active:scale-[1.02] active:opacity-90' : state === 'added' && returnable ? 'cursor-pointer hover:bg-raised' : 'cursor-default opacity-50',
-      )}
     >
-      <Thumb item={item} className="h-[42px] w-[74px] shrink-0 border border-line" />
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-bold leading-tight">{simpleTitle(item.name)}</span>
-        <span className={clsx('num block truncate text-[12px] leading-snug', quiet)}>{state === 'reading' ? 'Reading…' : made ? stampText(made) : ''}</span>
-        <span className={clsx('num block truncate text-[12px] leading-snug', quiet)}>{state === 'added' ? (returnable ? 'Open the sequence' : 'In the sequence') : state === 'open' ? 'Editing' : figures}</span>
-      </span>
-      {/* G1: the reading spinner and the check swap with a cross-fade (the wrapper is keyed by the state). */}
-      <span key={state} className="bx-swap inline-grid shrink-0">
-        {state === 'reading' ? <Spinner size={14} /> : state === 'added' ? <Icon name="check" size={14} className="shrink-0 text-accent" /> : idle ? <Icon name="plus" size={14} className="shrink-0 text-faint opacity-0 transition-opacity [transition-duration:var(--bx-dur-fast)] group-hover:opacity-100 group-focus-visible:opacity-100" /> : null}
-      </span>
-    </button>
+      <button
+        type="button"
+        disabled={(added && !returnable) || state === 'reading'}
+        title={`${item.name}${item.folder ? ` · ${item.folder}` : ''}`}
+        onPointerDown={idle ? onDown : undefined}
+        onClick={onPress}
+        onDragStart={(event) => event.preventDefault()}
+        className={clsx(
+          'flex w-full items-center gap-2.5 border-l-2 py-1.5 pl-2 pr-8 text-left transition-[background-color,transform,opacity] [transition-duration:var(--bx-dur-fast)]',
+          // G1: a row being picked up lifts on the frame of the press (scale 1.02, opacity 0.9).
+          added ? 'border-accent bg-raised' : 'border-transparent',
+          idle ? 'cursor-grab hover:bg-raised active:scale-[1.02] active:opacity-90' : added && returnable ? 'cursor-pointer' : 'cursor-default',
+          state === 'reading' && 'opacity-50',
+        )}
+      >
+        <span className="relative shrink-0">
+          <Thumb item={item} className="h-[42px] w-[72px]" />
+          {item.duration > 0 && <span className="num absolute bottom-0 right-0 bg-canvas px-1 text-[10px] font-bold leading-[13px] text-ink">{duration(item.duration)}</span>}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13px] font-bold leading-tight text-ink">{simpleTitle(item.name)}</span>
+          <span className="num mt-1 block truncate text-[11px] leading-snug text-muted">{state === 'reading' ? 'Reading…' : made ? stampText(made) : ''}</span>
+        </span>
+      </button>
+      {added ? (
+        <button type="button" className="library-remove" title="Remove from the edit (the file stays)" aria-label={`Remove ${item.name} from the edit`} onClick={onRemove}>
+          <Icon name="close" size={13} />
+        </button>
+      ) : (
+        // G1: the reading spinner and the plus swap with a cross-fade (the wrapper is keyed by the state).
+        <span key={state} className="bx-swap pointer-events-none absolute right-2 top-1/2 inline-grid -translate-y-1/2">
+          {state === 'reading' ? <Spinner size={14} /> : <Icon name="plus" size={14} className="text-faint opacity-0 transition-opacity [transition-duration:var(--bx-dur-fast)] group-hover:opacity-100 group-focus-within:opacity-100" />}
+        </span>
+      )}
+    </div>
   )
 }
 
@@ -240,9 +253,9 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
     }
   }
   return (
-    <div className="area-rail flex min-h-0 flex-col gap-2">
+    <div className="area-rail flex min-h-0 flex-col gap-3">
       <aside className="pane flex min-h-0 flex-[3] flex-col">
-        <div className="flex h-9 shrink-0 items-center justify-between px-2">
+        <div className="flex h-11 shrink-0 items-center justify-between px-3 pt-1">
           <div className="flex items-center gap-2"><h3 className="text-[13px] text-muted">Clips</h3><span className="num bg-raised px-1.5 text-[13px] font-bold leading-[20px] text-accent">{clips?.length ?? 0}</span></div>
           <Button variant="ghost" icon="folder" className="h-6" title="Choose video files or pictures from your computer" onPress={onBrowse}>Browse</Button>
         </div>
@@ -252,25 +265,41 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
           {clips?.map((item) => {
             const key = item.file.toLowerCase()
             const state: RowState = taken.has(key) ? 'added' : reading.has(key) ? 'reading' : 'idle'
-            return <LibraryRow key={item.file} item={item} state={state} fresh={isFresh(item.file)} returnable={openShot !== null} onDown={(event) => drag.down(event, item)} onMenu={(x, y) => setMenu({ item, x, y })} onPress={() => (state === 'added' ? onReturn() : drag.pressed() && onAdd([item.file]))} />
+            return <LibraryRow key={item.file} item={item} state={state} onRemove={() => onRemove(item.file)} fresh={isFresh(item.file)} returnable={openShot !== null} onDown={(event) => drag.down(event, item)} onMenu={(x, y) => setMenu({ item, x, y })} onPress={() => (state === 'added' ? onReturn() : drag.pressed() && onAdd([item.file]))} />
           })}
         </div>
         {warning && <p className="shrink-0 border-t border-line px-3 py-2 text-[13px] leading-snug text-warn">{warning}</p>}
       </aside>
 
       <aside className="pane flex min-h-0 flex-[2] flex-col">
-        <div className="flex h-9 shrink-0 items-center gap-2 px-2">
+        <div className="flex h-11 shrink-0 items-center gap-2 px-3 pt-1">
           <h3 className="text-[13px] text-muted">Screenshots</h3>
           <span className="num bg-raised px-1.5 text-[13px] font-bold leading-[20px] text-accent">{shots?.length ?? 0}</span>
         </div>
         <div className="min-h-0 flex-1 select-none overflow-y-auto px-2 pb-2">
           {shots === null && <div className="grid h-[60px] place-items-center"><Spinner size={16} /></div>}
           {shots?.length === 0 && <p className="px-1 text-[13px] leading-relaxed text-faint">No screenshots yet.</p>}
-          {shots?.map((item) => {
-            const key = item.file.toLowerCase()
-            const state: RowState = key === open ? 'open' : reading.has(key) ? 'reading' : 'idle'
-            return <LibraryRow key={item.file} item={item} state={state} fresh={isFresh(item.file)} onDown={(event) => drag.down(event, item)} onMenu={(x, y) => setMenu({ item, x, y })} onPress={() => drag.pressed() && onAdd([item.file])} />
-          })}
+          <div className="grid grid-cols-2 gap-2 p-1">
+            {shots?.map((item) => (
+              <button
+                type="button"
+                key={item.file}
+                title={item.name}
+                aria-label={item.name}
+                aria-pressed={item.file.toLowerCase() === open}
+                onPointerDown={(event) => drag.down(event, item)}
+                onClick={() => drag.pressed() && onAdd([item.file])}
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  setMenu({ item, x: event.clientX, y: event.clientY })
+                }}
+                onDragStart={(event) => event.preventDefault()}
+                className={clsx('relative cursor-pointer border-2 aria-pressed:border-accent', isFresh(item.file) && 'bx-tab-enter', item.file.toLowerCase() === open ? 'border-accent' : 'border-transparent hover:border-line')}
+              >
+                <Thumb item={item} className="aspect-video w-full" />
+              </button>
+            ))}
+          </div>
         </div>
       </aside>
 
@@ -343,58 +372,42 @@ export function EmptyStage({ hover, onBrowse }: { hover: boolean; onBrowse: () =
   )
 }
 
-/** The row under the picture: play, the clip before and after, the preview's clock, and the clip's figures. */
-export function Transport({ playing, fullscreen, time, total, scope, showScope, onScope, hasNext, clip, onToggle, onPrev, onNext, onFullscreen }: {
+/** The row under the picture: the preview's clock, the three playback keys, and compare, snapshot and full screen.
+ *  Full screen adds a seek bar. */
+export function Transport({ playing, fullscreen, compare, time, total, scope, hasNext, onToggle, onPrev, onNext, onCompare, onSnapshot, onFullscreen, onSeek }: {
   playing: boolean
   fullscreen: boolean
+  compare: boolean
   /** The preview's own clock: the selected part's time and length in a Selection, the sequence's otherwise. */
   time: number
   total: number
   scope: 'selection' | 'sequence'
-  /** Whether the choice matters: a sequence of more than one clip or part. A lone whole part is the same either way. */
-  showScope: boolean
-  onScope: (scope: 'selection' | 'sequence') => void
   hasNext: boolean
-  clip: SequenceClip
   onToggle: () => void
   onPrev: () => void
   onNext: () => void
+  onCompare: () => void
+  onSnapshot: () => void
   onFullscreen: () => void
+  /** Seconds on the preview's own clock. */
+  onSeek: (t: number) => void
 }) {
   const scopeName = scope === 'selection' ? 'Part' : 'All'
-  // Three columns on one centre line: the preview's clock with its scope, the three playback buttons, and the clip figures.
   return (
-    <div className="grid min-h-[38px] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-t border-line px-2 text-[13px] leading-none">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-1 whitespace-nowrap">
-        <div className="num flex items-baseline gap-1 whitespace-nowrap" role="timer" aria-label={`${scopeName} preview: ${duration(time)} of ${duration(total)}`} data-scope={scope}>
-          <span className="font-bold text-ink">{duration(time)}</span>
-          <span className="text-muted">/ {duration(total)}</span>
-        </div>
-        {showScope && (
-          <span title="Preview the selected part, or everything">
-            <Segmented
-              size="sm"
-              label="Preview scope"
-              className="shrink-0"
-              value={scope}
-              onChange={onScope}
-              options={[{ value: 'selection', label: 'Part' }, { value: 'sequence', label: 'All' }]}
-            />
-          </span>
-        )}
+    <div className="flex shrink-0 items-center gap-3 px-3 pb-1.5 pt-1">
+      <div className="num flex min-w-[120px] items-baseline gap-1.5 whitespace-nowrap" role="timer" aria-label={`${scopeName} preview: ${duration(time)} of ${duration(total)}`} data-scope={scope}>
+        <span className="text-[20px] font-bold leading-none text-ink">{duration(time)}</span>
+        <span className="text-[12px] text-muted">/ {duration(total)}</span>
       </div>
-      <div className="flex items-center gap-1">
+      <div className="flex flex-1 items-center justify-center gap-1">
         <IconButton icon="skipBack" label="Previous clip (Up)" onPress={onPrev} />
-        <IconButton icon={playing ? 'pause' : 'play'} label={playing ? 'Pause (Space)' : 'Play (Space)'} onPress={onToggle} instant />
+        <IconButton size={20} className="!h-9 !w-11" icon={playing ? 'pause' : 'play'} label={playing ? 'Pause (Space)' : 'Play (Space)'} onPress={onToggle} instant />
         <IconButton icon="skipForward" label="Next clip (Down)" isDisabled={!hasNext} onPress={onNext} />
       </div>
-      <div className="num flex items-center justify-end gap-2 whitespace-nowrap">
-        <span className="text-ink">{clip.width}×{clip.height}</span>
-        <span className="h-3.5 w-px bg-line" aria-hidden="true" />
-        <span className="text-muted">{Math.round(clip.fps)} FPS</span>
-        <span className="h-3.5 w-px bg-line" aria-hidden="true" />
-        <span className="text-muted">{bytes(clip.bytes)}</span>
-        <span className="h-3.5 w-px bg-line" aria-hidden="true" />
+      {fullscreen && <Slider label="Seek" value={Math.round(Math.min(time, total) * 10)} min={0} max={Math.max(1, Math.round(total * 10))} step={1} onChange={(value) => onSeek(value / 10)} onCommit={(value) => onSeek(value / 10)} instant className="flex-[6]" />}
+      <div className="flex min-w-[120px] items-center justify-end gap-0.5">
+        <IconButton icon="eye" label={compare ? 'Showing the original (V)' : 'Compare with the original (V)'} active={compare} onPress={onCompare} />
+        <IconButton icon="camera" label="Save this frame as a screenshot (P)" onPress={onSnapshot} />
         <IconButton icon={fullscreen ? 'compact' : 'expand'} label={fullscreen ? 'Leave full screen (Esc)' : 'Full screen (F)'} onPress={onFullscreen} />
       </div>
     </div>

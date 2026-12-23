@@ -14,12 +14,15 @@
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
+#include <functiondiscoverykeys_devpkey.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -28,6 +31,24 @@ namespace {
 
 constexpr uint32_t kRateFallback = 48000;
 constexpr double kTwoPi = 6.283185307179586;
+
+std::wstring friendly_name(IMMDevice* device) {
+  IPropertyStore* store = nullptr;
+  if (FAILED(device->OpenPropertyStore(STGM_READ, &store)) || !store) return std::wstring();
+  PROPVARIANT value{};
+  std::wstring out;
+  if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value)) && value.vt == VT_LPWSTR && value.pwszVal) {
+    out = value.pwszVal;
+  }
+  PropVariantClear(&value);
+  store->Release();
+  return out;
+}
+
+std::wstring lower_wide(std::wstring text) {
+  for (wchar_t& c : text) c = static_cast<wchar_t>(std::towlower(c));
+  return text;
+}
 
 struct Renderer {
   IAudioClient* client = nullptr;
@@ -38,7 +59,11 @@ struct Renderer {
   std::atomic<bool> started{false};
   std::atomic<bool> tone{true};
   double frequency = 440.0;
+  double amplitude = 0.05;  // BUFFRX_FIXTURE_AMPLITUDE: a quieter tone still above the watcher's -60 dBFS, for UI captures
   double phase = 0.0;
+  bool has_device_filter = false;
+  bool no_device = false;
+  std::wstring device_filter;
 
   bool open() {
     IMMDeviceEnumerator* enumerator = nullptr;
@@ -49,11 +74,40 @@ struct Renderer {
       return false;
     }
     IMMDevice* device = nullptr;
-    const HRESULT found = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-    enumerator->Release();
-    if (FAILED(found) || !device) {
-      std::fprintf(stderr, "fixture: no render endpoint\n");
-      return false;
+    if (!has_device_filter) {
+      const HRESULT found = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+      enumerator->Release();
+      if (FAILED(found) || !device) {
+        std::fprintf(stderr, "fixture: no render endpoint\n");
+        return false;
+      }
+    } else {
+      IMMDeviceCollection* collection = nullptr;
+      const HRESULT enumerated = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection);
+      enumerator->Release();
+      if (FAILED(enumerated) || !collection) {
+        std::fprintf(stderr, "fixture: no render endpoint\n");
+        return false;
+      }
+      UINT count = 0;
+      collection->GetCount(&count);
+      const std::wstring needle = lower_wide(device_filter);
+      for (UINT i = 0; i < count && !device; ++i) {
+        IMMDevice* candidate = nullptr;
+        if (FAILED(collection->Item(i, &candidate)) || !candidate) continue;
+        if (lower_wide(friendly_name(candidate)).find(needle) != std::wstring::npos) {
+          device = candidate;
+        } else {
+          candidate->Release();
+        }
+      }
+      collection->Release();
+      if (!device) {
+        std::printf("no such device\n");
+        std::fflush(stdout);
+        no_device = true;
+        return false;
+      }
     }
     HRESULT hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
     device->Release();
@@ -87,7 +141,7 @@ struct Renderer {
     for (UINT32 frame = 0; frame < frames; ++frame) {
       float value = 0.0f;
       if (tone.load()) {
-        value = static_cast<float>(0.05 * std::sin(phase));
+        value = static_cast<float>(amplitude * std::sin(phase));
         phase += kTwoPi * frequency / rate;
         if (phase > kTwoPi) phase -= kTwoPi;
       }
@@ -129,9 +183,20 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "silence") == 0) renderer.tone = false;
   if (argc > 2) renderer.frequency = std::atof(argv[2]);
   if (renderer.frequency < 100.0 || renderer.frequency > 4000.0) renderer.frequency = 440.0;
+  if (const char* level = std::getenv("BUFFRX_FIXTURE_AMPLITUDE")) renderer.amplitude = std::clamp(std::atof(level), 0.0, 0.05);
+  if (argc > 3) {
+    std::string filter = argv[3];
+    if (filter.rfind("device=", 0) == 0) filter = filter.substr(7);
+    renderer.has_device_filter = true;
+    const int chars = MultiByteToWideChar(CP_UTF8, 0, filter.data(), static_cast<int>(filter.size()), nullptr, 0);
+    if (chars > 0) {
+      renderer.device_filter.resize(static_cast<size_t>(chars));
+      MultiByteToWideChar(CP_UTF8, 0, filter.data(), static_cast<int>(filter.size()), renderer.device_filter.data(), chars);
+    }
+  }
 
   if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 2;
-  if (!renderer.open()) return 2;
+  if (!renderer.open()) return renderer.no_device ? 3 : 2;
   renderer.quit_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   renderer.started.store(true);
   if (FAILED(renderer.client->Start())) return 2;

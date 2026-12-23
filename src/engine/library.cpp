@@ -13,6 +13,7 @@
 #include <mutex>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <sys/stat.h>
 
 #include "../shared/files.h"
@@ -81,21 +82,17 @@ bool has_extension(const std::string& file, const std::vector<std::string>& exte
   return false;
 }
 
-int64_t file_size(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+int64_t file_size(const WIN32_FIND_DATAA& entry) {
   LARGE_INTEGER size;
-  size.HighPart = static_cast<LONG>(data.nFileSizeHigh);
-  size.LowPart = data.nFileSizeLow;
+  size.HighPart = static_cast<LONG>(entry.nFileSizeHigh);
+  size.LowPart = entry.nFileSizeLow;
   return size.QuadPart;
 }
 
-int64_t file_modified(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+int64_t file_modified(const WIN32_FIND_DATAA& entry) {
   ULARGE_INTEGER time;
-  time.HighPart = data.ftLastWriteTime.dwHighDateTime;
-  time.LowPart = data.ftLastWriteTime.dwLowDateTime;
+  time.HighPart = entry.ftLastWriteTime.dwHighDateTime;
+  time.LowPart = entry.ftLastWriteTime.dwLowDateTime;
   // FILETIME is 100 ns ticks since 1601; convert to unix seconds.
   return static_cast<int64_t>(time.QuadPart / 10000000ULL) - 11644473600LL;
 }
@@ -202,6 +199,8 @@ std::string media_folder_name(const std::string& title) {
   }
   if (collapsed.size() > 100) collapsed.resize(100);
   while (!collapsed.empty() && (collapsed.back() == ' ' || collapsed.back() == '.')) collapsed.pop_back();
+  // A leading dot would make a hidden folder, which the library never lists: the clip would look lost.
+  while (!collapsed.empty() && (collapsed.front() == '.' || collapsed.front() == ' ')) collapsed.erase(0, 1);
   if (collapsed.empty()) return "Unknown";
   static const char* const reserved[] = {"CON",  "PRN",  "AUX",  "NUL",  "COM1", "COM2", "COM3", "COM4",
                                          "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3",
@@ -214,7 +213,18 @@ std::string media_folder_name(const std::string& title) {
   for (const char* name : reserved) {
     if (upper_base == name) return "Unknown";
   }
+  // A game or program called "Timeline" or "Screenshots" would file its clips in a folder the library reads as something else
+  // and never lists as a game's: they would look lost. The one rule for every name a folder is made from.
+  if (layout_reserved_folder(collapsed)) return collapsed + " (game)";
   return collapsed;
+}
+
+std::string program_folder_name(const std::string& exe) {
+  std::string name = exe;
+  const size_t slash = name.find_last_of("\\/");
+  if (slash != std::string::npos) name = name.substr(slash + 1);
+  if (name.size() > 4 && lower(name.substr(name.size() - 4)) == ".exe") name.resize(name.size() - 4);
+  return name.empty() ? std::string() : media_folder_name(name);
 }
 
 std::string timestamped_stem(const std::string& prefix, int year, int month, int day, int hour, int minute,
@@ -320,8 +330,8 @@ std::vector<MediaItem> list_directory(const std::string& directory, const std::v
     item.file = directory + "\\" + name;
     if (library_is_held(item.file)) continue;  // the save pipeline is still trimming and moving it
     item.name = stem_of(item.file);
-    item.size = file_size(item.file);
-    item.modified = file_modified(item.file);
+    item.size = file_size(entry);
+    item.modified = file_modified(entry);
     item.folder = folder;
     items.push_back(item);
   } while (FindNextFileA(find, &entry));
@@ -354,12 +364,32 @@ bool library_is_held(const std::string& file) {
   return std::find(g_held.begin(), g_held.end(), held_key(file)) != g_held.end();
 }
 
+namespace {
+
+bool shared_folder_name(const std::string& folder) {
+  return lower(folder) == "received" || lower(folder) == "shared with me";
+}
+
+// Clips from one directory: videos except manual recordings ("Recording ..."), which the Recordings
+// tab owns even when older builds filed them in a game folder or at the clips root.
+std::vector<MediaItem> clip_directory(const std::string& directory, const std::string& folder) {
+  std::vector<MediaItem> items = list_directory(directory, video_extensions(), folder);
+  items.erase(std::remove_if(items.begin(), items.end(),
+                             [](const MediaItem& item) {
+                               return recording_file_name(item.name) && !shared_folder_name(item.folder);
+                             }),
+              items.end());
+  return items;
+}
+
+}  // namespace
+
 std::vector<MediaItem> list_clips() {
   // The root (clips from builds before the folder layout) and one level of folders: a game folder,
-  // Display Capture, Game Capture, Edits. Recordings, Screenshots and the session store are not clips
-  // and have their own listings.
+  // Display Capture, Game Capture, Edits, Received. Recordings, Screenshots and the session store are
+  // not clips and have their own listings.
   const LibraryPaths paths = paths_now();
-  std::vector<MediaItem> items = list_directory(paths.clips_dir, video_extensions());
+  std::vector<MediaItem> items = clip_directory(paths.clips_dir, std::string());
   if (paths.clips_dir.empty()) return items;
   const std::string sessions = lower(session_store_root());
   const std::string screenshots = lower(paths.screenshots_dir);
@@ -374,10 +404,11 @@ std::vector<MediaItem> list_clips() {
     const std::string folder_path = paths.clips_dir + "\\" + name;
     const std::string lower_path = lower(folder_path);
     if (lower(name) == lower(kRecordingsFolder) || lower(name) == lower(kScreenshotsFolder) ||
-        lower(name) == "sessions" || lower_path == sessions || lower_path == screenshots || lower_path == thumbnails) {
+        lower(name) == lower(kLegacySessionsFolder) || lower(name) == lower(kTimelineFolder) || lower_path == sessions ||
+        lower_path == screenshots || lower_path == thumbnails) {
       continue;
     }
-    const std::vector<MediaItem> inside = list_directory(folder_path, video_extensions(), name);
+    const std::vector<MediaItem> inside = clip_directory(folder_path, name);
     items.insert(items.end(), inside.begin(), inside.end());
   } while (FindNextFileA(find, &entry));
   FindClose(find);
@@ -388,20 +419,55 @@ std::vector<MediaItem> list_clips() {
 
 std::vector<MediaItem> list_recordings() {
   const std::vector<std::string>& extensions = video_extensions();
+  const LibraryPaths paths = paths_now();
   std::vector<MediaItem> items;
-  // The two layouts this product writes: single-file recordings, and one media directory per session.
-  // A general recursive walk would pick up whatever a user drops in the folder tree, which the delete
-  // path does not expect.
-  const std::vector<MediaItem> single = list_directory(paths_now().recordings_dir + "\\" + kRecordingsFolder, extensions,
-                                                       kRecordingsFolder);
-  items.insert(items.end(), single.begin(), single.end());
+  std::set<std::string> seen;
+  const auto add = [&](std::vector<MediaItem> found) {
+    for (MediaItem& item : found) {
+      const std::string key = held_key(item.file);
+      if (!seen.insert(key).second) continue;
+      item.recording = true;
+      items.push_back(std::move(item));
+    }
+  };
+  // New recordings: <recordings>\Recordings. Any name there is a recording, including one the person renamed.
+  add(list_directory(paths.recordings_dir + "\\" + kRecordingsFolder, extensions, kRecordingsFolder));
+
+  // Legacy recordings: older builds filed "Recording ..." under a game folder, Desktop or the clips root.
+  // Those folders are still where the clips live; only the recording prefix is claimed here, and never
+  // from Received/Shared with me (a friend's own file keeps the clip tab).
+  if (!paths.clips_dir.empty()) {
+    std::vector<MediaItem> legacy = list_directory(paths.clips_dir, extensions, std::string());
+    const std::string recordings_lower = held_key(paths.recordings_dir + "\\" + kRecordingsFolder);
+    WIN32_FIND_DATAA entry{};
+    HANDLE find = FindFirstFileA((paths.clips_dir + "\\*").c_str(), &entry);
+    if (find != INVALID_HANDLE_VALUE) {
+      do {
+        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        const std::string name = entry.cFileName;
+        if (name == "." || name == ".." || name[0] == '.') continue;
+        if (lower(name) == lower(kRecordingsFolder) || lower(name) == lower(kScreenshotsFolder) ||
+            lower(name) == lower(kLegacySessionsFolder) || lower(name) == lower(kTimelineFolder) ||
+            shared_folder_name(name)) {
+          continue;
+        }
+        const std::vector<MediaItem> inside = list_directory(paths.clips_dir + "\\" + name, extensions, name);
+        legacy.insert(legacy.end(), inside.begin(), inside.end());
+      } while (FindNextFileA(find, &entry));
+      FindClose(find);
+    }
+    for (MediaItem& item : legacy) {
+      if (!recording_file_name(item.name)) continue;
+      if (held_key(item.file).rfind(recordings_lower + "\\", 0) == 0) continue;
+      add({std::move(item)});
+    }
+  }
 
   std::string error;
   for (const SessionEntry& entry : session_store_load(error)) {
     // The Timeline's footage is temporary and its own store's; the recordings list is the person's.
     if (entry.kind == "timeline") continue;
-    const std::vector<MediaItem> chunks = list_directory(session_media_dir(entry.id), extensions, kRecordingsFolder);
-    items.insert(items.end(), chunks.begin(), chunks.end());
+    add(list_directory(session_media_dir(entry.id), extensions, kRecordingsFolder));
   }
   std::sort(items.begin(), items.end(),
             [](const MediaItem& a, const MediaItem& b) { return a.modified > b.modified; });
@@ -444,20 +510,6 @@ std::vector<MediaItem> list_screenshots() {
 }
 
 namespace {
-
-// Runs a file operation, and runs it again for a moment if another reader holds the file. A clip is
-// opened briefly by the engine itself - its length is read after a save, a thumbnail is decoded when a
-// card scrolls into view - and FFmpeg opens without sharing delete, so a rename or a delete landing in
-// that instant failed with "could not be renamed" although nothing was wrong.
-template <typename Operation>
-bool retry_while_shared(Operation operation) {
-  for (int attempt = 0;; ++attempt) {
-    if (operation()) return true;
-    const DWORD error = GetLastError();
-    if ((error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) || attempt >= 20) return false;
-    Sleep(100);
-  }
-}
 
 // The cached pictures of one file, keyed by its path: the card's thumbnail and the preview frames.
 // A rename moves the file, so the old paths must go or nothing ever lists them again.

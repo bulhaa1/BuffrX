@@ -150,7 +150,7 @@ export function Select<T extends string | number>({ value, options, onChange, la
 /** A slider that commits on release: a write per step would restart work in the engine. `onChange` hears
  *  every step while the thumb is held, for a preview that should follow it (the editor's sound graph).
  *  `instant` is a playback bar: its fill and thumb take each value at once, with no easing behind the picture. */
-export function Slider({ value, min, max, step = 1, onCommit, onChange, label, format, className, instant }: {
+export function Slider({ value, min, max, step = 1, onCommit, onChange, label, format, className, instant, centred, track }: {
   value: number
   min: number
   max: number
@@ -161,6 +161,10 @@ export function Slider({ value, min, max, step = 1, onCommit, onChange, label, f
   format?: (value: number) => string
   className?: string
   instant?: boolean
+  /** The fill starts at the middle, for a value that goes both ways from nothing. */
+  centred?: boolean
+  /** A CSS background for the rail, instead of the accent fill. */
+  track?: string
 }) {
   const [live, setLive] = useState(value)
   useEffect(() => setLive(value), [value])
@@ -182,11 +186,17 @@ export function Slider({ value, min, max, step = 1, onCommit, onChange, label, f
         <SliderTrack className="bx-slider-track relative h-5 w-full">
           {({ state }) => (
             <>
-              <div className="bx-slider-rail absolute top-1/2 h-[4px] w-full -translate-y-1/2 bg-raised" />
-              <div
+              <div className="bx-slider-rail absolute top-1/2 h-[4px] w-full -translate-y-1/2 bg-raised" style={track ? { background: track } : undefined} />
+              {!track && centred && (
+                <div
+                  className="absolute top-1/2 h-[4px] -translate-y-1/2 bg-accent"
+                  style={{ left: `${Math.min(0.5, state.getThumbPercent(0)) * 100}%`, width: `${Math.abs(state.getThumbPercent(0) - 0.5) * 100}%` }}
+                />
+              )}
+              {!track && !centred && <div
                 className={clsx('bx-slider-fill absolute left-0 top-1/2 h-[4px] w-full -translate-y-1/2 origin-left bg-accent', !instant && !state.isThumbDragging(0) && 'transition-transform [transition-duration:var(--bx-dur-fast)] [transition-timing-function:var(--bx-ease-out)]')}
                 style={{ transform: `scaleX(${state.getThumbPercent(0)})` }}
-              />
+              />}
               <SliderThumb className="bx-slider-thumb top-1/2 h-[14px] w-[8px] bg-accent data-[dragging]:bg-ink data-[focus-visible]:outline data-[focus-visible]:outline-2 data-[focus-visible]:outline-offset-2 data-[focus-visible]:outline-accent" />
             </>
           )}
@@ -366,38 +376,29 @@ export function DialogBox({ isOpen, onClose, title, children, actions, width = 4
   )
 }
 
-/** Tabs that share one frame: an icon over each name, the chosen one underlined in the accent. The panels
- *  scroll on their own, so a long one never pushes the tab row away. */
+/** Tabs as words in one row, the chosen one underlined in the accent. The panels scroll on their own, so a long one
+ *  never pushes the tab row away. */
 export function Tabs<T extends string>({ value, onChange, label, tabs, className }: {
   value: T
   onChange: (value: T) => void
   label: string
-  tabs: { id: T; label: string; icon: IconName; content: ReactNode }[]
+  tabs: { id: T; label: string; icon?: IconName; content: ReactNode }[]
   className?: string
 }) {
-  // Tabs divide the row evenly, so the selection can move on the same render without a DOM measurement.
-  const selected = Math.max(0, tabs.findIndex((tab) => tab.id === value))
   return (
     <AriaTabs selectedKey={value} onSelectionChange={(key) => onChange(key as T)} className={clsx('flex min-h-0 flex-1 flex-col', className)}>
-      <div className="relative shrink-0">
-        <TabList aria-label={label} className="grid border-b border-line" style={{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }}>
-          {tabs.map((tab) => (
-            <Tab
-              key={tab.id}
-              id={tab.id}
-              className="flex cursor-default flex-col items-center gap-1 border-b-2 border-transparent px-1 pb-2 pt-2.5 text-[13px] font-bold text-muted outline-none data-[hovered]:text-ink data-[selected]:text-accent data-[focus-visible]:outline data-[focus-visible]:outline-2 data-[focus-visible]:-outline-offset-2 data-[focus-visible]:outline-accent"
-            >
-              <Icon name={tab.icon} size={18} />
-              {tab.label}
-            </Tab>
-          ))}
-        </TabList>
-        <span
-          aria-hidden
-          className="pointer-events-none absolute bottom-[-1px] left-0 h-[2px] bg-accent transition-transform [transition-duration:var(--bx-dur-fast)] [transition-timing-function:var(--bx-ease-out)]"
-          style={{ transform: `translateX(${selected * 100}%)`, width: `${100 / tabs.length}%` }}
-        />
-      </div>
+      <TabList aria-label={label} className="mx-2 flex shrink-0 gap-1 border-b border-line">
+        {tabs.map((tab) => (
+          <Tab
+            key={tab.id}
+            id={tab.id}
+            className="editor-tab"
+          >
+            {tab.icon && <Icon name={tab.icon} size={17} />}
+            {tab.label}
+          </Tab>
+        ))}
+      </TabList>
       {/* React Aria waits for animations on the panel before unmounting it. Animate its child instead,
           and suppress the global scrollbar transition so a rapid selection never waits for the old panel. */}
       {tabs.map((tab) => (

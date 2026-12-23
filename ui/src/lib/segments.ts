@@ -87,3 +87,13 @@ export function playbackJump(parts: Part[], t: number): number | null {
   const next = parts.find(([from]) => from > t)
   return next ? next[0] : parts[0][0]
 }
+
+/** The part a key acts on: the one under `t`, else the last one that starts before it (the clip's very end). */
+export function partUnder(parts: Part[], t: number): number {
+  const found = partAt(parts, t)
+  if (found >= 0) return found
+  for (let i = parts.length - 1; i > 0; i--) if (parts[i][0] <= t) return i
+  return 0
+}
+
+export const sameParts = (a: Part[], b: Part[]) => a.length === b.length && a.every(([from, to], i) => from === b[i][0] && to === b[i][1])

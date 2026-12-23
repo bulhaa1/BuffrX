@@ -104,6 +104,7 @@ public:
   // From another thread: controller button edges for the interface's own navigation.
   void pad_event(uint32_t pressed, uint32_t released);
   void save_layout() override;
+  void set_preview_fullscreen(bool on) override;
   void check_update(bool force) override;
   void install_update() override;
   bool pinned() const override { return quick_pinned_; }
@@ -171,6 +172,7 @@ private:
   bool editor_mode_ = false;
   bool editor_loading_ = false;
   bool editor_returning_ = false;
+  bool editor_expanded_ = false;  // maximised from the editor's titlebar
   // An editor that is alive but has not put its window inside the panel by this time is not coming: the panel is let
   // go of it, and the process is ended after a grace period if it still runs (frame() does both, never this thread).
   uint32_t editor_loading_since_ = 0;
@@ -182,6 +184,8 @@ private:
   void size_editor();
   void request_editor_close();
   void load_layout();
+  // The preview's full screen state on the main window: windowed panel place restored when it leaves.
+  void sync_preview_fullscreen();
   LRESULT handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lparam);
 
   UiBridge bridge_;
@@ -246,6 +250,10 @@ private:
 
   // Placement, remembered in ui.json.
   RECT panel_rect_{0, 0, 0, 0};
+  // A preview owns the monitor while full screen: the windowed style and place to put back, and whether it is applied.
+  bool preview_fullscreen_ = false;
+  LONG_PTR preview_normal_style_ = 0;
+  RECT preview_normal_rect_{0, 0, 0, 0};
   int ui_scale_percent_ = 100;
   // The quick panel's own place, once the user has dragged it: after that it opens where they left it
   // instead of at the tray.

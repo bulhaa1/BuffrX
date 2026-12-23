@@ -14,8 +14,11 @@ namespace bx {
 // obs_qsv11_hevc, h265_texture_amf and its h265_fallback_amf (AMD's HEVC is "h265", never H.264). Anything else is H.264.
 std::string encoder_codec(const std::string& identifier);
 
+// `preferred_vendor` is the vendor ("nvidia", "amd", "intel", or empty) whose card libobs renders on. Its
+// encoder comes first; a texture encoder from another vendor comes after that vendor's system-memory variant.
+// Empty keeps the old order: vendor rank, then texture before its plain twin.
 std::vector<std::string> encoder_candidates(const std::vector<std::string>& available, const std::string& codec,
-                                            const std::string& encoder);
+                                            const std::string& encoder, const std::string& preferred_vendor = "");
 
 // The one-time move to H.264 (owner decision 2026-11-14): a first start used to pick AV1 on any card with an AV1 encoder, which
 // put AMD users on av1_texture_amf. A config that says AV1 with the codec auto-picked, on a machine whose AV1 encoder is not

@@ -11,12 +11,14 @@ std::string encoder_codec(const std::string& identifier) {
 }
 
 std::vector<std::string> encoder_candidates(const std::vector<std::string>& available, const std::string& codec,
-                                            const std::string& encoder) {
+                                            const std::string& encoder, const std::string& preferred_vendor) {
   // An id the codec does not name is H.264, as before: the same rule the host uses to read the running encoder.
   const std::string wanted = codec == "av1" || codec == "hevc" ? codec : std::string("h264");
   struct Candidate {
     std::string id;
+    int preferred = 1;
     int rank = 100;
+    int variant = 0;
   };
   std::vector<Candidate> candidates;
   for (const std::string& identifier : available) {
@@ -36,12 +38,25 @@ std::vector<std::string> encoder_candidates(const std::vector<std::string>& avai
     else if (identifier.find("qsv") != std::string::npos) vendor = "qsv";
     if (encoder != "auto" && encoder != vendor) continue;
     const int rank = vendor == "nvenc" ? 0 : vendor == "amf" ? 1 : vendor == "qsv" ? 2 : 3;
-    candidates.push_back({identifier, rank * 10 + (identifier.find("_tex") != std::string::npos ? 0 : 1)});
+    const bool texture = identifier.find("_tex") != std::string::npos;
+    const bool is_preferred = (preferred_vendor == "nvidia" && vendor == "nvenc") ||
+                              (preferred_vendor == "amd" && vendor == "amf") ||
+                              (preferred_vendor == "intel" && vendor == "qsv");
+    const int preferred = is_preferred ? 0 : 1;
+    // A texture encoder on another vendor's card cannot take the render device's textures: its
+    // system-memory twin goes first. The render card's own texture encoder stays first.
+    const int variant = vendor == "software" ? 0
+                        : !preferred_vendor.empty() && !is_preferred ? (texture ? 1 : 0)
+                                                                    : (texture ? 0 : 1);
+    candidates.push_back({identifier, preferred, rank, variant});
   }
   // Best first: every one of them is tried in turn, so an encoder the driver refuses to create does not
   // leave the machine with none.
-  std::stable_sort(candidates.begin(), candidates.end(),
-                   [](const Candidate& a, const Candidate& b) { return a.rank < b.rank; });
+  std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+    if (a.preferred != b.preferred) return a.preferred < b.preferred;
+    if (a.rank != b.rank) return a.rank < b.rank;
+    return a.variant < b.variant;
+  });
   std::vector<std::string> ids;
   for (const Candidate& candidate : candidates) ids.push_back(candidate.id);
   return ids;

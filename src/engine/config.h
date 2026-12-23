@@ -5,6 +5,7 @@
 // failing to load.
 #pragma once
 
+#include <cctype>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -42,10 +43,44 @@ struct AudioApp {
   bool muted = false;
 };
 
+// One universal mixer source (audio_routing.h): a device loopback, a process route or the automatic
+// group. The stored list is aligned with AudioRoutingPlan::source_mixers and source_warnings.
+struct MixerSource {
+  std::string id;
+  std::string kind;       // desktop | output | input | app | game | auto (old kinds migrate)
+  std::string device_id;
+  std::string exe;
+  std::string window;
+  std::string name;
+  bool enabled = true;
+  bool muted = false;
+  double volume = 1.0;
+  int threshold_db = -60;  // -60 = noise gate off
+  int track = -1;          // -1 automatic, 0 mix only, 2..6 explicit
+  // True only for a blocked process route carried from an older file: it stays in the list disabled
+  // so it can be seen, edited or removed, never enabled or newly added by a patch.
+  bool legacy_blocked = false;
+  int device_track = 0;   // group mixer: 0 uses the shared track, 4..6 replaces a reserved track
+  // Input devices only. The microphone boost in dB (the legacy mic_gain_db range), applied before the volume
+  // slider, and a force-to-one-channel switch for a mic that is only heard on one side.
+  int gain_db = 0;
+  bool mono = false;
+};
+
+// At most twelve output/input device sources together and four active manual app/game routes.
+inline constexpr int kMixerDeviceSourceMax = 12;
+// An input's boost range in dB; the same limits the legacy mic_gain_db always had.
+inline constexpr int kMixerGainMinDb = -12;
+inline constexpr int kMixerGainMaxDb = 20;
+inline constexpr int kMixerActiveManualMax = 4;
+inline constexpr int kMixerFirstDeviceTrack = 4;
+inline constexpr int kMixerLastDeviceTrack = 6;
+
 struct Config {
   std::string capture_mode = "display";  // display | window | game
   int display_id = 0;
   std::string display_name;              // device name from the capture source, e.g. \\.\DISPLAY1
+  bool capture_all_displays = false;     // every display in one wide capture, left to right
   std::string window_id;                 // window handle as a decimal string
   std::string window_name;
   std::string game_title;                // empty = any fullscreen game
@@ -83,6 +118,9 @@ struct Config {
   std::string display_method = "auto";
   // The filter that scales the canvas to a smaller output size: bilinear | bicubic | lanczos.
   std::string scale_filter = "bicubic";
+  // Requested output dynamic range (hdr_policy.h): exact sdr | auto | hdr. Missing in an older
+  // file means SDR. A change replans the video pipeline, never a mere encoder hot swap.
+  std::string dynamic_range = "sdr";
 
   // Explicit encoder settings, keyed by the libobs setting name ("preset", "multipass", "bf", ...).
   // They override the tier's defaults and a null value removes one. The advanced encoder page writes
@@ -101,8 +139,8 @@ struct Config {
   // Stopped Timeline footage deletes itself after this many hours (0: kept until erased). With Timeline on, its own window
   // governs the footage; this is for what is left once recording stops or Timeline is turned off.
   int timeline_keep_hours = 24;
-  // Opt-in: a framed window that is not fullscreen counts as a game for Timeline when its process loaded a graphics
-  // library together with a controller, sound or platform library (windowed_game.h). Off by default.
+  // Opt-in: a framed window that is not fullscreen counts as a game for Timeline when its program lives in a game store's
+  // library folder (windowed_game.h: the path only, never the game's memory or module list). Off by default.
   bool timeline_windowed_games = false;
   // Record the desktop too when no game runs, not only games. Off by default: it is every minute of the PC on the disk.
   bool timeline_everywhere = false;
@@ -123,6 +161,8 @@ struct Config {
   std::string mic_device = "default";
   bool mic_noise_suppress = false;   // RNNoise/Speex noise suppression on the microphone
   bool mic_noise_gate = false;      // noise gate on the microphone
+  bool mic_mono = false;            // force the microphone to one channel (a source flag, not a filter)
+  bool mic_limiter = false;         // -1 dB limiter after the noise filters, so a shout cannot clip
   bool separate_tracks = false;     // deprecated alias: on means "three tracks" unless audio_tracks says otherwise
   int audio_tracks = 1;             // 1..6 mixer tracks / audio encoders (OBS's track 1..6)
   int audio_bitrate_kbps = 192;
@@ -130,9 +170,14 @@ struct Config {
   // are playing, three isolated lanes and Other audio), "desktop" is the output loopback and the
   // microphone, "apps" is only the selected programs and the microphone. The saved routes below are kept
   // in every mode and are only recorded in "apps", so switching modes never loses a selection
-  // (audio_routing.h). A directly constructed Config still says "desktop"; the first run and every file
-  // written before version 13 move to "auto".
+  // (audio_routing.h). A directly constructed Config still says "desktop"; first run is desktop, and a
+  // file written before version 13 keeps the mode it recorded with through a direct upgrade to 14.
   std::string audio_capture_mode = "desktop";
+  // The universal mixer selection. False is the legacy behaviour: the fields below stay in force and
+  // audio_sources is kept intact but ignored. True routes the enabled sources through plan_mixer_audio
+  // and keeps the legacy fields synchronised from the first output/input and the enabled app/game routes.
+  bool mixer_enabled = false;
+  std::vector<MixerSource> audio_sources;
   // Applications on their own tracks (Discord, a game), recorded only while audio_capture_mode is
   // "apps". Four slots at most; each slot's track follows its position (3..6). While they record the
   // desktop loopback is off, because Windows cannot record the desktop without the app that is also
@@ -179,6 +224,7 @@ struct Config {
   std::string recordings_dir;  // empty = <clips_dir>; recordings and session chunks live here
   std::string filename_format = "%CCYY-%MM-%DD %hh-%mm-%ss";
   std::string screenshot_format = "png";  // "png" or "jpg"; anything else reads as png
+  bool screenshot_clipboard = false;      // put a saved screenshot on the clipboard as an image and a file
   // The theme the interface paints, one of the ids in themes.h. An older config's cockpit (auto, green,
   // red, blue) is kept as written and paints the main theme.
   std::string theme = "clutch";
@@ -208,6 +254,14 @@ struct Config {
   bool notifications = true;
   bool notify_sound_while_recording = true;  // the chime is heard while the buffer records it, so it is in the clip's audio
   bool notification_sound = true;   // a chime with every notice, unless it is turned off
+  // The sound set (sound_sets.h), per-event set picks and per-event custom files imported into
+  // <data root>\sounds\. All are machine-wide: game profiles never carry or apply them.
+  std::string sound_set = "wood";
+  std::map<std::string, std::string> sound_event_set;  // event key -> sound set id
+  std::map<std::string, std::string> sound_custom;
+  // Opt-in sound-only mode while notifications are on: no desktop card is drawn, and requested chimes still follow
+  // notification_sound and notify_sound_while_recording. Off by default; never inferred from a suppressed card.
+  bool hide_notification_cards = false;
   // Cards are skipped over a fullscreen game (a topmost window can take it out of independent flip and stutter
   // the game and the clip); true draws them anyway. Warnings always draw.
   bool notify_over_fullscreen = true;  // cards are topmost over a game: the person asked for notices that always arrive
@@ -242,18 +296,47 @@ struct Config {
   // the next one (game_only.h). Off by default: the display stays the fallback, and a press outside a game still saves.
   bool game_only = false;
   std::vector<std::string> game_exclusions;  // extra process names never treated as games
+  std::vector<std::string> game_inclusions;  // Games only treats these executables as games even in a window
+  Json game_inclusion_labels = Json::object();  // executable key to the title shown in Remembered games
+  std::vector<std::string> game_auto_remember_ignored;  // Forget prevents adding the game automatically again
+  // Games the person has refused the hook for. Unlike an exclusion these are still games; they just start on window
+  // capture and the game_capture source is never built for them (docs/hook-plan.md Round 1 item 9).
+  std::vector<std::string> hook_off_games;
+  std::vector<std::string> hook_allowed_games;  // built-in never-inject games (game_watch.h) the person allowed
 
   int active_profile = -1;  // the profile applied last (index into profiles.json), -1 none
   int config_version = kConfigVersion;
-  static constexpr int kConfigVersion = 13;
+  static constexpr int kConfigVersion = 15;
 };
+
+// True when the universal mixer carries the Desktop group source (the redesigned group layout).
+inline bool mixer_has_desktop_group(const Config& config) {
+  for (const MixerSource& source : config.audio_sources) {
+    size_t first = 0;
+    while (first < source.kind.size() && std::isspace(static_cast<unsigned char>(source.kind[first]))) ++first;
+    size_t last = source.kind.size();
+    while (last > first && std::isspace(static_cast<unsigned char>(source.kind[last - 1]))) --last;
+    std::string kind = source.kind.substr(first, last - first);
+    for (char& c : kind) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (kind == "desktop") return true;
+  }
+  return false;
+}
+
+// The redesigned group layout is on: universal mixer with its Desktop group source.
+inline bool mixer_group_audio(const Config& c) { return c.mixer_enabled && mixer_has_desktop_group(c); }
 
 // What a settings change does to the running pipeline. One table, so the refusal that protects a
 // manual recording and ObsHost::apply cannot drift apart: a field that rebuilds the encoder but is
 // missing here let a settings change cut a recording in two.
 inline constexpr unsigned kConfigSpeedInput = 1u << 0;  // what the governor settled on no longer applies
 inline constexpr unsigned kConfigRebuilds = 1u << 1;    // outputs and encoders are made again
+inline constexpr unsigned kConfigVideoReplan = 1u << 2; // the video pipeline is re-planned, not an encoder hot swap
 unsigned config_change_bits(const Config& before, const Config& after);
+
+// Whether a dynamic range mode is one of the exact values "sdr", "auto" or "hdr". A live patch
+// checks this before config_from_json, so an invalid request never mutates the stored value.
+bool valid_dynamic_range(const std::string& mode);
 
 // The buffer length the engine and the interface both accept, in seconds.
 inline constexpr int kBufferSecondsMin = 5;
@@ -271,7 +354,57 @@ int quick_clip_for_buffer(int chosen_seconds, int buffer_seconds);
 
 // Mixer tracks actually built: 1..6, with the older `separate_tracks` alias meaning three when the
 // explicit count does not ask for more. The spill reservation and the encoders must agree on this.
+// The universal mixer allocates the mix plus the stems used by its enabled sources; its plan's
+// track_count is always this answer.
+inline int mixer_track_count(const Config& config) {
+  if (mixer_has_desktop_group(config)) return 6;
+  bool auto_on = false;
+  for (const MixerSource& source : config.audio_sources) {
+    if (source.enabled && source.kind == "auto") {
+      auto_on = true;
+      break;
+    }
+  }
+  // Automatic lanes keep their fixed tracks 3..6 and the build keeps all six encoders once it is on.
+  if (auto_on) return 6;
+  bool used[7] = {};
+  int highest = 0;
+  int manual = 0;
+  for (const MixerSource& source : config.audio_sources) {
+    if (!source.enabled || source.kind == "auto") continue;
+    if (source.kind == "app" || source.kind == "game") {
+      if (manual >= kMixerActiveManualMax) continue;
+      ++manual;
+    }
+    if (source.track >= 2 && source.track <= 6) {
+      used[source.track] = true;
+      if (source.track > highest) highest = source.track;
+    }
+  }
+  int free_tracks[5] = {};
+  int free_count = 0;
+  for (int track = 2; track <= 6; ++track) {
+    if (!used[track]) free_tracks[free_count++] = track;
+  }
+  int automatic = 0;
+  manual = 0;
+  for (const MixerSource& source : config.audio_sources) {
+    if (!source.enabled || source.kind == "auto") continue;
+    if (source.kind == "app" || source.kind == "game") {
+      if (manual >= kMixerActiveManualMax) continue;
+      ++manual;
+    }
+    if (source.track != -1) continue;
+    if (automatic >= free_count) continue;
+    const int assigned = free_tracks[automatic++];
+    if (assigned > highest) highest = assigned;
+  }
+  return highest > 1 ? highest : 1;
+}
+
 inline int audio_track_count(const Config& config) {
+  if (mixer_has_desktop_group(config)) return 6;
+  if (config.mixer_enabled) return mixer_track_count(config);
   // Automatic capture always builds six: the mix, the microphone, three isolated lanes and Other audio.
   // They are made once and never rebuilt because a program arrived or left, so a lane keeps its encoder
   // through a whole recording.
@@ -316,10 +449,18 @@ inline int audio_track_count(const Config& config) {
 // Version 12 adds `audio_apps_chosen`: whether the application selection was ever written. It is kept for
 // compatibility with files that carry it; a selection is never seeded from it, so a new switch to Selected
 // apps starts empty and the person adds the programs to record.
-// Version 13 makes automatic capture the normal mode. A file that recorded desktop or selected apps moves to
-// "auto"; its old mode is kept in `audio_capture_legacy_mode`, its routes stay in `audio_apps` untouched, and
-// each route's gain and mute seed an automatic preference for the same executable. Files already written by
-// older builds keep their tracks: nothing reads the mode when a recorded file is opened.
+// Version 13 made automatic capture the normal mode; files already at version 13 or later keep their stored
+// mode, including Auto. A file from before version 13 upgrading directly to 14 keeps the mode it actually
+// recorded with (version 9's absent mode still infers apps when routes exist, else desktop), keeps that
+// mode in `audio_capture_legacy_mode`, seeds automatic preferences from its routes, and does not widen
+// capture to auto. Each route's gain and mute seed an automatic preference for the same executable.
+// Version 14 adds the universal mixer (`mixer_enabled`, `audio_sources`). A legacy file moves to the new list
+// with only the sources the old mode actually captured enabled: output (desktop), input (microphone) and, in
+// automatic mode, the Auto group; saved app/game routes stay in the list disabled so switching never loses them.
+// A legacy microphone noise gate is consumed into the input source's threshold (-26 when on, -60 when off),
+// without implicit suppression or mono. Blocked legacy process routes migrate disabled and `legacy_blocked`, inert but
+// visible and removable. Legacy volume, mute, device and route choices are carried into the matching sources
+// and the legacy fields stay synchronised with the first output/input and the enabled app/game routes.
 void migrate_config(Config& config, bool mode_stored = false);
 
 // Whether a Timeline window is one the engine offers: 0 (off), 30, 60 or 120 minutes.
@@ -426,12 +567,22 @@ void apply_path_defaults(Config& config, const std::string& data_root);
 
 // Where recordings and session chunks live: the configured recordings folder, or the clips folder when
 // none is set.
+// A chosen folder must leave room for the names written under it: past Windows' 260-character limit the muxer
+// cannot open the file. Only a change is refused, so a folder that already works keeps working.
+std::string long_folder_refusal(const Config& before, const Config& after);
 std::string recordings_base_dir(const Config& config);
 // The one folder a manual recording is filed in, and the one holding the sessions: both under the base,
 // so a moved recordings folder moves them together.
 inline constexpr const char* kRecordingsFolder = "Recordings";
 std::string recordings_folder(const Config& config);
+// Where a manual recording is written when no session holds it: the Recordings folder under the recordings base
+// (<clips>\Recordings by default, or <recordings_dir>\Recordings when one is chosen). `game_folder` is ignored.
+std::string manual_recording_dir(const Config& config, const std::string& game_folder);
+// The Timeline's footage: <base>\Timeline, or <base>\sessions while the one-time tidy has not renamed it (library_layout.h).
 std::string sessions_dir(const Config& config);
+
+// First-run audio defaults: universal mixer on with the enabled Desktop source and disabled default microphone.
+void apply_first_run_audio(Config& config);
 
 // Load and merge over defaults. A missing file is not an error: defaults are written on first save.
 bool load_config(const std::string& path, Config& config, std::string& error);
@@ -447,6 +598,23 @@ void config_from_json(const Json& json, Config& config);
 // would build encoders libobs has no track for, and a hand-edited volume would reach obs_source_set_volume
 // as inf and blast the track.
 void config_apply_audio(const Json& json, Config& config);
+// The universal mixer selection wire shape (`audio_sources`): same fields and defaults as MixerSource.
+Json mixer_sources_json(const std::vector<MixerSource>& sources);
+// First-run/migration defaults: enabled Desktop source and a disabled default microphone.
+std::vector<MixerSource> default_mixer_sources();
+// Strict validation before a live config patch mutates anything: an array of source objects with unique
+// stable ids, a known kind, at most twelve output/input devices together, four active app/game routes and
+// one automatic source, no duplicate device per direction (an empty device_id counts as the default
+// endpoint) or program/game, an app executable, no unsafe process target and no non-finite control value.
+// A blocked legacy route stays valid only while disabled and marked legacy_blocked, so unrelated edits and
+// removal pass; enabling it or adding a blocked executable by a normal patch is refused. With
+// `group_layout` (the current config has a Desktop source) the array must carry exactly one desktop source
+// and only desktop, input and output kinds. On failure `error` explains it and the patch must be rejected
+// whole.
+bool valid_mixer_sources(const Json& array, std::string& error, bool group_layout = false);
+// Converts old source kinds to the desktop/input/output group model and seeds per-app preferences from
+// legacy app routes. Idempotent; syncs the legacy mirror fields.
+void normalize_group_sources(Config& config);
 // The automatic preferences as the pipe and the config file carry them: one object keyed by the lower-case
 // executable, each with volume, muted and excluded. A patch merges fields; this writes them all.
 Json auto_audio_prefs_json(const std::map<std::string, AutoAudioPref>& prefs);

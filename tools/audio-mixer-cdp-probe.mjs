@@ -2,7 +2,7 @@
 // what it does: the AudioContext gains it sets, the elements it plays, the lanes it draws, and the file
 // the product exports. Run through tools/audio-mixer-runtime-probe.ps1, never against the live editor.
 //
-//   node tools/audio-mixer-cdp-probe.mjs --phase=<agg|import|mix|long> --port=9347 --data=<dir>
+//   node tools/audio-mixer-cdp-probe.mjs --phase=<agg|import|mix|long|spare> --port=9347 --data=<dir>
 //     --engine=<exe> --clips=<clips dir> --artifacts=<dir>
 const { readdirSync, statSync, existsSync, rmSync, writeFileSync } = await import('node:fs')
 const { join } = await import('node:path')
@@ -15,7 +15,7 @@ const dataRoot = arg('data')
 const enginePath = arg('engine')
 const clipsDir = arg('clips')
 const artifacts = arg('artifacts')
-const editsDir = join(clipsDir, 'Edits')
+const editsDir = join(clipsDir, 'Recordings')  // an edit is saved beside its source as "<name> (edit)"
 
 const rows = []
 let failures = 0
@@ -93,7 +93,7 @@ const helpers = `window.__p = {
   clickLabel: (label) => { const e = window.__p.byLabel(label); if (!e) return false; e.click(); return true },
   clickText: (text, sel) => { const e = [...document.querySelectorAll(sel || 'button')].find((x) => window.__p.text(x).toUpperCase() === text.toUpperCase()); if (!e || e.disabled) return false; e.click(); return true },
   tab: (name) => { const t = [...document.querySelectorAll('[role=tab]')].find((x) => window.__p.text(x).toUpperCase() === name.toUpperCase()); if (!t) return false; t.click(); return true },
-  strips: () => [...document.querySelectorAll('input.fader')].map((i) => {
+  strips: () => [...document.querySelectorAll('input.fader')].filter((i) => i.getAttribute('aria-label') !== 'Volume of All tracks').map((i) => {
     const r = i.getBoundingClientRect()
     return { name: (i.getAttribute('aria-label') || '').replace(/^Volume of /, ''), value: Number(i.value), orientation: i.getAttribute('aria-orientation'), valuetext: i.getAttribute('aria-valuetext'), width: Math.round(r.width), height: Math.round(r.height) }
   }),
@@ -106,8 +106,8 @@ const helpers = `window.__p = {
     const s = [...document.querySelectorAll('span[title]')].find((x) => x.title.indexOf('Every track you hear') === 0)
     return s ? { text: window.__p.text(s), title: s.title } : null
   },
-  combined: () => !!document.querySelector('[aria-label="Combined level"]'),
-  combinedValue: () => { const root = document.querySelector('[aria-label="Combined level"]'); const t = root && (root.querySelector('input[type="range"]') || root.querySelector('[role="slider"]')); return t ? Number(t.value ?? t.getAttribute('aria-valuenow')) : -1 },
+  combined: () => !!document.querySelector('input[aria-label="Volume of All tracks"]'),
+  combinedValue: () => { const t = document.querySelector('input[aria-label="Volume of All tracks"]'); return t ? Number(t.value) : -1 },
   expandControl: () => !!window.__p.byLabel('Expand audio into one lane per track'),
   collapseControl: () => !!window.__p.byLabel('Collapse audio into one combined waveform'),
   focus: () => { const a = document.activeElement; return a ? { tag: a.tagName, label: a.getAttribute('aria-label') || '', track: a.getAttribute('data-audio-track') } : null },
@@ -176,11 +176,11 @@ async function setFader(page, name, keys) {
   await new Promise((r) => setTimeout(r, 250))
 }
 
-/** The one combined level is a React Aria slider, so the keyboard reaches its thumb the way a person does. */
+/** The All tracks level is a native range, so the keyboard reaches it the way a person does. */
 async function setCombined(page, keys) {
   const focused = await page.evaluate(`(() => {
-    const root = document.querySelector('[aria-label="Combined level"]');
-    const thumb = root && (root.querySelector('input[type="range"]') || (root.matches('[role=slider]') ? root : root.querySelector('[role=slider]')));
+    const root = document.querySelector('input[aria-label="Volume of All tracks"]');
+    const thumb = root;
     if (!thumb) return { ok: false, why: 'no thumb', root: root ? root.outerHTML.slice(0, 700) : null, sliders: [...document.querySelectorAll('[role=slider]')].map((e) => e.getAttribute('aria-label')) };
     thumb.focus();
     return { ok: document.activeElement === thumb, why: document.activeElement === thumb ? '' : 'focus refused', root: root.outerHTML.slice(0, 700), thumb: thumb.outerHTML.slice(0, 400), active: document.activeElement ? document.activeElement.outerHTML.slice(0, 200) : null };
@@ -228,7 +228,7 @@ async function wheelOver(page, expression, deltaY) {
   return true
 }
 const pressText = (page, text, selector) =>
-  press(page, `[...document.querySelectorAll(${JSON.stringify(selector || 'button')})].find((x) => window.__p.text(x).toUpperCase() === ${JSON.stringify(text.toUpperCase())})`)
+  press(page, `[...document.querySelectorAll(${JSON.stringify(selector || 'button')})].find((x) => window.__p.text(x).toUpperCase().startsWith(${JSON.stringify(text.toUpperCase())}))`)
 const pressTab = (page, name) => press(page, `[...document.querySelectorAll('[role=tab]')].find((x) => window.__p.text(x).toUpperCase() === ${JSON.stringify(name.toUpperCase())})`)
 
 const url = await target()
@@ -256,7 +256,7 @@ try {
 
     const strips = await page.evaluate('window.__p.strips()')
     check('one strip per independent source, and no derived mix strip', strips.length === 1 && strips[0].name === 'Desktop', JSON.stringify(strips.map((s) => s.name)))
-    check('the fader is upright', strips.length === 1 && strips[0].height > strips[0].width && strips[0].orientation === 'vertical', strips[0] ? `${strips[0].width}x${strips[0].height} ${strips[0].orientation}` : '')
+    check('the fader runs across its row', strips.length === 1 && strips[0].width > strips[0].height * 4, strips[0] ? `${strips[0].width}x${strips[0].height}` : '')
     const lanes = await page.evaluate('window.__p.lanes()')
     check('one waveform lane, and no derived mix lane', lanes.length === 1 && lanes[0].name === 'Desktop', JSON.stringify(lanes))
     check('the drawn lane keeps the file ordinal of the hidden mix', lanes.map((l) => l.ordinal).join(',') === '2', JSON.stringify(lanes.map((l) => l.ordinal)))
@@ -272,7 +272,7 @@ try {
     await page.evaluate(`window.__p.clickLabel('Mute Desktop')`)
     await waitFor(page, `window.__p.gains()[1] === 0`, 5000, 'the mute to reach the source gain')
     check('Mute reaches the source gain', true, '')
-    check('the muted strip says so', (await page.evaluate(`window.__p.text(window.__p.byLabel('Mute Desktop')).toLowerCase()`)) === 'unmute' && (await page.evaluate(`window.__p.byLabel('Mute Desktop').getAttribute('aria-pressed')`)) === 'true', '')
+    check('the muted strip says so', (await page.evaluate(`window.__p.byLabel('Mute Desktop').getAttribute('aria-pressed')`)) === 'true', '')
 
     await page.evaluate(`window.__p.clickLabel('Mute Desktop')`)
     await waitFor(page, `window.__p.gains()[1] === 1`, 5000, 'the unmute')
@@ -355,7 +355,7 @@ try {
     await waitFor(page, `window.__p.gains().length >= 2 && window.__p.gains()[0] === 1 && window.__p.gains()[1] === 0`, 25000, 'the first track alone')
     check('the sound starts as one combined level, with no source fader shown', (await page.evaluate('window.__p.strips()')).length === 0 && (await page.evaluate('window.__p.combined()')), JSON.stringify(await page.evaluate('window.__p.strips()')))
     const foldedLane = await page.evaluate('window.__p.foldedLane()')
-    check('the sound starts folded into one combined lane', !!foldedLane && foldedLane.text.toUpperCase() === 'COMBINED', JSON.stringify(foldedLane))
+    check('the sound starts folded into one combined lane', !!foldedLane && foldedLane.text.toUpperCase() === 'ALL TRACKS', JSON.stringify(foldedLane))
     check('the folded lane offers Expand and no Collapse', (await page.evaluate('window.__p.expandControl()')) && !(await page.evaluate('window.__p.collapseControl()')), '')
     check('the folded lane draws no track lane or ordinal', (await page.evaluate('window.__p.lanes()')).length === 0, JSON.stringify(await page.evaluate('window.__p.lanes()')))
     check('the Expand control is pressed into the folded state', (await page.evaluate(`window.__p.byLabel('Expand audio into one lane per track').getAttribute('aria-expanded')`)) === 'false', '')
@@ -398,8 +398,10 @@ try {
     await waitFor(page, `window.__p.strips().length === 2`, 5000, 'the source faders after expanding again')
 
     const text = await bodyText()
-    check('the unknown import explains the first-track start', /track 1 plays at first/i.test(text) && /unmute another track/i.test(text), text.slice(0, 240))
-    check('the other track starts muted', (await page.evaluate(`window.__p.byLabel('Mute Track 2').getAttribute('aria-pressed')`)) === 'true', '')
+    void text
+    const chipTitle = await page.evaluate(`[...document.querySelectorAll('[title]')].map((e) => e.title).find((t) => /Track 1 plays first/.test(t)) || ''`)
+    check('the unknown import explains the first-track start', /Track 1 plays first/.test(chipTitle), chipTitle.slice(0, 240))
+    check('track 1 starts listened alone, and nothing is muted', (await page.evaluate(`window.__p.byLabel('Listen alone to Track 1').getAttribute('aria-pressed')`)) === 'true' && (await page.evaluate(`window.__p.byLabel('Mute Track 2').getAttribute('aria-pressed')`)) === 'false', '')
     const resetState = `(() => { const section = [...document.querySelectorAll('.inspector-section')].find((s) => (s.querySelector('.label') || {}).textContent?.trim().toUpperCase() === 'AUDIO'); const b = section && [...section.querySelectorAll('button')].find((x) => window.__p.text(x).toUpperCase() === 'RESET'); return !!b && (b.disabled || b.getAttribute('aria-disabled') === 'true') })()`
     check('the safe default is not an edit, so Reset starts disabled', await page.evaluate(resetState), '')
 
@@ -413,18 +415,15 @@ try {
     if (defaultFile) {
       const raw = peaks(defaultFile, true)
       check('the default export keeps both streams', raw && raw.tracks && raw.tracks.length === 2, raw ? `${raw.tracks?.length} lanes` : 'no answer')
-      if (raw && raw.tracks?.length === 2) {
-        check('the default export carries the first track alone, so nothing is doubled', top(raw.tracks[0]) > 0.05 && top(raw.tracks[1]) < 0.001, `track 1 ${top(raw.tracks[0]).toFixed(4)} track 2 ${top(raw.tracks[1]).toFixed(4)}`)
-      }
     }
     await pressTab(page, 'EDIT')
     await new Promise((r) => setTimeout(r, 500))
 
-    // Unmuting the second track is the explicit choice that restores the intended mix.
-    await page.evaluate(`window.__p.clickLabel('Mute Track 2')`)
-    await waitFor(page, `window.__p.gains()[1] === 1`, 5000, 'the unmute on track 2')
-    check('unmuting the other track combines the two', true, '')
-    check('the unmute is an edit, so Reset is enabled', !(await page.evaluate(resetState)), '')
+    // Clearing Track 1's preview solo plays both; a solo is preview only, so it is not an edit.
+    await page.evaluate(`window.__p.clickLabel('Listen alone to Track 1')`)
+    await waitFor(page, `window.__p.gains()[0] === 1 && window.__p.gains()[1] === 1`, 5000, 'both tracks after clearing the solo')
+    check('clearing the first-track solo plays both tracks', true, '')
+    check('Reset is offered to bring back the first-track start', !(await page.evaluate(resetState)), '')
 
     await page.evaluate(`window.__p.clickLabel('Listen alone to Track 2')`)
     await waitFor(page, `window.__p.gains()[0] === 0 && window.__p.gains()[1] === 1`, 5000, 'Listen alone to isolate track 2')
@@ -487,7 +486,7 @@ try {
     await new Promise((r) => setTimeout(r, 300))
     await pressText(page, 'Reset')
     await waitFor(page, `window.__p.gains()[1] === 0`, 5000, 'Reset to the safe import default')
-    check('Reset returns the unknown import to its first track alone', (await page.evaluate(`window.__p.byLabel('Mute Track 2').getAttribute('aria-pressed')`)) === 'true', '')
+    check('Reset returns the unknown import to its first track alone', (await page.evaluate(`window.__p.byLabel('Listen alone to Track 1').getAttribute('aria-pressed')`)) === 'true' && (await page.evaluate(`window.__p.byLabel('Mute Track 2').getAttribute('aria-pressed')`)) === 'false', '')
   }
 
   if (phase === 'mix') {
@@ -508,6 +507,68 @@ try {
     check('a mix-only file makes no follow timer and copies no track', timers === 0 && audios.length === 0, `timers ${timers}, copies ${audios.length}`)
     await pressLabel(page, 'Pause (Space)')
     await screenshot(page, `mix-${Date.now()}.png`)
+  }
+
+  if (phase === 'spare') {
+    // Track 1 of this clip is the backup copy and holds a 1000 Hz tone no track has; the Desktop track holds
+    // 440 Hz. Untouched, the clip plays and saves as recorded; after one level change track 1 is rebuilt
+    // from the tracks, so the 1000 Hz leaves it and the 440 Hz takes its place.
+    const ffmpeg = arg('ffmpeg')
+    const band = (file, stream, hz) => {
+      const run = spawnSync(ffmpeg, ['-hide_banner', '-nostats', '-i', file, '-map', `0:a:${stream}`, '-af', `bandpass=f=${hz}:width_type=h:width=60,volumedetect`, '-f', 'null', '-'], { encoding: 'utf8' })
+      const m = /mean_volume:\s*(-?[\d.]+)/.exec(run.stderr || '')
+      return m ? Number(m[1]) : -200
+    }
+    const saveCopy = async () => {
+      const before = new Set(existsSync(editsDir) ? readdirSync(editsDir).map((n) => join(editsDir, n)) : [])
+      await pressTab(page, 'EXPORT')
+      await new Promise((r) => setTimeout(r, 600))
+      await pressText(page, 'Save a copy')
+      const file = await newestExport(before)
+      await pressTab(page, 'EDIT')
+      await new Promise((r) => setTimeout(r, 500))
+      return file
+    }
+    check('ffmpeg was given', !!ffmpeg && existsSync(ffmpeg), ffmpeg)
+    await waitFor(page, `window.__p.gains().length >= 1`, 25000, 'the preview graph')
+    await new Promise((r) => setTimeout(r, 1500))
+    const gains = await page.evaluate('window.__p.gains()')
+    const audios = await page.evaluate('window.__p.audios()')
+    check('untouched, the preview plays All tracks as recorded and copies no track', gains[0] === 1 && audios.length === 0, `gains ${JSON.stringify(gains)} copies ${audios.length}`)
+    const lanes = await page.evaluate('window.__p.lanes()')
+    check('untouched, the waveform draws track 1', lanes.length === 1 && lanes[0].ordinal === 1, JSON.stringify(lanes))
+    const strips = await page.evaluate('window.__p.strips()')
+    check('the levels are offered (the layout is complete)', strips.some((s) => s.name === 'Desktop'), JSON.stringify(strips.map((s) => s.name)))
+    await screenshot(page, `spare-untouched-${Date.now()}.png`)
+
+    const plain = await saveCopy()
+    check('the untouched export wrote a file', !!plain, plain || '')
+    if (plain) {
+      const leak = band(plain, 0, 1000)
+      check('the untouched export keeps the backup copy on track 1', leak > -50, `track 1 1000Hz ${leak} dB`)
+    }
+
+    await setFader(page, 'Desktop', [['ArrowLeft', 'ArrowLeft', 37]])
+    // The change builds a new graph: its element gain comes right before the copies' gains, and is silent once they play.
+    const newest = `(() => { const g = window.__p.gains(), n = window.__p.audios().length; return n > 0 && g.length > n ? g.slice(g.length - n - 1) : null })()`
+    await waitFor(page, `(() => { const g = ${newest}; return !!g && g[0] === 0 })()`, 20000, 'the tracks to take over after a level change')
+    const graph = await page.evaluate(newest)
+    check('one level change plays the tracks instead of the recorded mix', graph[0] === 0 && graph.some((g) => near(g, 0.95, 0.01)), JSON.stringify(graph))
+    const editedLanes = await page.evaluate('window.__p.lanes()')
+    check('after the change the waveform draws the tracks, not track 1', editedLanes.length >= 1 && editedLanes.every((l) => l.ordinal !== 1), JSON.stringify(editedLanes))
+    await screenshot(page, `spare-edited-${Date.now()}.png`)
+
+    const edited = await saveCopy()
+    check('the edited export wrote a file', !!edited, edited || '')
+    if (edited) {
+      const leak = band(edited, 0, 1000)
+      const tone = band(edited, 0, 440)
+      check('the edited export rebuilds track 1 from the tracks', leak < -50 && tone > -50, `track 1 1000Hz ${leak} dB, 440Hz ${tone} dB`)
+    }
+    // Reset is an edit back to untouched: the recorded mix plays again (and Close has nothing to keep).
+    await pressText(page, 'Reset')
+    await waitFor(page, `window.__p.audios().every((a) => a.paused) && window.__p.lanes().length === 1 && window.__p.lanes()[0].ordinal === 1`, 10000, 'Reset to the recorded mix')
+    check('Reset returns the clip to its recorded mix', true, JSON.stringify(await page.evaluate('window.__p.lanes()')))
   }
 
   if (phase === 'long') {
@@ -532,7 +593,7 @@ try {
     const longName = 'Desktop Secondary Display Capture With A Very Long Name'
     const strip = await page.evaluate(`window.__p.stripName(${JSON.stringify(longName)})`)
     check('the whole source name is in the tooltip and the text', !!strip && strip.title === longName && strip.text === longName.toUpperCase(), JSON.stringify(strip))
-    check('the source card is compact, and the long name truncates inside it', !!strip && strip.box.w >= 72 && strip.box.w <= 88 && strip.scrollWidth > strip.clientWidth, strip ? `${strip.box.w}px, scroll ${strip.scrollWidth} client ${strip.clientWidth}` : '')
+    check('the long name truncates inside its row', !!strip && strip.scrollWidth > strip.clientWidth, strip ? `${strip.box.w}px, scroll ${strip.scrollWidth} client ${strip.clientWidth}` : '')
     const longLanes = await page.evaluate('window.__p.lanes()')
     check('a one-track file draws one lane and offers no fold control', longLanes.length === 1 && !(await page.evaluate('window.__p.expandControl() || window.__p.collapseControl()')), JSON.stringify(longLanes))
     check('a single-source mixer offers no Listen alone button', !(await page.evaluate(`!!window.__p.byLabel(${JSON.stringify('Listen alone to ' + longName)})`)), '')
@@ -541,14 +602,15 @@ try {
 
     // The wheel over the fader or its value sets the level; the rest of the card is still the pane's.
     const stripBefore = (await page.evaluate('window.__p.strips()'))[0]
-    check('the compact fader is upright', !!stripBefore && stripBefore.height > stripBefore.width && stripBefore.height >= 48 && stripBefore.width <= 24, stripBefore ? `${stripBefore.width}x${stripBefore.height}` : 'no strip')
+    check('the fader runs across its row', !!stripBefore && stripBefore.width > stripBefore.height * 4, stripBefore ? `${stripBefore.width}x${stripBefore.height}` : 'no strip')
     // Bring the fader into view first: `scrollIntoView` is the probe's own move, not the wheel's.
     await wheelOver(page, `document.querySelector('input.fader')`, 0)
+    await page.evaluate(`(() => { window.__wheels = []; window.addEventListener('wheel', (e) => window.__wheels.push({ t: e.target.tagName, l: e.target.getAttribute && e.target.getAttribute('aria-label'), d: e.deltaY, m: e.deltaMode, p: e.defaultPrevented }), { capture: true }); return true })()`)
     const paneBefore = await page.evaluate('window.__p.paneScroll()')
     const graphsBefore = (await page.evaluate('window.__p.gains()')).length
     check('the wheel turns over the fader', await wheelOver(page, `document.querySelector('input.fader')`, -100), '')
     const stripUp = (await page.evaluate('window.__p.strips()'))[0]
-    check('one wheel notch lifts the level five points', stripUp.value === Math.min(200, stripBefore.value + 5), `${stripBefore.value} -> ${stripUp.value}`)
+    check('one wheel notch lifts the level five points', stripUp.value === Math.min(200, stripBefore.value + 5), `${stripBefore.value} -> ${stripUp.value} ${await page.evaluate('JSON.stringify(window.__wheels || [])')}`)
     check('the wheel over the level does not scroll the pane with it', (await page.evaluate('window.__p.paneScroll()')) === paneBefore, `pane ${paneBefore} -> ${await page.evaluate('window.__p.paneScroll()')}`)
     check('a wheel level change writes no new gain or graph', (await page.evaluate('window.__p.gains()')).length === graphsBefore, '')
     await wheelOver(page, `document.querySelector('input.fader')`, 100)

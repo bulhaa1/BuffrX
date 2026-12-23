@@ -64,10 +64,107 @@ private:
   Slot slots_[32];
 };
 
-// libobs-d3d11 writes this when the driver took the device away (d3d11-rebuild.cpp, blog(LOG_WARNING, "Device
-// Remove/Reset!  Rebuilding all assets...")). Matches the text of OBS 33.0.1: recheck it whenever the OBS pin moves.
+// libobs only announces its D3D11 rebuild from Present. A headless capture can report a removed
+// device in a texture allocation or in AMF before libobs presents anything. These are OBS 33.0.1 messages.
+inline char ascii_lower(char c) {
+  return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+inline int hex_value(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+inline bool dxgi_device_loss_reason(uint32_t reason) {
+  return reason == 0x887A0005u || reason == 0x887A0006u || reason == 0x887A0007u || reason == 0x887A0020u;
+}
+
+inline bool has_amf_device_loss(const char* message) {
+  constexpr char token[] = "amf_no_device";
+  constexpr size_t length = sizeof(token) - 1;
+  const size_t size = std::strlen(message);
+  for (size_t pos = 0; pos + length <= size; ++pos) {
+    bool match = true;
+    for (size_t i = 0; i < length; ++i) {
+      if (ascii_lower(message[pos + i]) != token[i]) { match = false; break; }
+    }
+    if (!match) continue;
+    const char next = pos + length < size ? message[pos + length] : '\0';
+    const bool identifier = (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
+                            (next >= '0' && next <= '9') || next == '_';
+    if (!identifier) return true;
+  }
+  return false;
+}
+
+inline bool has_dxgi_device_loss_code(const char* message) {
+  const size_t size = std::strlen(message);
+  for (size_t pos = 0; pos + 8 <= size; ++pos) {
+    if (ascii_lower(message[pos]) != '8' || ascii_lower(message[pos + 1]) != '8' ||
+        ascii_lower(message[pos + 2]) != '7' || ascii_lower(message[pos + 3]) != 'a') continue;
+    uint32_t suffix = 0;
+    bool digits = true;
+    for (int i = 0; i < 4; ++i) {
+      const int value = hex_value(message[pos + 4 + static_cast<size_t>(i)]);
+      if (value < 0) { digits = false; break; }
+      suffix = suffix * 16u + static_cast<uint32_t>(value);
+    }
+    if (!digits) continue;
+    if (pos + 8 < size && hex_value(message[pos + 8]) >= 0) continue;
+    if (dxgi_device_loss_reason(0x887A0000u | suffix)) return true;
+  }
+  return false;
+}
+
+// libobs says these on every capture rebuild, by design of how BuffrX swaps sources. Hundreds of them hid real warnings.
+inline bool is_libobs_noise_line(const char* message) {
+  if (!message) return false;
+  const std::string line(message);
+  return line.find("without specifying a canvas") != std::string::npos ||
+         line.find("Attempted to insert context with duplicate name") != std::string::npos;
+}
+
+// Why OBS skipped its AMF or QSV encoders: the probe subprocess failed, crashed or reported no usable devices.
+// OBS logs the AMF reasons at debug/error level and the QSV reasons at info level; engine.log keeps these by prefix.
+inline bool is_encoder_probe_line(const char* message) {
+  if (!message) return false;
+  static constexpr const char* kPrefixes[] = {
+      "amf_load: ",
+      "Failed to launch the QSV test process I guess",
+      "Seems the QSV test subprocess crashed. ",
+      "Couldn't open QSV configuration string",
+      "Error querying QSV support: ",
+  };
+  for (const char* prefix : kPrefixes) {
+    if (std::strncmp(message, prefix, std::strlen(prefix)) == 0) return true;
+  }
+  return false;
+}
+
 inline bool is_device_lost_line(const char* message) {
-  return message && std::strncmp(message, "Device Remove/Reset!", 20) == 0;
+  if (!message) return false;
+  while (*message == ' ' || *message == '\t') ++message;
+  constexpr char rebuild[] = "Device Remove/Reset!";
+  if (std::strncmp(message, rebuild, sizeof(rebuild) - 1) == 0) return true;
+  constexpr char removed[] = "Device Removed Reason:";
+  if (std::strncmp(message, removed, sizeof(removed) - 1) == 0) {
+    const char* reason = message + sizeof(removed) - 1;
+    while (*reason == ' ' || *reason == '\t') ++reason;
+    if (reason[0] == '0' && (reason[1] == 'x' || reason[1] == 'X')) reason += 2;
+    uint32_t value = 0;
+    int digits = 0;
+    while (digits < 8 && hex_value(*reason) >= 0) {
+      value = value * 16u + static_cast<uint32_t>(hex_value(*reason));
+      ++reason;
+      ++digits;
+    }
+    while (*reason == ' ' || *reason == '\t' || *reason == '\r' || *reason == '\n') ++reason;
+    return digits == 8 && *reason == '\0' && dxgi_device_loss_reason(value);
+  }
+  if (has_amf_device_loss(message)) return true;
+  return has_dxgi_device_loss_code(message);
 }
 
 // --- When the engine leaves things alone ----------------------------------------------------------------------
@@ -84,6 +181,33 @@ inline bool governor_held(uint32_t now_ms, uint32_t last_fault_ms) { return with
 inline bool stall_restart_held(uint32_t now_ms, uint32_t device_lost_ms) {
   return within_ms(now_ms, device_lost_ms, kDeviceLostHoldMs);
 }
+
+// May the lost device be looked at now? A recording is not asked about: without the device it can never write again. A save that is
+// writing finishes first; one that still waits for a picture (`save_waiting`) would wait for ever.
+inline bool device_recovery_may_run(bool paused, bool rebuilding, bool save_busy, bool save_waiting) {
+  return !paused && !rebuilding && (!save_busy || save_waiting);
+}
+
+struct DeviceResetRecovery {
+  uint32_t first_report_ms = 0;
+  uint32_t handled_report_ms = 0;
+  uint32_t checked_ms = 0;
+
+  bool waiting(uint32_t report_ms) const { return report_ms != 0 && report_ms != handled_report_ms; }
+
+  bool ready(uint32_t report_ms, uint32_t now_ms) {
+    if (!waiting(report_ms)) return false;
+    if (!first_report_ms) first_report_ms = report_ms;
+    // Repeated texture errors must not push recovery back forever. Bound checks even during a continuing failure.
+    return !stall_restart_held(now_ms, first_report_ms) && !governor_held(now_ms, checked_ms);
+  }
+
+  void checked(uint32_t report_ms, uint32_t now_ms) {
+    first_report_ms = 0;
+    handled_report_ms = report_ms;
+    checked_ms = now_ms == 0 ? 1 : now_ms;
+  }
+};
 
 // --- When video will not start ---------------------------------------------------------------------------------
 //
@@ -154,7 +278,36 @@ struct CrashMarker {
   bool capture_wanted = false;
   std::string card;  // empty once the card was shown
   std::vector<CrashEntry> history;
+  // Crashes in a row while one encoder was starting (plan 011 A5): what was asked of which card and driver (encoder_ladder.h ladder_key),
+  // and the encoder that ran. Kept until that encoder runs, so every start in between keeps away from it.
+  std::string encoder_key, encoder_id;
+  int encoder_crashes = 0;
+  bool encoder_told = false;
 };
+
+// This many, and the next start records on the processor.
+constexpr int kEncoderCrashLimit = 2;
+// An encoder that has delivered packets for this long has started. A crash after that is not counted here.
+constexpr uint32_t kEncoderProvenMs = 5000;
+
+inline void crash_marker_forget_encoder(CrashMarker& marker) {
+  marker.encoder_key.clear();
+  marker.encoder_id.clear();
+  marker.encoder_crashes = 0;
+  marker.encoder_told = false;
+}
+
+inline void crash_marker_count_encoder(CrashMarker& marker, const std::string& key, const std::string& id) {
+  if (key.empty()) return;
+  if (marker.encoder_key != key || marker.encoder_id != id) crash_marker_forget_encoder(marker);
+  marker.encoder_key = key;
+  marker.encoder_id = id;
+  if (marker.encoder_crashes < kEncoderCrashLimit) ++marker.encoder_crashes;
+}
+
+inline bool crash_marker_encoder_refused(const CrashMarker& marker) {
+  return !marker.encoder_key.empty() && marker.encoder_crashes >= kEncoderCrashLimit;
+}
 
 // The marker as it stands after one more crash: older entries past the keep window drop, the list is bounded.
 inline CrashMarker crash_marker_after(const CrashMarker& before, const std::string& message, bool capture_wanted,
@@ -164,6 +317,10 @@ inline CrashMarker crash_marker_after(const CrashMarker& before, const std::stri
   marker.message = message.substr(0, 400);
   marker.capture_wanted = capture_wanted;
   marker.card = crash_card_for(decision);
+  marker.encoder_key = before.encoder_key;
+  marker.encoder_id = before.encoder_id;
+  marker.encoder_crashes = before.encoder_crashes;
+  marker.encoder_told = before.encoder_told;
   for (const CrashEntry& entry : before.history) {
     if (now_s >= entry.at_s && now_s - entry.at_s < kCrashHistoryKeepS) marker.history.push_back(entry);
   }
@@ -186,6 +343,14 @@ inline bx::Json crash_marker_to_json(const CrashMarker& marker) {
     history.push(item);
   }
   json.set("history", history);
+  if (marker.encoder_crashes > 0) {
+    bx::Json encoder = bx::Json::object();
+    encoder.set("key", bx::Json(marker.encoder_key));
+    encoder.set("id", bx::Json(marker.encoder_id));
+    encoder.set("crashes", bx::Json(marker.encoder_crashes));
+    encoder.set("told", bx::Json(marker.encoder_told));
+    json.set("encoder_start", encoder);
+  }
   return json;
 }
 
@@ -198,6 +363,12 @@ inline CrashMarker crash_marker_from_json(const bx::Json& json) {
   marker.card = json["card"].as_string();
   if (json["history"].is_array()) {
     for (const bx::Json& item : json["history"].items()) marker.history.push_back({item["at"].as_int(0), item["relaunched"].as_bool(false)});
+  }
+  if (const bx::Json& encoder = json["encoder_start"]; encoder.is_object()) {
+    marker.encoder_key = encoder["key"].as_string();
+    marker.encoder_id = encoder["id"].as_string();
+    marker.encoder_crashes = static_cast<int>(encoder["crashes"].as_int(0));
+    marker.encoder_told = encoder["told"].as_bool(false);
   }
   return marker;
 }

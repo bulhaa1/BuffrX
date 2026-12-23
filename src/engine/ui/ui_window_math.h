@@ -14,12 +14,26 @@ inline int resize_frame_interval_us(int refresh_hz) {
   return refresh_hz >= 30 && refresh_hz <= 1000 ? 850000 / refresh_hz : 8000;
 }
 
-constexpr float kQuickWidth = 368, kQuickHeight = 580;
+// The interface is drawn 1.284 times its design sizes on top of the monitor's DPI: type, controls, gaps and the windows' first
+// sizes grow together (1.2 asked for on 2026-10-24, times 1.07 on 2026-12-21). On 2026-12-23 the owner split it by window: at
+// 100% the main panel looks as 105% did and the quick panel as 97% did. The "UI scale" setting stays a percentage of this.
+constexpr float kUiScale = 1.284f, kPanelScale = 1.05f, kQuickScale = 0.97f;
+
+inline float window_scale(bool quick, unsigned dpi, int percent) {
+  return static_cast<float>(dpi) / 96.0f * kUiScale * (quick ? kQuickScale : kPanelScale) * static_cast<float>(percent) / 100.0f;
+}
+
+// 371 to 390, opening at 380, since 2026-12-23 (owner: narrower read as tight). It was 368 to 400: a saved width over today's ceiling
+// is from then, and opens at today's default.
+constexpr float kQuickWidth = 380, kQuickHeight = 580;
 // The width floor keeps a save row's three buttons (edit, share, show in folder), the Quick clip row's key caps and the whole hint
 // bar on screen. The height floor is what the fixed panes (buffer, run, mode, in their tight spacing) and two saves need; the
 // default is already small, so the floor is close to it.
-constexpr float kQuickMinWidth = 368, kQuickMinHeight = 540;
-constexpr float kQuickMaxWidth = 400, kQuickMaxHeight = 620;
+constexpr float kQuickMinWidth = 371, kQuickMinHeight = 540;
+constexpr float kQuickMaxWidth = 390, kQuickMaxHeight = 620;
+
+// The width to open with, from the one in ui.json: one outside today's limits is from an older build.
+inline float quick_stored_width(float stored) { return stored < kQuickMinWidth || stored > kQuickMaxWidth ? kQuickWidth : stored; }
 
 struct QuickSize {
   long width = 0, height = 0;  // pixels
@@ -84,12 +98,17 @@ inline long editor_resize_inset(float scale, long width, long height) {
 
 // The panel's limits in pixels at `scale`. A work area smaller than the floor is both the floor and the ceiling:
 // the panel fills it and scrolls inside, rather than growing off the screen.
-inline PanelLimits panel_limits(float scale, long work_width, long work_height, bool editor = false) {
+// An expanded editor may fill the work area; the panel's own ceiling returns when it leaves.
+inline PanelLimits panel_limits(float scale, long work_width, long work_height, bool editor = false, bool expanded = false) {
   PanelLimits limits;
   limits.min_width = std::min(std::lround(kPanelMinWidth * scale), work_width);
   limits.min_height = std::min(std::lround(kPanelMinHeight * scale), work_height);
   limits.max_width = std::clamp(std::lround(kPanelMaxWidth * scale), limits.min_width, work_width);
   limits.max_height = std::clamp(std::lround((editor ? kEditorMaxHeight : kPanelMaxHeight) * scale), limits.min_height, work_height);
+  if (expanded) {
+    limits.max_width = work_width;
+    limits.max_height = work_height;
+  }
   return limits;
 }
 

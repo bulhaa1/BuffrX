@@ -9,12 +9,19 @@ $source = Join-Path $root 'launcher.cpp'
 @'
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <windows.h>
 int main() {
-  const char* path = std::getenv("BUFFRX_INSTALLER_LAUNCH_LOG");
-  if (!path) return 2;
-  FILE* file = std::fopen(path, "ab");
+  // Setup can launch through another user context with its own environment.
+  // Observe the installed fixture itself instead of relying on inherited variables.
+  wchar_t path[32768] = {};
+  const DWORD length = GetModuleFileNameW(nullptr, path, 32768);
+  if (!length || length >= 32768) return 2;
+  std::wstring directory(path, length);
+  directory.resize(directory.find_last_of(L"\\/"));
+  FILE* file = _wfopen((directory + L"\\launch.log").c_str(), L"ab");
   if (!file) return 3;
-  std::fputs("launch\n", file);
+  std::fputs(std::getenv("BUFFRX_INSTALLER_LAUNCH_LOG") ? "launch env=present\n" : "launch env=missing\n", file);
   return std::fclose(file) == 0 ? 0 : 4;
 }
 '@ | Set-Content -LiteralPath $source -Encoding ascii
@@ -48,7 +55,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Installer fixture build failed' }
 $previous = $env:BUFFRX_INSTALLER_LAUNCH_LOG
 try {
   foreach ($relaunch in @(0, 1)) {
-    $log = Join-Path $root ('launch-' + $relaunch + '.log')
+    $log = Join-Path $root ('installed-' + $relaunch + '/launch.log')
     $env:BUFFRX_INSTALLER_LAUNCH_LOG = $log
     $process = Start-Process -FilePath (Join-Path $root 'launch-probe.exe') -ArgumentList @(
       '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/relaunch=' + $relaunch),
@@ -57,7 +64,18 @@ try {
     ) -WindowStyle Hidden -PassThru
     if (-not $process.WaitForExit(30000)) { $process.Kill(); throw 'Installer fixture timed out' }
     if ($process.ExitCode -ne 0) { throw 'Installer fixture failed' }
-    Start-Sleep -Milliseconds 500
+    # The product's Run entry is nowait; first-launch scanning may outlive Setup.
+    # Wait for the fixture's acknowledgement rather than assuming 500 ms is enough.
+    if ($relaunch -eq 1) {
+      $deadline = [DateTime]::UtcNow.AddSeconds(10)
+      while ((-not (Test-Path -LiteralPath $log) -or (Get-Item -LiteralPath $log).Length -eq 0) -and
+             [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 50
+      }
+    }
+    $setupLog = Join-Path $root ('setup-' + $relaunch + '.log')
+    $runEntries = @(Select-String -LiteralPath $setupLog -SimpleMatch '-- Run entry --').Count
+    if ($runEntries -ne $relaunch) { throw "Silent /relaunch=$relaunch selected $runEntries run entries; expected $relaunch" }
     $count = 0
     if (Test-Path -LiteralPath $log) { $count = @(Get-Content -LiteralPath $log).Count }
     if ($count -ne $relaunch) { throw "Silent /relaunch=$relaunch started $count copies; expected $relaunch" }

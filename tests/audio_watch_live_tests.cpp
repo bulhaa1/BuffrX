@@ -162,6 +162,16 @@ int main() {
   expect(watcher.generation() > 0, "its appearance bumps the generation");
   expect(wakes.load() > 0, "the host is woken for it");
 
+  const Session metered = session_for(watcher, fixture.pid, true);
+  if (metered.found) {
+    const std::string& key = metered.value.key;
+    expect(!watcher.set_metered({}), "an already empty meter set needs no worker wake");
+    expect(watcher.set_metered({key, "test absent session"}), "adding meter keys wakes the worker");
+    expect(!watcher.set_metered({"test absent session", key, key}), "order and duplicates do not wake the worker");
+    expect(watcher.set_metered({key}), "removing a meter key wakes the worker");
+    expect(watcher.set_metered({}), "removing the last meter key wakes the worker");
+  }
+
   const uint64_t before_stop = GetTickCount64();
   expect(fixture.send("stop"), "the fixture accepts stop");
   const bool went_inactive = wait_until([&] {

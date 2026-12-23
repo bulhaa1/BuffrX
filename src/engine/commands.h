@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -16,10 +17,12 @@
 #include "../shared/json.h"
 #include "../version.h"
 #include "capture_enum.h"
+#include "capture_recovery.h"
 #include "audio_health.h"
 #include "audio_watch.h"
 #include "config.h"
 #include "game_only.h"
+#include "library_layout.h"
 #include "game_watch.h"
 #include "gamepad_poll.h"
 #include "platform.h"
@@ -27,6 +30,7 @@
 #include "recording_watch.h"
 #include "timeline_state.h"
 #include "work_queue.h"
+#include "restart_gate.h"
 
 namespace bx {
 
@@ -44,6 +48,10 @@ struct QueuedAction {
   std::string name;
   bool was_buffering = false;
   bool hotkey = false;
+  CaptureRecoveryTicket ticket{};
+  // Payload for actions that describe one game: remember_captured_game (exe and window title).
+  std::string exe;
+  std::string title;
 };
 
 // `engine.restart` used to rebuild the engine inside its own handler: ObsHost::shutdown, initialize and the buffer
@@ -54,7 +62,8 @@ struct QueuedAction {
 // the engine lock held. False with `error` while a manual recording or a Timeline session is being written (the same
 // refusal Quit asks about), or when the queue refused the job.
 inline bool request_restart(bool recording_busy, bool timeline_writing, bool was_buffering,
-                            const std::function<bool(QueuedAction)>& enqueue, std::string& error) {
+                            const std::function<bool(QueuedAction)>& enqueue, std::string& error, bool save_busy = false) {
+  if (save_busy) { error = "wait for the save to finish first"; return false; }
   if (buffrx::quit_needs_confirm(recording_busy, timeline_writing)) {
     error = "stop the recording first: restarting the engine would end it";
     return false;
@@ -73,8 +82,16 @@ public:
   Protocol(const Protocol&) = delete;
   Protocol& operator=(const Protocol&) = delete;
 
+  // Caller holds the engine lock. Never waits for admitted work.
+  bool begin_restart(std::string& error, bool allow_timeline_boundary = false);
+  bool restore_startup_display_follow(std::string& error);
+  void cancel_restart() { restart_gate_.cancel(); }
+  bool restarting() const { return restart_gate_.restarting(); }
+
   bool load_settings(std::string& error);
   bool persist(std::string& error);
+  bool unsaved_ = false;  // a settings write failed and has not succeeded since
+  uint32_t unsaved_try_ms_ = 0;
   void set_runtime_root(const std::string& runtime_root) { runtime_root_ = runtime_root; }
   // The share jobs and the webhook (share.h); set by main, owned there. Null: share.* is refused.
   void set_share(ShareService* share) { share_ = share; }
@@ -83,13 +100,18 @@ public:
   void set_links(LinkService* links);
   // Whether a game has focus now, for the links' upload cap. Called from the tick, engine lock held.
   bool game_in_focus() const;
-  // Take a screenshot using the game in front when one is detected. Engine lock held.
+  // Take a screenshot using the game in front when one is detected. No lock held on entry: the
+  // capture phase (foreground read, source pick, render and readback) holds the engine lock
+  // briefly, the CPU encode and the clipboard run outside it, and the saved callback fires under
+  // it again once the file is complete. Runs synchronously on the caller's worker, so the host
+  // callbacks it fires keep the lifetimes they always had. Callers mark the session afterwards
+  // under the engine lock, as they did when the whole command held it.
   bool take_screenshot(const std::string& format, std::string& path, std::string& error);
   // A buffer that starts while a game runs starts on the game, not on the display with a switch a moment later
   // (which reset the buffer and made the first start slow): the fullscreen foreground game, else the one seen a
   // minute ago that still runs, else any fullscreen game already on screen (BuffrX started after it). The
   // engine lock held. No-op unless auto_game_capture. True when a game is now the capture target.
-  bool start_on_running_game();
+  bool start_on_running_game(const WindowInfo* chosen = nullptr);
   // "Games only" (config.game_only, with detection on). A start with no game to start on is not a start: the buffer
   // waits, and `game_waiting()` says so in the status. `wait_for_game_instead(found)` is that decision, with the
   // engine lock held, for a start that has just asked start_on_running_game.
@@ -99,7 +121,16 @@ public:
   // by the action worker, which calls pause_for_game_wait / resume_for_game; nothing more is asked until it has.
   buffrx::GameOnlyAction game_only_tick(uint32_t now_ms);
   void pause_for_game_wait();
-  bool resume_for_game(std::string& error);
+  // A detected game waiting for the action worker to add it to Remembered games.
+  bool take_remembered_game(std::string& exe, std::string& title);
+  void restore_remembered_game(std::string exe, std::string title);
+  void remember_captured_game(const std::string& exe, const std::string& title);
+  // Names the folder of what a display capture saves after the game on screen (ObsHost::set_folder_subject), a few reads a tick.
+  void poll_folder_subject(uint32_t now_ms);
+  // Which anti-cheat the fullscreen game in front ships with, while a manual recording runs. Empty when none is known.
+  void poll_anticheat(uint32_t now_ms);
+  const std::string& anticheat_in_front() const { return anticheat_in_front_; }
+  bool resume_for_game(std::string& error, const WindowInfo* chosen = nullptr);
   // The tray menu's two switches, with the engine lock held: the buffer on or off (as buffer.start / buffer.stop), and
   // Performance mode (as config.set). Performance waits while a recording runs, like the interface's switch.
   bool toggle_buffer(std::string& error);
@@ -114,6 +145,7 @@ public:
   // From the tick: notices that the Timeline preview's process ended and clears its id, so the writer's
   // foreground exemption lapses with the window; ends one that was asked to close and did not.
   void poll_timeline_preview(uint32_t now_ms);
+  void retry_unsaved();  // every ten seconds while a settings write is owed
   // Asks the preview to close itself (the page clears its player and exits); poll_timeline_preview ends it
   // if it has not within two seconds.
   void ask_timeline_preview_to_close();
@@ -187,6 +219,11 @@ public:
   // lock is not held while it waits), and writes compat-report.json and .txt to the data root. Used by `diagnostics.report` and
   // `--compat-report`. `data` is {file, summary}.
   bool diagnostics_report(Json& data, std::string& error);
+  // `diagnostics.selftest`: runs `buffrx-engine.exe --compat-selftest` as a separate process and writes
+  // `BuffrX self-test report.json` in the data root. `data` is {file, copied?}.
+  bool diagnostics_selftest(Json& data, std::string& error);
+  // `logs.bundle`: the compatibility report, the day's problems and the log tails in one redacted text file in the data root.
+  bool logs_bundle(Json& data, std::string& error);
 
   // One poll of the running game, from the tick with the engine lock held: the capture target check and,
   // unless auto_game_capture is off, the focus-based capture switch.
@@ -243,6 +280,7 @@ public:
   std::function<Json(bool reset)> ui_frame_stats;
 
 private:
+  bool update_remembered_game(const std::string& exe, const std::string& title, bool forget, std::string& error);
   Json handle_command(const std::string& command, const Json& args, std::string& error);
   // Re-points the library and the session store when a config change moved the clips or screenshots
   // folder.
@@ -254,13 +292,15 @@ private:
   // Whether the captured game still runs: its window by handle (one call), else a visible window of its
   // executable, looked up at most once a second.
   bool active_game_alive(uint32_t now_ms);
+  bool game_only_includes(const std::string& exe) const;
   // Performance mode for the games on the user's list: while the captured game is on it the mode is on, and off when it
   // leaves. A change that would rebuild the pipeline waits while a manual recording runs (performance_decide).
   void update_performance_for_game();
   // The automatic update: starts one download when the feed names a newer release with a digest, on a thread
   // of its own so `update.check` stays a short command. The thread writes the pending file and the launcher's
-  // apply marker; nothing on the window thread touches the network or the disk.
-  void maybe_start_update_download(const Json& feed);
+  // apply marker; nothing on the window thread touches the network or the disk. A forced check wakes a
+  // running worker's retry wait.
+  void maybe_start_update_download(const Json& feed, bool force);
   void run_update_download(std::string version, std::string url, std::string digest, std::string notes);
   void set_update_state(const std::string& state, const std::string& error = std::string());
 
@@ -275,11 +315,22 @@ private:
   uint32_t timeline_alive_checked_ms_ = 0;
   uint32_t timeline_scan_ms_ = 0;
   // A windowed game adopted under the opt-in (windowed_game.h): the window followed, and the last verdict per program so
-  // the module list is read once a minute at most, not at every look.
+  // the program's path is read once a minute at most, not at every look.
   uintptr_t timeline_windowed_hwnd_ = 0;
   std::string timeline_windowed_exe_;
   uint32_t timeline_windowed_scan_ms_ = 0;
   std::map<std::string, std::pair<bool, uint32_t>> timeline_windowed_verdicts_;
+  // The anti-cheat a fullscreen game in front ships with (anticheat.h), while a manual recording runs: the recording dot, the one
+  // thing of ours drawn over a game, stays away from it. A directory listing per program every ten minutes, no handle on the game.
+  std::string anticheat_in_front_;
+  // The game whose hook missed, the anti-cheat hint from the names beside it, and whether it was exclusive fullscreen.
+  // Feeds the hook-miss card with a "never inject" action; exclusive fullscreen is told to use Borderless Windowed.
+  std::string hook_miss_exe_, hook_miss_anticheat_;
+  bool hook_miss_exclusive_ = false, hook_miss_notified_ = false;
+  // The runtime exclusivity of the remembered game, so the launch path can enforce the same fallback rule as the poll.
+  bool last_game_exclusive_ = false;
+  uint32_t anticheat_checked_ms_ = 0;
+  std::map<std::string, std::pair<std::string, uint32_t>> anticheat_by_exe_;
   bool timeline_alive_cached_ = false;
   std::string timeline_pinned_exe_;
   uint32_t timeline_pinned_checked_ms_ = 0;
@@ -292,16 +343,27 @@ private:
   // The swap is a layer in the host (ObsHost::set_capture_follow), never a config write: the user's capture target is not
   // changed, saved or snapshotted for it, so it needs nothing put back.
   void restore_follow_capture(const char* why, bool reconfigure);
-  // The last fullscreen game seen in the foreground and when: a buffer started from the panel (which is in
+  // The last eligible game and when it was seen: a buffer started from the panel (which is in
   // front of the game by then) starts on that game instead of on the display (buffer.start).
   std::string last_game_id_, last_game_exe_, last_game_title_;
   uint32_t last_game_seen_ms_ = 0;
+  bool last_game_included_windowed_ = false;
+  // Detection for Remembered games runs whether or not anything captures. The watcher holds the foreground
+  // game across settle time and is independent of the capture-switch state.
+  GameCaptureState remember_watch_;
+  std::string remember_game_exe_, remember_game_title_;
   bool game_wait_ = false;          // games only paused the buffer, or a start found no game: it begins on the next one
   bool game_only_pending_ = false;  // a pause or resume is queued on the action worker
   uint32_t game_only_asked_ms_ = 0; // when it was queued: a dropped action must not leave the policy waiting for ever
   uint32_t game_gone_since_ms_ = 0; // when the game was last seen to go (0: one is here)
+  FolderSubject folder_subject_;  // the game last seen on screen, for the folder of a display capture's saves
   bool game_only_held_ = false;     // the game left and games only kept the capture on it (never the desktop) until the pause
+  uint32_t game_only_starting_since_ms_ = 0;  // when the buffer began waiting for its first frame (0: it is not)
+  uint32_t game_only_gave_up_ms_ = 0;         // when the policy last gave up on a game that never drew (0: never)
+  int game_only_gave_up_count_ = 0;           // how many times in a row, until the buffer gets a first frame
   uintptr_t active_game_hwnd_ = 0;  // the captured game's window, for the liveness check
+  bool active_game_included_windowed_ = false;
+  bool game_only_notice_pending_ = false;
   uint32_t idle_sample_ms_ = 0;     // the last foreground read while nothing wanted frames
   uint32_t alive_checked_ms_ = 0;
   bool alive_cached_ = false;
@@ -326,6 +388,7 @@ private:
   bool auto_failed_reported_ = false;
   uint32_t last_target_check_ = 0;
   std::string observed_exe_, observed_title_;
+  bool observed_fullscreen_ = false, observed_exclusive_ = false;  // with the two above: the foreground window as last sampled
   ForegroundWindow foreground_;  // the foreground window as game capture needs it (id, title, exe)
   // The Timeline preview process, once it runs (Task 10): its window in front does not pause the writer,
   // because looking at the last minute is not leaving the game.
@@ -374,14 +437,23 @@ private:
   LinkService* links_ = nullptr;
   Config config_;
   std::mutex engine_mutex_;
+  // Serializes screenshot producers end to end (capture, encode, clipboard, saved callback), so
+  // two presses keep their order and their reserved names even though the encode between them no
+  // longer holds the engine lock. Taken before the engine lock, released after it; nothing else
+  // takes it.
+  std::mutex screenshot_mutex_;
   std::mutex update_mutex_;
   Json update_cache_;
   // The automatic update's worker and its state. `update_running_` is true from the start of a download to
   // the moment its thread has written the pending file (or given up); the thread joins in the destructor.
   std::thread update_thread_;
   std::mutex update_thread_mutex_;
+  std::condition_variable update_retry_cv_;
+  bool update_retry_waiting_ = false;
+  bool update_retry_wake_ = false;
   std::atomic<bool> update_stop_{false};
   std::atomic<bool> update_quit_{false};
+  bx::RestartGate restart_gate_;
   std::atomic<bool> update_shutting_down_{false};
   std::atomic<int> update_percent_{0};
   bool update_running_ = false;

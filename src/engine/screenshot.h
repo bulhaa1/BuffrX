@@ -6,10 +6,28 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct obs_source;
 
 namespace bx {
+
+// One rendered frame, copied into memory the caller owns outright. `capture_screenshot_pixels`
+// fills it under the graphics lock; everything after that (the WIC encode, filing, the clipboard)
+// needs no libobs state and must not hold the engine lock while it runs.
+struct CapturedScreenshot {
+  std::vector<uint8_t> bgra;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::string path;
+  bool jpeg = false;
+};
+
+// Renders the source into a texture, stages it down and copies the pixels out. No file work.
+bool capture_screenshot_pixels(obs_source* source, CapturedScreenshot& shot, std::string& error);
+
+// Encodes a captured frame to its path. A failed encode leaves no file behind.
+bool write_captured_screenshot(const CapturedScreenshot& shot, std::string& error);
 
 // Captures the source's current frame and writes it to `path`. Returns false with a reason on
 // failure; a missing file is never left behind.

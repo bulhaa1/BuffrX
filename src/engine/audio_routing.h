@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "../shared/json.h"
+#include "audio_leak.h"
 #include "config.h"
 
 namespace bx {
@@ -107,6 +108,13 @@ struct AudioRoutingPlan {
   // The named slot whose program is the captured game, or -1. A game selected by name already captures it,
   // so the Current game slot then has no source: the same sound is never recorded twice.
   int game_covered_slot = -1;
+  // Universal mixer fields: one mixer mask and one warning per config.audio_sources entry. An inactive or
+  // conflicting route has mask 0 and says why in its warning. Automatic lanes keep their stable bus tracks
+  // 3..6 and their own masks (index 0 = track 3).
+  std::vector<uint32_t> source_mixers;
+  std::vector<std::string> source_warnings;
+  uint32_t auto_mixers[4] = {0, 0, 0, 0};
+  uint32_t spare_mixers = 0;  // group layout: the hidden track 6 spare copy
 };
 
 AudioRoutingPlan plan_audio_routing(const Config& config, const GameAudioTarget& game = GameAudioTarget{});
@@ -116,6 +124,21 @@ AudioRoutingPlan plan_audio_routing(const Config& config, const GameAudioTarget&
 // Track 1's sources are the microphone and the buses that are on, never the desktop loopback: automatic
 // mode has no fallback that could record an excluded program.
 AudioRoutingPlan plan_auto_audio_routing(const Config& config, const std::vector<AutoAudioLane>& lanes);
+// The universal mixer plan shared by both entry points above while config.mixer_enabled is true. Legacy
+// configs keep the old plans untouched. Output/input devices, manual app/game routes and automatic lanes
+// are allocated onto tracks 2..6 (track 1 is the mix); any enabled output isolates app/game/auto lanes to
+// their own stems, overlapping or unfittable routes are warned about and left inactive, and source ids in
+// the metadata are stable non-private ids (`desktop`, `microphone`, `app:<program>`, `app:game`, `auto:bus:N`).
+AudioRoutingPlan plan_mixer_audio(const Config& config, const GameAudioTarget& game = GameAudioTarget{},
+                                  const std::vector<AutoAudioLane>& lanes = {});
+// The redesigned group mixer plan for a config carrying a Desktop source: six fixed tracks (mix,
+// microphone, Desktop, captured game, one moved app, hidden spare) with stable source ids.
+AudioRoutingPlan plan_group_mixer_audio(const Config& config, const std::vector<AutoAudioLane>& lanes);
+
+// 0-based position of the track whose sources are exactly {"spare"}, else -1.
+int spare_track_index(const AudioRoutingPlan& plan);
+// The labels of the layout a save wrote after the ring applied `decision`'s audio track map.
+AudioRoutingPlan plan_after_spare(const AudioRoutingPlan& plan, const SpareDecision& decision);
 
 // The routes as they are stored and sent on the pipe.
 Json audio_apps_json(const std::vector<AudioApp>& apps);
@@ -134,6 +157,7 @@ bool write_audio_sidecar(const std::string& media_path, const AudioRoutingPlan& 
 
 // The same labels beside a file a writer still owns, with no identity yet: it reads as an import until
 // bind_audio_layout (audio_layout.h) captures the final bytes at the close.
-bool write_audio_sidecar_pending(const std::string& media_path, const AudioRoutingPlan& plan);
+bool write_audio_sidecar_pending(const std::string& media_path, const AudioRoutingPlan& plan,
+                                 const std::vector<LeakInterval>* leaks = nullptr);
 
 }  // namespace bx

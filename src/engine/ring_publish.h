@@ -11,7 +11,9 @@
 #pragma once
 
 #include <cctype>
+#include <cstddef>
 #include <string>
+#include <vector>
 
 #include "ring_save.h"
 
@@ -64,6 +66,19 @@ inline std::string ring_publish(const std::string& source, const std::string& di
       attempts);
 }
 
+// Runs `rename_once` (0, or the Windows error) until it works. Only a file another program holds for a moment (antivirus
+// scanning a new clip: access denied, sharing or lock violation) is waited for, within `budget_ms`.
+template <class Rename, class SleepMs>
+inline bool rename_when_free(Rename&& rename_once, SleepMs&& sleep_ms, int& budget_ms) {
+  for (int wait = 100;; wait *= 2) {
+    const unsigned long error = static_cast<unsigned long>(rename_once());
+    if (error == 0) return true;
+    if ((error != 5 && error != 32 && error != 33) || budget_ms < wait) return false;
+    budget_ms -= wait;
+    sleep_ms(wait);
+  }
+}
+
 // What a save does with the file it wrote: give it the name the person sees, or leave it where the save wrote it. The
 // decision is the writer's verdict, never the file's size. A writer that did not finish - a header it could not write, a
 // packet the pipe refused, a muxer process that exited non-zero, a part whose write failed - can leave a file that looks
@@ -99,6 +114,70 @@ inline SaveSettlement ring_settle(const std::string& staged, bool writer_ok, Has
   settlement.path = publish(staged);
   settlement.published = !settlement.path.empty();
   if (!settlement.published) settlement.path = staged;  // no name free: the footage stays, named, and is never deleted
+  return settlement;
+}
+
+// One finished part of a save whose join was refused, in chronological order. `chunk` marks a Timeline chunk file, which
+// belongs to the Timeline and is never moved, published or removed by the save; `has_bytes` says the writer left footage
+// in it; `records` is the save's record count it holds, for the verdict's skipped count.
+struct SaveJoinPart {
+  std::string path;
+  bool chunk = false;
+  bool has_bytes = false;
+  size_t records = 0;
+};
+
+// What became of one part: published under a clip's name, kept where it is because no name could be freed, or removed
+// because it was empty. `path` is the published name, the kept path, or empty for a removed part or a chunk file.
+struct JoinPartSettlement {
+  std::string path;
+  bool published = false;
+  bool kept = false;
+  bool removed = false;
+};
+
+// What a refused join leaves behind. `verdict` is the index of the newest part with bytes - the clip the save reports -
+// or -1 when no part has any. `skipped` counts only records in no published file: a part that failed to publish but was
+// kept on disk is not skipped, and nor is anything in a published sibling clip.
+struct JoinSettlement {
+  std::vector<JoinPartSettlement> parts;
+  int verdict = -1;
+  size_t skipped = 0;
+};
+
+// Settles every part of a save whose join was refused: each part with bytes becomes its own clip through `publish
+// (source, path)`, which returns whether a name was published and names where the bytes stayed; a part that cannot be
+// published is kept where it is and is never deleted. An empty part is removed through `remove(path)` and never
+// published, and a Timeline chunk file is left untouched. The newest part with bytes is the verdict.
+template <class Publish, class Remove>
+inline JoinSettlement ring_settle_join(const std::vector<SaveJoinPart>& parts, Publish&& publish, Remove&& remove) {
+  JoinSettlement settlement;
+  settlement.parts.resize(parts.size());
+  for (size_t i = 0; i < parts.size(); ++i) {
+    const SaveJoinPart& part = parts[i];
+    JoinPartSettlement& settled = settlement.parts[i];
+    if (part.chunk) {  // a Timeline chunk file belongs to the Timeline: never moved, published or removed by this save
+      settlement.skipped += part.records;
+      continue;
+    }
+    if (!part.has_bytes) {  // nothing was written: the empty part is not a clip
+      if (!part.path.empty()) {
+        remove(part.path);
+        settled.removed = true;
+      }
+      settlement.skipped += part.records;
+      continue;
+    }
+    settlement.verdict = static_cast<int>(i);
+    std::string where;
+    if (publish(part.path, where)) {
+      settled.published = true;
+      settled.path = where.empty() ? part.path : where;
+    } else {
+      settled.kept = true;
+      settled.path = where.empty() ? part.path : where;
+    }
+  }
   return settlement;
 }
 

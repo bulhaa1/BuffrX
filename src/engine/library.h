@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "config.h"
+#include "library_layout.h"
 
 namespace bx {
 
@@ -19,7 +20,22 @@ struct MediaItem {
   double duration = 0.0;  // seconds, 0 when unknown
   std::string thumbnail;  // absolute path to a cached thumbnail, empty when not generated yet
   std::string folder;     // the library folder it lives in ("Counter-Strike 2", "Recordings"), "" at the root
+  bool recording = false; // true for manual recordings in the Recordings list
+  bool hdr = false;       // video_color_is_hdr of the media probe: PQ or HLG
 };
+
+// A manual recording's file name begins "Recording " (the timestamped stem). Legacy builds wrote those beside
+// clips; the listing uses the same rule to file them under Recordings instead of Clips.
+inline bool recording_file_name(const std::string& stem) {
+  if (stem.size() < 10) return false;
+  const char* prefix = "recording ";
+  for (size_t i = 0; i < 10; ++i) {
+    char c = stem[i];
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (c != prefix[i]) return false;
+  }
+  return true;
+}
 
 struct LibraryPaths {
   std::string clips_dir;
@@ -51,9 +67,9 @@ void library_release(const std::string& file);
 bool library_is_held(const std::string& file);
 std::vector<MediaItem> list_screenshots();
 
-// Every recording under the clips directory, newest first: single-file recordings in
-// <clips>\Recordings and every chunk of every session. Never returns a session index file, and never
-// a Timeline session's footage: that is temporary and has its own store.
+// Every recording, newest first: single-file recordings in <recordings>\Recordings, legacy "Recording ..."
+// files left in the clips folders by older builds, and every chunk of every recording session. Never
+// returns a session index file, and never a Timeline session's footage: that is temporary and has its own store.
 std::vector<MediaItem> list_recordings();
 
 // Bytes and counts for the storage screen. Recordings come from the files themselves; sessions come
@@ -138,9 +154,13 @@ std::string timestamped_stem_now(const std::string& prefix);
 // The folders the library files clips into, under the clips root. Exposed for the listing rules:
 // these are not game folders.
 constexpr const char* kScreenshotsFolder = "Screenshots";
-constexpr const char* kEditsFolder = "Edits";
-constexpr const char* kDisplayFolder = "Display Capture";
+constexpr const char* kEditsFolder = "Edits";  // older builds only: an edit now sits beside its clip (library_layout.h)
+constexpr const char* kDisplayFolder = "Desktop";  // "Display Capture" before the folders were tidied
 constexpr const char* kGameFolder = "Game Capture";
+
+// The folder a window capture is filed under: the program's name without ".exe" ("Discord.exe" is "Discord"), cleaned like a
+// game's. Empty when the executable is empty.
+std::string program_folder_name(const std::string& exe);
 
 // Reserves a unique target path for a new clip or screenshot, never overwriting an existing file.
 std::string reserve_output_path(const std::string& directory, const std::string& stem, const std::string& extension);

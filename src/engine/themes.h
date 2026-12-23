@@ -1,4 +1,4 @@
-// The fourteen themes: one table the native interface, the notification card and the editor page
+// The sixteen themes: one table the native interface, the notification card and the editor page
 // (ui/src/themes.css, checked against this file by the tests) all paint from. Clutch is the main theme
 // and comes first. Every colour is 0xRRGGBB.
 //
@@ -42,6 +42,8 @@ inline const std::vector<ThemeColors>& themes() {
       {"ghillie", "Ghillie", "moss, sage", false, 0x0d0f0b, 0x141711, 0x1c2018, 0x2e3427, 0xe2e6d8, 0x9aa18c, 0xb5c58e, 0x161c08, 0xb5c58e, 0xe3b55b, 0xe8604c, 0xe8604c},
       {"sandstorm", "Sandstorm", "light, rust", true, 0xddd2bd, 0xf4ede0, 0xe9e0cf, 0xcbbda3, 0x2b2118, 0x5c4c3a, 0xb8400f, 0xfff6ee, 0x3f6b24, 0x8f5a00, 0xb01e1e, 0xc42323},
       {"arcade", "Arcade", "black, cyan", false, 0x050607, 0x0b0d0f, 0x121518, 0x22272c, 0xeaf6f8, 0x8aa0a6, 0x00e1ff, 0x00262c, 0x5cff9d, 0xffd23f, 0xff2e63, 0xff2e63},
+      {"sorbet", "Sorbet", "light, raspberry", true, 0xeadfd9, 0xfbf4ef, 0xf3e7e0, 0xd5c0b7, 0x2b1c22, 0x67535b, 0xb83259, 0xfff7f8, 0x2f6d4f, 0x8a5a0a, 0xa92c2c, 0xb83259},
+      {"harbor", "Harbor", "slate, sand", false, 0x0d1114, 0x141a1f, 0x1c242b, 0x2e3a44, 0xe8eef2, 0x93a3ae, 0xe9b872, 0x241306, 0x7fd1b9, 0xe9b872, 0xff6b7a, 0xff6b7a},
   };
   return all;
 }

@@ -1,3 +1,5 @@
+// Every BX_LOG_* in this file belongs to the share log (shared/log.h).
+#define BX_LOG_AREA "share"
 #include "share.h"
 
 #include <windows.h>
@@ -11,6 +13,7 @@
 
 #include "../shared/files.h"
 #include "../shared/log.h"
+#include "audio_layout.h"
 #include "discord_webhook.h"
 #include "library.h"
 #include "media.h"
@@ -59,6 +62,22 @@ std::string read_text(const std::string& path) {
   return text;
 }
 
+// A recognised screenshot even when the media probe could not read it: its extension and its bytes
+// agree. A private multi-track video renamed .png is not a screenshot.
+bool image_signature(const std::string& path) {
+  unsigned char head[8] = {0};
+  const size_t read = [&] {
+    FILE* file = _wfopen(utf8_to_wide(path).c_str(), L"rb");
+    if (!file) return size_t{0};
+    const size_t count = std::fread(head, 1, sizeof(head), file);
+    std::fclose(file);
+    return count;
+  }();
+  static const unsigned char png[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+  if (read >= sizeof(png) && std::equal(png, png + sizeof(png), head)) return true;
+  return read >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF;
+}
+
 }  // namespace
 
 struct ShareService::Job {
@@ -78,6 +97,8 @@ struct ShareService::Job {
   ShareFit fit;       // how it is sent: as it is (copy) or re-encoded to these
   ShareFit plan;      // what "Make it ready for Discord" would do, shown before anything is encoded
   bool fitting = false;  // the user asked for the Discord fit
+  bool remux = false;    // under-limit multitrack fit: copy video and the mix, dropping the stems
+  int expected_audio_streams = 0;  // the fitted file must carry this many audio streams (0 or 1)
   bool used = false;        // copied or posted: the file must outlive the sheet
   std::atomic<bool> cancel{false};
   HANDLE process = nullptr; // the export while it runs, guarded by the service's mutex
@@ -129,7 +150,7 @@ Json ShareService::job_json_locked(const Job& job) const {
   json.set("video_kbps", Json(job.fit.video_kbps));
   // The share of the source's bits per pixel the sent file keeps: what the sheet's quality line reads.
   double kept = 1.0;
-  if (!job.fit.copy && job.duration > 0.0 && job.source_bytes > 0 && job.fit.width > 0 && job.source_width > 0) {
+  if (!job.fit.copy && !job.remux && job.duration > 0.0 && job.source_bytes > 0 && job.fit.width > 0 && job.source_width > 0) {
     const double source_rate = static_cast<double>(job.source_bytes) * 8.0 / job.duration / (job.source_width * job.source_height);
     const double sent_rate = (job.fit.video_kbps + job.fit.audio_kbps) * 1000.0 / (job.fit.width * job.fit.height);
     kept = source_rate > 0.0 ? std::min(1.0, sent_rate / source_rate) : 1.0;
@@ -174,14 +195,70 @@ bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, Jso
     error = "the file is empty or gone";
     return false;
   }
+  bool remux_plan = false;
+  int expected_audio = 0;
   const MediaInfo info = media_probe(file);
-  if (info.ok && info.width > 0) {
+  const bool image = share_is_image_path(file) && image_signature(file);
+  if (image && !(info.ok && info.audio_stream_count > 0)) {
+    // A recognised screenshot: it is sent as it is when it fits, and a fit cannot change a picture.
+    if (info.ok && info.width > 0) {
+      job->source_width = info.width;
+      job->source_height = info.height;
+    }
+    if (job->source_bytes <= job->limit_bytes) {
+      job->plan.fits = true;
+      job->plan.copy = true;
+    } else if (fit) {
+      error = info.reason.empty() ? "the file is too large to share and is not a clip" : info.reason;
+      return false;
+    }
+  } else if (info.ok && info.width > 0) {
     job->duration = info.duration_seconds;
     job->source_width = info.width;
     job->source_height = info.height;
     job->plan = share_fit(info.duration_seconds, job->source_bytes, info.width, info.height, job->limit_bytes);
+    const bool trusted = share_probe_trusted(info.ok, info.audio_stream_count) && !info.video_codec.empty();
+    if (fit && !trusted) {
+      // An explicit fit must know every stream before it may copy or remux a file: a probe failure
+      // or an unknown audio count is never read as "no audio".
+      error = "the clip's video and audio streams could not be read safely";
+      return false;
+    }
+    if (trusted) {
+      const int audio_streams = info.audio_stream_count;
+      if (fit) expected_audio = audio_streams > 0 ? 1 : 0;
+      const bool hdr_source = info.video_color.classification == VideoColorClass::pq ||
+                              info.video_color.classification == VideoColorClass::hlg;
+      // The source's own stream count decides whether an explicit fit would pass stems through; a
+      // missing, stale or partial sidecar never makes that safe. Video compatibility decides whether
+      // a fitting multitrack file can be remuxed instead of re-encoded. An HDR source is never sent
+      // by copy or remux: a Discord fit re-encodes it to SDR.
+      if (hdr_source && fit) {
+        job->plan = share_fit_reencode(job->duration, job->source_width, job->source_height, job->limit_bytes);
+      } else {
+        switch (share_fit_action(job->plan.copy, audio_streams, share_video_copyable(info.video_codec))) {
+          case ShareFitAction::remux:
+            job->plan.copy = false;
+            job->plan.video_kbps = 0;
+            job->plan.audio_kbps = kShareAudioKbps;
+            remux_plan = true;
+            break;
+          case ShareFitAction::reencode:
+            if (job->plan.copy) {
+              job->plan = share_fit_reencode(job->duration, job->source_width, job->source_height, job->limit_bytes);
+            }
+            break;
+          case ShareFitAction::copy:
+            break;
+        }
+      }
+    }
   } else if (job->source_bytes <= job->limit_bytes) {
-    // A screenshot, or anything that is not a video: it can only be sent as it is.
+    if (fit) {
+      // Not a recognised screenshot or readable video: never pass it through on an explicit fit.
+      error = info.reason.empty() ? "the file could not be read as a clip" : info.reason;
+      return false;
+    }
     job->plan.fits = true;
     job->plan.copy = true;
   } else if (fit) {
@@ -198,12 +275,19 @@ bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, Jso
     job->fit.height = job->source_height;
   } else {
     job->fit = job->plan;
+    job->remux = remux_plan;
+    job->expected_audio_streams = expected_audio;
   }
   if (!job->fit.fits) {
     error = "this clip is too long to fit in " + std::to_string(job->limit_bytes / (1024 * 1024)) +
             " MB - trim it in the editor first";
     return false;
   }
+  bool launch = false;
+  std::string job_id;
+  int64_t log_source_bytes = 0, log_limit_bytes = 0;
+  bool log_copy = false, log_remux = false;
+  ShareFit log_fit;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopped_) {
@@ -220,11 +304,18 @@ bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, Jso
       job->folder = cache_root_ + "\\" + job->id;
       job->path = job->folder + "\\" + stem_of(file) + ".mp4";
       ++running_;
+      launch = true;
     }
     jobs_[job->id] = job;
     reply = job_json_locked(*job);
+    job_id = job->id;
+    log_source_bytes = job->source_bytes;
+    log_limit_bytes = job->limit_bytes;
+    log_copy = job->fit.copy;
+    log_remux = job->remux;
+    log_fit = job->fit;
   }
-  if (!job->fit.copy) {
+  if (launch) {
     // The thread holds the service, not the other way round: shutdown may give up waiting before this
     // one reaches its next checkpoint, and it must not then write into a destroyed service.
     std::shared_ptr<ShareService> self = shared_from_this();
@@ -234,45 +325,106 @@ bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, Jso
       if (--self->running_ == 0) self->idle_.notify_all();
     }).detach();
   }
-  BX_LOG_INFO("share %s: %lld bytes, limit %lld, %s %dx%d at %d kbps", job->id.c_str(),
-              static_cast<long long>(job->source_bytes), static_cast<long long>(job->limit_bytes),
-              job->fit.copy ? "sent as it is" : "fitting to", job->fit.width, job->fit.height, job->fit.video_kbps);
+  BX_LOG_INFO("share %s: %lld bytes, limit %lld, %s %dx%d at %d kbps", job_id.c_str(),
+              static_cast<long long>(log_source_bytes), static_cast<long long>(log_limit_bytes),
+              log_copy ? "sent as it is" : log_remux ? "remuxing to" : "fitting to", log_fit.width,
+              log_fit.height, log_fit.video_kbps);
   return true;
 }
 
 void ShareService::run_fit(std::shared_ptr<Job> job) {
+  std::string job_id, source, folder, path;
+  int64_t limit_bytes = 0;
+  double duration = 0.0;
+  int source_width = 0, source_height = 0, expected_audio = 0;
+  ShareFit fit, plan;
+  bool remux = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    job_id = job->id;
+    source = job->source;
+    folder = job->folder;
+    path = job->path;
+    limit_bytes = job->limit_bytes;
+    duration = job->duration;
+    source_width = job->source_width;
+    source_height = job->source_height;
+    expected_audio = job->expected_audio_streams;
+    fit = job->fit;
+    plan = job->plan;
+    remux = job->remux;
+  }
   CreateDirectoryW(utf8_to_wide(cache_root_).c_str(), nullptr);
-  CreateDirectoryW(utf8_to_wide(job->folder).c_str(), nullptr);
-  int kbps = job->fit.video_kbps;
+  CreateDirectoryW(utf8_to_wide(folder).c_str(), nullptr);
+  int kbps = fit.video_kbps;
+  auto publish_fields = [&]() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    job->fit = fit;
+    job->plan = plan;
+    job->remux = remux;
+    job->expected_audio_streams = expected_audio;
+  };
+  auto discard_output = [&]() {
+    if (folder.empty() || path.rfind(folder + "\\", 0) != 0) return;
+    DeleteFileW(utf8_to_wide(path).c_str());
+    DeleteFileW(utf8_to_wide(path + ".part").c_str());
+    DeleteFileW(utf8_to_wide(path + ".part.mp4").c_str());
+    remove_audio_layout(path);
+  };
+  auto fail = [&](const char* message) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    job->state = "failed";
+    job->error = message;
+  };
+  auto prepare_reencode = [&](const char* why) {
+    const ShareFit reencode = share_fit_reencode(duration, source_width, source_height, limit_bytes);
+    if (!reencode.fits || reencode.copy || reencode.video_kbps <= 0) return false;
+    fit = reencode;
+    plan = reencode;
+    remux = false;
+    kbps = reencode.video_kbps;
+    discard_output();
+    publish_fields();
+    BX_LOG_INFO("share %s: %s; re-encoding at %d kbps", job_id.c_str(), why, kbps);
+    return true;
+  };
   for (int attempt = 0; attempt < 2; ++attempt) {
-    // The job file: ExportJob's fields. Only track 1, the mix, goes - it is the one Discord's player plays.
-    Json spec = Json::object();
-    spec.set("input", Json(job->source));
-    spec.set("output", Json(job->path));
-    spec.set("video_kbps", Json(kbps));
-    spec.set("audio_kbps", Json(job->fit.audio_kbps));
-    if (job->fit.width != job->source_width || job->fit.height != job->source_height) {
-      spec.set("out_width", Json(job->fit.width));
-      spec.set("out_height", Json(job->fit.height));
+    if (job->cancel) return;
+    if (!remux && kbps <= 0) {
+      if (!prepare_reencode("the fit had no video rate")) {
+        fail("the clip did not come out small enough - trim it in the editor first");
+        break;
+      }
     }
-    Json volumes = Json::array();
-    volumes.push(Json(1.0));
-    for (int track = 1; track < 6; ++track) volumes.push(Json(0.0));
-    spec.set("volumes", volumes);
-    const std::string spec_path = job->folder + "\\job.json";
+    const bool remux_attempt = remux;
+    const int audio_kbps = fit.audio_kbps > 0 ? fit.audio_kbps : kShareAudioKbps;
+    fit.audio_kbps = audio_kbps;
+    publish_fields();
+    // The job file: ExportJob's fields. mix_only keeps only track 1, the recorded mix, and no
+    // volume edits: the stems are never written and the mix is never scaled to zero.
+    Json spec = Json::object();
+    spec.set("input", Json(source));
+    spec.set("output", Json(path));
+    // A remux copies the picture (no video_kbps); an encode names its rate.
+    if (!remux_attempt) spec.set("video_kbps", Json(kbps));
+    spec.set("audio_kbps", Json(audio_kbps));
+    if (fit.width != source_width || fit.height != source_height) {
+      spec.set("out_width", Json(fit.width));
+      spec.set("out_height", Json(fit.height));
+    }
+    spec.set("mix_only", Json(true));
+    // SDR sources keep today's path; HDR sources are tone-mapped in the share process.
+    spec.set("dynamic_range", Json("sdr"));
+    const std::string spec_path = folder + "\\job.json";
     if (!write_file_atomic(spec_path, spec.dump())) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      job->state = "failed";
-      job->error = "the share cache could not be written";
+      fail("the share cache could not be written");
       break;
     }
 
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     HANDLE read_end = nullptr, write_end = nullptr;
     if (!CreatePipe(&read_end, &write_end, &inherit, 0)) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      job->state = "failed";
-      job->error = "the export could not be started";
+      fail("the export could not be started");
       break;
     }
     SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
@@ -290,9 +442,7 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
     CloseHandle(write_end);
     if (!started) {
       CloseHandle(read_end);
-      std::lock_guard<std::mutex> lock(mutex_);
-      job->state = "failed";
-      job->error = "the export could not be started";
+      fail("the export could not be started");
       break;
     }
     CloseHandle(process.hThread);
@@ -341,48 +491,73 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
     CloseHandle(process.hProcess);
     if (job->cancel) return;  // the sheet closed: cancel() cleans up
     if (!exported) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      job->state = "failed";
-      job->error = failure.empty() ? "the export stopped" : failure;
+      if (remux_attempt && prepare_reencode("the remux did not finish")) continue;
+      fail(failure.empty() ? "the export stopped" : failure.c_str());
       break;
     }
-    const int64_t bytes = file_size(job->path);
-    if (bytes > 0 && bytes <= job->limit_bytes) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      job->bytes = bytes;
-      job->fit.video_kbps = kbps;
-      job->state = "ready";
-      job->progress = 1.0;
+    const int64_t bytes = file_size(path);
+    if (bytes > 0 && bytes <= limit_bytes) {
+      // A fitted file is ready only when it really carries the stream count the fit selected:
+      // no audio for a silent source, one mix track otherwise, never a leftover stem.
+      const MediaInfo produced = media_probe(path, kSaveWait);
+      if (!produced.ok || produced.audio_stream_count != expected_audio) {
+        discard_output();
+        fail(produced.ok ? "the prepared clip did not have the expected audio tracks"
+                         : "the prepared clip could not be verified");
+        break;
+      }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fit.video_kbps = kbps;
+        job->fit = fit;
+        job->plan = plan;
+        job->remux = remux;
+        job->bytes = bytes;
+        job->state = "ready";
+        job->progress = 1.0;
+      }
       break;
     }
-    // Over the limit (an encoder that overshoots its rate): once more, smaller. An encoder that will not
-    // go below the rate its picture costs ignores a lower number rather than honouring it - measured, the
-    // same file came out at every rate under that floor - so the picture steps down the ladder and the
-    // rate follows only when there is no step left.
-    BX_LOG_INFO("share %s came out at %lld bytes over a %lld limit; fitting again", job->id.c_str(),
-                static_cast<long long>(bytes), static_cast<long long>(job->limit_bytes));
+    // Over the limit (an encoder that overshoots its rate, or a remux whose audio grew): once more,
+    // smaller or re-encoded. An encoder that will not go below the rate its picture costs ignores a
+    // lower number rather than honouring it - measured, the same file came out at every rate under
+    // that floor - so the picture steps down the ladder and the rate follows only when there is no
+    // step left.
+    BX_LOG_INFO("share %s came out at %lld bytes over a %lld limit; fitting again", job_id.c_str(),
+                static_cast<long long>(bytes), static_cast<long long>(limit_bytes));
     if (attempt == 1 || bytes <= 0) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      job->state = "failed";
-      job->error = "the clip did not come out small enough - trim it in the editor first";
+      discard_output();
+      fail("the clip did not come out small enough - trim it in the editor first");
       break;
     }
-    const ShareFit smaller = share_fit_smaller(job->fit);
+    if (remux_attempt) {
+      if (!prepare_reencode("the remux came out over the limit")) {
+        discard_output();
+        fail("the clip did not come out small enough - trim it in the editor first");
+        break;
+      }
+      continue;
+    }
+    const ShareFit smaller = share_fit_smaller(fit);
     if (smaller.width > 0) {
-      job->fit.width = smaller.width;
-      job->fit.height = smaller.height;
+      fit.width = smaller.width;
+      fit.height = smaller.height;
     } else {
-      const double scale = static_cast<double>(job->limit_bytes) / static_cast<double>(bytes) * 0.92;
+      const double scale = static_cast<double>(limit_bytes) / static_cast<double>(bytes) * 0.92;
       kbps = std::max(250, static_cast<int>(kbps * scale));
     }
+    fit.video_kbps = kbps;
+    plan = fit;
+    publish_fields();
   }
-  DeleteFileW(utf8_to_wide(job->folder + "\\job.json").c_str());
+  DeleteFileW(utf8_to_wide(folder + "\\job.json").c_str());
   std::string state;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     state = job->state;
   }
-  BX_LOG_INFO("share %s: %s", job->id.c_str(), state.c_str());
+  if (state == "failed") discard_output();
+  BX_LOG_INFO("share %s: %s", job_id.c_str(), state.c_str());
   publish(job);
 }
 

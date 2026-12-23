@@ -66,7 +66,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 ; manifest.json and SHA256SUMS.txt verify a zip download; nothing reads them from an installed copy.
-Source: "{#Src}\*"; DestDir: "{app}"; Excludes: "manifest.json,SHA256SUMS.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Src}\*"; DestDir: "{app}"; Excludes: "manifest.json,SHA256SUMS.txt"; Flags: ignoreversion overwritereadonly recursesubdirs createallsubdirs
 Source: "{#WebView2}"; Flags: dontcopy
 
 [Icons]

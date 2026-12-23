@@ -1,3 +1,5 @@
+// Every BX_LOG_* in this file belongs to the timeline log (shared/log.h).
+#define BX_LOG_AREA "timeline"
 // The recording store: one directory per session, holding the chunk files and a JSON index.
 //
 // The index is rewritten whole through a temporary file and then moved into place, so a crash leaves
@@ -44,6 +46,7 @@ std::string root_now() {
 // and then overwrite each other's files. Recursive because a sweep loads a session (which may recover it)
 // and then rewrites the same index.
 std::recursive_mutex g_store_mutex;
+std::function<bool(const std::string&)> g_recovered_filter;
 
 std::string join(const std::string& directory, const std::string& name) {
   if (directory.empty()) return name;
@@ -278,6 +281,7 @@ Json entry_to_json(const SessionEntry& entry) {
   json.set("started_at", Json(entry.started_at));
   json.set("ended_ms", Json(static_cast<int64_t>(entry.ended_ms)));
   json.set("closed", Json(entry.closed));
+  json.set("hdr", Json(entry.hdr));
 
   Json chunks = Json::array();
   for (const SessionChunk& chunk : entry.chunks) {
@@ -309,6 +313,7 @@ bool json_to_entry(const Json& json, SessionEntry& out) {
   out.started_at = json["started_at"].as_int(0);
   out.ended_ms = static_cast<uint32_t>(json["ended_ms"].as_int(0));
   out.closed = json["closed"].as_bool(false);
+  out.hdr = json["hdr"].as_bool(false);
 
   out.chunks.clear();
   for (const Json& item : json["chunks"].items()) {
@@ -396,8 +401,7 @@ void read_markers(const std::string& id, std::vector<SessionMarker>& markers) {
 // One directory listing carries every size in a folder: `timeline.get` loads the session the preview shows several times a
 // second, and a stat per chunk (1440 for two hours, about 70 ms) on every call held the store's lock against the writer's
 // publishing. A name the listing does not hold is asked of the file itself.
-void refresh_chunk_sizes(SessionEntry& entry) {
-  const DirListing listing;
+void refresh_chunk_sizes(SessionEntry& entry, const DirListing& listing) {
   for (SessionChunk& chunk : entry.chunks) {
     int64_t measured = listing.size(chunk.file);
     if (measured < 0) measured = file_size(chunk.file);
@@ -477,9 +481,15 @@ void session_thumbs_remove(const std::string& id, const std::string& prefix) {
   RemoveDirectoryA(directory.c_str());
 }
 
-bool session_store_begin(const std::string& kind, SessionEntry& out, std::string& error) {
+void session_store_set_recovered_filter(std::function<bool(const std::string&)> filter) {
+  std::lock_guard<std::recursive_mutex> lock(g_store_mutex);
+  g_recovered_filter = std::move(filter);
+}
+
+bool session_store_begin(const std::string& kind, SessionEntry& out, std::string& error, bool hdr) {
   std::lock_guard<std::recursive_mutex> lock(g_store_mutex);
   out = SessionEntry{};
+  out.hdr = hdr;
   const std::string root = root_now();
   if (!root_ready(root)) {
     // The folder can be deleted or moved while the engine runs. The store creates it again - one
@@ -516,11 +526,21 @@ bool session_store_begin(const std::string& kind, SessionEntry& out, std::string
 
 bool session_store_append_chunk(SessionEntry& entry, const SessionChunk& chunk, std::string& error) {
   std::lock_guard<std::recursive_mutex> lock(g_store_mutex);
-  entry.chunks.push_back(chunk);
+  SessionChunk added = chunk;
   // The size is the file's own, the one the store counts and deletes, not a caller's estimate.
   const int64_t measured = file_size(chunk.file);
-  if (measured > 0) entry.chunks.back().bytes = measured;
-  return write_index(entry, error);
+  if (measured > 0) added.bytes = measured;
+  // Readers expect the index in time order; equal starts keep append order.
+  const auto position = std::upper_bound(entry.chunks.begin(), entry.chunks.end(), added,
+                                         [](const SessionChunk& value, const SessionChunk& existing) {
+                                           return value.wall_start_ms < existing.wall_start_ms;
+                                         });
+  const auto inserted = entry.chunks.insert(position, std::move(added));
+  if (!write_index(entry, error)) {
+    entry.chunks.erase(inserted);
+    return false;
+  }
+  return true;
 }
 
 std::vector<const SessionChunk*> session_visible_chunks(const SessionEntry& entry) {
@@ -594,7 +614,7 @@ bool session_store_close(SessionEntry& entry, uint32_t now_ms, std::string& erro
   entry.ended_ms = now_ms;
   entry.closed = true;
   entry.interrupted = false;
-  refresh_chunk_sizes(entry);
+  refresh_chunk_sizes(entry, DirListing());
   // The index now carries every marker, so the sidecar is not needed beside it any more.
   if (!write_index(entry, error)) return false;
   DeleteFileA(session_markers_path(entry.id).c_str());
@@ -617,7 +637,7 @@ std::vector<SessionEntry> session_store_load(std::string& error) {
     if (name == "." || name == "..") continue;
     SessionEntry entry;
     std::string ignored;
-    if (session_store_load_one(name, entry, ignored)) entries.push_back(entry);
+    if (session_store_load_one(name, entry, ignored)) entries.push_back(std::move(entry));
   } while (FindNextFileA(search, &found) != 0);
   FindClose(search);
 
@@ -660,9 +680,14 @@ void recover_chunks(SessionEntry& entry) {
   }));
   if (unknown > 1) {
     static std::set<std::string> warned;
-    if (warned.insert(entry.id).second)
+    if (warned.insert(entry.id).second) {
       BX_LOG_WARN("the interrupted session %s has %zu unindexed chunks with unknown boundaries; files are kept in %s",
                   entry.id.c_str(), unknown, media.c_str());
+      // Kept files are still on disk, so the filter sees them too.
+      if (g_recovered_filter) {
+        for (const std::string& file : files) g_recovered_filter(file);
+      }
+    }
     return;
   }
   // The chunk a crash left behind ran from the moment the last published chunk closed until the engine
@@ -699,6 +724,8 @@ void recover_chunks(SessionEntry& entry) {
       chunk.end_ms = chunk.start_ms + 1;
       chunk.wall_end_ms = chunk.wall_start_ms + 1;
     } else chunk.end_ms = chunk.start_ms + static_cast<uint32_t>(duration);
+    // Asked last: it may write into the file, and the times above come from the file.
+    if (g_recovered_filter && !g_recovered_filter(file)) continue;  // busy: the next read tries again
     // A dead writer is not holding the file any more: what it left behind is footage.
     chunk.published = true;
     entry.chunks.push_back(chunk);
@@ -715,6 +742,10 @@ void recover_chunks(SessionEntry& entry) {
 }
 
 bool session_store_load_one(const std::string& id, SessionEntry& out, std::string& error) {
+  return session_store_load_one(id, out, error, DirListing());
+}
+
+bool session_store_load_one(const std::string& id, SessionEntry& out, std::string& error, const DirListing& listing) {
   if (!session_id_is_safe(id)) {
     error = "unsafe session id";
     return false;
@@ -752,7 +783,7 @@ bool session_store_load_one(const std::string& id, SessionEntry& out, std::strin
   // writer publishes its own chunks, and recovering for it filed the chunk it was still holding a second
   // time. A read of a live session therefore writes nothing at all.
   if (out.interrupted && !writer_is_live(out.id)) recover_chunks(out);
-  refresh_chunk_sizes(out);
+  refresh_chunk_sizes(out, listing);
   return true;
 }
 
@@ -849,12 +880,12 @@ bool session_store_drop_chunks(SessionEntry& entry, const std::vector<size_t>& e
 // The open session's own trim. The window and the leases are read, and the expired chunks are reserved, in one short
 // step under the retention gate; the rename and the index write that follow wait on the file system with the gate free,
 // so a save asking for a lease is answered at once - refused while these chunks are on their way.
-bool session_store_drop_expired(SessionEntry& entry, int minutes, int64_t now_wall_ms,
+bool session_store_drop_expired(SessionEntry& entry, int minutes, int64_t now_wall_ms, int64_t footage_now_ms,
                                 std::vector<DroppedChunk>& dropped, std::string& error) {
   const std::string directory = session_directory(entry.id);
   TimelineRetentionTicket removing = TimelineRetentionTicket::reserve_chunks(
       entry.chunks, entry.id, minutes, now_wall_ms,
-      [&directory](const SessionChunk& chunk) { return path_inside(chunk.file, directory); });
+      [&directory](const SessionChunk& chunk) { return path_inside(chunk.file, directory); }, footage_now_ms);
   return session_store_drop_chunks(entry, removing.reserved(), dropped, error);
 }
 
@@ -1139,6 +1170,18 @@ bool session_store_erase_timeline(const std::string& id, std::vector<std::string
   error = "the session directory could not be removed: " + directory;
   BX_LOG_WARN("timeline session %s was not erased: %s", id.c_str(), error.c_str());
   return false;
+}
+
+std::vector<std::string> timeline_erase_targets(bool all, const std::string& session, std::string& error) {
+  std::vector<std::string> ids;
+  if (!all) {
+    if (!session.empty()) ids.push_back(session);
+    return ids;
+  }
+  for (const SessionEntry& entry : session_store_load(error)) {
+    if (entry.kind == "timeline") ids.push_back(entry.id);
+  }
+  return ids;
 }
 
 

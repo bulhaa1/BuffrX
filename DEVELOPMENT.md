@@ -100,8 +100,10 @@ runtime\bin\64bit\buffrx-engine.exe --show
 Clear these two environment variables when finished, or close that PowerShell.
 For a change that needs capture, keep the desktop changing during the check and
 record the GPU/driver and capture mode you tested. Logic tests cannot verify a driver.
-The existing `tools/preflight.ps1 -Quick` is a separate integration gate that
-starts capture and exercises the app; run it only on a suitable Windows test setup.
+`py -I tools/release-gate.py` is the maintainer's release gate. It builds the last commit
+from a clean copy, packages it, and runs the installer, update, fault, editor, sound and cost
+checks on the packaged files. It needs the full build setup, an NVIDIA card, `ffmpeg.exe` in
+`work/ffmpeg` and the last released package in `dist`. Pull requests do not need it.
 
 ## Checks and code map
 

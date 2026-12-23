@@ -5,20 +5,26 @@
 //
 // Every case is a function of its seed alone, and the seed is written to buffrx-fuzz-seed.txt before the case runs, so a
 // crash names the bytes that caused it. Run with no argument for a wall-clock budget in seconds (default 1200), or with
-// `buffrx-fuzz --seed N` to replay one case.
+// `buffrx-fuzz --seed N` to replay one case. `--target NAME` runs only one target for the budget (seeds step by the
+// target count, so replay still works); `--start N` sets the first seed of a budgeted run.
 #include <windows.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "../src/engine/config.h"
+#include "../src/engine/game_hook.h"
+#include "../src/engine/hook_files.h"
+#include "../src/engine/hook_memory.h"
 #include "../src/engine/link_math.h"
 #include "../src/engine/media_math.h"
 #include "../src/engine/mp4_edit.h"
@@ -110,6 +116,47 @@ std::string random_text(std::mt19937_64& random, size_t bytes) {
   out.reserve(bytes);
   for (size_t i = 0; i < bytes; ++i) out.push_back(static_cast<char>(random()));
   return out;
+}
+
+// ---------------------------------------------------------------- hook fuzz helpers
+
+bool write_bytes(const std::string& path, const std::string& bytes) {
+  FILE* file = std::fopen(path.c_str(), "wb");
+  if (!file) return false;
+  const bool ok = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+  std::fclose(file);
+  return ok;
+}
+
+// One folder per case, under TEMP, so a mutation never reaches the owner's data root.
+std::string hook_fuzz_dir(uint64_t seed) {
+  const char* temp = std::getenv("TEMP");
+  std::string dir = std::string(temp ? temp : ".") + "\\buffrx-h11-fuzz-" + std::to_string(GetCurrentProcessId()) + "-" +
+                    std::to_string(seed);
+  CreateDirectoryA(dir.c_str(), nullptr);
+  return dir;
+}
+
+void remove_hook_fuzz_dir(const std::string& dir) {
+  WIN32_FIND_DATAA found;
+  HANDLE handle = FindFirstFileA((dir + "\\*").c_str(), &found);
+  if (handle != INVALID_HANDLE_VALUE) {
+    do {
+      const std::string name = found.cFileName;
+      if (name != "." && name != "..") DeleteFileA((dir + "\\" + name).c_str());
+    } while (FindNextFileA(handle, &found));
+    FindClose(handle);
+  }
+  RemoveDirectoryA(dir.c_str());
+}
+
+std::string ascii_upper(std::string text) {
+  for (char& c : text) c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+  return text;
+}
+
+bool contains_lower(const std::string& haystack, const std::string& needle) {
+  return buffrx::ascii_lower(haystack).find(buffrx::ascii_lower(needle)) != std::string::npos;
 }
 
 // ---------------------------------------------------------------- the parsers
@@ -344,9 +391,168 @@ void case_session(std::mt19937_64& random, uint64_t seed) {
   if (!bx::Json::parse(again, check, check_error)) fail("session", seed, "a loaded session entry wrote an index that does not parse");
 }
 
+// ---------------------------------------------------------------- H11: game-hook parsing without a game
+
+const std::vector<std::string>& hook_memory_corpus() {
+  static const std::vector<std::string> corpus = [] {
+    bx::Json games = bx::Json::array();
+    bx::Json item = bx::Json::object();
+    item.set("exe", bx::Json(std::string("game.exe")));
+    item.set("failures", bx::Json(2));
+    item.set("last", bx::Json(int64_t(123)));
+    item.set("stamp", bx::Json(std::string("1:2")));
+    item.set("skipped", bx::Json(3));
+    item.set("crashed", bx::Json(false));
+    games.push(item);
+    bx::Json root = bx::Json::object();
+    root.set("games", games);
+    const std::string valid = root.dump();
+
+    bx::Json huge = bx::Json::array();
+    for (int i = 0; i < 5000; ++i) {
+      bx::Json row = bx::Json::object();
+      row.set("exe", bx::Json(std::string("g") + std::to_string(i) + ".exe"));
+      row.set("failures", bx::Json(2));
+      row.set("last", bx::Json(int64_t(123)));
+      huge.push(row);
+    }
+    bx::Json huge_root = bx::Json::object();
+    huge_root.set("games", huge);
+
+    return std::vector<std::string>{
+        valid,
+        "{}",
+        "{\"games\":[]}",
+        "{\"games\":{\"exe\":\"x.exe\"}}",
+        "{\"games\":[{\"exe\":\"x.exe\",\"failures\":\"2\",\"last\":1.5,\"crashed\":\"yes\",\"stamp\":[]}]}",
+        "{\"games\":[{\"exe\":\"x.exe\",\"last\":1e400}]}",
+        huge_root.dump(),
+        "{\"games\":" + std::string(40, '[') + "0" + std::string(40, ']') + "}",
+        "\xEF\xBB\xBF" + valid,
+        "",
+        std::string("\0\0", 2),
+        valid + std::string("\0tail", 5),
+        "{\"games\":[{\"exe\":\"crash.exe\",\"crashed\":true,\"last\":0}]}",
+    };
+  }();
+  return corpus;
+}
+
+void case_hook_memory(std::mt19937_64& random, uint64_t seed) {
+  const std::vector<std::string>& corpus = hook_memory_corpus();
+  const std::string input = mutated(random, corpus[random() % corpus.size()]);
+  const std::string dir = hook_fuzz_dir(seed);
+  const std::string in = dir + "\\in.json";
+  const std::string out = dir + "\\out.json";
+  if (write_bytes(in, input)) {
+    const int64_t now = (random() % 3 == 0) ? 0 : ((random() % 2 == 0) ? 1000 : 1600000000LL);
+    const std::vector<buffrx::HookEntry> loaded = buffrx::hook_memory_load(in, now);
+    for (const buffrx::HookEntry& entry : loaded) {
+      if (entry.exe.empty()) fail("hook_memory", seed, "a loaded entry has an empty executable");
+    }
+    // Expiry depends on `last`, so pin it before checking the save/load fixed point.
+    std::vector<buffrx::HookEntry> pinned = loaded;
+    for (buffrx::HookEntry& entry : pinned) entry.last_s = 1000;
+    buffrx::hook_memory_save(out, pinned);
+    const std::vector<buffrx::HookEntry> again = buffrx::hook_memory_load(out, 1000);
+    bool same = again.size() == pinned.size();
+    for (size_t i = 0; same && i < pinned.size(); ++i) {
+      const buffrx::HookEntry& a = pinned[i];
+      const buffrx::HookEntry& b = again[i];
+      same = a.exe == b.exe && a.failures == b.failures && a.last_s == b.last_s && a.stamp == b.stamp &&
+             a.skipped == b.skipped && a.crashed == b.crashed;
+    }
+    if (!same) fail("hook_memory", seed, "a saved hook memory file did not load back as the same entries");
+  }
+  // A crash block is permanent: it must survive a load billions of seconds after its last miss.
+  const std::string crash = "{\"games\":[{\"exe\":\"Crash.EXE\",\"crashed\":true,\"last\":0}]}";
+  if (write_bytes(in, crash)) {
+    const std::vector<buffrx::HookEntry> aged = buffrx::hook_memory_load(in, std::numeric_limits<int64_t>::max() / 2);
+    if (aged.size() != 1 || !aged[0].crashed) fail("hook_memory", seed, "a crashed entry expired after a very long age");
+  }
+  remove_hook_fuzz_dir(dir);
+}
+
+void case_hook_redact(std::mt19937_64& random, uint64_t seed) {
+  const std::string path = "C:\\Users\\Bob\\Documents\\H11 Game";
+  const std::string slashed = "C:/Users/Bob/Documents/H11 Game";
+  const std::string escaped = "C:\\\\Users\\\\Bob\\\\Documents\\\\H11 Game";
+  const std::vector<std::string> spellings = {path, buffrx::ascii_lower(path), ascii_upper(path), slashed,
+                                              buffrx::ascii_lower(slashed), escaped};
+  const std::vector<std::pair<std::string, std::string>> fixed = {
+      {path, "<R0>"},
+      {"C:\\Users\\Bob", "<R1>"},
+      {"C:\\Users", "<R2>"},
+      {slashed, "<R3>"},
+      {escaped, "<R4>"},
+      {"", "<EMPTY>"},
+      {"Redact", "RedactMe"},  // from inside its own token: the no-occurrence rule cannot apply to this one
+  };
+  std::vector<std::pair<std::string, std::string>> replacements;
+  for (int i = 0; i < 1 + static_cast<int>(random() % 4); ++i) {
+    const auto& pick = fixed[random() % fixed.size()];
+    replacements.push_back(pick);
+  }
+
+  std::string text;
+  for (int i = 0; i < 12 + static_cast<int>(random() % 40); ++i) {
+    if (random() % 4 == 0) {
+      text += random_text(random, 1 + random() % 24);
+    } else {
+      text += spellings[random() % spellings.size()];
+    }
+    text += (random() % 2 == 0) ? " \\ \"/ " : "\n\t";
+  }
+  const std::string redacted = buffrx::hook_report_redact(text, replacements);
+  for (const auto& entry : replacements) {
+    if (entry.first.empty() || contains_lower(entry.second, entry.first)) continue;
+    if (contains_lower(redacted, entry.first)) {
+      fail("hook_redact", seed, "a non-empty replacement left a case-insensitive occurrence of its source");
+      break;
+    }
+  }
+
+  // One 200 KB report with 2000 copies of a path must not lower the whole text once per match.
+  std::string big;
+  big.reserve(200 * 1024 + 16);
+  for (int i = 0; i < 2000; ++i) big += "line " + std::to_string(i) + " " + path + " \\ \"\n";
+  const std::vector<std::pair<std::string, std::string>> big_replacements = {{path, "<R0>"}};
+  const ULONGLONG started = GetTickCount64();
+  const std::string big_redacted = buffrx::hook_report_redact(big, big_replacements);
+  const ULONGLONG elapsed = GetTickCount64() - started;
+  if (elapsed >= 2000) fail("hook_redact", seed, "redacting 2000 matches in 200 KB ran past 2 s");
+  if (contains_lower(big_redacted, path)) fail("hook_redact", seed, "the 200 KB report still holds the path");
+}
+
+void case_hook_modes(std::mt19937_64& random, uint64_t seed) {
+  static const char* const kModes[] = {"no-frame", "inject-fail", "file-missing", "unsigned", "none", "bogus", ""};
+  std::string input;
+  switch (random() % 4) {
+    case 0: input = random_text(random, random() % 256); break;
+    case 1: input = kModes[random() % 7]; break;
+    case 2: input = std::string(kModes[random() % 7]) + ".exe"; break;
+    default: input = random_text(random, random() % 16) + ".exe.exe"; break;
+  }
+  const buffrx::HookTestMode mode = buffrx::hook_test_mode_parse(input);
+  const std::string upper = ascii_upper(input);
+  if (buffrx::hook_test_mode_parse(upper) != mode) {
+    fail("hook_modes", seed, "a test mode parsed differently when its ASCII letters were upper-case");
+  }
+  const std::string key = buffrx::hook_crash_key(input);
+  if (buffrx::hook_crash_key(key) != key) {
+    const std::string message = "hook_crash_key is not idempotent for input '" + input + "' -> '" + key + "'";
+    fail("hook_modes", seed, message.c_str());
+  }
+  if (buffrx::hook_crash_key(upper) != key) {
+    const std::string message = "hook_crash_key is not case-insensitive for input '" + input + "'";
+    fail("hook_modes", seed, message.c_str());
+  }
+}
+
 // The order here is the case order: seed = case index, so every target is driven and a replay is exact.
-constexpr int kTargets = 9;
-const char* const kTargetNames[kTargets] = {"json", "config", "frame_length", "record", "vcl", "link", "plans", "mp4", "session"};
+constexpr int kTargets = 12;
+const char* const kTargetNames[kTargets] = {"json", "config", "frame_length", "record", "vcl", "link", "plans", "mp4",
+                                            "session", "hook_memory", "hook_redact", "hook_modes"};
 
 void run_case(uint64_t seed) {
   const int target = static_cast<int>(seed % kTargets);
@@ -361,7 +567,10 @@ void run_case(uint64_t seed) {
     case 5: case_link(random, seed); break;
     case 6: case_plans(random, seed); break;
     case 7: case_mp4(random, seed); break;
-    default: case_session(random, seed); break;
+    case 8: case_session(random, seed); break;
+    case 9: case_hook_memory(random, seed); break;
+    case 10: case_hook_redact(random, seed); break;
+    default: case_hook_modes(random, seed); break;
   }
   g_case_start.store(0, std::memory_order_relaxed);
 }
@@ -373,10 +582,23 @@ int main(int argc, char** argv) {
   bool single = false;
   uint64_t seed = 1;
   int seconds = 1200;
+  int only_target = -1;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
       seed = std::strtoull(argv[++i], nullptr, 10);
       single = true;
+    } else if (std::strcmp(argv[i], "--start") == 0 && i + 1 < argc) {
+      seed = std::strtoull(argv[++i], nullptr, 10);
+    } else if (std::strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+      const std::string name = argv[++i];
+      only_target = -1;
+      for (int t = 0; t < kTargets; ++t) {
+        if (name == kTargetNames[t]) only_target = t;
+      }
+      if (only_target < 0) {
+        std::printf("buffrx-fuzz: unknown target '%s'\n", name.c_str());
+        return 2;
+      }
     } else {
       seconds = std::atoi(argv[i]);
     }
@@ -388,7 +610,10 @@ int main(int argc, char** argv) {
     std::printf("buffrx-fuzz: 1 case, %d failures\n", g_failures);
     return g_failures == 0 ? 0 : 1;
   }
-  for (; GetTickCount64() < deadline; ++seed) {
+  // Stepping by the target count keeps a filtered run's seeds on that one target, and every seed still replays.
+  const uint64_t step = only_target < 0 ? 1 : static_cast<uint64_t>(kTargets);
+  if (only_target >= 0) seed += static_cast<uint64_t>(only_target) - seed % step;
+  for (; GetTickCount64() < deadline; seed += step) {
     run_case(seed);
     ++cases;
   }

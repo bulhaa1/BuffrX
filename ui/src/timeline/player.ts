@@ -8,22 +8,50 @@
 // Segments come from lib/mp4: each chunk's moof+mdat copied with its decode time moved onto the
 // session's clock. A chunk's index `startMs` is where it sits, so shifts are self-explanatory; the
 // engine's own chunk boundaries are the mapping (no per-packet time mapping yet).
-import { codecString, headerBytes, initBytes, segments } from '../lib/mp4.ts'
-import { fetchChunkBytes } from '../lib/timeline/chunk-fetch.ts'
+import { codecString, fragmentsBeforeEdge, headerBytes, initBytes, segments, videoSize } from '../lib/mp4.ts'
+import { fetchChunkBytes, fetchFinalizedChunkBytes } from '../lib/timeline/chunk-fetch.ts'
 import type { TimelineChunk, TimelineSession } from '../lib/timeline/model.ts'
 import { evictBeforeMs, GAP_MS, holeJump, seekInside, windowForSeek, type LoadedWindow } from '../lib/timeline/window.ts'
+import { preferPlaybackCopy } from './capabilities.ts'
 
 export type PlayerState = 'buffering' | 'ready' | 'codec' | 'error' | 'missing' | 'empty' | 'append-failed'
+
+/** Whether the picture is a viewing copy or one is being prepared (src-tauri media.rs). */
+export interface FallbackStatus {
+  active: boolean
+  converting: boolean
+  progress: number
+  /** The footage is 10-bit and its copy is not: this PC cannot make an HDR copy the page can play. */
+  sdr: boolean
+}
+
+/** On-demand fragmented copy of one finalized chunk for WebView2 codecs MSE refuses. */
+export type TimelineFallback = (
+  chunk: TimelineChunk,
+  signal: AbortSignal,
+  onProgress?: (progress: number) => void,
+) => Promise<string>
 
 export interface PlayerOptions {
   /** What the page should draw: preparing, playing, a codec it cannot decode, or no footage. */
   onState?: (state: PlayerState, detail?: string) => void
   /** How far the page got, for the shell's log (`timeline_log`). */
   onLog?: (message: string) => void
+  /** Makes a viewing copy only when finalized published footage cannot decode natively. */
+  fallback?: TimelineFallback
+  /** The same for the chunk the writer still holds: a copy that grows with it. Asked again on every poll, which keeps the
+   *  copy going; the answer is the same file until a new copy had to be started. */
+  liveCopy?: (file: string) => Promise<string>
+  /** Labels the picture while the fallback copy is being made or is on screen. */
+  onFallback?: (status: FallbackStatus) => void
 }
 
 /** A chunk loaded is out of the buffer once this much media is behind the playhead. */
 const KEEP_BEHIND_MS = 60000
+/** How near the end of the appended footage a picture needs the decoder fed or ended: some hold 16 frames back. */
+const TAIL_SECONDS = 1
+/** A seek into a held Live stretch stops this far short of its end: a decoder does not show its final frames. */
+export const HELD_END_MS = 250
 /** How many chunks one window loads. Four is about half a minute: a rewind starts on the first one. */
 const AHEAD_CHUNKS = 4
 /** The audio codec every Timeline chunk carries (`timeline.get` only names the picture). */
@@ -57,6 +85,9 @@ const completePrefix = (bytes: Uint8Array): number => {
   return end
 }
 
+/** 10-bit HEVC (Main 10) or AV1, by the codec string. */
+const tenBit = (codec: string) => /^(hvc1|hev1)\.2\b|^av01\..*\.10\b/.test(codec)
+
 const quotaExceeded = (error: unknown) => {
   const name = (error as { name?: string } | null)?.name
   return name === 'QuotaExceededError' || String(error).includes('QuotaExceededError')
@@ -64,6 +95,9 @@ const quotaExceeded = (error: unknown) => {
 
 /** Wait for enough media to absorb normal fragment delivery jitter. */
 const LIVE_START_BUFFER_SECONDS = 1.5
+/** How far behind the newest fragment Live opens and jumps to. A fragment is a keyframe interval, two seconds: opening nearer
+ *  than that ran the buffer dry before the next one landed, every time. */
+const LIVE_EDGE_SECONDS = 3
 
 /**
  * Live's playback rate for how far the picture is behind the newest fragment, measured right after an
@@ -73,7 +107,7 @@ const LIVE_START_BUFFER_SECONDS = 1.5
  * 2-3 s target ran the buffer dry between steps (measured on a still desktop).
  */
 export function liveCatchUp(lagSeconds: number, rate: number): { rate: number; jumpTo?: number } {
-  if (lagSeconds > 10) return { rate: 1, jumpTo: 3 }
+  if (lagSeconds > 10) return { rate: 1, jumpTo: LIVE_EDGE_SECONDS }
   if (lagSeconds > 4) return { rate: 1.08 }
   if (rate > 1 && lagSeconds > 3) return { rate }
   return { rate: 1 }
@@ -85,6 +119,7 @@ export class TimelinePlayer {
   private session?: TimelineSession
   private loadedWindow?: LoadedWindow
   private sourceBuffer?: SourceBuffer
+  private mediaSource?: MediaSource
   private objectUrl?: string
   private controller = new AbortController()
   private queue: Promise<void> = Promise.resolve()
@@ -99,7 +134,7 @@ export class TimelinePlayer {
   private lastEvictCheck = 0
   /** The window's end that a missing stretch of footage stopped: 0 when nothing is blocking. */
   private gapAfterMs = 0
-  private loadStartedAt = 0
+  private firstFrame?: { generation: number; startedAt: number }
   private askedMs = 0
   private loadedChunks = 0
   /** The chunk a writer holds right now, and what of it has reached the SourceBuffer. */
@@ -112,8 +147,19 @@ export class TimelinePlayer {
   private liveRequested = false
   private liveVersion = 0
   private liveJumpRequested = false
+  /** Live is showing a copy of the writer's chunk, because this browser cannot decode the chunk itself. */
+  private liveCopying = false
+  /** The file Live reads: the writer's chunk, or its copy. */
+  private liveSource = ''
+  /** The copy of the chunk is whole: its writer has closed it. */
+  private liveEnded = false
+  /** The footage's own codec, when the browser refused it. */
+  private refusedCodec = ''
   private extending = false
   private seekVersion = 0
+  /** When the player last rebuilt itself out of a dead media buffer or element. Once a minute: footage the browser cannot take
+   *  would otherwise rebuild for ever. */
+  private recoveredAt = Number.NEGATIVE_INFINITY
   /** The init segment and codec the SourceBuffer is decoding with now: a chunk written after an encoder swap or a
    *  rebuild has its own, and its fragments must not be read against the previous one. */
   private initSent?: Uint8Array
@@ -121,6 +167,8 @@ export class TimelinePlayer {
   /** Whether the last chunk append failed, and why: the page shows it and the tick stops asking. */
   appendFailed = false
   appendError = ''
+  /** Session review in viewing copies; cleared when the session changes. Live has its own (`liveCopying`). */
+  private sdrPreview = false
 
   constructor(video: HTMLVideoElement, options: PlayerOptions = {}) {
     this.video = video
@@ -128,7 +176,10 @@ export class TimelinePlayer {
     video.addEventListener('loadeddata', this.onFirstFrame)
     video.addEventListener('seeked', this.onSeeked)
     video.addEventListener('timeupdate', this.onTime)
+    video.addEventListener('waiting', this.leaveHeld)
+    video.addEventListener('play', this.leaveHeld)
     video.addEventListener('waiting', this.onWaiting)
+    video.addEventListener('error', this.onElementError)
   }
 
   /** Where the picture is now, on the session's clock. */
@@ -155,13 +206,14 @@ export class TimelinePlayer {
    */
   seekPreview(targetMs: number, approximate = false): boolean {
     const window = this.loadedWindow
-    if (!window || this.closed) return false
+    if (!window || !this.sourceBuffer || this.closed) return false
     if (targetMs < Math.max(window.startMs, this.evictedToMs) || targetMs >= window.endMs) return false
     this.following = false
     if (approximate && this.video.seeking) return true
-    const time = (targetMs - window.startMs) / 1000
+    const time = this.onLastPicture((targetMs - window.startMs) / 1000)
     if (approximate && typeof this.video.fastSeek === 'function') this.video.fastSeek(time)
     else this.video.currentTime = time
+    this.feedTail(time)
     return true
   }
 
@@ -176,6 +228,8 @@ export class TimelinePlayer {
   updateSession(session: TimelineSession): void {
     if (this.session && this.session.id !== session.id) this.clearSession()
     this.session = session
+    // A held stretch that ran out is stalled, with no time updates: the news of published footage moves it on.
+    this.leaveHeld()
   }
 
   /** Invalidate all work and clear the picture before switching sessions. */
@@ -186,6 +240,10 @@ export class TimelinePlayer {
     this.release()
     this.loadedWindow = undefined
     this.session = undefined
+    this.sdrPreview = false
+    this.liveCopying = false
+    this.refusedCodec = ''
+    this.noteFallback(false, false, 0)
   }
 
   /** Appends published chunks that continue the loaded window while following the live edge. */
@@ -195,13 +253,21 @@ export class TimelinePlayer {
       if (!this.session || this.session.id !== id) return
       this.session = this.withChunks(chunks)
       if (!this.loadedWindow || !this.sourceBuffer) return
+      // A held Live stretch contains part of the chunk that was open. Once that is published longer than what is held,
+      // appending what follows would leave a hole: `leaveHeld` reloads from the published footage instead.
+      const heldEnd = this.loadedWindow.endMs
+      if (this.held() && chunks.some((chunk) => chunk.published && chunk.startMs < heldEnd - GAP_MS && chunk.endMs > heldEnd + GAP_MS)) return
       const generation = this.generation
       try {
         const known = new Set(this.chunksIn(this.loadedWindow).map((chunk) => chunk.file))
+        let appendedCount = 0
         // The window reaches a few seconds past the playhead and no further: appending the rest of the
         // session would download footage nobody is about to watch, and the picture would sit behind it.
-        const ahead = this.positionMs() + 30000
+        // An SDR preview copy is costlier than fetching the engine's finished chunk, so keep at most one
+        // chunk ahead of the picture and never convert a run of them in one pass.
+        const ahead = this.positionMs() + (this.sdrPreview ? 5000 : 30000)
         for (const chunk of chunks) {
+          if (this.sdrPreview && appendedCount >= 1) break
           if (!chunk.published || known.has(chunk.file)) continue
           const stretch: LoadedWindow = this.loadedWindow!
           if (chunk.endMs <= stretch.endMs) continue
@@ -220,6 +286,8 @@ export class TimelinePlayer {
           // the file may have become readable. Only `onTime` is shut out (see `appendFailed`).
           const appended = await this.appendChunk(chunk)
           if (!appended || generation !== this.generation) return
+          appendedCount += 1
+          if (this.sdrPreview) this.noteFallback(true, false, 1)
           known.add(chunk.file)
           this.loadedWindow = { ...stretch, endMs: chunk.endMs }
           this.log(`live edge: +${Math.round(chunk.endMs - chunk.startMs)} ms, now ${Math.round(chunk.endMs)} ms`)
@@ -227,6 +295,12 @@ export class TimelinePlayer {
       } catch (error) {
         // A seek or a close aborted this fetch on purpose: nothing failed.
         if (generation !== this.generation || this.closed) return
+        if (this.sdrPreview && !/\b(404|410)\b/.test(String(error))) {
+          this.failFallback(generation, error)
+          return
+        }
+        // A buffer that refused a segment is dead, and a full one stays full: only a new one takes footage again.
+        if ((quotaExceeded(error) || /refused a segment|InvalidStateError/.test(String(error))) && this.recover(String(error))) return
         // The tick asks again four times a second; the page hears of one episode once.
         if (!this.appendFailure(error)) return
         // Deleted footage is not a hiccup: the page can offer another moment or a retry.
@@ -246,16 +320,30 @@ export class TimelinePlayer {
     const ranges = this.sourceBuffer?.buffered
     const seconds = stretch && wanted !== undefined ? (wanted - stretch.startMs) / 1000 : -1
     let buffered = false
+    let at = seconds
     if (!this.liveFile && ranges && seekInside(wanted ?? -1, stretch, this.evictedToMs)) {
+      at = this.onLastPicture(seconds)
       for (let i = 0; i < ranges.length; i++) {
-        if (seconds >= ranges.start(i) && seconds < ranges.end(i)) buffered = true
+        if (at >= ranges.start(i) && at < ranges.end(i)) buffered = true
+      }
+    }
+    // Stepping back out of Live stays in the stretch Live holds: a rebuild would drop the chunk the writer still has
+    // open and land on published footage, seconds earlier.
+    if (this.held() && stretch && ranges?.length) {
+      const inside = (targetMs - stretch.startMs) / 1000
+      if (targetMs >= this.evictedToMs && inside >= ranges.start(0) && inside <= this.bufferedEnd() - HELD_END_MS / 1000 + 0.001) {
+        this.following = false
+        this.askedMs = targetMs
+        this.video.currentTime = inside
+        return Promise.resolve()
       }
     }
     if (buffered && wanted !== undefined && session) {
       if (this.controller.signal.aborted) this.controller = new AbortController()
       this.following = wanted >= session.availableEndMs - 2000
       this.askedMs = wanted
-      this.video.currentTime = seconds
+      this.video.currentTime = at
+      this.feedTail(at)
       return Promise.resolve()
     }
     if (wanted !== undefined) {
@@ -289,11 +377,14 @@ export class TimelinePlayer {
     this.liveRequested = true
     const version = ++this.liveVersion
     this.seekVersion += 1
+    // The review's label goes while Live opens; the session's review preference stays for later seeks.
+    if (!this.liveFile) this.noteFallback(false, false, 0)
     if (this.liveFile && this.sourceBuffer && this.loadedWindow) {
       // A pause keeps this stream and its buffered frames. Reuse it when Live is requested again.
       // The generation moves first: the abort below is this switch's own doing, so an append still in
       // flight must land in `append`'s guard instead of reporting a read the writer did not cause.
       this.generation += 1
+      if (this.firstFrame) this.firstFrame.generation = this.generation
       this.controller.abort()
       this.controller = new AbortController()
       return this.enqueue(async () => {
@@ -301,7 +392,7 @@ export class TimelinePlayer {
         this.following = true
         this.liveJumpRequested = true
         if (this.loadedChunks > 0) {
-          this.video.currentTime = Math.max(0, this.bufferedEnd() - LIVE_START_BUFFER_SECONDS)
+          this.video.currentTime = this.nearEnd(LIVE_EDGE_SECONDS)
           void this.video.play().catch(() => {})
         }
       })
@@ -347,10 +438,27 @@ export class TimelinePlayer {
   live(file: string, startMs: number, bytes: number): Promise<void> {
     const version = this.liveVersion
     return this.enqueue(async () => {
-      if (this.liveFile && file !== this.liveFile) {
-        await this.updateLive(this.liveFile, this.liveStartMs, Number.POSITIVE_INFINITY, version)
+      try {
+        if (this.liveFile && file !== this.liveFile) {
+          await this.updateLive(this.liveFile, this.liveStartMs, Number.POSITIVE_INFINITY, version)
+          // A copy trails its chunk by a moment: its last fragments are waited for, or a hole is left at the seam.
+          for (let i = 0; this.liveCopying && !this.liveEnded && i < 30 && this.liveRequested && version === this.liveVersion; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 100))
+            await this.updateLive(this.liveFile, this.liveStartMs, Number.POSITIVE_INFINITY, version)
+          }
+        }
+        await this.updateLive(file, startMs, bytes, version)
+        // The writer has only just moved to this chunk: it holds too little to start on, and its next fragment is up to
+        // two seconds away. The end of the chunk before it is on disk, so Live starts there and runs into this one.
+        const before = this.session?.chunks.filter((chunk) => chunk.published && Math.abs(startMs - chunk.endMs) <= GAP_MS).at(-1)
+        if (before && this.liveFile === file && !this.loadedChunks && !this.liveCopying && this.liveWindowStart === startMs) {
+          this.release()
+          await this.updateLive(before.file, before.startMs, Number.POSITIVE_INFINITY, version)
+          await this.updateLive(file, startMs, bytes, version)
+        }
+      } catch (error) {
+        if (!this.closed && version === this.liveVersion) throw error
       }
-      await this.updateLive(file, startMs, bytes, version)
     })
   }
 
@@ -366,17 +474,34 @@ export class TimelinePlayer {
           this.liveWindowStart = startMs
           this.following = true
           this.askedMs = startMs
+          if (this.liveCopying) this.noteFallback(true, true, 0)
         }
         this.liveFile = file
         this.liveStartMs = startMs
-        this.liveBytes = new Uint8Array(0)
-        this.liveFetched = 0
-        this.liveAppended = 0
+        this.readFrom(file)
         this.log(`live: ${first ? 'opening' : 'next chunk'} ${file} at ${Math.round(startMs)} ms`)
       }
       const generation = this.generation
+      if (this.liveCopying && bytes !== Number.POSITIVE_INFINITY) {
+        let copy: string
+        try {
+          copy = await this.options.liveCopy!(file)
+        } catch (error) {
+          if (!this.closed && this.liveRequested && version === this.liveVersion) {
+            this.fail(generation, 'codec', `This footage cannot play live in the preview (${String(error)}). The footage can still be saved.`)
+          }
+          return
+        }
+        if (this.closed || generation !== this.generation || !this.liveRequested || version !== this.liveVersion) return
+        if (copy !== this.liveSource) {
+          // A copy started again after a pause begins near the edge, past what the buffer holds.
+          if (this.sourceBuffer && this.liveSource !== file) this.liveJumpRequested = true
+          this.readFrom(copy)
+        }
+        bytes = Number.POSITIVE_INFINITY  // the copy's size is not the chunk's
+      }
       if (bytes > this.liveFetched) {
-        const tail = await fetchChunkBytes(mediaUrl(file), this.controller.signal, fetch, this.liveFetched).catch(
+        const tail = await fetchChunkBytes(mediaUrl(this.liveSource), this.controller.signal, fetch, this.liveFetched).catch(
           (error: unknown) => {
             if (!this.liveRequested || version !== this.liveVersion) return undefined
             if (bytes === Number.POSITIVE_INFINITY && /\b416\b/.test(String(error))) return undefined
@@ -392,23 +517,28 @@ export class TimelinePlayer {
         this.liveFetched += tail.length
       }
       const whole = completePrefix(this.liveBytes)
+      // A finished file ends with its index of fragments, which nothing being written has.
+      this.liveEnded = String.fromCharCode(...this.liveBytes.subarray(-12, -8)) === 'mfro'
       if (!whole) return
       const prefix = this.liveBytes.subarray(0, whole)
       if (!this.sourceBuffer) {
-        let mime = ''
+        let codec = ''
         try {
-          mime = `video/mp4; codecs="${codecString(initBytes(prefix))}, ${AUDIO_CODEC}"`
+          codec = codecString(initBytes(prefix))
         } catch (error) {
           // The first fragment is not on disk yet: the next tick tries again.
           this.log(`live: the chunk is not readable yet (${String(error)})`)
           return
         }
+        const mime = `video/mp4; codecs="${codec}, ${AUDIO_CODEC}"`
         if (!MediaSource.isTypeSupported(mime)) {
+          if (this.beginLiveCopies(codec)) return await this.updateLive(file, startMs, 0, version)
           this.fail(generation, 'codec', `This Timeline footage is encoded in a way the preview cannot decode (${mime}).`)
           return
         }
         const media = new MediaSource()
         this.objectUrl = URL.createObjectURL(media)
+        this.firstFrame = { generation, startedAt: performance.now() }
         this.video.src = this.objectUrl
         await new Promise<void>((resolve) => {
           media.addEventListener('sourceopen', () => resolve(), { once: true })
@@ -416,6 +546,8 @@ export class TimelinePlayer {
         })
         if (this.closed || generation !== this.generation || !this.liveRequested || version !== this.liveVersion) return
         this.sourceBuffer = media.addSourceBuffer(mime)
+        // Only the newest seconds are played. The rest of a long chunk is hundreds of MB, more than the buffer takes.
+        this.liveAppended = fragmentsBeforeEdge(prefix, LIVE_EDGE_SECONDS)
       }
       // The first fragment of the stream, and the first of every rotated chunk whose headers changed (an encoder swap).
       if (!(await this.ensureInit(prefix, generation))) return
@@ -423,6 +555,7 @@ export class TimelinePlayer {
       const parts = segments(prefix, this.liveStartMs - this.liveWindowStart, this.sequence, this.liveAppended)
       for (const part of parts) {
         await this.push(part.bytes, generation)
+        if (!this.sourceBuffer) return
         this.liveAppended += 1
         this.sequence += 1
         if (!this.liveRequested || version !== this.liveVersion) return
@@ -441,17 +574,21 @@ export class TimelinePlayer {
       }
       const end = this.liveWindowStart + this.bufferedEnd() * 1000
       this.loadedWindow = { startMs: this.liveWindowStart, endMs: end, firstChunk: 0, startsInGap: false }
-      if (this.liveJumpRequested && this.bufferedEnd() >= LIVE_START_BUFFER_SECONDS) {
-        this.video.currentTime = Math.max(0, this.bufferedEnd() - LIVE_START_BUFFER_SECONDS)
+      const from = this.sourceBuffer.buffered.length ? this.sourceBuffer.buffered.start(0) : 0
+      const enough = this.bufferedEnd() - from >= LIVE_START_BUFFER_SECONDS
+      if (this.liveJumpRequested && enough) {
+        this.video.currentTime = this.nearEnd(LIVE_EDGE_SECONDS)
         this.liveJumpRequested = false
       }
-      if (this.loadedChunks === 0 && this.bufferedEnd() >= LIVE_START_BUFFER_SECONDS) {
+      if (this.loadedChunks === 0 && enough) {
         this.loadedChunks = 1
-        this.evictedToMs = this.liveWindowStart
+        this.evictedToMs = this.liveWindowStart + from * 1000
         this.lastEvictCheck = 0
-        this.video.currentTime = Math.max(0, this.bufferedEnd() - LIVE_START_BUFFER_SECONDS)
+        this.video.currentTime = this.nearEnd(LIVE_EDGE_SECONDS)
+        if (this.liveCopying) this.noteFallback(true, false, 1)
+        this.onFirstFrame()
+        if (generation !== this.generation) return
         void this.video.play().catch(() => {})
-        this.options.onState?.('ready')
         this.log(`live: playing ${Math.round((end - this.liveWindowStart) / 1000)} s buffered`)
       }
       // Reaching the buffered edge can pause the element. New fragments should resume Live; an
@@ -462,11 +599,42 @@ export class TimelinePlayer {
         const lag = this.bufferedEnd() - this.video.currentTime
         const step = liveCatchUp(lag, this.video.playbackRate)
         if (step.jumpTo !== undefined) {
-          this.video.currentTime = Math.max(0, this.bufferedEnd() - step.jumpTo)
+          this.video.currentTime = this.nearEnd(step.jumpTo)
           this.log(`live: ${lag.toFixed(1)} s behind; jumped to the edge`)
         }
         this.video.playbackRate = step.rate
       }
+  }
+
+  /** Live reads `source` from its first byte. */
+  private readFrom(source: string): void {
+    this.liveSource = source
+    this.liveEnded = false
+    this.liveBytes = new Uint8Array(0)
+    this.liveFetched = 0
+    this.liveAppended = 0
+  }
+
+  /** The browser refused the writer's own chunk: Live reopens on a copy of it. False when there is no copy to be had. */
+  private beginLiveCopies(codec: string): boolean {
+    if (this.liveCopying || !this.options.liveCopy || this.closed) return false
+    this.liveCopying = true
+    this.refusedCodec = codec
+    this.log(`live: ${codec} cannot play here; following a copy`)
+    this.generation += 1
+    this.release()
+    this.controller = new AbortController()
+    this.loadedWindow = undefined
+    this.noteFallback(true, true, 0)
+    this.options.onState?.('buffering')
+    return true
+  }
+
+  /** `seconds` before the end of the buffer, inside its newest stretch: Live can open in the middle of a chunk. */
+  private nearEnd(seconds: number): number {
+    const ranges = this.sourceBuffer?.buffered
+    if (!ranges?.length) return 0
+    return Math.max(ranges.start(ranges.length - 1), ranges.end(ranges.length - 1) - seconds)
   }
 
   /** Stops the picture, aborts fetches, drops the buffers and releases the object URL. */
@@ -478,7 +646,10 @@ export class TimelinePlayer {
     this.video.removeEventListener('loadeddata', this.onFirstFrame)
     this.video.removeEventListener('seeked', this.onSeeked)
     this.video.removeEventListener('timeupdate', this.onTime)
+    this.video.removeEventListener('waiting', this.leaveHeld)
+    this.video.removeEventListener('play', this.leaveHeld)
     this.video.removeEventListener('waiting', this.onWaiting)
+    this.video.removeEventListener('error', this.onElementError)
     this.release()
     this.log('closed')
   }
@@ -494,7 +665,10 @@ export class TimelinePlayer {
     const startedAt = performance.now()
     this.release()
     this.controller = new AbortController()
-    const stretch = windowForSeek(session.chunks, targetMs, this.aheadChunks)
+    const usingFallback = this.sdrPreview
+    this.noteFallback(usingFallback, true, 0)
+    // A viewing copy converts one chunk at a time; native playback keeps its wider seek window.
+    const stretch = windowForSeek(session.chunks, targetMs, usingFallback ? 1 : this.aheadChunks)
     if (stretch.firstChunk < 0) {
       this.loadedWindow = undefined
       this.options.onState?.('empty')
@@ -509,7 +683,7 @@ export class TimelinePlayer {
     this.options.onState?.('buffering')
     this.log(
       `open: chunks from ${stretch.firstChunk}, ${Math.round(stretch.startMs)}-${Math.round(stretch.endMs)} ms` +
-        `${stretch.startsInGap ? ' (the seek landed in a gap)' : ''}`,
+        `${stretch.startsInGap ? ' (the seek landed in a gap)' : ''}${usingFallback ? ' (viewing copy)' : ''}`,
     )
     const chunks = this.chunksIn(stretch)
     if (chunks.length === 0) {
@@ -518,51 +692,87 @@ export class TimelinePlayer {
     }
     // The planned window may include files still being fetched. Only completed appends are seekable.
     this.loadedWindow = { ...stretch, endMs: stretch.startMs }
-    this.loadStartedAt = performance.now()
     let firstFile: Uint8Array
     try {
-      firstFile = await this.bytes(chunks[0])
+      firstFile = await this.bytes(chunks[0], generation)
     } catch (error) {
-      this.report(generation, error)
+      if (generation !== this.generation || this.closed) return
+      if (usingFallback) this.failFallback(generation, error)
+      else this.report(generation, error)
       return
     }
     if (generation !== this.generation) return
-    let mime: string
+    let codec: string
     try {
-      // The parser names the picture; Timeline chunks always carry one AAC track beside it.
-      mime = `video/mp4; codecs="${codecString(initBytes(firstFile))}, ${AUDIO_CODEC}"`
+      codec = codecString(initBytes(firstFile))
     } catch (error) {
       this.fail(generation, 'error', `This Timeline footage could not be read by the preview (${String(error)}). The footage can still be saved.`)
       return
     }
+    // The parser names the picture; Timeline chunks always carry one AAC track beside it.
+    const mime = `video/mp4; codecs="${codec}, ${AUDIO_CODEC}"`
     if (typeof MediaSource === 'undefined' || !MediaSource.isTypeSupported(mime)) {
+      if (!usingFallback && this.options.fallback && !this.closed) {
+        await this.beginFallbackRebuild(targetMs, resume, codec)
+        return
+      }
       this.fail(
         generation,
         'codec',
-        `This codec cannot play in the preview (${mime}). The footage can still be saved.`,
+        usingFallback
+          ? `The preview copy still cannot play in this preview (${mime}). The footage can still be saved.`
+          : `This codec cannot play in the preview (${mime}). The footage can still be saved.`,
       )
       return
     }
+    if (!usingFallback && this.options.fallback && !this.closed) {
+      const size = videoSize(initBytes(firstFile))
+      const copy = await preferPlaybackCopy(codec, this.session?.hdr === true, {
+        width: size.width,
+        height: size.height,
+        bitrate: 12000000,
+        framerate: 60,
+        signal: this.controller.signal,
+      })
+      if (generation !== this.generation || this.closed) return
+      if (copy) {
+        await this.beginFallbackRebuild(targetMs, resume, codec, 'decodes slowly on this PC')
+        return
+      }
+    }
     const mediaSource = new MediaSource()
     this.objectUrl = URL.createObjectURL(mediaSource)
+    this.firstFrame = { generation, startedAt }
     const opened = new Promise<void>((resolve) => {
       mediaSource.addEventListener('sourceopen', () => resolve(), { once: true })
       this.controller.signal.addEventListener('abort', () => resolve(), { once: true })
     })
     this.video.src = this.objectUrl
+    this.mediaSource = mediaSource
     await opened
     if (generation !== this.generation) return
     let buffer: SourceBuffer
     try {
       buffer = mediaSource.addSourceBuffer(mime)
     } catch (error) {
-      this.fail(generation, 'error', `This codec cannot play in the preview (${String(error)}). The footage can still be saved.`)
+      if (!usingFallback && this.options.fallback && !this.closed) {
+        this.log(`the browser refused the footage: ${String(error)}`)
+        await this.beginFallbackRebuild(targetMs, resume, codec)
+        return
+      }
+      this.fail(
+        generation,
+        'error',
+        usingFallback
+          ? `The preview copy still cannot play in this preview (${String(error)}). The footage can still be saved.`
+          : `This codec cannot play in the preview (${String(error)}). The footage can still be saved.`,
+      )
       return
     }
     this.sourceBuffer = buffer
     try {
       for (const chunk of chunks) {
-        const file = chunk === chunks[0] ? firstFile : await this.bytes(chunk)
+        const file = chunk === chunks[0] ? firstFile : await this.bytes(chunk, generation)
         if (generation !== this.generation) return
         if (!(await this.ensureInit(file, generation))) return
         const parts = segments(file, chunk.startMs - stretch.startMs, this.sequence)
@@ -579,7 +789,7 @@ export class TimelinePlayer {
         }
       }
     } catch (error) {
-      if (generation !== this.generation) return
+      if (generation !== this.generation || this.closed) return
       if (quotaExceeded(error)) {
         // A window that still does not fit is not retried for ever: one chunk is the floor, and after
         // two rounds the footage itself is larger than this decoder's buffer.
@@ -595,14 +805,49 @@ export class TimelinePlayer {
         await this.rebuild(this.askedMs, resume)
         return
       }
+      if (usingFallback) {
+        this.failFallback(generation, error)
+        return
+      }
       this.fail(generation, 'error', `This Timeline footage could not be read by the preview (${String(error)}). The footage can still be saved.`)
       return
     }
     this.quotaRetries = 0
     this.appendWorked()
+    this.feedTail(this.video.currentTime)
+    if (usingFallback) this.noteFallback(true, false, 1)
     this.log(
       `loaded: ${chunks.length} chunk(s) in ${Math.round(performance.now() - startedAt)} ms, ` +
         `${Math.round(this.bufferedEnd() * 1000)} ms buffered`,
+    )
+  }
+
+  /** The browser refused finalized footage's codec: make viewing copies of this review window. */
+  private async beginFallbackRebuild(targetMs: number, resume: (() => boolean) | undefined, codec: string, why = 'cannot play here'): Promise<void> {
+    if (this.closed) return
+    this.sdrPreview = true
+    this.refusedCodec = codec
+    this.log(`${codec} ${why}; making viewing copies`)
+    this.noteFallback(true, true, 0)
+    await this.rebuild(targetMs, resume)
+  }
+
+  private noteFallback(active: boolean, converting: boolean, progress: number): void {
+    this.options.onFallback?.({
+      active,
+      converting: active && converting,
+      progress: active ? Math.min(1, Math.max(0, progress)) : 0,
+      sdr: active && !converting && tenBit(this.refusedCodec) && this.codecSent !== '' && !tenBit(this.codecSent),
+    })
+  }
+
+  private failFallback(generation: number, error: unknown): void {
+    if (generation !== this.generation) return
+    this.noteFallback(false, false, 0)
+    this.fail(
+      generation,
+      'error',
+      `The preview copy could not be made (${String(error)}). The original footage can still be saved.`,
     )
   }
 
@@ -610,9 +855,38 @@ export class TimelinePlayer {
   private seekToLoaded(): void {
     const stretch = this.loadedWindow
     if (!stretch) return
-    const at = Math.max((this.askedMs - stretch.startMs) / 1000, 0)
+    let at = Math.max((this.askedMs - stretch.startMs) / 1000, 0)
+    if (this.askedMs <= stretch.endMs) at = this.onLastPicture(at)
     const duration = this.video.duration
     this.video.currentTime = Number.isFinite(duration) ? Math.min(at, duration) : at
+  }
+
+  /** The index times a chunk a few ms longer than its media, so the right end of appended footage asks just past the last
+   *  picture. That moment is the last picture, not footage still to be loaded: there is none to show past it. */
+  private onLastPicture(seconds: number): number {
+    const end = this.bufferedEnd()
+    return end > 0 && seconds >= end - 0.001 && seconds - end < 0.5 ? Math.max(0, end - 0.04) : seconds
+  }
+
+  /** A decoder holds its last frames back until it has what follows, or is told nothing does: a picture asked for near the end
+   *  of what is appended stayed blank. Footage of the same run is appended; the end of a run ends the stream, which lets them
+   *  out. A later append opens it again. */
+  private feedTail(at: number): void {
+    const stretch = this.loadedWindow
+    const session = this.session
+    if (!stretch || !session || this.closed || this.liveFile || this.bufferedEnd() - at > TAIL_SECONDS) return
+    const follows = session.chunks.some(
+      (chunk) => chunk.published && chunk.endMs > stretch.endMs && chunk.startMs <= stretch.endMs + GAP_MS,
+    )
+    if (follows) {
+      void this.append(session.chunks)
+      return
+    }
+    const generation = this.generation
+    void this.enqueue(async () => {
+      const source = this.mediaSource
+      if (generation === this.generation && source?.readyState === 'open' && !this.sourceBuffer?.updating) source.endOfStream()
+    })
   }
 
   /** Where the buffer ends, in seconds: MSE reports `duration` as Infinity until the stream ends. */
@@ -650,7 +924,7 @@ export class TimelinePlayer {
     const generation = this.generation
     // A chunk that is gone (retention, an erase, a delete the writer retried) must be named, never left
     // as a player that waits for a fetch that will not finish: `append` reports it once per episode.
-    const file = await this.bytes(chunk)
+    const file = await this.bytes(chunk, generation)
     if (generation !== this.generation) return false
     if (!(await this.ensureInit(file, generation))) return false
     const parts = segments(file, chunk.startMs - stretch.startMs, this.sequence)
@@ -660,8 +934,44 @@ export class TimelinePlayer {
     return generation === this.generation
   }
 
-  private async bytes(chunk: TimelineChunk): Promise<Uint8Array> {
-    return fetchChunkBytes(mediaUrl(chunk.file), this.controller.signal)
+  /**
+   * Bytes for one finalized chunk. Native review reads the engine's own chunk; review in copies
+   * asks for a cached fragmented copy of that chunk first. The copy is used only when the page gave
+   * a fallback maker and only on this finalized review path, never for Live's writer chunk.
+   */
+  private async bytes(chunk: TimelineChunk, generation: number): Promise<Uint8Array> {
+    if (!this.sdrPreview) return fetchFinalizedChunkBytes(mediaUrl(chunk.file), this.controller.signal)
+    const prepare = this.options.fallback
+    if (!prepare) throw new Error('the preview copy is not available')
+    this.noteFallback(true, true, 0)
+    const signal = this.controller.signal
+    const output = await new Promise<string>((resolve, reject) => {
+      let settled = false
+      const finish = (action: () => void) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        action()
+      }
+      const onAbort = () =>
+        finish(() => reject(Object.assign(new Error('the preview copy was cancelled'), { name: 'AbortError' })))
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      Promise.resolve(
+        prepare(chunk, signal, (value) => {
+          if (!this.closed && generation === this.generation) this.noteFallback(true, true, value)
+        }),
+      ).then(
+        (path) => finish(() => resolve(path)),
+        (error) => finish(() => reject(error)),
+      )
+    })
+    if (generation !== this.generation || this.closed) throw new Error('the preview copy was replaced')
+    this.log(`viewing copy: ${Math.round(chunk.endMs - chunk.startMs)} ms chunk ready`)
+    return fetchFinalizedChunkBytes(mediaUrl(output), signal)
   }
 
   /**
@@ -680,6 +990,15 @@ export class TimelinePlayer {
     if (this.codecSent && codec !== this.codecSent) {
       const mime = `video/mp4; codecs="${codec}, ${AUDIO_CODEC}"`
       if (typeof buffer.changeType !== 'function' || !MediaSource.isTypeSupported(mime)) {
+        // The recording's codec was changed while it ran. The rest of it can still be seen as copies.
+        if (this.liveFile && this.beginLiveCopies(codec)) return false
+        if (!this.liveFile && !this.sdrPreview && this.options.fallback) {
+          const wasPlaying = !this.video.paused
+          void this.enqueue(async () => {
+            if (generation === this.generation) await this.beginFallbackRebuild(this.positionMs(), () => wasPlaying, codec)
+          })
+          return false
+        }
         this.fail(generation, 'codec', `The footage changes to a codec the preview cannot switch to here (${mime}). The footage can still be saved.`)
         return false
       }
@@ -748,14 +1067,37 @@ export class TimelinePlayer {
     this.video.currentTime = to
   }
 
+  /** Live was left but its stretch is still on screen. */
+  held(): boolean {
+    return this.liveFile !== '' && !this.liveRequested
+  }
+
+  /** Playing to the end of a held stretch carries on from the published footage, once that reaches past it. */
+  private leaveHeld = () => {
+    const stretch = this.loadedWindow
+    if (!this.held() || !stretch || !this.session || this.video.paused || this.bufferedEnd() - this.video.currentTime > 2) return
+    const at = stretch.startMs + this.video.currentTime * 1000
+    if (this.session.availableEndMs <= stretch.endMs) return
+    this.liveFile = ''
+    this.generation += 1
+    this.controller.abort()
+    this.controller = new AbortController()
+    const version = ++this.seekVersion
+    void this.enqueue(async () => {
+      if (version === this.seekVersion && !this.closed) await this.rebuild(at, () => true)
+    })
+  }
+
   private onTime = () => {
+    this.leaveHeld()
     const stretch = this.loadedWindow
     if (!stretch || !this.sourceBuffer || this.video.paused) return
     this.stepHole()
     const now = stretch.startMs + this.video.currentTime * 1000
     // A gap that already ended this window is not asked about again until a chunk past it appears.
     const blocked = this.gapAfterMs > 0 && !!this.session && !this.session.chunks.some((chunk) => chunk.startMs > this.gapAfterMs)
-    if (!blocked && !this.appendFailed && !this.liveFile && !this.extending && this.session && stretch.endMs - now < 15000) {
+    const extensionLead = this.sdrPreview ? 5000 : 15000
+    if (!blocked && !this.appendFailed && !this.liveFile && !this.extending && this.session && stretch.endMs - now < extensionLead) {
       this.extending = true
       void this.append(this.session.chunks).finally(() => { this.extending = false })
     }
@@ -815,14 +1157,77 @@ export class TimelinePlayer {
     })
   }
 
+  private recover(why: string): boolean {
+    if (this.closed || this.liveFile || !this.loadedWindow || performance.now() - this.recoveredAt < 60000) return false
+    this.recoveredAt = performance.now()
+    const generation = this.generation
+    const at = this.positionMs()
+    const playing = !this.video.paused
+    this.log(`${why}; rebuilding once at ${Math.round(at)} ms`)
+    void this.enqueue(async () => {
+      if (generation === this.generation) await this.rebuild(at, () => playing)
+    })
+    return true
+  }
+
+  private onElementError = () => {
+    if (!this.objectUrl || this.video.currentSrc !== this.objectUrl) return
+    if (!this.recover('the preview element stopped on an error'))
+      this.fail(this.generation, 'error', 'The preview stopped on an error. Retry, or save the footage: it can still be saved.')
+  }
+
   private onFirstFrame = () => {
-    if (!this.loadStartedAt) return
-    this.log(`first frame in ${Math.round(performance.now() - this.loadStartedAt)} ms`)
-    this.loadStartedAt = 0
+    const frame = this.firstFrame
+    if (!frame || frame.generation !== this.generation || !this.objectUrl || this.video.currentSrc !== this.objectUrl || this.video.readyState < 2) return
+    if (!this.video.videoWidth || !this.video.videoHeight) {
+      // An accepted MIME type can still produce audio with no picture in WebView2.
+      const wasLive = this.liveFile !== ''
+      const wasPlaying = !this.video.paused
+      const usingFallbackPicture = !wasLive && this.sdrPreview
+      // The next poll opens Live again, on a copy.
+      if (wasLive && this.beginLiveCopies(this.codecSent)) return
+      const refused = this.codecSent
+      this.generation += 1
+      this.stopLive()
+      this.release()
+      if (!wasLive && !this.sdrPreview && this.options.fallback && !this.closed) {
+        this.sdrPreview = true
+        this.refusedCodec = refused
+        this.log('audio-only picture; making viewing copies')
+        this.noteFallback(true, true, 0)
+        const target = this.askedMs
+        const sessionId = this.session?.id
+        const token = this.generation
+        void this.enqueue(async () => {
+          if (this.closed || this.generation !== token || this.session?.id !== sessionId) return
+          await this.rebuild(target, () => wasPlaying)
+        })
+        return
+      }
+      // Leave the review window in place so polling does not keep retrying this decoder.
+      this.loadedWindow ??= { startMs: this.askedMs, endMs: this.askedMs, firstChunk: 0, startsInGap: false }
+      if (usingFallbackPicture) {
+        this.noteFallback(false, false, 0)
+        this.fail(
+          this.generation,
+          'error',
+          'The preview copy played no picture in this preview. The original footage can still be saved.',
+        )
+      } else {
+        this.fail(this.generation, 'codec', 'This codec cannot play in the preview. The footage can still be saved.')
+      }
+      return
+    }
+    if (this.liveFile && !this.loadedChunks) return
+    this.log(`first frame in ${Math.round(performance.now() - frame.startedAt)} ms`)
+    this.firstFrame = undefined
     this.options.onState?.('ready')
   }
 
   private onSeeked = () => {
+    // `loadeddata` comes once. When it came before Live had enough to start, the jump to the edge had already dropped
+    // the element below "has a picture", so the first frame is only seen here and the page waited for it for good.
+    this.onFirstFrame()
     const stretch = this.loadedWindow
     if (!stretch) return
     const at = stretch.startMs + this.video.currentTime * 1000
@@ -832,8 +1237,10 @@ export class TimelinePlayer {
   }
 
   private release(): void {
+    this.firstFrame = undefined
     this.controller.abort()
     this.sourceBuffer = undefined
+    this.mediaSource = undefined
     this.initSent = undefined
     this.codecSent = ''
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl)
@@ -845,9 +1252,7 @@ export class TimelinePlayer {
     this.lastEvictCheck = 0
     this.liveFile = ''
     this.liveJumpRequested = false
-    this.liveBytes = new Uint8Array(0)
-    this.liveFetched = 0
-    this.liveAppended = 0
+    this.readFrom('')
   }
 
   private enqueue(work: () => Promise<void>): Promise<void> {

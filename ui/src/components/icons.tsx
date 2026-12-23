@@ -2,7 +2,7 @@
 
 const PATHS: Record<string, string> = {
   save: 'M12 4v10m0 0-4-4m4 4 4-4M5 17v2a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2',
-  bolt: 'M13 3 5 13h6l-1 8 8-10h-6l1-8Z',
+  wand: 'M4 20 15 9M13.5 7.5l3 3M18 3v4M16 5h4M20 12v3M18.5 13.5h3M9 3v3M7.5 4.5h3',
   record: 'M12 12m-6 0a6 6 0 1 0 12 0a6 6 0 1 0-12 0',
   stop: 'M7 7h10v10H7z',
   camera: 'M4 8a2 2 0 0 1 2-2h2l1.5-2h5L16 6h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8Zm8 1a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z',
@@ -22,6 +22,7 @@ const PATHS: Record<string, string> = {
   mic: 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-6 9a6 6 0 0 0 12 0M12 18v3',
   micOff: 'M9 9v3a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.9-.8M6 12a6 6 0 0 0 10 4.5M18 12a6 6 0 0 1-.4 2.1M12 18v3M4 4l16 16',
   speaker: 'M4 9v6h4l5 4V5L8 9H4Zm12.5-.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12',
+  star: 'M12 3l2.7 5.7 6.3.8-4.6 4.3 1.2 6.2L12 17l-5.6 3 1.2-6.2L3 9.5l6.3-.8L12 3Z',
   eye: 'M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
   speakerOff: 'M4 9v6h4l5 4V5L8 9H4Zm12 1 5 5m0-5-5 5',
   check: 'M5 12.5 10 17 19 7',
@@ -66,6 +67,10 @@ const PATHS: Record<string, string> = {
   arrow: 'M5 19 19 5M9 5h10v10',
   text: 'M5 6V4h14v2M12 4v16M9 20h6',
   blur: 'M4 4h16v16H4zM4 12h16M12 4v16',
+  cursor: 'M5 3l6 17 2.5-7 7-2.5L5 3Z',
+  circle: 'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z',
+  marker: 'M4 20h8M9 16l-2-2 9-9 4 4-9 9-2-2Z',
+  step: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm-2-11 2.5-2v9',
   skipBack: 'M6 5v14M19 5v14L9 12l10-7Z',
   skipForward: 'M18 5v14M5 5v14l10-7L5 5Z',
   zoomIn: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Zm5-2 4 4M8.5 11h5M11 8.5v5',

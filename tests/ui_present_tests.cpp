@@ -6,8 +6,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <set>
+#include <string>
 #include <vector>
 
+#include "../src/engine/ui/ui_library_math.h"
 #include "../src/engine/ui/ui_present_math.h"
 
 namespace {
@@ -15,6 +18,13 @@ namespace {
 using namespace bx::ui;
 
 int failures = 0;
+
+// The fields sort_library uses, with no ImGui or engine dependency.
+struct LibraryItem {
+  std::string name, folder;
+  int64_t size = 0, mtime = 0;
+  double duration = 0;
+};
 
 void check(bool condition, const char* name) {
   std::printf("  %s %s\n", condition ? "ok  " : "FAIL", name);
@@ -283,6 +293,106 @@ int main() {
     check(classify_present(present_fault_hresult(PresentFault::lost_once)) == PresentOutcome::lost, "the lost fault returns device removed");
     check(target_fault_applies(TargetFault::once, 1) && !target_fault_applies(TargetFault::once, 2), "target once fails the first target only");
     check(target_fault_applies(TargetFault::persistent, 9) && !target_fault_applies(TargetFault::none, 1), "target persistent fails every target; none fails none");
+  }
+
+  // ---------------------------------------------------------------- library search and sort
+  {
+    check(library_matches("", "clip.mp4", "Game"), "an empty search matches everything");
+    check(library_matches("  \t ", "clip.mp4", "Game"), "a blank search matches everything");
+    check(library_matches("CLIP", "my_clip.mp4", "Game"), "a search ignores case in the file name");
+    check(library_matches("  clip  ", "my_clip.mp4", "Game"), "a search trims its spaces");
+    check(library_matches("game", "clip.mp4", "My Game"), "a search matches the game folder");
+    check(library_matches("my game", "clip.mp4", "My Game"), "a search matches a phrase in the folder");
+    check(library_matches("CLIP", "my_clip.mp4", ""), "an empty folder still matches by name");
+    check(!library_matches("other", "clip.mp4", "My Game"), "a search that matches neither hides the item");
+    check(!library_matches("clip game", "clip.mp4", "My Game"), "one search must match one field, not both combined");
+    check(library_matches("ClIp", "my_CLIP.mp4", "Game") && library_matches("mY gAmE", "clip.mp4", "My Game"),
+          "a mixed-case search matches mixed-case name and folder");
+  }
+  {
+    auto item = [](const char* name, int64_t mtime, int64_t size, double duration) {
+      LibraryItem x;
+      x.name = name;
+      x.mtime = mtime;
+      x.size = size;
+      x.duration = duration;
+      return x;
+    };
+    const std::vector<LibraryItem> base{item("b", 200, 10, 5.0), item("a", 100, 30, 2.0), item("c", 300, 20, 9.0)};
+    auto names = [](const std::vector<LibraryItem>& list) {
+      std::string out;
+      for (const LibraryItem& x : list) out += x.name;
+      return out;
+    };
+    auto list = base;
+    sort_library(list, LibrarySort::newest);
+    check(names(list) == "cba", "newest sorts by time descending");
+    sort_library(list, LibrarySort::oldest);
+    check(names(list) == "abc", "oldest sorts by time ascending");
+    sort_library(list, LibrarySort::largest);
+    check(names(list) == "acb", "largest sorts by size descending");
+    sort_library(list, LibrarySort::longest);
+    check(names(list) == "cba", "longest sorts by duration descending");
+    sort_library(list, LibrarySort::name);
+    check(names(list) == "abc", "name sorts alphabetically");
+    std::vector<LibraryItem> tied{item("b", 100, 10, 1.0), item("a", 100, 10, 1.0), item("A", 100, 10, 1.0)};
+    sort_library(tied, LibrarySort::newest);
+    check(names(tied) == "Aab", "equal times break by name, case ignored first");
+    std::vector<LibraryItem> mixed{item("abc", 100, 10, 1.0), item("ABC", 100, 10, 1.0), item("Abd", 100, 10, 1.0)};
+    sort_library(mixed, LibrarySort::newest);
+    check(names(mixed) == "ABCabcAbd", "equal times break mixed-case ties by raw spelling, then Abd follows");
+    sort_library(mixed, LibrarySort::name);
+    check(names(mixed) == "ABCabcAbd", "name sort orders abc, ABC and Abd with the same tie rule");
+    std::vector<LibraryItem> durations{item("b", 1, 1, 5.0), item("a", 1, 1, 5.0)};
+    sort_library(durations, LibrarySort::longest);
+    check(names(durations) == "ab", "equal durations break by name");
+    std::vector<LibraryItem> stable{item("same", 100, 10, 1.0), item("same", 100, 10, 1.0)};
+    stable[0].folder = "first";
+    stable[1].folder = "second";
+    sort_library(stable, LibrarySort::newest);
+    check(stable[0].folder == "first" && stable[1].folder == "second", "equal times and names keep their incoming order");
+  }
+  {
+    const LibrarySort values[] = {LibrarySort::newest, LibrarySort::oldest, LibrarySort::largest, LibrarySort::longest,
+                                  LibrarySort::name};
+    const char* ids[] = {"newest", "oldest", "largest", "longest", "name"};
+    bool round_trip = true, labels = true, compact = true;
+    for (int i = 0; i < 5; ++i) {
+      round_trip = round_trip && parse_library_sort(ids[i]) == values[i] && library_sort_id(values[i]) == ids[i];
+      labels = labels && library_sort_label(values[i]) != nullptr;
+      compact = compact && library_sort_compact_label(values[i]) != nullptr && library_sort_compact_label(values[i])[0] != 0;
+    }
+    check(round_trip, "every sort id parses and formats back");
+    check(labels, "every sort has a label");
+    check(compact, "every sort has a short label for a narrow rail");
+    check(parse_library_sort("bogus") == LibrarySort::newest && parse_library_sort("") == LibrarySort::newest,
+          "an unknown id falls back to newest");
+  }
+
+  // ---------------------------------------------------------------- favorites and path keys
+  {
+    std::set<std::string> favorites;
+    const std::string path = "C:\\Clips\\Game\\Replay One.mp4";
+    check(library_path_key(path) == library_path_key("c:/clips/game/replay one.mp4") &&
+              library_path_key(path) == library_path_key(path + "\\"),
+          "a path key ignores case, slash direction and a trailing separator");
+    check(!favorite_has(favorites, path), "nothing is favorited at first");
+    check(favorite_toggle(favorites, path) && favorite_has(favorites, path), "toggling adds a favorite");
+    check(favorite_has(favorites, "C:/CLIPS/game/REPLAY ONE.MP4"), "a favorite matches the path written another way");
+    check(!favorite_toggle(favorites, path) && favorites.empty(), "toggling again removes it");
+    favorites.insert(library_path_key(path));
+    favorite_rename(favorites, path, "C:\\Clips\\Game\\Renamed.mp4");
+    check(!favorite_has(favorites, path) && favorite_has(favorites, "C:\\Clips\\Game\\Renamed.mp4"),
+          "a rename moves the favorite with its file");
+    favorites.clear();
+    favorite_set(favorites, path, true);
+    favorite_set(favorites, path, true);
+    check(favorites.size() == 1 && favorite_has(favorites, path), "setting a favorite twice keeps one");
+    favorite_set(favorites, "C:/CLIPS/game/REPLAY ONE.MP4", false);
+    check(favorites.empty(), "clearing a favorite written another way removes it");
+    favorite_remove(favorites, "c:/clips/game/renamed.mp4");
+    check(favorites.empty(), "removing a file removes its favorite");
+    check(favorite_toggle(favorites, "") == false && favorites.empty(), "an empty path is never a favorite");
   }
 
   std::printf("%s (%d failure%s)\n", failures ? "FAILED" : "all passed", failures, failures == 1 ? "" : "s");

@@ -7,8 +7,16 @@
 #include <shellapi.h>
 
 #include <algorithm>
-#include <cmath>
+#include <atomic>
 #include <cstring>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <utility>
 
 #include "../shared/files.h"
 #include "../shared/log.h"
@@ -24,6 +32,7 @@ constexpr UINT kFadeStepMs = 8;  // a timer is a step at best: 8 ms with the fin
 constexpr uint32_t kFadeInMs = 160;
 constexpr uint32_t kHoldMs = 3400;       // a warning: long enough to read twice
 constexpr uint32_t kHoldMsQuiet = 1900;  // a done or info card: read once, out of the way
+constexpr uint32_t kHoldMsUpdate = 6000;  // a new version: long enough to click
 constexpr uint32_t kFadeOutMs = 260;
 // The card in device-independent pixels; scaled by the monitor's DPI when drawn.
 constexpr float kWidth = 340.0f;
@@ -101,14 +110,33 @@ IDWriteFontCollection* mono_collection(const std::string& font_dir) {
   return collection;
 }
 
-void put16(std::vector<uint8_t>& out, uint16_t value) {
-  out.push_back(static_cast<uint8_t>(value & 0xff));
-  out.push_back(static_cast<uint8_t>(value >> 8));
+constexpr uint64_t kMaxCustomSoundBytes = 4ull * 1024ull * 1024ull;
+
+std::string sounds_path(const std::string& data_root, const std::string& leaf) {
+  std::string base = data_root;
+  if (!base.empty() && (base.back() == '\\' || base.back() == '/')) base.pop_back();
+  return base.empty() ? "sounds\\" + leaf : base + "\\sounds\\" + leaf;
 }
 
-void put32(std::vector<uint8_t>& out, uint32_t value) {
-  for (int shift = 0; shift < 32; shift += 8) out.push_back(static_cast<uint8_t>((value >> shift) & 0xff));
+bool file_stamp(const std::wstring& path, uint64_t& size, uint64_t& mtime) {
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return false;
+  if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+  size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+  mtime = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+  return true;
 }
+
+struct CustomSoundEntry {
+  uint64_t size = 0;
+  uint64_t mtime = 0;
+  bool ok = false;
+  SoundBytes bytes;
+};
+
+std::mutex g_custom_sound_mutex;
+std::map<std::string, CustomSoundEntry> g_custom_sound_cache;
+std::set<std::string> g_custom_sound_warned;
 
 }  // namespace
 
@@ -138,6 +166,8 @@ struct Toast::Card {
   bool compact = false;
   bool capture_active = false;
   bool sound_while_capturing = true;
+  bool cards_enabled = true;
+  SoundBytes sound;
 };
 
 ToastColors toast_colors(const std::string& theme) {
@@ -153,76 +183,107 @@ ToastColors toast_colors(const std::string& theme) {
   return colors;
 }
 
-namespace {
-
-struct ChimeNote {
-  double frequency;
-  double start_s;
-  double gain;
-};
-
-// Soft sine notes with fast attacks and exponential decays, as a complete WAV.
-std::vector<uint8_t> render_chime(const std::vector<ChimeNote>& notes, double length_s, double decay, double attack_s = 0.060) {
-  const uint32_t rate = 44100;
-  const uint32_t samples = static_cast<uint32_t>(rate * length_s);
-  std::vector<uint8_t> out;
-  out.reserve(44 + samples * 2);
-  out.insert(out.end(), {'R', 'I', 'F', 'F'});
-  put32(out, 36 + samples * 2);
-  out.insert(out.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
-  put32(out, 16);
-  put16(out, 1);         // PCM
-  put16(out, 1);         // mono
-  put32(out, rate);
-  put32(out, rate * 2);  // byte rate
-  put16(out, 2);         // block align
-  put16(out, 16);        // bits
-  out.insert(out.end(), {'d', 'a', 't', 'a'});
-  put32(out, samples * 2);
-  const double pi = 3.14159265358979323846;
-  for (uint32_t i = 0; i < samples; ++i) {
-    const double t = static_cast<double>(i) / rate;
-    double value = 0.0;
-    for (const ChimeNote& note : notes) {
-      const double local = t - note.start_s;
-      if (local < 0.0) continue;
-      // A 30 ms attack: the note arrives without a click, which is what makes the ring smooth rather than a beep.
-      const double attack = std::min(1.0, local / attack_s);
-      value += note.gain * std::sin(2.0 * pi * note.frequency * local) * attack * std::exp(-local * decay);
-    }
-    put16(out, static_cast<uint16_t>(static_cast<int16_t>(std::clamp(value, -1.0, 1.0) * 32000.0)));
+bool sound_event_of(ToastChime chime, SoundEvent& out) {
+  switch (chime) {
+    case ToastChime::saved: out = SoundEvent::saved; return true;
+    case ToastChime::quick: out = SoundEvent::quick; return true;
+    case ToastChime::shot: out = SoundEvent::shot; return true;
+    case ToastChime::started: out = SoundEvent::started; return true;
+    case ToastChime::stopped: out = SoundEvent::stopped; return true;
+    case ToastChime::alert: out = SoundEvent::alert; return true;
+    case ToastChime::none: break;
   }
-  return out;
+  return false;
 }
 
-}  // namespace
-
 const std::vector<uint8_t>& toast_chime_wav(ToastChime chime) {
-  // Air (chosen with the user, 2026-11-05): a soft high bell with a long tail, one shape per event. Saved lifts a
-  // fifth, started is a single note, stopped is the same note an octave down, an alert is two low beats.
-  // One ring each, slow and round: a low partial under the note, a long tail, a 60 ms attack. Fast partials and short
-  // decays read as a "beep-beep"; this reads as a ring that fades.
-  // Save clip rises C6 -> G6; a quick clip falls the same two notes (chosen with the user, 2026-11-05). Two soft strikes,
-  // 140 ms apart, the case the person liked.
-  static const std::vector<uint8_t> saved = render_chime({{659.3, 0.0, 0.22}, {987.8, 0.09, 0.15}}, 0.75, 4.0, 0.05);
-  static const std::vector<uint8_t> quick = render_chime({{987.8, 0.0, 0.22}, {659.3, 0.09, 0.15}}, 0.75, 4.0, 0.05);
-  // Screenshot: Q4, a quick soft lift A4 -> E5, 110 ms apart, shorter tail and a 35 ms attack (chosen with the user).
-  static const std::vector<uint8_t> shot = render_chime({{440.0, 0.0, 0.15}, {659.3, 0.11, 0.12}}, 0.50, 7.0, 0.035);
-  static const std::vector<uint8_t> started = render_chime({{659.3, 0.0, 0.34}}, 0.40, 6.5);
-  static const std::vector<uint8_t> stopped = render_chime({{493.9, 0.0, 0.38}}, 0.42, 6.0);
-  static const std::vector<uint8_t> alert = render_chime({{392.0, 0.0, 0.30}, {523.3, 0.20, 0.26}}, 0.50, 7.0);
   static const std::vector<uint8_t> silent;
   switch (chime) {
-    case ToastChime::saved: return saved;
-    case ToastChime::quick: return quick;
-    case ToastChime::shot: return shot;
-    case ToastChime::started: return started;
-    case ToastChime::stopped: return stopped;
-    case ToastChime::alert: return alert;
+    case ToastChime::saved: { static const std::vector<uint8_t> wav = sound_render_wav("air_classic", SoundEvent::saved); return wav; }
+    case ToastChime::quick: { static const std::vector<uint8_t> wav = sound_render_wav("air_classic", SoundEvent::quick); return wav; }
+    case ToastChime::shot: { static const std::vector<uint8_t> wav = sound_render_wav("air_classic", SoundEvent::shot); return wav; }
+    case ToastChime::started: { static const std::vector<uint8_t> wav = sound_render_wav("air_classic", SoundEvent::started); return wav; }
+    case ToastChime::stopped: { static const std::vector<uint8_t> wav = sound_render_wav("air_classic", SoundEvent::stopped); return wav; }
+    case ToastChime::alert: { static const std::vector<uint8_t> wav = sound_render_wav("air_classic", SoundEvent::alert); return wav; }
     case ToastChime::none: break;
   }
   return silent;
 }
+
+SoundBytes set_sound(const std::string& set, SoundEvent event) {
+  static std::mutex mutex;
+  static std::map<std::pair<std::string, int>, SoundBytes> cache;
+  const std::string id = sound_set_or_default(set);
+  const auto key = std::make_pair(id, static_cast<int>(event));
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto found = cache.find(key);
+  if (found != cache.end()) return found->second;
+  SoundBytes bytes = std::make_shared<std::vector<uint8_t>>(sound_render_wav(id, event));
+  cache.emplace(key, bytes);
+  return bytes;
+}
+
+SoundBytes notice_sound(SoundEvent event, const std::string& set, const std::string& custom_leaf,
+                        const std::string& data_root) {
+  if (custom_leaf.empty() || !sound_leaf_valid(custom_leaf)) return set_sound(set, event);
+  const std::string path = sounds_path(data_root, custom_leaf);
+  const std::wstring wide = wide_path(path);
+  uint64_t size = 0;
+  uint64_t mtime = 0;
+  const bool exists = file_stamp(wide, size, mtime);
+  bool warn = false;
+  {
+    std::lock_guard<std::mutex> lock(g_custom_sound_mutex);
+    const auto found = g_custom_sound_cache.find(path);
+    if (exists && found != g_custom_sound_cache.end() && found->second.size == size && found->second.mtime == mtime) {
+      if (found->second.ok) return found->second.bytes;
+      warn = g_custom_sound_warned.insert(custom_leaf).second;
+    } else {
+      bool ok = false;
+      SoundBytes bytes;
+      if (exists && size > 0 && size <= kMaxCustomSoundBytes) {
+        FILE* file = _wfopen(wide.c_str(), L"rb");
+        if (file) {
+          std::vector<uint8_t> data(static_cast<size_t>(size));
+          const size_t read = std::fread(data.data(), 1, data.size(), file);
+          const bool closed = std::fclose(file) == 0;
+          if (read == data.size() && closed && wav_playable(data.data(), data.size())) {
+            bytes = std::make_shared<std::vector<uint8_t>>(std::move(data));
+            ok = true;
+          }
+        }
+      }
+      g_custom_sound_cache[path] = CustomSoundEntry{exists ? size : 0, exists ? mtime : 0, ok, bytes};
+      if (ok) return bytes;
+      warn = g_custom_sound_warned.insert(custom_leaf).second;
+    }
+  }
+  if (warn) BX_LOG_WARN("notice sound: custom file %s is not playable, using the set's sound", custom_leaf.c_str());
+  return set_sound(set, event);
+}
+
+namespace {
+std::atomic<uint64_t> g_own_sound_start{0};
+std::atomic<uint64_t> g_own_sound_end{0};
+}  // namespace
+
+std::pair<uint64_t, uint64_t> own_sound_window() { return {g_own_sound_start.load(), g_own_sound_end.load()}; }
+
+void play_sound(const SoundBytes& wav) {
+  if (!wav || wav->empty()) return;
+  // A WAV header names its own byte rate at offset 28; anything unreadable counts as two seconds.
+  uint32_t byte_rate = 0;
+  if (wav->size() > 44) std::memcpy(&byte_rate, wav->data() + 28, sizeof(byte_rate));
+  const uint64_t length_ms = byte_rate ? (wav->size() - 44) * 1000ull / byte_rate : 2000;
+  g_own_sound_start = GetTickCount64();
+  g_own_sound_end = g_own_sound_start + length_ms + 200;
+  static std::mutex mutex;
+  static SoundBytes playing;
+  std::lock_guard<std::mutex> lock(mutex);
+  PlaySoundW(reinterpret_cast<LPCWSTR>(wav->data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+  playing = wav;
+}
+
 Toast::~Toast() { destroy(); }
 
 bool Toast::create(std::function<void()> on_click, const std::string& font_dir) {
@@ -238,8 +299,14 @@ bool Toast::create(std::function<void()> on_click, const std::string& font_dir) 
   window_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"BuffrX.Toast",
                             L"BuffrX notification", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
                             window_class.hInstance, this);
-  return window_ != nullptr;
+  if (!window_) return false;
+  // The card is on the screen, not in the clip: Windows leaves it out of every capture, the display one
+  // included. BUFFRX_MARK_VISIBLE=1 leaves it in, so a probe can see it. Window thread only (rec_mark.cpp).
+  if (!getenv("BUFFRX_MARK_VISIBLE")) SetWindowDisplayAffinity(window_, WDA_EXCLUDEFROMCAPTURE);
+  return true;
 }
+
+void Toast::set_sound_resolver(std::function<SoundBytes(ToastChime)> resolver) { sound_resolver_ = std::move(resolver); }
 
 void Toast::destroy() {
   hide();
@@ -251,9 +318,12 @@ void Toast::destroy() {
 
 void Toast::show(ToastKind kind, const std::string& title, const std::string& detail, ToastChime chime,
                  bool sound_enabled, const ToastColors& colors, bool show_over_fullscreen, bool panel_in_front, bool compact,
-                 bool capture_active, bool sound_while_capturing) {
+                 bool capture_active, bool sound_while_capturing, bool cards_enabled) {
+  SoundBytes sound;
+  if (chime != ToastChime::none && sound_resolver_) sound = sound_resolver_(chime);
   Card* card = new Card{kind, title, detail, chime, sound_enabled, show_over_fullscreen, panel_in_front, colors, compact,
-                        capture_active, sound_while_capturing};
+                        capture_active, sound_while_capturing, cards_enabled, SoundBytes()};
+  card->sound = std::move(sound);
   if (!PostMessageW(window_, kShowMessage, 0, reinterpret_cast<LPARAM>(card))) delete card;
 }
 
@@ -328,7 +398,8 @@ void Toast::present(Card* card) {
   // notice's own request and nothing else's - a skipped card used to force one for every notice, so a
   // background notice over a game (a peak lowered, an encoder step) was an unexplained beep.
   const ToastCardDecision decision =
-      toast_card_decision(card->kind, fullscreen_app_running(), card->show_over_fullscreen, card->panel_in_front);
+      toast_card_decision(card->kind, card->cards_enabled && fullscreen_app_running(), card->show_over_fullscreen,
+                          card->panel_in_front, card->cards_enabled);
   const bool chimes = toast_chime_plays(decision, card->chime, card->sound_enabled, card->capture_active,
                                         card->sound_while_capturing);
   // What was decided, in the log: a notice that "did not show" used to leave nothing to read.
@@ -339,18 +410,26 @@ void Toast::present(Card* card) {
   BX_LOG_INFO("notice \"%s\": card=%s chime=%s", card->title.c_str(),
               decision == ToastCardDecision::draw             ? "drawn"
               : decision == ToastCardDecision::skip_fullscreen ? "skipped (fullscreen game)"
+              : decision == ToastCardDecision::skip_hidden     ? "suppressed (cards hidden)"
                                                               : "suppressed (panel in front)",
               chime_note);
   if (chimes) {
-    const std::vector<uint8_t>& wav = toast_chime_wav(card->chime);
-    PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    SoundBytes sound = card->sound;
+    if (!sound) {
+      SoundEvent event = SoundEvent::saved;
+      if (sound_event_of(card->chime, event)) sound = set_sound("wood", event);
+    }
+    play_sound(sound);
   }
   if (decision != ToastCardDecision::draw) {
     delete card;
     return;
   }
   // A warning stays; everything else goes as soon as it has been read (decided with the user, 2026-11-05).
-  hold_ms_ = card->compact ? 1200 : card->kind == ToastKind::warning ? kHoldMs : kHoldMsQuiet;
+  hold_ms_ = card->compact ? 1200
+             : card->kind == ToastKind::update  ? kHoldMsUpdate
+             : card->kind == ToastKind::warning ? kHoldMs
+                                                : kHoldMsQuiet;
   const bool rendered = render(*card);
   delete card;
   if (!rendered) return;
@@ -468,7 +547,10 @@ bool Toast::render(const Card& card) {
     target->FillRectangle(D2D1::RectF(0, 0, card_width, card_height), brush);
     brush->SetColor(color(tone));
     target->DrawRectangle(D2D1::RectF(1.0f, 1.0f, card_width - 1.0f, card_height - 1.0f), brush, 2.0f);
-    const wchar_t* tag = card.kind == ToastKind::success ? L"DONE" : card.kind == ToastKind::warning ? L"ALERT" : L"INFO";
+    const wchar_t* tag = card.kind == ToastKind::success   ? L"DONE"
+                         : card.kind == ToastKind::warning ? L"ALERT"
+                         : card.kind == ToastKind::update  ? L"NEW"
+                                                           : L"INFO";
     const D2D1_RECT_F tag_box = D2D1::RectF(16.0f, card_height / 2.0f - 11.0f, 60.0f, card_height / 2.0f + 11.0f);
     target->FillRectangle(tag_box, brush);
     detail_format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);

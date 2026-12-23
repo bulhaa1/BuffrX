@@ -15,12 +15,14 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace bx {
 
 class Json;
+class DirListing;
 
 struct SessionChunk {
   std::string file;       // absolute path of a chunk that has been closed and its size measured
@@ -53,11 +55,30 @@ struct SessionEntry {
   uint32_t ended_ms = 0;
   bool closed = false;      // written true by session_store_close
   bool interrupted = false; // derived on load: an index that exists with closed == false
+  bool hdr = false;         // the recorded picture was HDR when the session began
   std::vector<SessionChunk> chunks;
   std::vector<SessionMarker> markers;
 
   int64_t bytes() const;    // the finished chunks only
 };
+
+// Names what a `timeline.get` chunk list holds, so a page that has it is not sent it again.
+inline std::string timeline_chunks_revision(const SessionEntry& entry, const std::vector<size_t>& playable) {
+  uint64_t hash = 1469598103934665603ull;  // FNV-1a
+  const auto mix = [&hash](const std::string& text) {
+    for (const unsigned char c : text) hash = (hash ^ c) * 1099511628211ull;
+    hash = (hash ^ 0xffu) * 1099511628211ull;  // a field ends here
+  };
+  mix(entry.id);
+  mix(std::to_string(entry.started_ms));
+  for (const size_t index : playable) {
+    const SessionChunk& chunk = entry.chunks[index];
+    mix(chunk.file);
+    mix(std::to_string(chunk.start_ms) + " " + std::to_string(chunk.end_ms) + " " + std::to_string(chunk.bytes) + " " +
+        std::to_string(chunk.epoch));
+  }
+  return std::to_string(hash);
+}
 
 // One root per process, set once after the clips directory is resolved.
 void session_store_init(const std::string& sessions_root);
@@ -78,7 +99,7 @@ std::string session_thumbs_dir(const std::string& id);
 void session_thumbs_remove(const std::string& id, const std::string& prefix);
 
 // Begins a session: makes the directory, writes an index with closed == false, hands back the entry.
-bool session_store_begin(const std::string& kind, SessionEntry& out, std::string& error);
+bool session_store_begin(const std::string& kind, SessionEntry& out, std::string& error, bool hdr = false);
 
 // Records a chunk that has just been closed, then rewrites the index.
 bool session_store_append_chunk(SessionEntry& entry, const SessionChunk& chunk, std::string& error);
@@ -86,6 +107,8 @@ bool session_store_append_chunk(SessionEntry& entry, const SessionChunk& chunk, 
 // What a preview may play: the published chunks, in index order. An unpublished chunk is still being
 // written, so its file is never handed to a player.
 std::vector<const SessionChunk*> session_visible_chunks(const SessionEntry& entry);
+// Asked before recovery files a chunk a crash left behind. False leaves it for a later read.
+void session_store_set_recovered_filter(std::function<bool(const std::string& file)> filter);
 
 // Records a marker in the session's own `markers.json` and leaves the chunk index alone. A missing
 // sidecar (a session from before it existed) is migrated from the index's markers; duplicates are kept.
@@ -109,6 +132,8 @@ bool session_store_close(SessionEntry& entry, uint32_t now_ms, std::string& erro
 // exception: its chunks on disk are recovered into the index once, on its first read.
 std::vector<SessionEntry> session_store_load(std::string& error);
 bool session_store_load_one(const std::string& id, SessionEntry& out, std::string& error);
+// Lets a caller use the same per-request directory snapshot for sizes and existence checks.
+bool session_store_load_one(const std::string& id, SessionEntry& out, std::string& error, const DirListing& listing);
 
 // The state file a live writer leaves in its session's own directory. It holds one token per process run,
 // so a reader can tell a session being written now from one a dead engine left behind; that is the whole
@@ -147,7 +172,8 @@ bool session_store_drop_chunks(SessionEntry& entry, const std::vector<size_t>& e
 // retention gate (timeline_retention.h) and then dropped from its list. A save that asks for a lease while the rename
 // and the index write run is answered at once and refused for those chunks, never granted over footage that is going.
 // The caller holds the recording mutex; drop_chunks takes the store's own lock.
-bool session_store_drop_expired(SessionEntry& entry, int minutes, int64_t now_wall_ms,
+// `footage_now_ms` ages the chunks (timeline_session_now_ms); `now_wall_ms` times the leases.
+bool session_store_drop_expired(SessionEntry& entry, int minutes, int64_t now_wall_ms, int64_t footage_now_ms,
                                 std::vector<DroppedChunk>& dropped, std::string& error);
 
 // Deletes dropped chunks' files (only inside their session's own directory) and the pictures made for them. A file Windows
@@ -162,6 +188,10 @@ void session_store_delete_chunk_files(const std::vector<DroppedChunk>& dropped, 
 class TimelineRetentionTicket;
 bool session_store_erase_timeline(const std::string& id, std::vector<std::string>& locked, std::string& error,
                                   const TimelineRetentionTicket* claim = nullptr);
+
+// The sessions timeline.erase targets: one named session, or every timeline session when `all` is true.
+// Normal recordings are never included.
+std::vector<std::string> timeline_erase_targets(bool all, const std::string& session, std::string& error);
 
 // True when an id is safe to use as a directory name under the root.
 bool session_id_is_safe(const std::string& id);

@@ -45,6 +45,18 @@ public:
     return true;
   }
 
+  // For work that is asked again every tick until it has run: refused once `limit` items wait, so it can never
+  // fill the queue and crowd out a key press.
+  bool push_if_below(T item, size_t limit) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || queue_.size() >= capacity_ || queue_.size() >= limit) return false;
+      queue_.push_back(std::move(item));
+    }
+    ready_.notify_one();
+    return true;
+  }
+
   // Starts the worker. `run` is called once per item, on its own thread, until stop().
   template <typename Run>
   void start(Run run) {
@@ -63,8 +75,13 @@ public:
           if (queue_.empty()) continue;
           item = std::move(queue_.front());
           queue_.pop_front();
+          ++executing_;
         }
         run(item);
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          --executing_;
+        }
       }
     });
   }
@@ -88,6 +105,11 @@ public:
     return queue_.size();
   }
 
+  size_t outstanding() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return queue_.size() + executing_;
+  }
+
   size_t capacity() const { return capacity_; }
   bool running() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -100,6 +122,7 @@ private:
   std::deque<T> queue_;
   std::thread thread_;
   size_t capacity_;
+  size_t executing_ = 0;
   bool stopping_ = false;
 };
 

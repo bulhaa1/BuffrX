@@ -7,6 +7,27 @@
 
 namespace bx {
 
+std::string gpu_luid_text(GpuLuid luid) {
+  if (!luid.known) return "unknown";
+  char text[18];
+  std::snprintf(text, sizeof(text), "%08x:%08x", static_cast<unsigned>(static_cast<uint32_t>(luid.high)), static_cast<unsigned>(luid.low));
+  return text;
+}
+
+GpuLuid gpu_device_luid(void* raw) {
+  GpuLuid result;
+  auto* device = static_cast<ID3D11Device*>(raw);
+  IDXGIDevice* dxgi = nullptr;
+  IDXGIAdapter* adapter = nullptr;
+  DXGI_ADAPTER_DESC desc{};
+  if (device && SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi))) && dxgi &&
+      SUCCEEDED(dxgi->GetAdapter(&adapter)) && adapter && SUCCEEDED(adapter->GetDesc(&desc)))
+    result = {desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart, true};
+  if (adapter) adapter->Release();
+  if (dxgi) dxgi->Release();
+  return result;
+}
+
 std::string gpu_vendor_from_id(uint32_t vendor_id) {
   switch (vendor_id) {
     case 0x10DE: return "nvidia";
@@ -75,6 +96,7 @@ std::vector<GpuAdapterInfo> gpu_adapters() {
     if (SUCCEEDED(adapter->GetDesc1(&description))) {
       GpuAdapterInfo info;
       info.index = static_cast<int>(index);
+      info.luid = {description.AdapterLuid.LowPart, description.AdapterLuid.HighPart, true};
       info.vendor_id = description.VendorId;
       info.device_id = description.DeviceId;
       {

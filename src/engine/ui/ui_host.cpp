@@ -27,11 +27,13 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "../link_math.h"
+#include "../log_policy.h"
 #include "../loop_wait.h"
 #include "../update_math.h"
 #include "../update_policy.h"
 #include "ui_anim.h"
 #include "ui_icons.h"
+#include "ui_library_math.h"
 #include "ui_parts.h"
 #include "ui_theme.h"
 #include "ui_widgets.h"
@@ -49,6 +51,7 @@ namespace {
 #endif
 constexpr UINT_PTR kModalHeartbeatTimer = 0xB0F1;
 constexpr UINT kEditorLeaving = WM_APP + 0x425;
+constexpr UINT kEditorExpand = WM_APP + 0x426;  // the shell's parent_expand sends the same number
 // An editor that is alive but has not put its window inside the panel within this long is not coming: the panel would
 // stay on "LOADING EDITOR" with every control disabled, close included. It is let go of and asked to close, and ended
 // after the grace period if it still runs.
@@ -66,9 +69,6 @@ const wchar_t* kSurfaceClass = L"BuffrXSurface";
 // How long the device and the windows are kept after the last one hides: a quick re-open is instant,
 // a closed interface gives everything back.
 const uint32_t kReleaseAfterMs = 10000;
-// The interface is drawn a fifth larger than its design sizes on top of the monitor's DPI: type, controls,
-// gaps and the windows' first sizes grow together (the user asked for a bigger interface, 2026-10-24).
-const float kUiScale = 1.2f;
 // BUFFRX_NO_PACING=1 gives the old loop back (a 20 ms sleep, no vertical-blank wait, no wake-ups): the A side of a
 // frame-pacing measurement (tools/ui-frame-probe.ps1), not a setting.
 // Diagnostic switches for the cursor-lag hunt (docs/measurement.md), not settings: BUFFRX_UI_BLT=1 gives the windows the old blt-model
@@ -135,6 +135,17 @@ RECT work_area_for(HWND hwnd) {
                            : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
 }
 
+RECT monitor_rect(HMONITOR monitor) {
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  if (monitor && GetMonitorInfoW(monitor, &info)) return info.rcMonitor;
+  return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+}
+
+RECT monitor_bounds(HWND hwnd) {
+  return monitor_rect(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+}
+
 bool rect_on_screen(const RECT& rect) {
   POINT corner{rect.left + 40, rect.top + 20};
   return MonitorFromPoint(corner, MONITOR_DEFAULTTONULL) != nullptr;
@@ -186,13 +197,13 @@ RECT tray_place(const RECT& work, float scale, POINT stored, bool moved, float d
                      work);
 }
 
-void round_corners(HWND hwnd) {
-  // DWMWA_WINDOW_CORNER_PREFERENCE (Windows 11): rounded, like every other window there.
+void round_corners(HWND hwnd, bool rounded = true) {
+  // DWMWA_WINDOW_CORNER_PREFERENCE (Windows 11): rounded, like every other window there; square when a preview fills the monitor.
   const DWORD attribute = 33;
-  const int round = 2;
-  DwmSetWindowAttribute(hwnd, attribute, &round, sizeof(round));
+  const int preference = rounded ? 2 : 1;
+  DwmSetWindowAttribute(hwnd, attribute, &preference, sizeof(preference));
   // A one-pixel frame keeps the system shadow on a frameless window.
-  MARGINS margins{0, 0, 1, 0};
+  MARGINS margins{0, 0, rounded ? 1 : 0, 0};
   DwmExtendFrameIntoClientArea(hwnd, &margins);
 }
 
@@ -276,6 +287,7 @@ struct UiWindow {
   // something that has not arrived (a hover, a slide, a scroll), so the next one is asked for at the display's rate.
   bool opening = false;
   bool moving = false;
+  int64_t update_badge_redraw_us = 0;
   bool resize_pending = false;  // a size arrived during a drag and was skipped; applied when the drag ends
   int resize_interval_us = 8000;  // sampled from the window's monitor when a resize starts
   int64_t shown_us = 0;
@@ -326,14 +338,23 @@ bool UiHost::start(UiBridge::Handler handler, const std::string& data_root, cons
   data_root_ = data_root;
   font_dir_ = font_dir;
   ui_scale_percent_ = std::clamp(ui_scale_percent, 75, 150);
-  web_clip_.configure(web_root_folder(), data_root + "\\webview2");
-  // The page's Escape closes the clip the way the panel's own Escape does; a state change draws the picture's new state.
+  web_clip_.configure(web_root_folder(), data_root + "\\webview2", data_root);
+  // The page's Escape leaves full screen first, then closes the clip the way the panel's own Escape does; a state change draws the picture's new state.
   web_clip_.on_close([this] {
+    if (panel_.preview_fullscreen) {
+      panel_.preview_fullscreen = false;
+      if (main_) main_->dirty = true;
+      wake();
+      return;
+    }
     panel_.preview_open = false;
     if (panel_.preview_from_compact) {  // a preview opened from the quick panel goes back to it
       panel_.preview_from_compact = false;
       request("compact");
     }
+  });
+  web_clip_.on_fullscreen([this] {
+    if (panel_.preview_open) set_preview_fullscreen(!panel_.preview_fullscreen);
   });
   web_clip_.on_change([this] {
     if (main_) main_->dirty = true;
@@ -487,7 +508,7 @@ UiWindow* UiHost::open_window(bool tray) {
   auto window = std::make_unique<UiWindow>();
   window->tray = tray;
   const RECT initial_work = work_area_for(nullptr);
-  const float requested_scale = system_dpi() / 96.0f * kUiScale * ui_scale_percent_ / 100.0f;
+  const float requested_scale = window_scale(tray, system_dpi(), ui_scale_percent_);
   const float dpi_scale = tray ? requested_scale : panel_scale_to_fit(requested_scale, initial_work.right - initial_work.left,
                                                                       initial_work.bottom - initial_work.top);
   window->scale = dpi_scale;  // the first messages (WM_GETMINMAXINFO) arrive before it can be read from the window
@@ -539,7 +560,7 @@ UiWindow* UiHost::open_window(bool tray) {
   // Recompute the frame now that WM_NCCALCSIZE answers with the whole window as client area.
   SetWindowPos(window->hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
   const RECT own_work = work_area_for(window->hwnd);
-  const float own_scale = window_dpi(window->hwnd) / 96.0f * kUiScale * ui_scale_percent_ / 100.0f;
+  const float own_scale = window_scale(tray, window_dpi(window->hwnd), ui_scale_percent_);
   window->scale = tray ? own_scale : panel_scale_to_fit(own_scale, own_work.right - own_work.left, own_work.bottom - own_work.top);
   // Placed and fitted once its own monitor and DPI are known: the stored place decides which monitor it
   // opens on, and that monitor's work area decides whether the design size fits (a 1120x720 design window
@@ -666,6 +687,10 @@ void UiHost::destroy_window(std::unique_ptr<UiWindow>& window) {
     cancel_recorder();
     web_clip_.release();
     panel_.preview_open = false;
+    panel_.preview_fullscreen = false;
+    preview_fullscreen_ = false;
+    preview_normal_style_ = 0;
+    preview_normal_rect_ = RECT{0, 0, 0, 0};
   }
   if (window->imgui) {
     ImGuiContext* context = window->imgui;
@@ -770,6 +795,15 @@ void UiHost::open_share_for(const std::string& file) {
     }
   }
   if (!found) {
+    for (const UiMedia& clip : store_.recordings) {
+      if (clip.file == file) {
+        item = clip;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found) {
     item.file = file;
     item.name = file_stem(file);
     WIN32_FILE_ATTRIBUTE_DATA data{};
@@ -783,6 +817,7 @@ void UiHost::open_share_for(const std::string& file) {
   }
   panel_.settings.clear();
   panel_.preview_open = false;
+  panel_.preview_fullscreen = false;
   parts::open_share(store_, panel_, item);
   request("main");
 }
@@ -793,13 +828,13 @@ ClipPicture UiHost::clip_picture(const std::string& file, const RECT& rect, bool
   if (editor_mode_) return ClipPicture::playing;
   if (!main_ || !main_->hwnd) return ClipPicture::off;
   const std::string clips = store_.config["clips_dir"].as_string();
-  // Recordings are library clips too (clips.list merges them): their base folder is mapped so a
-  // recording outside the clips folder plays, whether it is a single file or a session chunk.
+  // Recordings live in their own list: their base folder is mapped so a recording outside the clips
+  // folder plays, whether it is a single file or a session chunk.
   std::string recordings = store_.config["recordings_dir"].as_string();
   if (recordings.empty()) recordings = clips;
   const std::vector<std::string> roots{clips, store_.config["screenshots_dir"].as_string(), recordings};
   // The page wears the panel's own theme: the same id the engine stores, which themes.css keys by.
-  return web_clip_.show(main_->hwnd, file, rect, covered, roots, store_.config["theme"].as_string());
+  return web_clip_.show(main_->hwnd, file, rect, covered, roots, store_.config["theme"].as_string(), panel_.preview_fullscreen);
 }
 
 void UiHost::clip_picture_close() { web_clip_.release(); }
@@ -947,7 +982,10 @@ void UiHost::note_pass(double ms, uint32_t message) {
   if (ms > 12.0) ++hitches_over_12_;
   if (ms > 500.0) {
     ++hitches_over_500_;
-    BX_LOG_WARN("the window thread held %.0f ms in one pass (last message 0x%04x): %s", ms, static_cast<unsigned>(message), frame_report_.c_str());
+    BX_LOG_WARN("the window thread held %.0f ms in one pass (last message %s): %s", ms, window_message_name(message).c_str(),
+                stall_where(frame_report_).c_str());
+    // A stall is when the lines just before it explain the most.
+    if (ms > 3000.0) Log::instance().dump_recent("a window stall");
   }
   if (ms > worst_pass_ms_) {
     worst_pass_ms_ = ms;
@@ -1098,7 +1136,7 @@ void UiHost::size_editor() {
   if (!editor_process_ || !main_ || !editor_mode_) return;
   RECT client{};
   GetClientRect(main_->hwnd, &client);
-  const long inset = editor_resize_inset(main_->scale, client.right, client.bottom);
+  const long inset = IsZoomed(main_->hwnd) ? 0 : editor_resize_inset(main_->scale, client.right, client.bottom);
   for (HWND child = GetWindow(main_->hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
     DWORD pid = 0;
     GetWindowThreadProcessId(child, &pid);
@@ -1127,6 +1165,10 @@ void UiHost::start_editor() {
     files.swap(editor_files_);
   }
   editor_return_quick_ = tray_ && tray_->visible;
+  // Opening the editor leaves the panel's preview, full screen included: the editor takes the window in its panel form.
+  panel_.preview_open = false;
+  panel_.preview_fullscreen = false;
+  sync_preview_fullscreen();
   show_panel();
   if (!main_) return;
   GetWindowRect(main_->hwnd, &editor_return_rect_);
@@ -1161,10 +1203,27 @@ void UiHost::return_from_editor() {
   editor_mode_ = false;
   editor_loading_ = false;
   editor_loading_since_ = 0;
+  const bool expanded = editor_expanded_;
+  editor_expanded_ = false;
   if (main_ && editor_return_rect_.right > editor_return_rect_.left) {
-    SetWindowPos(main_->hwnd, nullptr, editor_return_rect_.left, editor_return_rect_.top,
-                 editor_return_rect_.right - editor_return_rect_.left, editor_return_rect_.bottom - editor_return_rect_.top,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (expanded) {
+      // Restoring through the window's placement lets Windows animate it down to where the panel was.
+      WINDOWPLACEMENT placement{};
+      placement.length = sizeof(placement);
+      GetWindowPlacement(main_->hwnd, &placement);
+      placement.flags = 0;
+      placement.showCmd = IsIconic(main_->hwnd) ? SW_SHOWMINNOACTIVE : SW_SHOWNORMAL;
+      placement.rcNormalPosition = editor_return_rect_;
+      MONITORINFO monitor{};
+      monitor.cbSize = sizeof(monitor);
+      if (GetMonitorInfoW(MonitorFromRect(&editor_return_rect_, MONITOR_DEFAULTTONEAREST), &monitor))  // workspace coordinates
+        OffsetRect(&placement.rcNormalPosition, monitor.rcMonitor.left - monitor.rcWork.left, monitor.rcMonitor.top - monitor.rcWork.top);
+      SetWindowPlacement(main_->hwnd, &placement);
+    } else {
+      SetWindowPos(main_->hwnd, nullptr, editor_return_rect_.left, editor_return_rect_.top,
+                   editor_return_rect_.right - editor_return_rect_.left, editor_return_rect_.bottom - editor_return_rect_.top,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     main_->dirty = true;
   }
 }
@@ -1183,7 +1242,8 @@ void UiHost::show(const std::string& view) { request(view); }
 
 void UiHost::show_panel() {
   if (!main_ && !open_window(false)) return;
-  if (editor_mode_) { ShowWindow(main_->hwnd, SW_RESTORE); SetForegroundWindow(main_->hwnd); return; }
+  // SW_RESTORE would shrink an expanded editor: it only lifts a minimised window.
+  if (editor_mode_) { ShowWindow(main_->hwnd, IsIconic(main_->hwnd) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(main_->hwnd); return; }
   if (main_->visible && main_->closing) {  // a show during the fade cancels it (D6)
     main_->closing = false;
     main_->dirty = true;
@@ -1199,7 +1259,8 @@ void UiHost::show_panel() {
   // A panel hidden while the display changed (a resolution, a scale, a monitor undocked) is fitted to its
   // work area and its own limits before it appears again, so it can never come back larger than allowed.
   if (IsZoomed(main_->hwnd)) ShowWindow(main_->hwnd, SW_RESTORE);
-  {
+  // A full screen preview already fills its monitor: showing the panel keeps that place until the preview leaves.
+  if (!preview_fullscreen_) {
     RECT current{};
     GetWindowRect(main_->hwnd, &current);
     const RECT placed = panel_place(work_area_for(main_->hwnd), main_->scale, current, true);
@@ -1243,6 +1304,9 @@ void UiHost::show_tray() {
     save_layout();
     destroy_window(main_);
   }
+  // The quick panel has no Help or keybinds sheet: switching to compact closes them with the main window.
+  panel_.keys_open = false;
+  panel_.keybinds_open = false;
   const RECT work = work_area_for(nullptr);
   const float scale = tray_->scale;
   const QuickSize size = quick_size_for(quick_w_, quick_h_, scale, work.right - work.left, work.bottom - work.top);
@@ -1382,6 +1446,9 @@ void UiHost::begin_hide(UiWindow& window, bool retire) {
   if (main_ && &window == main_.get()) {
     web_clip_.release();
     panel_.preview_open = false;
+    panel_.preview_fullscreen = false;
+    panel_.keys_open = false;
+    panel_.keybinds_open = false;
   }
   if (!anim_enabled()) {
     ShowWindow(window.hwnd, SW_HIDE);
@@ -1578,7 +1645,7 @@ void UiHost::load_layout() {
   // before it could be sized, opens at the default. The limits are applied when a window is placed.
   const int64_t quick_width = layout["quick"]["width"].as_int(0), quick_height = layout["quick"]["height"].as_int(0);
   if (quick_width > 0 && quick_height > 0) {
-    quick_w_ = static_cast<float>(quick_width);
+    quick_w_ = quick_stored_width(static_cast<float>(quick_width));
     quick_h_ = static_cast<float>(quick_height);
   }
   // The quick panel's own place, on a monitor that has gone since: it opens by the tray again.
@@ -1594,8 +1661,21 @@ void UiHost::load_layout() {
   panel_.version_seen = update["version_seen"].as_string();
   panel_.pending_version = update["pending_version"].as_string();
   panel_.pending_notes = update["pending_notes"].as_string();
-  // A tab this build may have dropped (or one a newer build wrote) lands on the clips: the rail has four.
-  panel_.rail_tab = std::clamp(static_cast<int>(layout["rail_tab"].as_int(0)), 0, 3);
+  // A tab this build may have dropped (or one a newer build wrote) lands on the clips: the rail has five.
+  // Files written before Recordings had its own tab used 0 clips, 1 screenshots, 2 Timeline, 3 shared.
+  int saved_tab = static_cast<int>(layout["rail_tab"].as_int(0));
+  if (layout["rail_tab_v"].as_int(1) < 2) {
+    static const int old_tabs[4] = {0, 2, 3, 4};
+    saved_tab = old_tabs[std::clamp(saved_tab, 0, 3)];
+  }
+  panel_.rail_tab = std::clamp(saved_tab, 0, 4);
+  panel_.favorites_only = layout["favorites_only"].as_bool();
+  store_.favorites.clear();
+  for (const Json& file : layout["favorites"].items()) {
+    const std::string path = file.as_string();
+    if (!path.empty()) store_.favorites.insert(library_path_key(path));
+  }
+  store_.library_sort = parse_library_sort(layout["library_sort"].as_string("newest"));
 }
 
 void UiHost::check_update(bool force) {
@@ -1616,13 +1696,10 @@ void UiHost::check_update(bool force) {
       // opened offline must not lose the update it was already told about.
       panel_.update_error = error.empty() ? "GitHub could not be reached." : error;
     } else {
+      // A check GitHub did not answer keeps the release it already knew.
       if (data["found"].as_bool()) {
         panel_.update_latest = data["latest"].as_string();
         panel_.update_notes = data["notes"].as_string();
-      }
-      else {
-        panel_.update_latest.clear();
-        panel_.update_notes.clear();
       }
       panel_.update_error = data["error"].as_string();
       panel_.update_checked_ms = data["checked_ms"].as_int(panel_.update_checked_ms);
@@ -1644,8 +1721,53 @@ void UiHost::install_update() {
   });
 }
 
+void UiHost::set_preview_fullscreen(bool on) {
+  if (on && !panel_.preview_open) on = false;
+  if (panel_.preview_fullscreen == on) return;
+  panel_.preview_fullscreen = on;
+  if (main_) main_->dirty = true;
+  wake();
+}
+
+void UiHost::sync_preview_fullscreen() {
+  const bool want = main_ && main_->hwnd && !editor_mode_ && panel_.preview_open && panel_.preview_fullscreen;
+  if (want && !preview_fullscreen_) {
+    RECT current{};
+    GetWindowRect(main_->hwnd, &current);
+    preview_normal_rect_ = current;
+    preview_normal_style_ = GetWindowLongPtrW(main_->hwnd, GWL_STYLE);
+    preview_fullscreen_ = true;
+    panel_rect_ = current;
+    round_corners(main_->hwnd, false);
+    SetWindowLongPtrW(main_->hwnd, GWL_STYLE, (preview_normal_style_ & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+    const RECT monitor = monitor_bounds(main_->hwnd);
+    SetWindowPos(main_->hwnd, HWND_TOP, monitor.left, monitor.top, monitor.right - monitor.left,
+                 monitor.bottom - monitor.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    main_->dirty = true;
+    main_->digest_valid = false;
+  } else if (!want && preview_fullscreen_) {
+    preview_fullscreen_ = false;
+    if (main_ && main_->hwnd) {
+      if (preview_normal_style_) SetWindowLongPtrW(main_->hwnd, GWL_STYLE, preview_normal_style_);
+      round_corners(main_->hwnd, true);
+      const RECT work = work_area_for(main_->hwnd);
+      const bool has_place = preview_normal_rect_.right > preview_normal_rect_.left &&
+                             preview_normal_rect_.bottom > preview_normal_rect_.top;
+      const RECT placed = panel_place(work, main_->scale, has_place ? preview_normal_rect_ : panel_rect_, has_place, editor_mode_);
+      SetWindowPos(main_->hwnd, nullptr, placed.left, placed.top, placed.right - placed.left,
+                   placed.bottom - placed.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+      panel_rect_ = placed;
+      main_->dirty = true;
+      main_->digest_valid = false;
+    }
+    preview_normal_style_ = 0;
+    preview_normal_rect_ = RECT{0, 0, 0, 0};
+  }
+  if (!panel_.preview_open && panel_.preview_fullscreen) panel_.preview_fullscreen = false;
+}
+
 void UiHost::save_layout() {
-  if (main_ && main_->hwnd && !editor_mode_) {
+  if (main_ && main_->hwnd && !editor_mode_ && !preview_fullscreen_ && !panel_.preview_fullscreen) {
     WINDOWPLACEMENT placement{};
     placement.length = sizeof(placement);
     GetWindowPlacement(main_->hwnd, &placement);
@@ -1676,6 +1798,12 @@ void UiHost::save_layout() {
   layout.set("quick", quick);
   layout.set("welcomed", Json(panel_.welcomed));
   layout.set("rail_tab", Json(panel_.rail_tab));
+  layout.set("rail_tab_v", Json(2));
+  layout.set("favorites_only", Json(panel_.favorites_only));
+  Json favorite_list = Json::array();
+  for (const std::string& key : store_.favorites) favorite_list.push(Json(key));
+  layout.set("favorites", favorite_list);
+  layout.set("library_sort", Json(library_sort_id(store_.library_sort)));
   // The last check survives a restart, so the About page says when it happened and the daily throttle (a
   // later task) has a timestamp to read.
   Json update = Json::object();
@@ -1992,14 +2120,20 @@ void UiHost::frame() {
       } else if (small_view) {
         if (!tray_ || !tray_->visible) show_tray();
       } else if (view == "share") {
-        // The share sheet on the newest clip, as a person would open it from the card's menu.
+        // The share sheet on the newest clip or recording, as a person would open it from the card's menu.
         panel_.settings.clear();
         panel_.preview_open = false;
-        if (!store_.clips.empty()) parts::open_share(store_, panel_, store_.clips.front());
+        panel_.preview_fullscreen = false;
+        const UiMedia* newest = store_.clips.empty() ? nullptr : &store_.clips.front();
+        if (!store_.recordings.empty() && (!newest || store_.recordings.front().mtime > newest->mtime)) {
+          newest = &store_.recordings.front();
+        }
+        if (newest) parts::open_share(store_, panel_, *newest);
         show_panel();
       } else {
         panel_.settings = view.rfind("settings:", 0) == 0 ? view.substr(9) : std::string();
         panel_.preview_open = false;
+        panel_.preview_fullscreen = false;
         if (panel_.share_open) parts::close_share(store_, panel_);
         show_panel();
       }
@@ -2017,12 +2151,18 @@ void UiHost::frame() {
     if (event.first == "ui.show") request(event.second["view"].as_string("main"));
     else if (event.first == "ui.toggle") request("toggle");
     else if (event.first == "ui.share") open_share_for(event.second["file"].as_string());
+    else if (event.first == "ui.favorite") {
+      favorite_set(store_.favorites, event.second["file"].as_string(), event.second["on"].as_bool());
+      store_.dirty = true;
+      save_layout();
+    }
     else {
       if (event.first == "link.received") {
         // Do not cover an editor that may contain unsaved work.
         received_preview_ = editor_mode_ ? std::string() : event.second["file"].as_string();
         received_preview_until_ = GetTickCount() + 15000;
-        if (!received_preview_.empty()) show_panel();
+        // Over a fullscreen game the notification is enough: the panel would take its focus.
+        if (!received_preview_.empty() && !fullscreen_app_running()) show_panel();
       }
       store_.handle_event(event.first, event.second);
     }
@@ -2033,7 +2173,8 @@ void UiHost::frame() {
   changed = store_.tick(now) || changed;
   const int64_t wall_ms = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count());
-  if (update_should_check(any_visible(), buffer_active_.load(std::memory_order_relaxed), panel_.update_checking, panel_.update_checked_ms, wall_ms))
+  if (update_should_check(any_visible(), buffer_active_.load(std::memory_order_relaxed), panel_.update_checking, panel_.update_checked_ms, wall_ms,
+                          !panel_.update_error.empty()))
     check_update(false);
   // A quit during a download leaves no pending installer. Resume it on this run even if today's check already happened.
   if (kAutoUpdate && !update_resume_checked_ && !panel_.update_checking &&
@@ -2057,6 +2198,7 @@ void UiHost::frame() {
       panel_.preview_index = 0;
       panel_.preview_zoom = false;
       panel_.preview_from_compact = false;
+      panel_.preview_fullscreen = false;
       panel_.preview_open = true;
       received_preview_.clear();
       // The event already asked for the panel; asking again from a later listing is what could put it
@@ -2065,6 +2207,7 @@ void UiHost::frame() {
     }
   }
   time_part(frame_report_, "replies and events", part);
+  sync_preview_fullscreen();
   part = GetTickCount();
   if (device_) {
     // A few textures a frame, not every decoded image at once: a library that scrolls into view
@@ -2114,6 +2257,10 @@ void UiHost::frame() {
       collect_glyphs(item.folder, glyphs_, grew);
       collect_glyphs(item.name, glyphs_, grew);
     }
+    for (const UiMedia& item : store_.recordings) {
+      collect_glyphs(item.folder, glyphs_, grew);
+      collect_glyphs(item.name, glyphs_, grew);
+    }
     for (const UiMedia& item : store_.screenshots) collect_glyphs(item.name, glyphs_, grew);
   }
   const std::string target = store_.status["capture"]["target"].as_string();
@@ -2131,9 +2278,17 @@ void UiHost::frame() {
   for (UiWindow* window : {main_.get(), tray_.get()}) {
     if (!window || !window->hwnd) continue;
     const RECT work = work_area_for(window->hwnd);
-    const float requested = window_dpi(window->hwnd) / 96.0f * kUiScale * ui_scale_percent_ / 100.0f;
+    const float requested = window_scale(window->tray, window_dpi(window->hwnd), ui_scale_percent_);
     const float next = window->tray ? requested : panel_scale_to_fit(requested, work.right - work.left, work.bottom - work.top);
     if (std::fabs(next - window->scale) < 0.0001f) continue;
+    if (!window->tray && preview_fullscreen_) {
+      // Full screen owns its monitor: a scale change rebuilds the fonts, never the window's place or size.
+      window->scale = next;
+      window->fonts_stale = true;
+      window->dirty = true;
+      changed = true;
+      continue;
+    }
     const float ratio = window->scale > 0 ? next / window->scale : 1.0f;
     WINDOWPLACEMENT placement{};
     placement.length = sizeof(placement);
@@ -2228,7 +2383,8 @@ void UiHost::frame() {
       wait_hint_ms_ = std::min<uint32_t>(wait_hint_ms_, static_cast<uint32_t>((gap - since_present) / 1000 + 1));
     }
     const bool images_due = images_busy && slow_frame_due(since_present) && (window->focused || since_present >= kUnfocusedGapUs);
-    const bool ambient_due = !held && (images_due || settle || animation_due || spinning);
+    const bool badge_due = window->update_badge_redraw_us != 0 && current_us >= window->update_badge_redraw_us;
+    const bool ambient_due = !held && (images_due || settle || animation_due || spinning || badge_due);
     // What is still pending sets the next pass: an animation's period, a spinner's 33 ms, thumbnails still loading, a settle frame.
     // A held window sets none of these: it draws at its retry's deadline, and a wake per animation period would be the poll it avoids.
     if (!held) {
@@ -2242,7 +2398,9 @@ void UiHost::frame() {
       // A pad edge draws at once: one refresh of waiting for the display's slot is a whole press's worth of delay.
       if (forced || pad_urgent || display_ready(*window, game_holds)) {
         part = GetTickCount();
-        note_reasons(forced, store_changed, window->dirty, window->moving, settle, animation.name, images_busy, retry);
+        note_reasons(forced, store_changed, window->dirty, window->moving, settle,
+                     badge_due ? "update_badge" : animation.name, images_busy, retry);
+        if (badge_due) window->update_badge_redraw_us = 0;
         render(*window, false, !game_holds);
         window->input_fresh = false;        // drawn: the input, if it was one, is answered
         if (settle) window->settle_us = 0;  // drawn: the frame that follows the input is answered
@@ -2254,12 +2412,17 @@ void UiHost::frame() {
         // the episode, and a strict-game window costs one pass per deadline, not a poll.
         if (retry) window->retry = retry_later(window->retry, current_us);
         if (urgent) window->dirty = true;  // the store's flag is cleared below, this one is not
+        if (badge_due) window->update_badge_redraw_us = current_us + kSpinnerMs * 1000;
       }
       // An asked-for frame may be followed by more: the loop waits for the display's next frame instead of sleeping. A window
       // without a target has nothing to wait for: its frame failed and is retried on the deadline.
       if (urgent_due && window->pace && window->target && !game_holds) paced = window;
     } else if (urgent) {
       window->dirty = true;  // capped while a game runs: the next pass draws it
+    }
+    if (!held && window->update_badge_redraw_us != 0) {
+      const auto wait_ms = static_cast<uint32_t>(std::max<int64_t>(1, (window->update_badge_redraw_us - now_us() + 999) / 1000));
+      wait_hint_ms_ = std::min(wait_hint_ms_, wait_ms);
     }
   }
   store_.dirty = false;
@@ -2337,10 +2500,10 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
         BX_LOG_WARN("the interface fonts were not found in %s; using ImGui's own", font_dir_.c_str());
         ImGui::GetIO().Fonts->Clear();
         ImFont* fallback = ImGui::GetIO().Fonts->AddFontDefault();
-        window.fonts = Fonts{fallback, fallback, fallback, fallback, fallback, fallback, fallback, fallback};
+        window.fonts = Fonts{fallback, fallback, fallback, fallback, fallback, fallback, fallback, fallback, fallback, fallback};
       }
       ImGui_ImplDX11_CreateDeviceObjects();
-      capitalise_glyphs(ImGui::GetIO().Fonts);
+      capitalise_glyphs(ImGui::GetIO().Fonts, window.fonts.reading != window.fonts.body ? window.fonts.reading : nullptr);
       window.fonts_stale = false;
       time_part(frame_report_, "building the fonts", fonts_started);
     }
@@ -2432,6 +2595,9 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
     const ImVec2 text_size = window.fonts.body->CalcTextSizeA(window.fonts.body->LegacySize, FLT_MAX, 0, label);
     draw->AddText(window.fonts.body, window.fonts.body->LegacySize,
                   ImVec2(center.x - text_size.x * 0.5f, center.y + px(24)), palette.ink, label);
+  }
+  if (!for_capture) {
+    window.update_badge_redraw_us = env.update_badge_redraw_ms ? now_us() + 1000LL * env.update_badge_redraw_ms : 0;
   }
   window.moving = anim_take();
   window.spinning = anim_take_slow();
@@ -2661,9 +2827,15 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
         return_from_editor();
       }
       return 0;
+    case kEditorExpand:
+      if (editor_mode_ && !window.tray) {
+        editor_expanded_ = !IsZoomed(hwnd);
+        ShowWindow(hwnd, editor_expanded_ ? SW_MAXIMIZE : SW_RESTORE);
+      }
+      return 0;
     case WM_NCCALCSIZE:
-      // The whole window is client area. The panel is never maximised: its own size ceiling holds it
-      // below the work area, so there is no special rectangle to apply here.
+      // The whole window is client area. Only an expanded editor is maximised, to exactly the work area
+      // (WM_GETMINMAXINFO), so there is no special rectangle to apply here.
       if (wparam) return 0;
       break;
     case WM_NCACTIVATE:
@@ -2673,6 +2845,8 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
       ScreenToClient(hwnd, &point);
       RECT client{};
       GetClientRect(hwnd, &client);
+      // A full screen preview has no resize border or draggable header: the whole window is the picture and its controls.
+      if (!window.tray && preview_fullscreen_) return HTCLIENT;
       if (!IsZoomed(hwnd)) {
         const int border = static_cast<int>(6 * window.scale);
         const bool left = point.x < border, right = point.x >= client.right - border;
@@ -2709,11 +2883,20 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
         info->ptMaxSize = info->ptMaxTrackSize;
         return 0;
       }
+      if (preview_fullscreen_) {
+        // Full screen preview owns the monitor: no panel ceiling may shrink the window back.
+        const RECT monitor = monitor_bounds(hwnd);
+        const LONG width = monitor.right - monitor.left, height = monitor.bottom - monitor.top;
+        info->ptMinTrackSize = POINT{width, height};
+        info->ptMaxTrackSize = POINT{width, height};
+        info->ptMaxSize = POINT{width, height};
+        return 0;
+      }
       const float scale = window.scale;
-      // The panel resizes within its own limits; the editor keeps its vertical resize range.
+      // The panel resizes within its own limits; the editor keeps its vertical resize range, or the work area when expanded.
       // The work area wins when it is smaller: there the panel is the work area and its own panes scroll.
       const RECT work = work_area_for(hwnd);
-      const PanelLimits limits = panel_limits(scale, work.right - work.left, work.bottom - work.top, editor_mode_);
+      const PanelLimits limits = panel_limits(scale, work.right - work.left, work.bottom - work.top, editor_mode_, editor_expanded_);
       info->ptMinTrackSize = POINT{limits.min_width, limits.min_height};
       info->ptMaxTrackSize = POINT{limits.max_width, limits.max_height};
       // No maximise: a maximise request lands on the ceiling, not on the screen.
@@ -2730,7 +2913,7 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
       // Whatever asks for a size - a drag, a snap, a programmatic move - gets one inside the limits.
       {
         auto* position = reinterpret_cast<WINDOWPOS*>(lparam);
-        if (!(position->flags & SWP_NOSIZE)) {
+        if (!(position->flags & SWP_NOSIZE) && !(!window.tray && preview_fullscreen_)) {
           const RECT work = work_area_for(hwnd);
           if (window.tray) {
             const QuickSize fitted =
@@ -2738,8 +2921,9 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
             position->cx = static_cast<int>(fitted.width);
             position->cy = static_cast<int>(fitted.height);
           } else {
-            const PanelSize fitted =
-                panel_clamp(position->cx, position->cy, panel_limits(window.scale, work.right - work.left, work.bottom - work.top, editor_mode_));
+            const PanelSize fitted = panel_clamp(
+                position->cx, position->cy,
+                panel_limits(window.scale, work.right - work.left, work.bottom - work.top, editor_mode_, editor_expanded_));
             position->cx = static_cast<int>(fitted.width);
             position->cy = static_cast<int>(fitted.height);
           }
@@ -2750,6 +2934,8 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
       // A double click on an edge or the header would maximize the panel. It may only be resized by dragging.
       return 0;
     case WM_SIZE:
+      // A drag on the titlebar restores a maximised window: the panel's limits come back with it.
+      if (!window.tray && wparam == SIZE_RESTORED && !IsZoomed(hwnd)) editor_expanded_ = false;
       if (editor_mode_ && !window.tray) size_editor();
       if (window.surface && wparam != SIZE_MINIMIZED) {
         RECT whole{};
@@ -2883,12 +3069,12 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
       break;
     case WM_DPICHANGED: {
       const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
-      // The interface is drawn a fifth larger on top of the monitor's DPI, and the window's size follows
+      // The interface is drawn larger on top of the monitor's DPI (window_scale), and the window's size follows
       // that: the scale is set here so the minimum size, the resize border and the hit test are right
       // before the next frame; the fonts and the style are rebuilt by the frame itself.
       const UINT dpi = LOWORD(wparam);  // the new DPI, which is what the message is about
       const RECT proposed_work = work_area_of(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST));
-      const float requested = (dpi ? dpi : window_dpi(hwnd)) / 96.0f * kUiScale * ui_scale_percent_ / 100.0f;
+      const float requested = window_scale(window.tray, dpi ? dpi : window_dpi(hwnd), ui_scale_percent_);
       window.scale = window.tray ? requested : panel_scale_to_fit(requested, proposed_work.right - proposed_work.left,
                                                                   proposed_work.bottom - proposed_work.top);
       window.fonts_stale = true;
@@ -2897,6 +3083,13 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
       window.fonts_due = true;
       window.dirty = true;
       window.settle_us = now_us() + kSettleUs;
+      if (!window.tray && preview_fullscreen_) {
+        // Full screen follows its monitor: the suggested place of a windowed panel is not used.
+        const RECT monitor = monitor_rect(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST));
+        SetWindowPos(hwnd, nullptr, monitor.left, monitor.top, monitor.right - monitor.left, monitor.bottom - monitor.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+      }
       if (!IsZoomed(hwnd)) {
         // Windows' suggested rectangle keeps the window's place and size in the new scale. It can still be
         // larger than the monitor it landed on (a 5K display to a 1080p one), so it is fitted to that
@@ -2932,7 +3125,12 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
       // covers is read again by WM_NCCALCSIZE.
       window.fonts_stale = true;
       window.dirty = true;
-      if (!IsZoomed(hwnd)) {
+      if (!window.tray && preview_fullscreen_) {
+        // A full screen preview keeps covering the monitor it lands on when a display changes or goes away.
+        const RECT monitor = monitor_bounds(hwnd);
+        SetWindowPos(hwnd, nullptr, monitor.left, monitor.top, monitor.right - monitor.left, monitor.bottom - monitor.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+      } else if (!IsZoomed(hwnd)) {
         RECT current{};
         GetWindowRect(hwnd, &current);
         const bool lost = MonitorFromRect(&current, MONITOR_DEFAULTTONULL) == nullptr;

@@ -219,12 +219,17 @@ public:
 
   ~PipeServer() { stop(); }
 
-  bool start(const std::string& name, FrameHandler on_frame, CloseHandler on_close, BusyHandler on_busy = {}) {
+  // Picks the commands that can take minutes (a Timeline save). They queue for a worker of their own.
+  using LongTest = std::function<bool(const std::string& payload)>;
+
+  bool start(const std::string& name, FrameHandler on_frame, CloseHandler on_close, BusyHandler on_busy = {},
+             LongTest is_long = {}) {
     if (running_) return false;
     name_ = name;
     on_frame_ = std::move(on_frame);
     on_close_ = std::move(on_close);
     on_busy_ = std::move(on_busy);
+    is_long_ = std::move(is_long);
     running_ = true;
     // A fixed pool of slots, each with its own instance and its own thread parked on it. The editor
     // holds a connection for its whole life, so there has to be room for more than one client.
@@ -234,6 +239,7 @@ public:
     // slot busy with a slow command is an instance no client can reach, and four slow commands
     // leave the server answering nobody while the engine is perfectly alive.
     start_workers(kWorkers);
+    if (is_long_) workers_.emplace_back([this] { worker_loop(pending_long_); });
     return true;
   }
 
@@ -516,11 +522,12 @@ private:
   // flooding client would hold all four slots and every other client would get no answer at all: a
   // command that still has no room is refused through the busy handler instead.
   void hand_to_worker(int client, const std::string& payload) {
+    const bool slow = is_long_ && is_long_(payload);
     {
       std::unique_lock<std::mutex> lock(pending_mutex_);
       const bool room = pending_room_.wait_for(lock, std::chrono::seconds(2), [&] {
-        return stopping_workers_ ||
-               (pending_.size() < kMaxPendingCommands && pending_bytes_ + payload.size() <= kMaxPendingBytes);
+        return stopping_workers_ || (pending_.size() + pending_long_.size() < kMaxPendingCommands &&
+                                     pending_bytes_ + payload.size() <= kMaxPendingBytes);
       });
       // Shutting down: the pipe this answer would go to is closing.
       if (stopping_workers_) return;
@@ -530,25 +537,26 @@ private:
         return;
       }
       pending_bytes_ += payload.size();
-      pending_.push_back({client, payload});
+      (slow ? pending_long_ : pending_).push_back({client, payload});
     }
-    pending_ready_.notify_one();
+    // All of them: the two kinds of worker wait on one signal, and waking one could wake the wrong kind.
+    pending_ready_.notify_all();
   }
 
   // The worker's loop: take a command, run it, take the next.
-  void worker_loop() {
+  void worker_loop(std::deque<std::pair<int, std::string>>& queue) {
     for (;;) {
       int client = 0;
       std::string payload;
       {
         std::unique_lock<std::mutex> lock(pending_mutex_);
-        pending_ready_.wait(lock, [&] { return stopping_workers_ || !pending_.empty(); });
-        if (stopping_workers_ && pending_.empty()) return;
-        if (pending_.empty()) continue;
-        client = pending_.front().first;
-        payload = pending_.front().second;
+        pending_ready_.wait(lock, [&] { return stopping_workers_ || !queue.empty(); });
+        if (stopping_workers_ && queue.empty()) return;
+        if (queue.empty()) continue;
+        client = queue.front().first;
+        payload = queue.front().second;
         pending_bytes_ -= payload.size();
-        pending_.pop_front();
+        queue.pop_front();
       }
       pending_room_.notify_one();
       if (on_frame_) guarded("a command", [&] { on_frame_(client, payload); });
@@ -557,7 +565,7 @@ private:
 
   void start_workers(int count) {
     for (int i = 0; i < count; ++i) {
-      workers_.emplace_back([this] { worker_loop(); });
+      workers_.emplace_back([this] { worker_loop(pending_); });
     }
   }
 
@@ -608,6 +616,7 @@ private:
   FrameHandler on_frame_;
   CloseHandler on_close_;
   BusyHandler on_busy_;
+  LongTest is_long_;
   std::atomic<bool> running_{false};
   std::atomic<int> next_client_{1};
   std::atomic<int> next_connection_{1};
@@ -617,6 +626,7 @@ private:
   std::map<int, std::shared_ptr<Client>> clients_;
   // The commands waiting for a worker.
   std::deque<std::pair<int, std::string>> pending_;
+  std::deque<std::pair<int, std::string>> pending_long_;
   size_t pending_bytes_ = 0;
   std::mutex pending_mutex_;
   std::condition_variable pending_ready_;

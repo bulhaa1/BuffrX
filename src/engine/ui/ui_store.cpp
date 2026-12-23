@@ -64,16 +64,10 @@ void UiStore::refresh_links() {
 void UiStore::handle_event(const std::string& name, const Json& data) {
   dirty = true;
   if (name == "status") {
-    // The automatic update speaks once when it becomes ready: a card the person sees even when the panel was
-    // closed while it downloaded.
+    // A ready update is announced by the badge and its sheet, or by the engine's card when no window is in
+    // front. Only a failure speaks here too.
     const Json& update = data["update"];
-    if (kAutoUpdate && update["state"].as_string() == "ready") {
-      const std::string version = update["version"].as_string();
-      if (!version.empty() && version != update_ready_toasted) {
-        update_ready_toasted = version;
-        toast(UiToast::success, "Update " + version + " is ready", "Restart BuffrX to install it");
-      }
-    } else if (kAutoUpdate && update["state"].as_string() == "failed") {
+    if (kAutoUpdate && update["state"].as_string() == "failed") {
       const std::string version = update["version"].as_string();
       if (!version.empty() && version != update_failed_toasted) {
         update_failed_toasted = version;
@@ -98,6 +92,8 @@ void UiStore::handle_event(const std::string& name, const Json& data) {
       toast(UiToast::success, "Screenshot saved", file_name(newest));
     }
     refresh_library();
+  } else if (name == "diagnostics.progress") {
+    selftest_percent = static_cast<int>(data["percent"].as_int());
   } else if (name == "hotkeys.captured") {
     pad_capture = data["chord"].as_string();
   } else if (name == "link.changed") {
@@ -144,7 +140,11 @@ bool UiStore::tick(uint32_t now) {
   // Closed windows read nothing: a save while the interface is hidden refreshes the library on open.
   if (library_pending_ && active && static_cast<int32_t>(now - library_due_) >= 0) {
     library_pending_ = false;
-    bridge_.call("clips.list", Json::object(), [this](bool ok, const Json& data, const std::string& error) {
+    const auto listed = [this] {
+      library_loaded = clips_loaded && recordings_loaded && screenshots_loaded;
+      dirty = true;
+    };
+    bridge_.call("clips.list", Json::object(), [this, listed](bool ok, const Json& data, const std::string& error) {
       if (ok) {
         clips = media(data, true);
         ++library_version;
@@ -160,16 +160,25 @@ bool UiStore::tick(uint32_t now) {
         if (learned) refresh_library(2000);
       }
       else toast(UiToast::error, "The library could not be read", error);
-      library_loaded = true;
-      dirty = true;
+      clips_loaded = true;
+      listed();
     });
-    bridge_.call("screenshots.list", Json::object(), [this](bool ok, const Json& data, const std::string&) {
+    bridge_.call("recordings.list", Json::object(), [this, listed](bool ok, const Json& data, const std::string& error) {
+      if (ok) {
+        recordings = media(data, true, true);
+        ++library_version;
+      }
+      else toast(UiToast::error, "The recordings could not be read", error);
+      recordings_loaded = true;
+      listed();
+    });
+    bridge_.call("screenshots.list", Json::object(), [this, listed](bool ok, const Json& data, const std::string&) {
       if (ok) {
         screenshots = media(data, false);
         ++library_version;
       }
-      library_loaded = true;
-      dirty = true;
+      screenshots_loaded = true;
+      listed();
     });
   }
   // The Timeline's sessions, read while its tab is open (the tab asks) and again whenever the engine says the
@@ -190,6 +199,7 @@ bool UiStore::tick(uint32_t now) {
           session.duration_ms = raw["duration_ms"].as_int();
           session.bytes = raw["bytes"].as_int();
           session.live = !current.empty() && session.id == current;
+          session.hdr = raw["hdr"].as_bool(false);
           for (const UiSession& old : sessions) {
             if (old.id == session.id) session.poster = old.poster;
           }
@@ -409,7 +419,7 @@ void UiStore::dismiss(int id) {
 
 std::string UiStore::theme() const { return config["theme"].as_string("clutch"); }
 
-std::vector<UiMedia> UiStore::media(const Json& items, bool clip) const {
+std::vector<UiMedia> UiStore::media(const Json& items, bool clip, bool recording) const {
   std::vector<UiMedia> out;
   const std::string thumbnails = hello["data_root"].as_string() + "\\thumbnails\\";
   for (const Json& item : items.items()) {
@@ -421,6 +431,8 @@ std::vector<UiMedia> UiStore::media(const Json& items, bool clip) const {
     entry.duration = item["duration"].as_double();
     entry.folder = item["folder"].as_string();
     entry.clip = clip;
+    entry.recording = recording || item["recording"].as_bool(false);
+    entry.hdr = item["hdr"].as_bool(false);
     // The protocol names a thumbnail by URL for the web page; this process reads the file itself.
     const std::string thumbnail = item["thumbnail"].as_string();
     if (!thumbnail.empty()) entry.thumbnail = thumbnails + file_name(thumbnail);

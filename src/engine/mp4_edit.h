@@ -24,11 +24,11 @@ MoovBox mp4_find_moov(const std::string& path);
 // The same `moov` with every picture and sound track starting `head_seconds` into its own media, so
 // a player presents the file from the cut rather than from the keyframe the copy began at. Empty
 // when the header holds no track it can trim. Pure: the caller writes the result back.
-std::vector<uint8_t> mp4_trim_moov(const std::vector<uint8_t>& moov, double head_seconds);
+std::vector<uint8_t> mp4_trim_moov(const std::vector<uint8_t>& moov, double head_seconds, double limit_seconds = 0.0);
 
 // Rewrites the file's own index so it presents its media `head_seconds` later, in place: only the
 // index is read and written, so a save several gigabytes long costs a seek. True when the file now
 // starts where the caller cut; a head of nothing is a no-op that succeeds.
-bool mp4_head_trim(const std::string& path, double head_seconds, std::string& error);
+bool mp4_head_trim(const std::string& path, double head_seconds, std::string& error, double limit_seconds = 0.0);
 
 }  // namespace bx

@@ -6,6 +6,7 @@
 #include <dpapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wincodec.h>
 #include <wtsapi32.h>
 
 #include <algorithm>
@@ -403,6 +404,10 @@ LRESULT PlatformWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
     }
     return 0;
   }
+  if (message == WM_DISPLAYCHANGE) {
+    if (on_command_) on_command_(kDisplayChanged);
+    return 0;
+  }
   if (message == WM_POWERBROADCAST) {
     // Sleep and wake. The recovery is a full pipeline rebuild - seconds, and under the engine lock - so this
     // thread only reports what happened; the handler queues the action, exactly as a hotkey does.
@@ -744,7 +749,7 @@ void PlatformWindow::show_tray_menu() {
   menu_entries_.clear();
   MenuEntry header = entry(0, "BuffrX", "", 2);
   header.right = running ? L"REC " + clock_text(state.running_seconds)
-                         : upper(wide_path(state.buffer_state == "on" ? "buffer on" : state.buffer_state == "off" ? "buffer off" : state.buffer_state));
+                         : upper(wide_path(state.buffer_state == "on" ? "buffer on" : state.buffer_state == "off" ? "buffer off" : state.buffer_state == "waiting" ? "waiting for a game" : state.buffer_state));
   header.hot = running;
   menu_entries_.push_back(header);
   menu_entries_.push_back(entry(kMenuOpenUi, "Expand BuffrX"));
@@ -766,7 +771,7 @@ void PlatformWindow::show_tray_menu() {
   menu_entries_.push_back(entry(kMenuTimeline, "Timeline"));
   menu_entries_.push_back(separator());
   MenuEntry buffer = entry(kMenuToggleBuffer, "Buffer", "", 3);
-  buffer.checked = state.buffer_state == "on" || state.buffer_state == "starting";
+  buffer.checked = state.buffer_state == "on" || state.buffer_state == "starting" || state.buffer_state == "waiting";
   menu_entries_.push_back(buffer);
   menu_entries_.push_back(separator());
   menu_entries_.push_back(entry(kMenuOpenClipsFolder, "Open clips folder"));
@@ -1045,6 +1050,44 @@ std::string& last_copied() {
   static std::string text;
   return text;
 }
+
+template <typename T>
+void release_com(T*& object) {
+  if (object) {
+    object->Release();
+    object = nullptr;
+  }
+}
+
+// A DROPFILES header followed by a double-null-terminated list of wide paths: what Explorer, Discord and
+// every chat client paste as files. Shared by the file-only and the screenshot clipboard writes.
+HGLOBAL make_file_drop(const std::vector<std::string>& files) {
+  std::wstring list;
+  for (const std::string& file : files) {
+    list += wide_path(bx::native_path(file));  // the shell wants the separator the shell uses
+    list.push_back(L'\0');
+  }
+  list.push_back(L'\0');
+  const size_t bytes = sizeof(DROPFILES) + list.size() * sizeof(wchar_t);
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+  if (!memory) return nullptr;
+  auto* drop = static_cast<DROPFILES*>(GlobalLock(memory));
+  drop->pFiles = sizeof(DROPFILES);
+  drop->fWide = TRUE;
+  std::memcpy(reinterpret_cast<char*>(drop) + sizeof(DROPFILES), list.data(), list.size() * sizeof(wchar_t));
+  GlobalUnlock(memory);
+  return memory;
+}
+
+// Another app may be holding the clipboard. Five tries, 20 ms apart: a screenshot must never block a
+// worker for long if Explorer or a chat client is reading the clipboard at the same moment.
+bool open_clipboard_with_retry() {
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    if (OpenClipboard(nullptr)) return true;
+    if (attempt < 4) Sleep(20);
+  }
+  return false;
+}
 }  // namespace
 
 bool copy_text_to_clipboard(const std::string& text) {
@@ -1069,23 +1112,9 @@ bool copy_text_to_clipboard(const std::string& text) {
 std::string last_copied_text() { return last_copied(); }
 
 bool copy_files_to_clipboard(const std::vector<std::string>& files) {
-  // CF_HDROP: a DROPFILES header followed by a double-null-terminated list of wide paths, the format
-  // Explorer, Discord and every chat client paste as files.
-  std::wstring list;
-  for (const std::string& file : files) {
-    list += wide_path(bx::native_path(file));  // the shell formats want the separator the shell uses
-    list.push_back(L'\0');
-  }
-  list.push_back(L'\0');
-  const size_t bytes = sizeof(DROPFILES) + list.size() * sizeof(wchar_t);
-  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+  HGLOBAL memory = make_file_drop(files);
   if (!memory) return false;
-  auto* drop = static_cast<DROPFILES*>(GlobalLock(memory));
-  drop->pFiles = sizeof(DROPFILES);
-  drop->fWide = TRUE;
-  std::memcpy(reinterpret_cast<char*>(drop) + sizeof(DROPFILES), list.data(), list.size() * sizeof(wchar_t));
-  GlobalUnlock(memory);
-  if (!OpenClipboard(nullptr)) {
+  if (!open_clipboard_with_retry()) {
     GlobalFree(memory);
     return false;
   }
@@ -1096,9 +1125,119 @@ bool copy_files_to_clipboard(const std::vector<std::string>& files) {
   return ok;
 }
 
+bool copy_screenshot_to_clipboard(const std::string& path, std::string& error) {
+  // The screenshot worker owns no COM apartment; WIC is COM, like the encoder already used to save the file.
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const bool uninitialize = SUCCEEDED(com);
+  struct ComGuard {
+    bool active;
+    ~ComGuard() {
+      if (active) CoUninitialize();
+    }
+  } guard{uninitialize};
+
+  IWICImagingFactory* factory = nullptr;
+  IWICBitmapDecoder* decoder = nullptr;
+  IWICBitmapFrameDecode* frame = nullptr;
+  IWICFormatConverter* converter = nullptr;
+  HGLOBAL dib = nullptr;
+  HGLOBAL drop = nullptr;
+  bool ok = false;
+  do {
+    const HRESULT made =
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (FAILED(made) || !factory) {
+      error = "Windows imaging component unavailable";
+      break;
+    }
+    const std::wstring wide = wide_path(path);
+    if (FAILED(factory->CreateDecoderFromFilename(wide.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad,
+                                                  &decoder))) {
+      error = "could not read the screenshot image";
+      break;
+    }
+    if (FAILED(decoder->GetFrame(0, &frame))) {
+      error = "the image has no frame";
+      break;
+    }
+    if (FAILED(factory->CreateFormatConverter(&converter))) {
+      error = "could not prepare the image";
+      break;
+    }
+    // BGRA top-down is exactly what CF_DIB needs for a 32-bit BI_RGB bitmap.
+    if (FAILED(converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+      error = "could not convert the image";
+      break;
+    }
+    UINT width = 0;
+    UINT height = 0;
+    if (FAILED(converter->GetSize(&width, &height)) || !width || !height) {
+      error = "the image has no size";
+      break;
+    }
+    const size_t stride = static_cast<size_t>(width) * 4;
+    std::vector<uint8_t> pixels(stride * height);
+    if (FAILED(converter->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(pixels.size()),
+                                     pixels.data()))) {
+      error = "could not read the image pixels";
+      break;
+    }
+    dib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + pixels.size());
+    drop = make_file_drop({path});
+    if (!dib || !drop) {
+      error = "no memory for the clipboard image";
+      break;
+    }
+    auto* header = static_cast<BITMAPINFOHEADER*>(GlobalLock(dib));
+    header->biSize = sizeof(BITMAPINFOHEADER);
+    header->biWidth = static_cast<LONG>(width);
+    header->biHeight = -static_cast<LONG>(height);  // top-down, as WIC delivered the pixels
+    header->biPlanes = 1;
+    header->biBitCount = 32;
+    header->biCompression = BI_RGB;
+    header->biSizeImage = static_cast<DWORD>(pixels.size());
+    std::memcpy(header + 1, pixels.data(), pixels.size());
+    GlobalUnlock(dib);
+
+    if (!open_clipboard_with_retry()) {
+      // One line, then give up: a locked clipboard is not worth holding a worker or the engine lock.
+      BX_LOG_WARN("screenshot: the clipboard stayed locked; the image was not copied");
+      error.clear();
+      break;
+    }
+    EmptyClipboard();
+    // A successful SetClipboardData hands ownership to the clipboard; only free what it refused.
+    ok = true;
+    if (SetClipboardData(CF_DIB, dib)) dib = nullptr;
+    else ok = false;
+    if (ok) {
+      if (SetClipboardData(CF_HDROP, drop)) drop = nullptr;
+      else ok = false;
+    }
+    CloseClipboard();
+    if (!ok) error = "the clipboard refused the screenshot";
+  } while (false);
+
+  release_com(converter);
+  release_com(frame);
+  release_com(decoder);
+  release_com(factory);
+  if (dib) GlobalFree(dib);
+  if (drop) GlobalFree(drop);
+  return ok;
+}
+
 namespace {
-// The one picker: folders for the saves, a single *.exe for the games list.
-std::string pick_path(const std::string& title, const std::string& start, bool folders) {
+const COMDLG_FILTERSPEC kProgramFilters[] = {{L"Programs (*.exe)", L"*.exe"}, {L"All files (*.*)", L"*.*"}};
+const COMDLG_FILTERSPEC kSoundFilters[] = {
+    {L"Sounds (*.wav;*.mp3;*.ogg;*.opus;*.flac;*.m4a;*.aac)",
+     L"*.wav;*.mp3;*.ogg;*.opus;*.flac;*.m4a;*.aac"},
+    {L"All files (*.*)", L"*.*"}};
+
+// The one picker: folders for the saves, a single file with the caller's filter list for programs and sounds.
+std::string pick_path(const std::string& title, const std::string& start, bool folders,
+                      const COMDLG_FILTERSPEC* filters, UINT filter_count) {
   std::string chosen;
   const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   IFileOpenDialog* dialog = nullptr;
@@ -1107,9 +1246,8 @@ std::string pick_path(const std::string& title, const std::string& start, bool f
     dialog->GetOptions(&options);
     dialog->SetOptions(options | (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST) | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     dialog->SetTitle(wide_path(title).c_str());
-    if (!folders) {
-      COMDLG_FILTERSPEC filter[] = {{L"Programs (*.exe)", L"*.exe"}, {L"All files (*.*)", L"*.*"}};
-      dialog->SetFileTypes(2, filter);
+    if (!folders && filters && filter_count > 0) {
+      dialog->SetFileTypes(filter_count, filters);
       dialog->SetFileTypeIndex(1);
     }
     IShellItem* folder = nullptr;
@@ -1136,11 +1274,15 @@ std::string pick_path(const std::string& title, const std::string& start, bool f
 }  // namespace
 
 std::string pick_folder(const std::string& title, const std::string& start) {
-  return pick_path(title, start, true);
+  return pick_path(title, start, true, nullptr, 0);
 }
 
 std::string pick_executable(const std::string& title, const std::string& start) {
-  return pick_path(title, start, false);
+  return pick_path(title, start, false, kProgramFilters, 2);
+}
+
+std::string pick_sound(const std::string& title, const std::string& start) {
+  return pick_path(title, start, false, kSoundFilters, 2);
 }
 
 bool set_launch_on_startup(bool enabled, const std::string& exe_path) {
@@ -1184,6 +1326,76 @@ bool process_is_elevated() {
   return ok && elevation.TokenIsElevated != 0;
 }
 
+TargetElevation process_target_elevation(uint32_t pid) {
+  if (pid == 0) return TargetElevation::unknown;
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+  if (!process) {
+    // A process that refuses even a query-limited handle is protected (kernel anti-cheat strips access on purpose),
+    // which says nothing about elevation: blocking the hook on that would refuse a game OBS hooks. Unknown, not elevated.
+    return TargetElevation::unknown;
+  }
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) {
+    const DWORD error = GetLastError();
+    CloseHandle(process);
+    return error == ERROR_ACCESS_DENIED ? TargetElevation::access_denied : TargetElevation::unknown;
+  }
+  TOKEN_ELEVATION elevation{};
+  DWORD size = sizeof(elevation);
+  const bool ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) != 0;
+  const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(token);
+  CloseHandle(process);
+  if (!ok) return error == ERROR_ACCESS_DENIED ? TargetElevation::access_denied : TargetElevation::unknown;
+  return elevation.TokenIsElevated != 0 ? TargetElevation::elevated : TargetElevation::not_elevated;
+}
+
+std::string process_image_stamp(uint32_t pid) {
+  if (pid == 0) return "";
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+  if (!process) return "";
+  std::wstring path(32768, L'\0');
+  DWORD length = static_cast<DWORD>(path.size());
+  std::string out;
+  if (QueryFullProcessImageNameW(process, 0, path.data(), &length) && length > 0) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) {
+      const uint64_t size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+      const uint64_t written = (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                               info.ftLastWriteTime.dwLowDateTime;
+      out = std::to_string(size) + ":" + std::to_string(written);
+    }
+  }
+  CloseHandle(process);
+  return out;
+}
+
+bool ProcessExitWatch::open(uint32_t pid) {
+  close();
+  if (pid == 0) return false;
+  HANDLE handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+  if (!handle) return false;  // one try: a process that cannot be opened is never watched
+  handle_ = handle;
+  return true;
+}
+
+bool ProcessExitWatch::exited(uint32_t& code) {
+  if (!handle_) return false;
+  // A real exit code 259 is indistinguishable from STILL_ACTIVE, so the zero-time wait decides whether the process
+  // ended first; the code is read only after that.
+  if (WaitForSingleObject(handle_, 0) != WAIT_OBJECT_0) return false;
+  DWORD raw = 0;
+  if (!GetExitCodeProcess(handle_, &raw)) return false;
+  code = static_cast<uint32_t>(raw);
+  return true;
+}
+
+void ProcessExitWatch::close() {
+  if (!handle_) return;
+  CloseHandle(handle_);
+  handle_ = nullptr;
+}
+
 DWORD relaunch_as_administrator() {
   std::vector<wchar_t> path(32768, L'\0');
   const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -1212,6 +1424,20 @@ int64_t system_free_memory_mb() {
   status.dwLength = sizeof(status);
   if (!GlobalMemoryStatusEx(&status)) return -1;
   return static_cast<int64_t>(status.ullAvailPhys) / (1024 * 1024);
+}
+
+bool process_loopback_supported() {
+  using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+  static const bool supported = [] {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto rtl_get_version =
+        ntdll ? reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion")) : nullptr;
+    if (!rtl_get_version) return false;
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize = sizeof(info);
+    return rtl_get_version(&info) == 0 && info.dwBuildNumber >= 19041;
+  }();
+  return supported;
 }
 
 namespace {

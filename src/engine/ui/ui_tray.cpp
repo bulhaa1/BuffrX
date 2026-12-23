@@ -1,6 +1,6 @@
 // The tray panel (the quick panel): opens by the tray icon and stays until its minimize or close button, Esc or the tray icon (on top only while pinned). Everything a player wants without
 // opening BuffrX, set out as a launcher: the buffer as it fills, a run list worked from the keyboard
-// (up and down to move, Enter to run), every save (clips and screenshots, newest first, scrolled), and a hint bar saying
+// (up and down to move, Enter to run), every save (clips, recordings and screenshots, newest first, scrolled), and a hint bar saying
 // which keys do what. One window with a 2 px accent frame, as a focused window has on a tiling desktop. The window is moved by its
 // header and sized from its edges, about 30% either side of the size it opens at (ui_window_math.h); everything here lays out from
 // the width and height it is given.
@@ -31,23 +31,24 @@ struct RunItem {
 // A paging key's request for the saves' list, in pages (a large number is the top or the bottom); the list applies it on the next frame.
 float list_scroll = 0.0f;
 
-// The saves of one tab (0 clips, 1 screenshots), newest first. Pointers into the store's list, rebuilt when a list arrives (a
+// The saves of one tab (0 clips, 1 recordings, 2 screenshots), newest first. Pointers into the store's list, rebuilt when a list arrives (a
 // thumbnail's reply edits an item in place, so a pointer stays good) - sorting a long library every frame is what a scrolled
 // list cannot afford.
 int saves_tab = 0;
 const std::vector<const UiMedia*>& saves_of(const UiStore& store, int tab) {
-  static std::vector<const UiMedia*> lists[2];
-  static int versions[2] = {-1, -1};
-  static size_t sizes[2] = {0, 0};
-  const std::vector<UiMedia>& source = tab == 0 ? store.clips : store.screenshots;
-  if (versions[tab] != store.library_version || sizes[tab] != source.size()) {
+  static std::vector<const UiMedia*> lists[3];
+  static int versions[3] = {-1, -1, -1};
+  static size_t sizes[3] = {0, 0, 0};
+  const size_t stamp = store.clips.size() + store.recordings.size() + store.screenshots.size();
+  if (versions[tab] != store.library_version || sizes[tab] != stamp) {
     lists[tab].clear();
-    lists[tab].reserve(source.size());
+    lists[tab].reserve(stamp);
+    const std::vector<UiMedia>& source = tab == 0 ? store.clips : tab == 1 ? store.recordings : store.screenshots;
     for (const UiMedia& item : source)
       if (!shared_item(item)) lists[tab].push_back(&item);  // received files live under Shared, in the panel
     std::stable_sort(lists[tab].begin(), lists[tab].end(), [](const UiMedia* a, const UiMedia* b) { return a->mtime > b->mtime; });
     versions[tab] = store.library_version;
-    sizes[tab] = source.size();
+    sizes[tab] = stamp;
   }
   return lists[tab];
 }
@@ -55,7 +56,7 @@ const std::vector<const UiMedia*>& saves_of(const UiStore& store, int tab) {
 // Whether the library holds anything a link brought in for this tab: the empty list then has a better
 // sentence than "nothing saved yet", because the saves exist, under Shared in the panel.
 bool has_shared(const UiStore& store, int tab) {
-  const std::vector<UiMedia>& source = tab == 0 ? store.clips : store.screenshots;
+  const std::vector<UiMedia>& source = tab == 0 ? store.clips : tab == 1 ? store.recordings : store.screenshots;
   for (const UiMedia& item : source)
     if (shared_item(item)) return true;
   return false;
@@ -70,9 +71,11 @@ bool cursor_moved = false;
 // A save plays in the viewer of BuffrX itself (never the machine's default player): in the main panel's preview, the same
 // place a screenshot opens.
 void open_save(ViewEnv& env, const UiMedia& item) {
-  // The viewer pages through what the list could show, so a left or right never lands on a hidden shared file.
+  // The viewer pages through what the tab could show, so a left or right never lands on a hidden shared file.
   std::vector<UiMedia> list;
-  for (const UiMedia& save : item.clip ? env.store.clips : env.store.screenshots)
+  const std::vector<UiMedia>& source =
+      item.clip ? (item.recording ? env.store.recordings : env.store.clips) : env.store.screenshots;
+  for (const UiMedia& save : source)
     if (!shared_item(save)) list.push_back(save);
   open_preview(env, item, list);
   env.panel.preview_from_compact = true;
@@ -97,7 +100,7 @@ void recent_row(ViewEnv& env, const UiMedia& item, int index, float w, float row
     }
   }
   // The picture gives way before the words do when the window is narrow.
-  const ImVec2 thumb_size(std::round(std::clamp(w * 0.3f, px(50), px(62))), row_h);
+  const ImVec2 thumb_size(std::round(std::clamp(w * 0.3f, px(50), px(63))), row_h);
   // The whole row plays it, not the square alone. The buttons on the right are submitted over this one and take the click
   // where they sit.
   ImGui::SetNextItemAllowOverlap();
@@ -120,10 +123,10 @@ void recent_row(ViewEnv& env, const UiMedia& item, int index, float w, float row
   const float block = fonts().label->LegacySize + ImGui::GetStyle().ItemSpacing.y + fonts().tiny->LegacySize;
   ImGui::SetCursorScreenPos(ImVec2(text_x, min.y + std::floor((row_h - block) / 2)));
   ImGui::BeginGroup();
-  // The name is the row's own: a rename shows here and on the panel's cards, not only in a tooltip.
-  const std::string title = (item.clip ? format_duration(item.duration) + " " : std::string()) + item.name;
+  // The name is the row's own (a rename shows here), without the file's stamp: the line under it says when.
+  const std::string title = (item.clip ? format_duration(item.duration) + " " : std::string()) + short_title(item.name);
   text_ellipsis(fonts().label, p.ink, title, text_w);
-  const std::string when = format_when(item.mtime, now);
+  const std::string when = format_when(item.mtime, now, true);
   const std::string meta = when + " \xC2\xB7 " + format_bytes(static_cast<double>(item.size));
   text_ellipsis(fonts().tiny, p.muted, text_width(fonts().tiny, meta) <= text_w ? meta : when, text_w);
   ImGui::EndGroup();
@@ -135,7 +138,8 @@ void recent_row(ViewEnv& env, const UiMedia& item, int index, float w, float row
   if (icon_button("##share", "share", "Share (S)", false, 24, 12)) open_share(env, item);
   ImGui::SameLine(0, 0);
   if (icon_button("##reveal", "folder", "Show in folder", false, 24, 12))
-    run_media_action(env, "reveal", item, item.clip ? store.clips : store.screenshots);
+    run_media_action(env, "reveal", item,
+                     item.clip ? (item.recording ? store.recordings : store.clips) : store.screenshots);
   // The row is one item to the list's clipper, whatever was placed inside it.
   ImGui::SetCursorScreenPos(min);
   ImGui::Dummy(ImVec2(w, row_h));
@@ -190,6 +194,9 @@ void draw_tray(ViewEnv& env) {
 
   const std::string state = !store.connected ? "disconnected" : status["buffer_state"].as_string("off");
   const bool on = state == "on";
+  // Games only: the buffer is wanted and waits for a game. It is not "off" - the switch is on and says what it waits for.
+  const buffrx::GameOnlyShow games = game_only_state(status, store.config);
+  const bool waiting = games == buffrx::GameOnlyShow::waiting;
 
   // Header. The empty part of it drags the window; the buttons do not.
   const float header = px(34);
@@ -219,7 +226,7 @@ void draw_tray(ViewEnv& env) {
                   update_text.c_str());
   }
   ImGui::SetCursorScreenPos(ImVec2(display.x - side - px(112), frame + (header - px(28)) / 2));
-  if (icon_button("##pin", "pin", env.shell.pinned() ? "Unpin: let other windows cover it" : "Pin on top of other windows (steps aside for a fullscreen game)",
+  if (icon_button("##pin", "pin", env.shell.pinned() ? "Unpin" : "Keep on top",
                   env.shell.pinned(), 28, 14)) {
     env.shell.set_pinned(!env.shell.pinned());
   }
@@ -253,14 +260,19 @@ void draw_tray(ViewEnv& env) {
   // The buffer: the seconds, the switch, the ring filling in cells.
   {
     const std::string codec = lower_ascii(codec_name(store.config["codec"].as_string("h264")));
-    const std::string aside = on ? codec + " \xC2\xB7 " + std::to_string(status["capture"]["fps"].as_int()) + " fps" : std::string();
+    std::string aside = on ? codec + " \xC2\xB7 " + std::to_string(status["capture"]["fps"].as_int()) + " fps" : std::string();
+    // The mode is named wherever the buffer is, so a buffer that waits for a game never reads as a switch that does nothing.
+    if (games != buffrx::GameOnlyShow::off) aside = aside.empty() ? "games only" : "games only \xC2\xB7 " + aside;
+    // The capture method belongs next to the buffer: a game that fell back to a window reads "window", never "hook".
+    const std::string method = status["stats"]["capture_method"].as_string();
+    if (on && capture_delivers(method)) aside = aside.empty() ? method : aside + " \xC2\xB7 " + method;
     begin_pane("##buffer", "buffer", ImVec2(-1, 0), zone == 2, aside);
     const float w = ImGui::GetContentRegionAvail().x;
     const double filled = status["stats"]["ring"]["filled"].as_double();
     const double seconds = store.config["buffer_seconds"].as_double(status["stats"]["ring"]["seconds"].as_double(60));
     const ImVec2 at = ImGui::GetCursorScreenPos();
     ImDrawList* pane = ImGui::GetWindowDrawList();
-    const std::string big = on ? format_span(filled) : state == "starting" ? "..." : "off";
+    const std::string big = on ? format_span(filled) : state == "starting" ? "..." : waiting ? "waiting" : "off";
     // The switch as two cells, on and off, the live one filled; the seconds end where it begins.
     const float cell_h = px(22);
     const float on_w = text_width(fonts().label, "on") + px(16), off_w = text_width(fonts().label, "off") + px(16);
@@ -283,13 +295,17 @@ void draw_tray(ViewEnv& env) {
     }
     {
       ImGui::SetCursorScreenPos(min);
-      const bool busy = !store.connected || state == "starting" || state == "stopping";
+      // A buffer still waiting for its first frame can be stopped: the switch used to go dead for exactly the state a person
+      // wants out of.
+      const bool busy = !store.connected || state == "stopping";
       ImGui::BeginDisabled(busy);
       const bool pressed = ImGui::InvisibleButton("##switch", ImVec2(on_w + off_w, cell_h));
       const bool hovered = ImGui::IsItemHovered();
       ImGui::EndDisabled();
-      tooltip(on ? "Stop the buffer" : "Start the buffer");
-      const bool lit = on || state == "starting";
+      const bool lit = on || state == "starting" || waiting;
+      tooltip(waiting ? "Waiting for a game. Press to stop."
+              : state == "starting" ? "Starting. Press to stop."
+              : on ? "Stop the buffer" : "Start the buffer");
       pane->AddRectFilled(min, ImVec2(min.x + on_w, min.y + cell_h), lit ? p.accent : 0);
       pane->AddRectFilled(ImVec2(min.x + on_w, min.y), ImVec2(min.x + on_w + off_w, min.y + cell_h), lit ? 0 : p.raised);
       pane->AddRect(min, ImVec2(min.x + on_w + off_w, min.y + cell_h), hovered ? p.muted : p.line);
@@ -403,17 +419,22 @@ void draw_tray(ViewEnv& env) {
   {
     const float remaining = std::max(px(96), ImGui::GetContentRegionAvail().y - px(1));
     begin_pane("##recent", "recent", ImVec2(-1, remaining), zone == 1);
-    // Clips and screenshots apart, each with its count, in the smallest cells the panel has; "Shots" when the window is too
-    // narrow for the whole word.
+    // Clips, recordings and screenshots apart, each with its count, in the smallest cells the panel has; shorter words
+    // only when the window is too narrow for them.
     {
       const std::string clips = "Clips " + std::to_string(saves_of(store, 0).size());
-      std::string shots = "Screenshots " + std::to_string(saves_of(store, 1).size());
+      std::string recordings = "Recordings " + std::to_string(saves_of(store, 1).size());
+      std::string shots = "Screenshots " + std::to_string(saves_of(store, 2).size());
       const float avail = ImGui::GetContentRegionAvail().x;
-      if (text_width(fonts().small, clips) + text_width(fonts().small, shots) + px(32) > avail) {
-        shots = "Shots " + std::to_string(saves_of(store, 1).size());
-      }
+      const auto fit = [&] {
+        return text_width(fonts().small, clips) + text_width(fonts().small, recordings) + text_width(fonts().small, shots) +
+                   px(48) <=
+               avail;
+      };
+      if (!fit()) shots = "Shots " + std::to_string(saves_of(store, 2).size());
+      if (!fit()) recordings = "Recs " + std::to_string(saves_of(store, 1).size());
       int chosen = saves_tab;
-      if (segmented("##savestab", {clips, shots}, chosen, 0.0f, 24, fonts().small, 8) && chosen != saves_tab) {
+      if (segmented("##savestab", {clips, recordings, shots}, chosen, 0.0f, 24, fonts().small, 8) && chosen != saves_tab) {
         saves_tab = chosen;
         zone = 1;
         saves_cursor = 0;
@@ -431,13 +452,17 @@ void draw_tray(ViewEnv& env) {
       const int tab_vertex = tab_draw->VtxBuffer.Size;
       const std::string message =
           has_shared(store, saves_tab)
-              ? (saves_tab == 0 ? "Received clips are under Shared in the panel." : "Received screenshots are under Shared in the panel.")
-              : (saves_tab == 0 ? "No clips yet. Save clip keeps the last moments." : "No screenshots yet. Screenshot takes one.");
+              ? (saves_tab == 0   ? "Received clips are under Shared in the panel."
+                 : saves_tab == 1 ? "Received recordings are under Shared in the panel."
+                                  : "Received screenshots are under Shared in the panel.")
+              : (saves_tab == 0   ? "No clips yet. Save clip keeps the last moments."
+                 : saves_tab == 1 ? "No recordings yet. Record saves one."
+                                  : "No screenshots yet. Screenshot takes one.");
       text_wrapped(fonts().small, p.muted, message, area.x);
       fade_since(tab_draw, tab_vertex, tab_t);
       shift_since(tab_draw, tab_vertex, px(6) * (1.0f - tab_t) * tab_direction, 0.0f);
     } else {
-      const float row_h = px(40);
+      const float row_h = px(41);
       const int64_t now = static_cast<int64_t>(std::time(nullptr));
       ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
       ImGui::BeginChild("##recentlist", ImVec2(0, area.y), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
@@ -507,9 +532,9 @@ void draw_tray(ViewEnv& env) {
       if (pressed(ImGuiKey_PageUp)) move(saves_cursor - 4);
       if (pressed(ImGuiKey_Home)) move(0);
       if (pressed(ImGuiKey_End)) move(saves_count - 1);
-      // Left and Right change tab, from either side of it.
+      // Left and Right change tab through clips, recordings and screenshots, wrapping round.
       if (pressed(ImGuiKey_LeftArrow) || pressed(ImGuiKey_RightArrow)) {
-        saves_tab = pressed(ImGuiKey_RightArrow) ? 1 : 0;
+        saves_tab = (saves_tab + (pressed(ImGuiKey_RightArrow) ? 1 : 2)) % 3;
         anim_touch();  // The keyboard changes tabs after the list was drawn.
         saves_cursor = 0;
         list_scroll = -1000.0f;
@@ -532,7 +557,14 @@ void draw_tray(ViewEnv& env) {
   draw->AddLine(ImVec2(frame, top), ImVec2(display.x - frame, top), p.line);
   // The keys of the focused part, most useful first, on one line at every width.
   const TrayHint* hints = zone == 0 ? kRunHints : zone == 2 ? kBufferHints : kSaveHints;
-  const int hint_count = zone == 0 ? kRunHintCount : zone == 2 ? kBufferHintCount : kSaveHintCount;
+  int hint_count = zone == 0 ? kRunHintCount : zone == 2 ? kBufferHintCount : kSaveHintCount;
+  // The update badge takes room from a narrow bar: the last hint goes rather than running under it.
+  const auto hints_need = [&] {
+    float need = px(2) * static_cast<float>(hint_count - 1);
+    for (int h = 0; h < hint_count; ++h) need += hint_width(hints[h]);
+    return need;
+  };
+  while (hint_count > 1 && hints_need() > hints_right - hints_x) --hint_count;
   const float hint_step = hint_gap(hints, hint_count, hints_right - hints_x);
   const float ty = top + (hints_h - fonts().small->LegacySize) / 2;
   float x = hints_x;

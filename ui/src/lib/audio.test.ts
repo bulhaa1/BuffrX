@@ -5,13 +5,16 @@ import {
   audioDefaults,
   audioIsEdited,
   audioLayout,
+  audioRoleFromEngine,
   audioRows,
   audibleRows,
+  backupPlaysAsRecorded,
   elementGain,
   exportGains,
   extraGain,
   extraTracks,
   heardPeaks,
+  isolatedTracks,
   isUnknownMultitrack,
   joinSoundProblem,
   mixIsDerived,
@@ -22,11 +25,13 @@ import {
   trackName,
   wheelLevel,
   whenPlayable,
+  type AudioRole,
   type AudioTrack,
   type PlayableSource,
 } from './audio.ts'
+import { clipExportInput, newClip, playsAsRecorded } from './sequence.ts'
 
-const track = (index: number, role: string, title: string, sources: string[]): AudioTrack => ({ index, channels: 2, title, role, sources })
+const track = (index: number, role: AudioRole, title: string, sources: string[]): AudioTrack => ({ index, channels: 2, title, role, sources })
 
 /** Peaks are floats: compare the mixed lane to six places, so a sum is a value, not a rounding bit. */
 const rounded = (values: number[] | undefined) => values?.map((value) => Math.round(value * 1e6) / 1e6)
@@ -70,6 +75,113 @@ test('a BuffrX sidecar with every source on its own track is complete', () => {
   assert.equal(mixIsDerived(layout), true)
 })
 
+/** A device recording whose separate-only app track is kept beside the ordinary stems. */
+const withIsolated: AudioTrack[] = [
+  track(1, 'mix', 'BuffrX Mix', ['desktop', 'microphone']),
+  track(2, 'desktop', 'BuffrX Desktop', ['desktop']),
+  track(3, 'microphone', 'BuffrX Microphone', ['microphone']),
+  track(4, 'isolated', 'BuffrX Discord', ['app:Discord.exe']),
+]
+
+test('an isolated sidecar role is preserved through conversion and types', () => {
+  assert.equal(audioRoleFromEngine('isolated'), 'isolated')
+  assert.equal(audioRoleFromEngine('mix'), 'mix')
+  assert.equal(audioRoleFromEngine('track'), 'track')
+  // Conservative: an unknown or malformed role reads as an unlabelled track, never an aggregate or isolated stem.
+  assert.equal(audioRoleFromEngine('future-role'), 'track')
+  assert.equal(audioRoleFromEngine(undefined), 'track')
+  assert.equal(trackName(withIsolated[3], 3), 'Discord')
+  assert.deepEqual(isolatedTracks(withIsolated), [false, false, false, true])
+})
+
+test('isolated tracks are ignored for mix completeness but must have nonempty sources disjoint from the mix', () => {
+  const layout = audioLayout(withIsolated)
+  assert.equal(layout.buffrx, true)
+  assert.equal(layout.aggregate, true)
+  assert.equal(layout.complete, true)
+  assert.equal(mixIsDerived(layout), true)
+  assert.equal(trackIsLocked(layout), false)
+  assert.deepEqual(audioRows(withIsolated, layout).map((row) => [row.kind, row.index]), [
+    ['derived', 0], ['source', 1], ['source', 2], ['isolated', 3],
+  ])
+  assert.deepEqual(audibleRows(withIsolated, layout).map((row) => row.index), [1, 2, 3])
+
+  // The isolated track does not stand in for a missing ordinary stem.
+  const missingStem = [withIsolated[0], withIsolated[1], withIsolated[3]]
+  assert.equal(audioLayout(missingStem).complete, false)
+  assert.equal(trackIsLocked(audioLayout(missingStem)), true)
+  // An isolated track with no sources is not a separate-only app track.
+  const empty = [...withIsolated.slice(0, 3), track(4, 'isolated', 'BuffrX Discord', [])]
+  assert.equal(audioLayout(empty).complete, false)
+  const blank = [...withIsolated.slice(0, 3), track(4, 'isolated', 'BuffrX Discord', [''])]
+  assert.equal(audioLayout(blank).complete, false)
+  // An isolated track claiming a mix source is malformed, not an ordinary stem or a separate-only track.
+  const overlap = [...withIsolated.slice(0, 3), track(4, 'isolated', 'BuffrX Desktop copy', ['desktop'])]
+  assert.equal(audioLayout(overlap).complete, false)
+  // Its own extra source does not enter the mix-source count.
+  const extra = [...withIsolated.slice(0, 3), track(4, 'isolated', 'BuffrX Game', ['app:game.exe', 'app:chat.exe'])]
+  assert.equal(audioLayout(extra).complete, true)
+})
+
+test('separate-only tracks stay out of normal preview, audition only with solo, and export their gains without solo', () => {
+  const flags = isolatedTracks(withIsolated)
+  const layout = audioLayout(withIsolated)
+  const defaults = audioDefaults(withIsolated)
+  assert.deepEqual(defaults.solo, [false, false, false, false])
+  // Reset audio clears solo, so isolated tracks stay excluded from normal playback.
+  assert.deepEqual(monitorGains(defaults.volumes, defaults.muted, defaults.solo, 4, mixIsDerived(layout), 1, flags), [1, 1, 1, 0])
+  // Volume, mute and overall edits do not make it audible without solo.
+  assert.deepEqual(monitorGains([2, 0.5, 1.5, 2], [false, false, false, false], [false, false, false, false], 4, true, 0.5, flags), [0.5, 0.25, 0.75, 0])
+  // Soloing the isolated track auditions it alone; another solo silences it.
+  assert.deepEqual(monitorGains([2, 0.5, 1.5, 2], [false, false, false, false], [false, false, false, true], 4, true, 0.5, flags), [0.5, 0, 0, 1])
+  assert.deepEqual(monitorGains([1, 1, 1, 2], [false, false, false, false], [false, true, false, false], 4, true, 1, flags), [1, 1, 0, 0])
+  // Mute remains the final word, even when soloed.
+  assert.deepEqual(monitorGains([1, 1, 1, 2], [false, false, false, true], [false, false, false, true], 4, true, 1, flags), [1, 0, 0, 0])
+  // A solo edit is preview-only and never makes the clip edited.
+  assert.equal(audioIsEdited(withIsolated, defaults.volumes, defaults.muted), false)
+  assert.equal(audioIsEdited(withIsolated, [1, 1, 1, 0.5], defaults.muted), true)
+
+  // Export keeps levels and mutes with the overall level once, and ignores solo.
+  assert.deepEqual(exportGains([2, 0.5, 1.5, 2], [false, true, false, false], 4, mixIsDerived(layout), 0.5), [1, 0, 0.75, 1])
+  const clip = {
+    ...newClip({
+      path: 'iso.mp4', name: 'iso.mp4', duration: 10, width: 1920, height: 1080, fps: 60, bytes: 1000, audio: withIsolated,
+    }),
+    volumes: [2, 0.5, 1.5, 2],
+    muted: [false, true, false, false],
+    solo: [false, false, false, true],
+    master: 0.5,
+  }
+  assert.deepEqual(clipExportInput(clip).volumes, [1, 0, 0.75, 1])
+
+  // The combined waveform follows normal playback: isolated silence contributes nothing until soloed.
+  const peaks = [[0.9, 0.9], [0.2, 0.1], [0.3, 0.2], [0.8, 0.7]]
+  const indexes = audibleRows(withIsolated, layout).map((row) => row.index)
+  assert.deepEqual(rounded(heardPeaks(peaks, monitorGains([1, 1, 1, 1], defaults.muted, defaults.solo, 4, true, 1, flags), indexes)), [0.5, 0.3])
+  assert.deepEqual(rounded(heardPeaks(peaks, monitorGains([1, 1, 1, 1], defaults.muted, [false, false, false, true], 4, true, 1, flags), indexes)), [0.8, 0.7])
+})
+
+test('a join is rejected when isolated roles sit at different stream ordinals', () => {
+  const swapped = [
+    withIsolated[0], withIsolated[1], withIsolated[3], withIsolated[2],
+  ]
+  const ordinaryApp = [
+    withIsolated[0], withIsolated[1], withIsolated[2], track(4, 'application', 'BuffrX Discord', ['app:Discord.exe']),
+  ]
+  assert.equal(joinSoundProblem([{ audio: withIsolated }, { audio: swapped }]), 'isolated')
+  assert.equal(joinSoundProblem([{ audio: withIsolated }, { audio: ordinaryApp }]), 'isolated')
+  // Same isolated positions still join positionally even when the app differs.
+  const samePlace = [
+    withIsolated[0], withIsolated[1], withIsolated[2], track(4, 'isolated', 'BuffrX Game', ['app:game.exe']),
+  ]
+  assert.equal(joinSoundProblem([{ audio: withIsolated }, { audio: samePlace }]), '')
+  // Mixed aggregate/import keeps its own refusal; unlike widths refuse first.
+  assert.equal(joinSoundProblem([{ audio: withIsolated }, { audio: withIsolated.slice(0, 3) }]), 'tracks')
+  assert.equal(joinSoundProblem([{ audio: withIsolated }, {
+    audio: withIsolated.map((entry) => track(entry.index, 'track', '', [])),
+  }]), 'kinds')
+})
+
 test('a mix with a source no track holds is not recomputable, and nothing is inferred from counts', () => {
   const missing = [buffrx[0], buffrx[1], buffrx[2]]
   const layout = audioLayout(missing)
@@ -81,7 +193,7 @@ test('a mix with a source no track holds is not recomputable, and nothing is inf
 test('an imported multi-track file is never assumed to have an aggregate', () => {
   const imported = [1, 2, 3].map((i) => track(i, 'track', '', []))
   const layout = audioLayout(imported)
-  assert.deepEqual(layout, { buffrx: false, aggregate: false, complete: false })
+  assert.deepEqual(layout, { buffrx: false, aggregate: false, complete: false, backup: false })
   assert.equal(monitorMode(layout, imported.length), 'streams')
   assert.equal(trackIsLocked(layout), false)
 })
@@ -190,10 +302,10 @@ test('the overall level reaches the preview and the export exactly once, never t
 })
 
 test('a track is named by its sidecar title without the product prefix, else by its role', () => {
-  assert.equal(trackName(buffrx[1], 1), 'Desktop')
+  assert.equal(trackName(buffrx[1], 1), 'Sound')
   assert.equal(trackName(buffrx[0], 0), 'Combined')
   assert.equal(trackName(buffrx[3], 3), 'Discord')
-  assert.equal(trackName({ ...buffrx[1], title: '' }, 1), 'Desktop')
+  assert.equal(trackName({ ...buffrx[1], title: '' }, 1), 'Sound')
   assert.equal(trackName({ ...buffrx[2], title: '' }, 2), 'Microphone')
   // A known combined role with only the writer's ordinal placeholder is the combined output.
   assert.equal(trackName(track(3, 'combined', 'BuffrX Track 3', []), 2), 'Combined')
@@ -315,6 +427,9 @@ test('one wheel notch moves a level five points, and the end of the fader spends
   // Wheel up (a negative delta) raises the level by one notch.
   assert.deepEqual(wheelLevel(100, 0, -100), { value: 105, carried: 0 })
   assert.deepEqual(wheelLevel(100, 0, 100), { value: 95, carried: 0 })
+  // A scaled display reports a notch a hair short of 100 px; it is still one notch, and so are two halves of it.
+  assert.deepEqual(wheelLevel(100, 0, -99.99999711801726), { value: 105, carried: 0 })
+  assert.equal(wheelLevel(100, wheelLevel(100, 0, -49.999999).carried, -49.999999).value, 105)
   // Lines and pages read as notches too, so a browser that reports them still answers one notch at a time.
   assert.equal(wheelLevel(100, 0, -3, 1).value, 105)
   assert.equal(wheelLevel(100, 0, -1, 2).value, 105)
@@ -419,3 +534,47 @@ class FakeSource implements PlayableSource {
     for (const listener of [...(this.listeners.get(type) ?? [])]) listener()
   }
 }
+
+test('a mix made from the backup copy stays editable and plays as recorded until a level changes', () => {
+  const tracks = [
+    track(1, 'mix', 'BuffrX Mix', ['microphone', 'desktop:group', 'spare']),
+    track(2, 'microphone', 'BuffrX Microphone', ['microphone']),
+    track(3, 'desktop', 'BuffrX Desktop', ['desktop:group']),
+  ]
+  const layout = audioLayout(tracks)
+  assert.ok(layout.aggregate && layout.complete && layout.backup, 'the backup marker is not a missing source')
+  assert.equal(mixIsDerived(layout), true)
+  assert.equal(trackIsLocked(layout), false, 'levels are not locked')
+  assert.equal(backupPlaysAsRecorded(layout, false, [false, false, false]), true)
+  assert.equal(backupPlaysAsRecorded(layout, true, [false, false, false]), false, 'an edit plays the tracks')
+  assert.equal(backupPlaysAsRecorded(layout, false, [false, true, false]), false, 'listening alone plays the tracks')
+  assert.equal(monitorMode(layout, 3, true), 'mix', 'as recorded: the mix alone')
+  assert.equal(monitorMode(layout, 3, false), 'isolated', 'edited: the tracks')
+  assert.deepEqual(audibleRows(tracks, layout, true).map((row) => row.index), [0], 'the waveform is the mix as recorded')
+  assert.deepEqual(audibleRows(tracks, layout, false).map((row) => row.index), [1, 2])
+
+  const clip = newClip({ path: 'C:/clips/a.mp4', duration: 10, width: 1920, height: 1080, fps: 60, audio: tracks } as never)
+  assert.equal(playsAsRecorded(clip), true, 'a new clip plays its backup mix as recorded')
+  assert.equal(playsAsRecorded({ ...clip, volumes: [1, 0.5, 1] }), false, 'a level change switches to the tracks')
+  assert.equal(playsAsRecorded({ ...clip, muted: [false, false, true] }), false, 'a mute switches to the tracks')
+
+  const ordinary = audioLayout([tracks[0], tracks[1], tracks[2]].map((one, i) => (i === 0 ? { ...one, sources: ['microphone', 'desktop:group'] } : one)))
+  assert.equal(ordinary.backup, false)
+  assert.equal(backupPlaysAsRecorded(ordinary, false, [false, false, false]), false, 'an ordinary mix never plays as recorded here')
+
+  const only = audioLayout([{ ...tracks[0], sources: ['spare'] }, tracks[1], tracks[2]])
+  assert.equal(only.complete, false, 'a mix naming only the backup copy is not complete')
+})
+
+test('a raw file\'s backup track is named and kept out of normal playback', () => {
+  const tracks = [
+    track(1, 'mix', 'BuffrX Mix', ['microphone', 'desktop:group']),
+    track(2, 'microphone', 'BuffrX Microphone', ['microphone']),
+    track(3, 'desktop', 'BuffrX Desktop', ['desktop:group']),
+    track(4, 'isolated', 'BuffrX Spare', ['spare']),
+  ]
+  const layout = audioLayout(tracks)
+  assert.ok(layout.complete && !layout.backup)
+  assert.equal(trackName(tracks[3], 3), 'Backup copy')
+  assert.deepEqual(isolatedTracks(tracks), [false, false, false, true])
+})

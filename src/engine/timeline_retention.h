@@ -338,7 +338,8 @@ class TimelineRetentionTicket {
   // check that the file is the session's own. Returns the indexes it reserved, ready to be deleted with the gate free.
   template <class Inside>
   static TimelineRetentionTicket reserve_chunks(const std::vector<SessionChunk>& chunks, const std::string& session_id,
-                                                int minutes, int64_t now_wall_ms, Inside&& inside) {
+                                                int minutes, int64_t now_wall_ms, Inside&& inside,
+                                                int64_t footage_now_ms = -1) {
     TimelineRetentionTicket ticket;
     std::lock_guard<std::mutex> gate(timeline_retention_gate());
     timeline_removal_marks_prune_locked(now_wall_ms);
@@ -348,7 +349,7 @@ class TimelineRetentionTicket {
     // save is done, however long the join takes (a lease would have expired by then). The sweep waits for it.
     if (timeline_read_guard_held_locked(session_id)) return ticket;
     const std::vector<size_t> expired =
-        timeline_expired_chunks(chunks, minutes, now_wall_ms, timeline_lease_list(), now_wall_ms);
+        timeline_expired_chunks(chunks, minutes, footage_now_ms < 0 ? now_wall_ms : footage_now_ms, timeline_lease_list(), now_wall_ms);
     std::vector<size_t> indexes;
     std::vector<TimelineReservation> fresh;
     for (size_t index : expired) {

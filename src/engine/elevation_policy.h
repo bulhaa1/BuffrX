@@ -9,6 +9,22 @@ inline bool elevation_needed(bool requested, bool elevated, bool utility) {
   return requested && !elevated && !utility;
 }
 
+// H6: what Windows says about the process we would inject into. `access_denied` is as strong a signal as `elevated`:
+// a non-elevated process cannot open the token of an elevated one, so a refused query means the target runs as admin.
+// `unknown` (process gone, or any other failure) is never a reason to block: do not decide on a guess.
+enum class TargetElevation { unknown, not_elevated, elevated, access_denied };
+
+inline bool elevation_mismatch(bool engine_elevated, TargetElevation target) {
+  return !engine_elevated && (target == TargetElevation::elevated || target == TargetElevation::access_denied);
+}
+
+// OBS parity: a game with an anti-cheat hint is not opened for its elevation at all. The probe is passed as a callable so it
+// is never called for such a game; a value argument would have opened the process before the hint was read.
+template <typename Probe>
+inline TargetElevation target_elevation_for(bool anticheat_hint, Probe probe) {
+  return anticheat_hint ? TargetElevation::unknown : probe();
+}
+
 // Keep the original argument text, including quoting, when Windows starts the elevated copy.
 inline std::wstring elevation_arguments(const std::wstring& command) {
   size_t at = 0;

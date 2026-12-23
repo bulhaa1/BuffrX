@@ -27,6 +27,7 @@ const std::map<std::string, std::string>& icon_table() {
       {"close", "M6 6l12 12M18 6 6 18"},
       {"compact", "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"},
       {"expand", "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"},
+      {"collapse", "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"},
       {"play", "M8 5v14l11-7L8 5Z"},
       {"pause", "M8 5h3v14H8zM13 5h3v14h-3z"},
       {"dots", "M5 12h.01M12 12h.01M19 12h.01"},
@@ -38,6 +39,7 @@ const std::map<std::string, std::string>& icon_table() {
       {"speakerOff", "M4 9v6h4l5 4V5L8 9H4Zm12 1 5 5m0-5-5 5"},
       {"check", "M5 12.5 10 17 19 7"},
       {"alert", "M12 8v5m0 3.5h.01M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"},
+      {"heart", "M12 20C7 17 4 13 4 9A4.5 4.5 0 0 1 12 6.2A4.5 4.5 0 0 1 20 9C20 13 17 17 12 20Z"},
       {"info", "M4 4h16v16H4zM12 11v5m0-8.5h.01"},
       {"copy", "M9 9h10v12H9zM5 15V3h10"},
       {"share", "M12 15V3m-5 5 5-5 5 5M5 13v7h14v-7"},
@@ -55,7 +57,10 @@ const std::map<std::string, std::string>& icon_table() {
       {"window", "M3 5h18v14H3zM3 9h18"},
       {"film", "M4 4h16v16H4zM8 4v16M16 4v16M4 8h4M4 12h4M4 16h4M16 8h4M16 12h4M16 16h4"},
       {"image", "M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15 9h.01"},
+      {"appPlus", "M11 19H3V5h18v7M3 9h18M17 15v6M14 18h6"},
       {"plus", "M12 5v14M5 12h14"},
+      {"search", "M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14ZM16.2 16.2L21 21"},
+      {"star", "M12 2.6L15.05 8.55L21.65 9.55L16.85 14.2L18 20.75L12 17.6L6 20.75L7.15 14.2L2.35 9.55L8.95 8.55Z"},
       {"refresh", "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"},
       {"power", "M12 3v8M6.3 7.3a8 8 0 1 0 11.4 0"},
       {"keyboard", "M3 7h18v10H3zM7 11h.01M11 11h.01M15 11h.01M8 14h8"},
@@ -65,6 +70,9 @@ const std::map<std::string, std::string>& icon_table() {
       {"bell", "M6 16V11a6 6 0 1 1 12 0v5l2 2H4l2-2Zm4 4h4"},
       {"cpu", "M8 8h8v8H8zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"},
       {"undo", "M9 14 4 9l5-5M4 9h11a5 5 0 0 1 0 10h-3"},
+      // A hooked arrow and its horizontal mirror for moving between the mixer groups.
+      {"split", "M3 7v3a4 4 0 0 0 4 4h14m-5-5 5 5-5 5"},
+      {"merge", "M21 7v3a4 4 0 0 1-4 4H3m5-5-5 5 5 5"},
       // A simplified Discord mark: the face, its two bottom claws and the eyes, in the same 24-unit stroke
       // style as every other glyph. The filled brand silhouette turns to mush at the size a row draws.
       {"discord",

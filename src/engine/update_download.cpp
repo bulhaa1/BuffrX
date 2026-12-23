@@ -3,6 +3,8 @@
 #include "update_feed.h"
 #include "update_http.h"
 
+#include "../shared/files.h"
+
 #include <windows.h>
 #include <winhttp.h>
 
@@ -184,7 +186,11 @@ static DownloadOutcome download_attempt(const std::string& url, const std::strin
   request.content_length(declared);
 
   const std::string partial = dest_path + ".partial";
-  std::FILE* file = std::fopen(partial.c_str(), "wb");
+  // A virus scanner opens a new program file as soon as it is closed: it is waited for, not answered with another download.
+  constexpr int kScannerRetries = 80;  // 8 s
+  const auto discard = [&] { retry_while_shared([&] { return DeleteFileA(partial.c_str()) != 0; }, kScannerRetries); };
+  std::FILE* file = nullptr;
+  retry_while_shared([&] { return (file = std::fopen(partial.c_str(), "wb")) != nullptr; }, kScannerRetries);
   if (file == nullptr) {
     outcome.error = "the update could not be written";
     return outcome;
@@ -221,18 +227,18 @@ static DownloadOutcome download_attempt(const std::string& url, const std::strin
     received = false;
   }
   if (!received) {
-    DeleteFileA(partial.c_str());
+    discard();
     return outcome;
   }
 
   std::string hex;
   if (!hasher.finish(hex) || !digest_text_equals(digest, hex)) {
-    DeleteFileA(partial.c_str());
+    discard();
     outcome.error = "the file does not match the release";
     return outcome;
   }
   // Hash the closed file too: a buffered write can fail after fwrite accepted the input.
-  file = std::fopen(partial.c_str(), "rb");
+  retry_while_shared([&] { return (file = std::fopen(partial.c_str(), "rb")) != nullptr; }, kScannerRetries);
   Sha256 disk_hasher;
   bool disk_ok = file != nullptr;
   if (file) {
@@ -246,13 +252,13 @@ static DownloadOutcome download_attempt(const std::string& url, const std::strin
   std::string disk_hex;
   if (!disk_ok || GetTickCount64() >= deadline || !disk_hasher.finish(disk_hex) ||
       !digest_text_equals(digest, disk_hex)) {
-    DeleteFileA(partial.c_str());
+    discard();
     outcome.error = "the written update did not check out";
     return outcome;
   }
-  if (!MoveFileExA(partial.c_str(), dest_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-    DeleteFileA(partial.c_str());
-    outcome.error = "the verified update could not be put in place";
+  if (!retry_while_shared([&] { return MoveFileExA(partial.c_str(), dest_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; }, kScannerRetries)) {
+    outcome.error = "the verified update could not be put in place (Windows error " + std::to_string(GetLastError()) + ")";
+    discard();
     return outcome;
   }
   outcome.ok = true;

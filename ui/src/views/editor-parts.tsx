@@ -4,8 +4,11 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { mediaUrl, shell } from '../lib/bridge'
-import { audioLayout, elementGain, extraGain, extraTracks, monitorMode, whenPlayable, type AudioTrack } from '../lib/audio'
+import { audioLayout, audioRoleFromEngine, elementGain, extraGain, extraTracks, monitorMode, whenPlayable, type AudioTrack } from '../lib/audio'
+import { videoColorFromEngine, type VideoColor } from '../lib/convert'
+
 import { cancelEngine, runEngine } from '../lib/media'
+import clsx from 'clsx'
 import { dragCrop, type Crop } from '../lib/sequence'
 
 /** One audio track of a file, as the engine reports it (src/engine/media_export.cpp). */
@@ -20,6 +23,7 @@ export interface MediaDetails {
   height: number
   fps: number
   videoCodec: string
+  videoColor: VideoColor
   videoKbps: number
   bytes: number
   /** Last write time, seconds since 1970: a replaced clip keeps its path and may keep its size. */
@@ -46,6 +50,7 @@ export async function loadDetails(path: string): Promise<MediaDetails> {
     height: number
     fps: number
     video_codec: string
+    video_color?: unknown
     video_kbps: number
     bytes: number
     modified?: number
@@ -59,6 +64,7 @@ export async function loadDetails(path: string): Promise<MediaDetails> {
     height: raw.height ?? 0,
     fps: raw.fps ?? 0,
     videoCodec: raw.video_codec ?? '',
+    videoColor: videoColorFromEngine(raw.video_color),
     videoKbps: raw.video_kbps ?? 0,
     bytes: raw.bytes ?? 0,
     modified: raw.modified ?? 0,
@@ -68,7 +74,7 @@ export async function loadDetails(path: string): Promise<MediaDetails> {
       index: track.index,
       channels: track.channels,
       title: track.title ?? '',
-      role: track.role ?? 'track',
+      role: audioRoleFromEngine(track.role),
       sources: track.sources ?? [],
     })),
   }
@@ -95,8 +101,10 @@ export function centredCrop(width: number, height: number, ratio: number | null)
   return { x: Math.round((width - w) / 2), y: Math.round((height - h) / 2), width: w, height: h }
 }
 
-export const gradeFilter = (grade: { brightness: number; contrast: number; saturation: number }) =>
-  `brightness(${grade.brightness}%) contrast(${grade.contrast}%) saturate(${grade.saturation}%)`
+/** `none` for an untouched clip: any filter, even one that changes nothing, takes an HDR picture down to SDR. */
+
+const CORNERS = ['nw', 'ne', 'se', 'sw']
+const HANDLE_NAMES: Record<string, string> = { n: 'top', e: 'right', s: 'bottom', w: 'left', nw: 'top left', ne: 'top right', se: 'bottom right', sw: 'bottom left' }
 
 export function CropOverlay({ frame, crop, onCrop, ratio }: {
   frame: { width: number; height: number } // source pixels
@@ -110,9 +118,11 @@ export function CropOverlay({ frame, crop, onCrop, ratio }: {
     const rect = box.current!.getBoundingClientRect()
     return { x: (dx / rect.width) * frame.width, y: (dy / rect.height) * frame.height }
   }
+  const [dragging, setDragging] = useState(false)
   const onDown = (mode: string) => (event: React.PointerEvent) => {
     event.stopPropagation()
     ;(event.target as HTMLElement).setPointerCapture(event.pointerId)
+    setDragging(true)
     drag.current = { mode, startX: event.clientX, startY: event.clientY, start: crop }
   }
   const onMove = (event: React.PointerEvent) => {
@@ -121,8 +131,11 @@ export function CropOverlay({ frame, crop, onCrop, ratio }: {
     const delta = toSource(event.clientX - d.startX, event.clientY - d.startY)
     onCrop(dragCrop(frame, d.start, d.mode, delta.x, delta.y, ratio))
   }
-  const onUp = () => (drag.current = null)
-  // A focused frame or handle takes the arrows (ten source pixels with Shift), so a crop is reachable
+  const onUp = () => {
+    drag.current = null
+    setDragging(false)
+  }
+  // A focused frame or grip takes the arrows (ten source pixels with Shift), so a crop is reachable
   // without a pointer. Every press is its own edit, as one drag is.
   const onKey = (mode: string) => (event: React.KeyboardEvent) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return
@@ -148,14 +161,15 @@ export function CropOverlay({ frame, crop, onCrop, ratio }: {
     onCrop(dragCrop(frame, crop, mode, dx, dy, ratio))
   }
   const pct = (v: number, of: number) => `${(v / of) * 100}%`
-  const handles = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+  // A locked shape is resized by its corners. A free one also by its edges; the corners are drawn over them.
+  const handles = ratio ? CORNERS : ['n', 'e', 's', 'w', ...CORNERS]
   // The area outside the crop is dimmed with four panels rather than one enormous box shadow: a
   // shadow that big spills over the whole window and paints the editor's own controls, which is
   // what "the video is clipping through the interface" was.
   const dim = 'pointer-events-none absolute'
   // What the crop removes is dimmed the same way a cut in time is: one mark, "this is not in the
   // export", whichever direction it was taken in.
-  const dimStyle = { ...CUT_STYLE, backgroundColor: 'color-mix(in srgb, var(--bx-canvas) 74%, transparent)' }
+  const dimStyle = { backgroundColor: 'rgb(0 0 0 / 0.68)' }
   return (
     <div ref={box} className="absolute inset-0" onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}>
       <div className={dim} style={{ ...dimStyle, left: 0, top: 0, width: '100%', height: pct(crop.y, frame.height) }} />
@@ -178,7 +192,7 @@ export function CropOverlay({ frame, crop, onCrop, ratio }: {
         role="group"
         tabIndex={0}
         aria-label="Move crop"
-        className="absolute cursor-move border-2 border-accent bx-pop-in"
+        className="absolute cursor-move border border-white/80 focus-visible:border-accent"
         style={{
           left: pct(crop.x, frame.width),
           top: pct(crop.y, frame.height),
@@ -188,26 +202,22 @@ export function CropOverlay({ frame, crop, onCrop, ratio }: {
         onPointerDown={onDown('move')}
         onKeyDown={onKey('move')}
       >
-        <div className="pointer-events-none absolute inset-0 grid grid-cols-3 grid-rows-3">
-          {Array.from({ length: 9 }, (_, i) => <div key={i} className="border border-white/10" />)}
-        </div>
+        {dragging && (
+          <div className="pointer-events-none absolute inset-0 grid grid-cols-3 grid-rows-3">
+            {Array.from({ length: 9 }, (_, i) => <div key={i} className="border border-white/25" />)}
+          </div>
+        )}
         {handles.map((h) => (
           <span
             key={h}
             role="button"
             tabIndex={0}
-            aria-label={`Resize crop ${h}`}
+            aria-label={`Resize crop from the ${HANDLE_NAMES[h]}`}
             onPointerDown={onDown(h)}
             onKeyDown={onKey(h)}
-            className="absolute h-3 w-3 border-2 border-accent bg-canvas"
-            style={{
-              left: h.includes('w') ? -7 : h.includes('e') ? 'calc(100% - 5px)' : 'calc(50% - 6px)',
-              top: h.includes('n') ? -7 : h.includes('s') ? 'calc(100% - 5px)' : 'calc(50% - 6px)',
-              cursor: `${h}-resize`,
-            }}
+            className={clsx('crop-grip', `crop-grip-${h}`)}
           />
         ))}
-        <span className="num absolute bottom-0 left-0 bg-accent px-1.5 text-[13px] font-bold text-on-accent">{crop.width} × {crop.height}</span>
       </div>
     </div>
   )
@@ -254,12 +264,6 @@ export function useFitted(container: React.RefObject<HTMLDivElement | null>, wid
     return () => observer.disconnect()
   }, [container, width, height, cropX, cropY, cropWidth, cropHeight])
   return box
-}
-
-/** The cut's own mark: a flat light tint on the ground, no stripes. A dark fill on a dark lane read as a band of
- *  nothing rather than as the gap it is. */
-export const CUT_STYLE = {
-  backgroundColor: 'color-mix(in srgb, var(--bx-fg) 7%, transparent)',
 }
 
 export const QUALITY: { value: number; label: string; hint: string }[] = [
@@ -322,14 +326,23 @@ export interface TrackMix {
   retry: () => void
 }
 
-export function useTrackMix(video: React.RefObject<HTMLVideoElement | null>, path: string, details: MediaDetails, gains: number[], off: boolean): TrackMix {
+export function useTrackMix(
+  video: React.RefObject<HTMLVideoElement | null>,
+  path: string,
+  details: MediaDetails,
+  gains: number[],
+  off: boolean,
+  asRecorded = false,
+): TrackMix {
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [attempt, setAttempt] = useState(0)
   const retry = useCallback(() => setAttempt((count) => count + 1), [])
   const levels = useRef<Map<number, GainNode>>(new Map())
   const gainsRef = useRef(gains)
   gainsRef.current = gains
-  const mode = monitorMode(audioLayout(details.audio), details.audio.length)
+
+  const elementRef = useRef<HTMLVideoElement | null>(null)
+  const mode = monitorMode(audioLayout(details.audio), details.audio.length, asRecorded)
   const modeRef = useRef(mode)
   modeRef.current = mode
   const stateRef = useRef(state)
@@ -338,10 +351,11 @@ export function useTrackMix(video: React.RefObject<HTMLVideoElement | null>, pat
   // The levels are written from one place, so a gain made after a mute was set starts muted: the async
   // copies used to be added at full volume and only picked up the level on the next unrelated change.
   const applyLevels = useCallback(() => {
+    const adjusted = gainsRef.current
     for (const [index, gain] of levels.current) {
       gain.gain.value = index === 0
-        ? elementGain(modeRef.current, gainsRef.current, stateRef.current)
-        : extraGain(gainsRef.current, index, stateRef.current)
+        ? elementGain(modeRef.current, adjusted, stateRef.current)
+        : extraGain(adjusted, index, stateRef.current)
     }
   }, [])
 
@@ -350,6 +364,7 @@ export function useTrackMix(video: React.RefObject<HTMLVideoElement | null>, pat
 
   useEffect(() => {
     const element = video.current
+    elementRef.current = element
     levels.current = new Map()
     if (!element || !details.audio.length) {
       setState('ready')
@@ -416,23 +431,39 @@ export function useTrackMix(video: React.RefObject<HTMLVideoElement | null>, pat
         }
       }
     }
+    const followLevels = () => {
+      if (gone || failedOnce) return
+      applyLevels()
+    }
     const resume = () => void context.resume().catch(() => undefined)
     const onPlay = () => {
       if (gone || failedOnce) return
       resume()
       startTicker()
+      applyLevels()
       follow()
     }
     const onPause = () => {
       stopTicker()
+      followLevels()
+      follow()
+    }
+    const onSeek = () => {
+      followLevels()
+      follow()
+    }
+    const onRate = () => {
+      followLevels()
       follow()
     }
     element.addEventListener('play', onPlay)
     element.addEventListener('pause', onPause)
-    element.addEventListener('seeked', follow)
-    element.addEventListener('ratechange', follow)
+    element.addEventListener('timeupdate', followLevels)
+    element.addEventListener('seeked', onSeek)
+    element.addEventListener('ratechange', onRate)
     // A graph made while the picture is already playing never sees a play event: start it here.
     if (!element.paused) startTicker()
+    applyLevels()
     void (async () => {
       const wanted = extraTracks(mode, details.audio.length)
       if (!wanted.length) {
@@ -477,6 +508,7 @@ export function useTrackMix(video: React.RefObject<HTMLVideoElement | null>, pat
         // the callback first, so that rejection cannot leave a silent copy reported as ready.
         stateRef.current = 'ready'
         setState('ready')
+        applyLevels()
         if (!element.paused) startTicker()
         follow()
       } catch {
@@ -496,8 +528,9 @@ export function useTrackMix(video: React.RefObject<HTMLVideoElement | null>, pat
       stopTicker()
       element.removeEventListener('play', onPlay)
       element.removeEventListener('pause', onPause)
-      element.removeEventListener('seeked', follow)
-      element.removeEventListener('ratechange', follow)
+      element.removeEventListener('timeupdate', followLevels)
+      element.removeEventListener('seeked', onSeek)
+      element.removeEventListener('ratechange', onRate)
       for (const audio of owned) {
         audio.removeEventListener('error', onCopyError)
         audio.pause()
@@ -508,15 +541,44 @@ export function useTrackMix(video: React.RefObject<HTMLVideoElement | null>, pat
       source.disconnect()
       for (const gain of levels.current.values()) gain.disconnect()
       levels.current = new Map()
+      if (elementRef.current === element) elementRef.current = null
     }
     // The clip and its bytes decide the graph; a level is written by the effect below, so changing one
     // never restarts a copy.
   }, [video, signature, off, applyLevels, mode, attempt]) // eslint-disable-line react-hooks/exhaustive-deps -- details are read through refs
 
   useEffect(() => {
-    applyLevels()
     // `off` turns a sequence's other player down and back up: its gains are rebuilt when it becomes
     // active again, so the levels must be written then too.
+    applyLevels()
   }, [gains, state, off, mode, applyLevels])
   return { state, retry }
+}
+
+/** A canvas as the base64 `write_image` takes. Base64, not one JSON number per byte: a 4K picture is millions of
+ *  numbers and froze the window. */
+export async function blobBase64(canvas: HTMLCanvasElement, type: 'image/png' | 'image/jpeg'): Promise<string> {
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, 0.95))
+  if (!blob) throw new Error('the image could not be encoded')
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''))
+    reader.onerror = () => reject(reader.error ?? new Error('the image could not be read'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+// A button clicked with the mouse does not keep the keyboard: Space after Remove would remove again. Tab still
+// focuses buttons, and Space and Enter still press them then. The header's buttons bubble here through their portal.
+export function keepKeys(event: React.MouseEvent) {
+  const target = event.target as Element
+  if (!target.closest('button') || target.closest('[role="dialog"]')) return
+  event.preventDefault()
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+}
+
+// A tab focuses itself and keeps Space to itself, so a mouse click on one gives the keyboard back afterwards.
+export function releaseTab(event: React.MouseEvent) {
+  if (event.detail === 0 || !(event.target as Element).closest('[role="tab"]')) return
+  window.setTimeout(() => (document.activeElement as HTMLElement | null)?.blur(), 0)
 }

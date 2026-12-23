@@ -18,6 +18,8 @@
 
 #include "web_clip.h"
 
+#include "ui_about_math.h"
+
 namespace bx::ui {
 
 // What a view may ask of the window it is drawn in.
@@ -33,6 +35,8 @@ public:
   virtual void capture_keys(bool on) = 0;
   virtual bool take_key(bool& ctrl, bool& alt, bool& shift, bool& win, unsigned& virtual_key, bool& down) = 0;
   virtual void save_layout() = 0;                  // writes ui.json now
+  // The panel's preview fills its monitor; leaving restores the panel's place and size.
+  virtual void set_preview_fullscreen(bool on) = 0;
   virtual void check_update(bool force) = 0;
   // The updated installer is verified and waiting: close cleanly, let it run silently, come back on the new
   // version. Refused by the engine while a manual recording runs; a refusal arrives as an error toast.
@@ -52,8 +56,9 @@ struct Advanced {
 // The expanded audio mixer (the deck's AUDIO pane, ui_live.cpp): its own picker snapshot and timers, so the
 // settings page and the panel never share a programme list or a hold. Read only while the mixer is on screen.
 struct AudioMixerState {
-  bool pick = false;         // the app list is showing instead of the strips
-  int pick_replace = -1;     // -1: add; otherwise the slot a pick replaces
+  bool pick = false;         // the app picker is showing instead of the source list
+  std::string pick_replace_id;  // empty: add; otherwise the application source a pick replaces
+  std::string add_kind;      // "output" / "input": the source menu is asking for an endpoint
   bool reopen = false;       // a pick was asked from inside the popup: open it again with the list
   Json programs;             // sources.windows, one row per program
   Json sessions;             // audio.sessions: each program's measured activity
@@ -66,7 +71,8 @@ struct AudioMixerState {
   // members' order, and whether that member list is open. Keys are exe keys or "other", never an index.
   std::vector<std::string> lane_order, member_order;
   bool other_open = false;
-  float content_h = 0.0f;     // the strips view's measured height last frame: the popup is sized to it
+  float content_h = 0.0f;     // the source view's measured height last frame: the popup is sized to it
+  bool why = false;           // "Why 6 tracks?" is open beside Settings' audio diagram
 };
 
 // The deck's LiveStrip (ui_live.cpp): Timeline and the mixer's shared state.
@@ -104,14 +110,11 @@ struct LiveStrip {
   bool saving = false;
   uint32_t tick_ms = 0;     // while the live edge moves on screen: how often it moves a pixel (animation_reason); 0 still
   uint32_t drawn_at = 0;    // when the strip was last drawn: the tray panel shares this state and must not draw for it
-  bool wheel = false;       // the strip or the actions list took the wheel last frame: the deck does not scroll under it
+  bool wheel = false;       // the strip took the wheel last frame: the deck does not scroll under it
+  bool deck_scrolls = false;  // the column is taller than the window: the wheel over an app row scrolls it
   bool audio_hover = false;  // the pointer is on a fader: the deck does not scroll under it either
   AudioMixerState mixer;      // the expanded mixer's picker, rows and activity
   uint32_t audio_drawn_at = 0;  // when the AUDIO pane last drew: its speaker waves ask for frames only then
-  int64_t recording_since = 0;  // the running recording's start, kept from its first status so its row does not jitter
-  std::vector<RecentAction> recent;
-  int recent_version = -1;
-  int64_t recent_since = -1;
 };
 
 // The panel's own state: kept outside ImGui so it survives the windows being torn down while hidden.
@@ -119,7 +122,7 @@ struct PanelState {
   bool welcomed = false;
   int guide_step = 0;              // the first-run guide's card
   bool guide_replay = false;       // reopened from the help sheet: stays even with clips in the library
-  int rail_tab = 0;                // 0 clips, 1 screenshots, 2 Timeline, 3 shared
+  int rail_tab = 0;                // 0 clips, 1 recordings, 2 screenshots, 3 Timeline, 4 shared
   // The update check's last answer, kept for the Settings page.
   bool update_checking = false;
   std::string update_latest;
@@ -136,8 +139,11 @@ struct PanelState {
   std::string pending_version;
   std::string pending_notes;
   bool notes_open = false;
-  bool notes_loading = false;
-  bool notes_available = false;
+  bool about_story = false;  // About: the whole story, not only its first paragraph
+  AboutPlay about;           // About: the logo's slam, the border light and the easter egg
+  uint32_t about_drawn_at = 0;  // when a window last drew that page: nothing waits on it once it is gone
+  std::string notes_preview_version;
+  std::string notes_preview_body;
   bool notes_checked = false;
   int64_t update_checked_ms = 0;
   // The keyboard's place in the library: the card the arrows are on (-1 none, so E/S/Enter mean the newest), and
@@ -157,7 +163,7 @@ struct PanelState {
   // The run list's row the keyboard is on (0 save, 1 record, 2 shot, 3 timeline; -1 none), and the card each
   // library tab was left on, so Tab comes back to where it was instead of the newest.
   int deck_cursor = -1;
-  int rail_memory[4] = {0, 0, 0, 0};
+  int rail_memory[5] = {0, 0, 0, 0, 0};
   // The Timeline session whose Erase was pressed once (Settings' own rule: a second press within 4 s erases).
   std::string timeline_erase;
   uint32_t timeline_erase_until = 0;
@@ -178,7 +184,9 @@ struct PanelState {
   // would otherwise also reach whatever listens for Escape underneath (leaving Settings, hiding the window).
   bool popup_was_open = false;
   std::string game = "";           // "" all games
+  std::string recording_game = ""; // recordings keep their own game filter
   std::string screenshot_game = "";  // screenshots keep their own filter
+  bool favorites_only = false;     // the Favorites filter on the library rail
   std::string settings;            // "" the panel, else the section shown
   std::string settings_loaded;     // the section whose lists were last read
   // Settings > Audio's "Manage audio" asks the deck for its mixer: the panel returns to the deck and the
@@ -193,6 +201,7 @@ struct PanelState {
   float preview_pan_x = 0.0f, preview_pan_y = 0.0f;
   bool preview_panning = false;     // the middle button is dragging it
   bool preview_from_compact = false;  // opened from the quick panel: Back (or Esc) goes back to it
+  bool preview_fullscreen = false;    // the preview owns the monitor until Esc or the fullscreen button
   int settings_open_epoch = 0;        // bumps when Settings is opened: a page's cached read is not the last visit's
   // Dialogs.
   std::string recording;           // the hotkey action being rebound, "" none
@@ -239,14 +248,24 @@ struct PanelState {
   uint32_t devices_at = 0;   // when the audio device list was last read
   bool displays_loading = false, windows_loading = false, devices_loading = false, storage_loading = false,
        encoder_loading = false, encoder_failed = false;
-  bool report_busy = false;  // Settings > System > Support: the compatibility report is being made (about 10 s with the buffer on)
+  bool report_busy = false;  // Settings > System > Support: the bug report file is being made (about 10 s with the buffer on)
+  bool selftest_busy = false;           // the GPU self-test is running (about a minute)
+  std::string selftest_result;          // what the last run said, shown in its row until BuffrX closes
+  bool selftest_passed = true;
   uint32_t windows_at = 0;  // when the window list was last read for the capture picker
   bool picking_window = false;
   // Settings > Audio's application picker. Its own snapshot and timers: the rows stay on screen while a
   // refresh runs (only the first load draws a spinner), and the order is frozen while the pointer, a key
   // or the wheel is in it, so a program that starts playing cannot make the row under the pointer jump.
   bool picking_audio_app = false;
-  int audio_replace_slot = -1;  // -1: add new apps; otherwise the slot whose app a pick replaces
+  bool audio_keep_pick = false;  // the picker keeps apps listed (group mixer) instead of adding sources
+  std::string audio_replace_source;  // empty: add new applications; otherwise the source ID a pick replaces
+  std::string audio_add_kind;        // "output" / "input": the source menu is asking for an endpoint
+  std::string audio_rename_id;       // the source being renamed inline, empty for none
+  std::string audio_rename_text;
+  // Settings > Audio, group layout: the entry the list has picked ("src:<id>", "app:<key>" or "removed"); empty
+  // or gone picks the first source.
+  std::string audio_pick;
   Json audio_programs;          // sources.windows, deduplicated per program on the way to the rows
   Json audio_sessions;          // audio.sessions: each program's measured peak, read only while open
   std::vector<std::string> audio_order;  // the exes in the order the rows are drawn, frozen on activity
@@ -257,6 +276,15 @@ struct PanelState {
   bool audio_programs_loading = false, audio_sessions_loading = false;
   bool audio_programs_first = false;  // true until the first list has arrived: the only spinner
   std::string exclusions_text;
+  std::string hook_off_text;
+  std::string remembered_game_text;
+  int games_tab = 0;              // Settings, Games: exclusions, window capture, remembered games
+  bool game_picker_open = false, game_choices_loading = false, game_choosing = false;
+  bool game_choices_failed = false;
+  uint32_t game_choices_at = 0;
+  Json game_choices;
+  bool games_builtins_open = false;  // the built-in exclusion list is unfolded
+  bool games_hook_builtins_open = true;  // the built-in never-inject games are unfolded
   std::string performance_text;
   std::string filename_format;     // Settings, Storage: the name pattern being typed
   uint32_t reset_armed_until = 0;  // Settings, System: Reset all is armed until this moment
@@ -271,6 +299,7 @@ struct ViewEnv {
   uint32_t now_ms;
   // The monitor the window is on, in pixels: a screenshot at 100% is decoded no larger than this (0 when unknown).
   int display_w = 0, display_h = 0;
+  uint32_t update_badge_redraw_ms = 0;  // set only by a badge that was drawn and has animation pending
 };
 
 void draw_panel(ViewEnv& env);     // the full panel and Settings

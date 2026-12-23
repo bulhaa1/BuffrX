@@ -2,7 +2,7 @@
 
 /* BuffrX's design language, one file.
  *
- * Fourteen themes (themes.css, the same table as src/engine/themes.h) are token sets selected by
+ * Sixteen themes (themes.css, the same table as src/engine/themes.h) are token sets selected by
  * data-theme on :root; Clutch is the main one. No component knows which one is on: they paint with the
  * semantic tokens below, which Tailwind exposes as utilities through @theme inline. The older names
  * (canvas, surface, ink, faint, accent) are kept as aliases of the table's roles, so the views did not
@@ -108,6 +108,11 @@ input,
 textarea {
   user-select: text;
 }
+/* The browser's own sheet gives buttons `text-transform: none`, which would leave every button label (a library
+ * row, Browse, the crop choices) in mixed case. A button is not a field: it takes the capitals too. */
+button {
+  text-transform: inherit;
+}
 ::selection {
   background: var(--bx-accent);
   color: var(--bx-on);
@@ -177,8 +182,8 @@ textarea {
  * the height its rows need while the picture gets the rest. */
 .editor-body {
   display: grid;
-  gap: 8px;
-  grid-template-columns: clamp(268px, 21vw, 330px) minmax(0, 1fr);
+  gap: 10px;
+  grid-template-columns: clamp(248px, 18vw, 300px) minmax(0, 1fr);
 }
 
 @keyframes editor-arrive { from { opacity: 0; } to { opacity: 1; } }
@@ -193,11 +198,17 @@ textarea {
 .editor-shell {
   display: grid;
   gap: 8px;
-  grid-template-columns: minmax(0, 1fr) clamp(288px, 20vw, 320px);
-  grid-template-rows: minmax(0, 1fr) auto;
+  /* The picture's box keeps 16:9 whatever the window's shape, so its black frame stays even. A tall window gives the
+   * spare height to the sequence, up to what its lanes fill; a short, wide one gives the spare width to the inspector. */
+  --lib: clamp(248px, 18vw, 300px); /* .editor-body's first column */
+  --insp: clamp(288px, 20vw, 320px);
+  --floor: 344px;
+  --ceiling: 460px;
+  grid-template-columns: minmax(0, 1fr) max(var(--insp), calc(100vw - 34px - var(--lib) - ((100vh - 70px - var(--floor) - 64px) * 1.7778 + 18px)));
+  grid-template-rows: minmax(0, 1fr) clamp(var(--floor), calc(100vh - 70px - ((100vw - 34px - var(--lib) - var(--insp) - 18px) * 0.5625 + 64px)), var(--ceiling));
   grid-template-areas:
     'stage inspector'
-    'timeline timeline';
+    'timeline mixer';
 }
 .editor-shell > * {
   min-width: 0;
@@ -206,10 +217,190 @@ textarea {
 .area-stage { grid-area: stage; }
 .area-inspector { grid-area: inspector; }
 .area-timeline { grid-area: timeline; }
-/* The screenshot editor keeps its own two-pane row. */
-.editor-inspector {
+.area-mixer { grid-area: mixer; }
+/* The picture's pane shows focus outside its 1 px border: a thicker border would resize the picture. */
+.area-stage.is-focused {
+  border-width: 1px;
+  outline: 1px solid var(--bx-accent);
+}
+.area-stage > .pane-title {
+  background: linear-gradient(var(--bx-canvas) 50%, #000 50%);
+}
+/* A narrow sequence pane keeps the tools and drops their words (each has a tooltip). */
+.area-timeline {
+  container-type: inline-size;
+}
+.editor-toolbar > span,
+.editor-toolbar .editor-words {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+@container (max-width: 840px) {
+  .editor-toolbar > .editor-tool {
+    gap: 0;
+    font-size: 0;
+  }
+}
+.editor-tool[aria-pressed='true'] {
+  color: var(--bx-accent);
+}
+/* A clip already in the edit can be taken out again from its row. */
+.library-remove {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  display: grid;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  transform: translateY(-50%);
+  color: var(--bx-muted);
+  cursor: pointer;
+}
+.library-remove:hover {
+  background: var(--bx-danger);
+  color: var(--bx-ground);
+}
+.library-remove:focus-visible {
+  outline: 2px solid var(--bx-accent);
+}
+/* Full screen: the picture and its transport, nothing of the editor around them. */
+.area-stage[data-full] {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  border: 0;
+  outline: 0;
+}
+.area-stage[data-full] > .pane-title {
+  display: none;
+}
+/* The screenshot editor: its tools, the picture, and what colours it. */
+.shot-shell {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: 62px minmax(0, 1fr) clamp(288px, 20vw, 320px);
+  grid-template-rows: minmax(0, 1fr);
+}
+.shot-shell > * {
+  min-width: 0;
   min-height: 0;
-  width: clamp(290px, 24vw, 360px);
+}
+/* A titlebar with the editor's actions is taller, so they have air above the panes' titles. */
+header:has(.editor-actions-bar) {
+  height: 46px;
+  padding-right: 8px;
+}
+/* Minimise, expand and Back are one joined group. */
+header:has(.editor-actions-bar) button[aria-label='Back'],
+header:has(.editor-actions-bar) button[aria-label='Maximise'],
+header:has(.editor-actions-bar) button[aria-label='Minimise'] {
+  height: 30px;
+  border: 1px solid var(--bx-line-strong);
+  color: var(--bx-ink);
+}
+header:has(.editor-actions-bar) button[aria-label='Maximise'] {
+  margin-left: -5px;
+}
+header:has(.editor-actions-bar) button[aria-label='Back'] {
+  gap: 4px;
+  margin-left: -5px;
+  padding-left: 8px;
+  font-size: 12px;
+}
+/* The editor's part of the titlebar: the open file's name, then undo, redo and the ways to save. Its empty space
+ * passes the pointer through, so the window is still dragged by it. */
+.editor-actions-bar {
+  display: flex;
+  flex: 1000 1 0;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding-left: 12px;
+}
+.editor-group {
+  display: flex;
+  height: 30px;
+  align-items: center;
+  border: 1px solid var(--bx-line);
+}
+.editor-tool.is-outline {
+  border: 1px solid var(--bx-line-strong);
+  color: var(--bx-ink);
+}
+.editor-actions-bar > div:empty {
+  pointer-events: none;
+}
+.editor-tool,
+.editor-save {
+  display: inline-flex;
+  flex-shrink: 0;
+  height: 30px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--bx-muted);
+  cursor: default;
+}
+.editor-tool:hover:not(:disabled) {
+  background: var(--bx-raised);
+  color: var(--bx-ink);
+}
+.editor-save {
+  padding: 0 16px;
+  background: var(--bx-accent);
+  color: var(--bx-on);
+}
+.editor-save:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+.editor-tool:disabled,
+.editor-save:disabled {
+  opacity: 0.45;
+}
+.editor-tool:focus-visible,
+.editor-save:focus-visible {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: 2px;
+}
+/* A segmented choice as plain words: no box, the chosen one underlined. */
+.editor-words {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  border: 0 !important;
+  background: transparent !important;
+}
+.editor-words > span {
+  display: none;
+}
+.editor-words > button {
+  border: 0 !important;
+  border-bottom: 2px solid transparent !important;
+  padding: 0 !important;
+  background: transparent !important;
+  text-transform: uppercase;
+  font-size: 12px !important;
+}
+.editor-words > button:hover {
+  color: var(--bx-ink) !important;
+}
+.editor-words > button[aria-checked='true'] {
+  border-bottom-color: var(--bx-accent) !important;
+  color: var(--bx-ink) !important;
+}
+/* A lane's sound, cut into cells like the mixer's meters. */
+.editor-lane::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(to top, transparent 0 3px, var(--bx-canvas) 3px 4px);
+  opacity: 0.55;
 }
 .editor-actions {
   padding: 12px;
@@ -220,6 +411,12 @@ textarea {
 }
 .inspector-section + .inspector-section {
   border-top: 1px solid var(--bx-line);
+}
+/* A short window keeps the file name in view above the save buttons. */
+@media (max-height: 1150px) {
+  .inspector-section { padding: 8px 12px; }
+  .inspector-section > div:first-child { margin-bottom: 6px; }
+  .inspector-section .editor-tile { padding: 4px 2px; }
 }
 /* One size for every control in the pane, so a dropdown reads like the chips beside it. */
 .editor-sections .field,
@@ -620,6 +817,7 @@ textarea {
     grid-template-areas:
       'stage'
       'timeline'
+      'mixer'
       'inspector';
     overflow-y: auto;
   }
@@ -633,17 +831,17 @@ textarea {
   .editor-shell .area-inspector {
     min-height: 320px;
   }
-  .editor-workspace:not(.editor-shell) {
-    flex-direction: column;
-    min-height: 650px;
+  .editor-shell .area-timeline,
+  .editor-shell .area-mixer {
+    min-height: 280px;
   }
-  .editor-workspace:not(.editor-shell) > div:first-child {
-    min-height: 390px;
+  .shot-shell {
+    grid-template-columns: 62px minmax(0, 1fr);
+    grid-template-rows: minmax(390px, 1fr) 320px;
+    overflow-y: auto;
   }
-  .editor-inspector {
-    width: 100%;
-    min-height: 300px;
-    flex: none;
+  .shot-shell > aside {
+    grid-column: 1 / -1;
   }
 }
 
@@ -766,3 +964,265 @@ textarea {
   .bx-split-flash, .bx-settle, .bx-ghost-out { animation: none; }
   .bx-split-flash, .bx-ghost-out { display: none; }
 }
+
+/* The inspector: tabs as equal cells, a mark before each section's name, choices as filled cells. */
+.editor-tab {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 2px 6px;
+  border-bottom: 3px solid transparent;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--bx-muted);
+  outline: none;
+  cursor: default;
+  transition: background-color var(--bx-dur-fast) var(--bx-ease-out), color var(--bx-dur-fast) var(--bx-ease-out);
+}
+.editor-tab[data-hovered] {
+  background: var(--bx-raised);
+  color: var(--bx-ink);
+}
+.editor-tab[data-selected] {
+  border-bottom-color: var(--bx-accent);
+  background: var(--bx-raised);
+  color: var(--bx-accent);
+}
+.editor-tab[data-focus-visible] {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: -2px;
+}
+.section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--bx-ink);
+}
+.section-title::before {
+  content: '';
+  width: 3px;
+  height: 12px;
+  background: var(--bx-accent);
+}
+.editor-chips {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 4px;
+  width: 100%;
+  border: 0 !important;
+  background: transparent !important;
+}
+.editor-chips > span {
+  display: none;
+}
+.editor-chips > button {
+  height: 32px;
+  padding: 0 !important;
+  border: 1px solid var(--bx-line) !important;
+  background: var(--bx-canvas);
+  font-size: 12px;
+}
+.editor-chips > button[aria-checked='true'] {
+  border-color: var(--bx-accent) !important;
+  background: var(--bx-accent);
+  color: var(--bx-on);
+}
+.editor-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 8px 2px;
+  border: 1px solid var(--bx-line);
+  background: var(--bx-canvas);
+  color: var(--bx-muted);
+  cursor: default;
+  transition: border-color var(--bx-dur-fast) var(--bx-ease-out), color var(--bx-dur-fast) var(--bx-ease-out),
+    background-color var(--bx-dur-fast) var(--bx-ease-out);
+}
+.editor-tile b {
+  font-size: 12px;
+}
+.editor-tile > span + b + span {
+  font-size: 10px;
+}
+.editor-tile:hover {
+  border-color: var(--bx-muted);
+  color: var(--bx-ink);
+}
+.editor-tile[aria-checked='true'] {
+  border-color: var(--bx-accent);
+  background: color-mix(in srgb, var(--bx-accent) 16%, var(--bx-canvas));
+  color: var(--bx-accent);
+}
+
+/* The sequence's blocks. While one is carried the others slide to make room for it. */
+.editor-toolbar > .editor-tool {
+  height: 32px;
+  border: 1px solid var(--bx-line);
+}
+.editor-toolbar > .editor-tool:hover:not(:disabled) {
+  border-color: var(--bx-muted);
+}
+.editor-block {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+/* A cut reads as a gap between two cards, each under its own numbered strip, whatever the pictures look like. */
+.editor-card {
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--bx-line);
+  background: var(--bx-canvas);
+}
+.editor-card-head {
+  display: flex;
+  height: 17px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--bx-muted);
+}
+.editor-card.is-here {
+  border-color: var(--bx-line-strong);
+}
+.editor-card.is-here > .editor-card-head {
+  color: var(--bx-ink);
+}
+/* The chosen part: a thin accent seam and a faint tint, never a solid block of accent. */
+.editor-card.is-chosen {
+  border-color: var(--bx-accent);
+}
+.editor-card.is-chosen > .editor-card-head {
+  background: color-mix(in srgb, var(--bx-accent) 14%, var(--bx-canvas));
+  color: var(--bx-accent);
+}
+/* The trim lane: kept footage between two grips. Cut footage stays faint where it stands, so it can be dragged back;
+ * on the sound lanes a cut is a plain flat gap. */
+.editor-cut {
+  background: color-mix(in srgb, var(--bx-canvas) 82%, transparent);
+}
+.editor-lane > .editor-cut {
+  z-index: 1; /* above the lane's segment lines */
+  background: color-mix(in srgb, var(--bx-fg) 6%, var(--bx-canvas));
+}
+.editor-kept {
+  border-block: 2px solid var(--bx-muted);
+}
+.editor-kept:active {
+  cursor: grabbing;
+}
+.editor-kept.is-chosen {
+  border-color: var(--bx-accent);
+}
+.editor-grip {
+  background: var(--bx-muted);
+}
+.editor-grip::after {
+  content: '';
+  position: absolute;
+  top: 28%;
+  bottom: 28%;
+  left: calc(50% - 2px);
+  width: 4px;
+  border-inline: 1px solid var(--bx-canvas);
+}
+.editor-grip.is-chosen {
+  background: var(--bx-accent);
+}
+.editor-grip:hover {
+  filter: brightness(1.2);
+}
+.editor-grip:focus-visible {
+  outline: 2px solid var(--bx-ink);
+}
+.is-carrying {
+  cursor: grabbing;
+}
+.is-carrying .editor-block {
+  cursor: grabbing;
+  transition: left var(--bx-dur-base) var(--bx-ease-out);
+}
+.editor-gap {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border: 2px dashed var(--bx-accent);
+  background: color-mix(in srgb, var(--bx-accent) 18%, var(--bx-canvas));
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+  color: var(--bx-accent);
+}
+.editor-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 70;
+  width: 176px;
+  border: 2px solid var(--bx-accent);
+  background: var(--bx-surface);
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .is-carrying .editor-block {
+    transition: none;
+  }
+}
+
+/* The crop frame's grips, all inside the frame so none is lost off the picture's edge: a white bracket at each corner,
+ * and along a free frame's edges a short bar in a wider strip that takes the pointer. */
+.crop-grip {
+  position: absolute;
+}
+.crop-grip::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.crop-grip-nw, .crop-grip-ne, .crop-grip-se, .crop-grip-sw {
+  z-index: 1;
+  width: 22px;
+  height: 22px;
+}
+.crop-grip-nw::after, .crop-grip-ne::after, .crop-grip-se::after, .crop-grip-sw::after {
+  border: 0 solid #fff;
+}
+.crop-grip-nw { top: -1px; left: -1px; cursor: nwse-resize; }
+.crop-grip-ne { top: -1px; right: -1px; cursor: nesw-resize; }
+.crop-grip-se { right: -1px; bottom: -1px; cursor: nwse-resize; }
+.crop-grip-sw { bottom: -1px; left: -1px; cursor: nesw-resize; }
+.crop-grip-nw::after { border-width: 4px 0 0 4px; }
+.crop-grip-ne::after { border-width: 4px 4px 0 0; }
+.crop-grip-se::after { border-width: 0 4px 4px 0; }
+.crop-grip-sw::after { border-width: 0 0 4px 4px; }
+.crop-grip-n, .crop-grip-s { left: 22px; right: 22px; height: 12px; cursor: ns-resize; }
+.crop-grip-e, .crop-grip-w { top: 22px; bottom: 22px; width: 12px; cursor: ew-resize; }
+.crop-grip-n { top: -1px; }
+.crop-grip-s { bottom: -1px; }
+.crop-grip-w { left: -1px; }
+.crop-grip-e { right: -1px; }
+.crop-grip-n::after, .crop-grip-s::after { inset: auto calc(50% - 14px); height: 4px; background: #fff; }
+.crop-grip-e::after, .crop-grip-w::after { inset: calc(50% - 14px) auto; width: 4px; background: #fff; }
+.crop-grip-n::after { top: 0; }
+.crop-grip-s::after { bottom: 0; }
+.crop-grip-w::after { left: 0; }
+.crop-grip-e::after { right: 0; }
+.crop-grip:focus-visible {
+  outline: 2px solid var(--bx-accent);
+}
+
+/* A dialog already wears the focused frame: its own focus ring drew a second one inside it. */
+.bx-dialog [role='dialog']:focus-visible { outline: none; }
+.bx-dialog [role='alertdialog']:focus-visible { outline: none; }

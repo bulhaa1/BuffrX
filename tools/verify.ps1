@@ -70,17 +70,23 @@ try {
         '-DCMAKE_SYSTEM_NAME=Windows' "-DCMAKE_MAKE_PROGRAM=$($tools.ninja)" "-DCMAKE_CXX_COMPILER=$($tools.clangxx)"
     }
     Invoke-Check 'build native logic tests' {
-      & $tools.cmake --build $build --parallel 2 --target buffrx-tests buffrx-display-tests buffrx-ui-present-tests buffrx-canvas-tests
+      & $tools.cmake --build $build --parallel 2 --target buffrx-tests buffrx-display-tests buffrx-multi-monitor-tests buffrx-ui-present-tests buffrx-canvas-tests
     }
     $previousData = $env:BUFFRX_DATA_ROOT
     $previousSource = $env:BUFFRX_SOURCE_DIR
     $previousPerformance = $env:BUFFRX_TEST_PERFORMANCE
+    $previousTemp = $env:TEMP
+    $previousTmp = $env:TMP
     $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('buffrx-contrib-' + [Guid]::NewGuid().ToString('N'))
+    $scratch = Join-Path $testRoot 'scratch'
     New-Item -ItemType Directory -Path $testRoot | Out-Null
     try {
+      New-Item -ItemType Directory -Path $scratch | Out-Null
       $env:BUFFRX_DATA_ROOT = $testRoot
       $env:BUFFRX_SOURCE_DIR = $root
       $env:BUFFRX_TEST_PERFORMANCE = if ($Performance) { '1' } else { '0' }
+      $env:TEMP = $scratch
+      $env:TMP = $scratch
       $ctestArgs = @('--test-dir', $build, '--output-on-failure')
       if ($Performance) { $ctestArgs += '--verbose' }
       Invoke-Check 'native logic tests' { & (Join-Path (Split-Path $tools.cmake) 'ctest.exe') @ctestArgs }
@@ -89,6 +95,8 @@ try {
         & (Join-Path $PSScriptRoot 'test-installer-keeps-clips.ps1')
       }
     } finally {
+      $env:TEMP = $previousTemp
+      $env:TMP = $previousTmp
       $env:BUFFRX_DATA_ROOT = $previousData
       $env:BUFFRX_SOURCE_DIR = $previousSource
       $env:BUFFRX_TEST_PERFORMANCE = $previousPerformance
@@ -96,7 +104,11 @@ try {
       $resolvedTest = [IO.Path]::GetFullPath($testRoot)
       $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
       if (-not $resolvedTest.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'Test cleanup path escaped TEMP.' }
-      Remove-Item -LiteralPath $resolvedTest -Recurse -Force
+      # The installer test's uninstaller can hold its own temp file for a moment after it exits.
+      foreach ($try in 1..20) {
+        try { Remove-Item -LiteralPath $resolvedTest -Recurse -Force; break }
+        catch { if ($try -eq 20) { Write-Warning "left behind: $resolvedTest" } else { Start-Sleep -Milliseconds 500 } }
+      }
     }
   }
   if ($Area -eq 'Build' -or $Area -eq 'All') {

@@ -1,195 +1,149 @@
-/* The Timeline's library (library.tsx): the grid on the picture's stage, and a saved file playing in the preview card.
-   Loaded with the library, not with the page, so the live Timeline opens without it.
+/* The Timeline's library (library.tsx): a list on the left, the chosen file on the right, a slim bar under it, in the
+   Cinema look of the Timeline itself: no boxes, soft glass controls, one accent. Loaded with the library, not with
+   the page, so the live Timeline opens without it.
 
    The clip preview's controls (views/Preview.tsx) are drawn with the editor's stylesheet in the editor. This page
    does not carry that sheet, and must not: its element rules would reach the Timeline's own buttons. So the few
    shapes those controls rely on are restated here, scoped to the card they live in. */
 
-/* ---- the grid, on the stage ---- */
-#timeline-library { position: absolute; inset: 0; z-index: 40; pointer-events: none; }
-
-.tl-lib {
+#timeline-library {
   position: absolute;
-  inset: 4px 16px 16px;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--bx-tile);
-  border: 1px solid var(--line-strong);
-  pointer-events: auto;
-  animation: tl-lib-in 440ms 60ms cubic-bezier(0.22, 0.9, 0.3, 1) backwards;
+  inset: 0;
+  z-index: 40;
+  background: var(--bx-ground);
+  animation: tl-lib-in var(--bx-dur-slow) ease-out backwards;
   transition: opacity var(--bx-dur-base) ease;
 }
-@keyframes tl-lib-in {
-  from { opacity: 0; transform: translateY(22px) scale(0.99); }
-  to { opacity: 1; transform: none; }
+@keyframes tl-lib-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+body.library-leaving #timeline-library { opacity: 0; pointer-events: none; }
+
+.tl-lib {
+  display: grid;
+  grid-template-columns: clamp(280px, 20.3vw, 520px) minmax(0, 1fr);
+  gap: clamp(22px, 2.2vw, 56px);
+  height: 100%;
+  padding: clamp(8px, 0.8vw, 20px) var(--pad) var(--pad);
 }
-/* A file is playing in the card: the grid steps aside, and Esc or Library brings it back. */
-.tl-lib[data-state='playing'] {
-  opacity: 0;
-  visibility: hidden;
+
+/* The room takes its colour from the picture being looked at: its thumbnail, far out of focus, behind everything.
+   It changes with the choice and rests otherwise. */
+#timeline-library { overflow: hidden; }
+.tl-ambient {
+  position: absolute;
+  inset: -12%;
+  z-index: -1;
+  background: center / cover no-repeat;
+  filter: blur(90px) saturate(1.7);
+  opacity: 0.42;
   pointer-events: none;
-  transition: opacity var(--bx-dur-base) ease, visibility 0s var(--bx-dur-base);
+  animation: tl-ambient-in var(--bx-dur-slow) ease-out;
 }
-/* Back to the Timeline: the grid fades while the footage resumes underneath it. */
-body.library-leaving .tl-lib { opacity: 0; pointer-events: none; }
+@keyframes tl-ambient-in { from { opacity: 0; } }
 
-.tl-lib-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 16px 0;
+.tl-list { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.tl-seg { display: grid; grid-template-columns: 1fr 1fr; background: var(--glass); border: 1px solid var(--glass-edge); }
+.tl-seg button { justify-content: center; gap: 8px; height: 40px; border: 0; background: transparent; font-weight: 700; }
+.tl-seg button small { color: var(--bx-muted); font-size: 11px; }
+.tl-seg button:hover { color: var(--bx-acc); }
+.tl-seg button[aria-selected='true'] { background: var(--bx-fg); color: var(--bx-ground); }
+.tl-seg button[aria-selected='true'] small { color: inherit; }
+
+.tl-filter { display: flex; gap: 8px; }
+.tl-lib input,
+.tl-lib select {
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--glass-edge);
+  border-radius: 0;
+  background: var(--glass);
+  color: var(--bx-fg);
+  font: inherit;
+  text-transform: inherit;
 }
-.tl-lib-tabs { display: flex; gap: 6px; }
-.tl-lib-tabs button { gap: 8px; }
-.tl-lib-tabs button small { color: var(--bx-muted); font-size: 11px; }
-.tl-lib-tabs button[aria-selected='true'] { border-color: var(--bx-acc); color: var(--bx-acc); }
-.tl-lib-tabs button[aria-selected='true'] small { color: inherit; }
+.tl-lib select option { background: var(--bx-tile); }
+.tl-filter input { flex: 1; }
+.tl-filter select { max-width: 45%; }
 
-.tl-lib-scroll {
+.tl-rows {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 6px 16px 16px;
   scrollbar-width: thin;
   scrollbar-color: var(--bx-line) transparent;
 }
-.tl-lib-note { margin: 18px 0; color: var(--bx-muted); }
-.tl-lib-error { color: var(--bx-danger); padding: 0 16px; }
-.tl-lib-empty {
-  display: grid;
-  place-content: center;
-  justify-items: center;
-  gap: 8px;
-  height: 100%;
-  min-height: 160px;
-  color: var(--bx-muted);
-  text-align: center;
-}
-.tl-lib-empty strong { color: var(--bx-fg); font-size: 14px; letter-spacing: 0.06em; }
-.tl-lib-empty span { font-size: 12px; }
+.tl-rows h3 { margin: 12px 0 6px; font-size: 11px; font-weight: 700; letter-spacing: 0.1em; color: var(--bx-muted); }
+.tl-rows section:first-child h3 { margin-top: 2px; }
+.tl-videos { display: grid; gap: 2px; }
+.tl-shots { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 
-.tl-day-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 16px 0 10px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--bx-line);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--bx-fg);
-}
-.tl-day-head small { color: var(--bx-muted); font-size: 11px; font-weight: 500; }
-.tl-day:first-child .tl-day-head { margin-top: 8px; }
+.tl-row { gap: 12px; height: auto; min-width: 0; padding: 4px; border: 2px solid transparent; background: transparent; text-align: left; }
+.tl-row:hover { background: var(--glass); border-color: transparent; color: var(--bx-fg); }
+.tl-row[aria-current='true'] { background: var(--glass); border-color: var(--bx-acc); }
+.tl-shots .tl-row { flex-direction: column; align-items: stretch; gap: 4px; }
 
-.tl-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
-  gap: 16px 14px;
-}
-
-.tl-card {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 5px;
-  height: auto;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--bx-fg);
-  text-align: left;
-  min-width: 0;
-}
-.tl-card:hover { color: var(--bx-fg); border-color: transparent; }
-.tl-card-thumb {
+.tl-thumb {
   position: relative;
+  flex: none;
   display: grid;
   place-items: center;
+  width: clamp(104px, 5.5vw, 140px);
   aspect-ratio: 16 / 9;
   overflow: hidden;
-  background: var(--bx-ground);
-  border: 1px solid var(--bx-line);
-  color: var(--bx-line);
-  transition: border-color var(--bx-dur-fast);
-}
-.tl-card-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.tl-card:hover .tl-card-thumb,
-.tl-card:focus-visible .tl-card-thumb { border-color: var(--bx-acc); }
-.tl-card:focus-visible { outline: none; }
-.tl-card-length {
-  position: absolute;
-  right: 6px;
-  bottom: 6px;
-  padding: 1px 5px;
-  background: rgb(0 0 0 / 0.74);
-  color: #fff;
-  font-size: 11px;
-  line-height: 14px;
-}
-.tl-card-play {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: rgb(0 0 0 / 0.38);
-  color: #fff;
-  opacity: 0;
-  transition: opacity var(--bx-dur-fast);
-}
-.tl-card:hover .tl-card-play,
-.tl-card:focus-visible .tl-card-play { opacity: 1; }
-.tl-card-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  font-weight: 500;
-}
-.tl-card-source {
+  background: #000;
   color: var(--bx-muted);
-  font-size: 11px;
+}
+.tl-shots .tl-thumb { width: 100%; }
+.tl-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.tl-thumb-length,
+.tl-thumb-hdr { position: absolute; padding: 0 5px; background: rgb(0 0 0 / 0.74); color: #fff; font-size: 11px; line-height: 16px; }
+.tl-thumb-length { right: 4px; bottom: 4px; }
+.tl-thumb-hdr { left: 4px; top: 4px; border: 1px solid var(--bx-acc); font-weight: 700; }
+.tl-row-text { display: grid; gap: 4px; min-width: 0; }
+.tl-row-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl-row-text span { font-weight: 700; }
+.tl-row-text small { color: var(--bx-muted); font-size: 11px; }
+
+.tl-note { margin: 16px 0; color: var(--bx-muted); text-align: center; }
+.tl-error { margin: 0; color: var(--bx-danger); }
+
+.tl-main { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
+#timeline-library-preview {
+  position: relative;
+  flex: 1;
+  display: grid;
+  min-height: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  margin-top: -3px;
+  background: #000;
+  color: #fff;
+  box-shadow: 0 24px 70px rgb(0 0 0 / 0.55), 0 0 40px color-mix(in srgb, var(--bx-acc) 18%, transparent);
 }
+#timeline-library-preview > .tl-note { place-self: center; }
+/* The name and the actions are the slim bar's: the picture carries only its transport. */
+#timeline-library-preview .preview-identity,
+#timeline-library-preview .preview-actions,
+#timeline-library-preview .preview-drag { display: none; }
 
-/* ---- a saved file in the preview card: the card's border says it is not the live footage ---- */
-#timeline-library-preview { position: absolute; inset: 0; z-index: 42; overflow: hidden; transition: opacity var(--bx-dur-base) ease; }
-body.library-leaving #timeline-library-preview { opacity: 0; }
-body.library-selected #frame { animation: tl-frame-in var(--bx-dur-slow) ease-out backwards; }
-@keyframes tl-frame-in { from { opacity: 0; } to { opacity: 1; } }
+.tl-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 16px; min-height: 48px; }
+.tl-bar-name { display: flex; align-items: baseline; gap: 12px; min-width: 0; white-space: nowrap; }
+.tl-bar-name strong { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: clamp(14px, 0.9vw, 20px); font-weight: 800; }
+.tl-bar-name small { overflow: hidden; text-overflow: ellipsis; color: var(--bx-muted); font-size: 12px; }
+.tl-bar-hdr { align-self: center; flex: none; padding: 0 5px; border: 1px solid var(--bx-acc); font-size: 11px; font-weight: 700; }
+.tl-rename { width: min(100%, 480px); }
+.tl-bar-step,
+.tl-bar-actions { display: flex; align-items: center; gap: 6px; }
+.tl-bar-step span { min-width: 9ch; text-align: center; color: var(--bx-muted); }
+.tl-bar-actions { justify-content: flex-end; }
+.tl-act { justify-content: center; min-width: 40px; height: 40px; border-color: var(--glass-edge); background: var(--glass); }
+.tl-act:disabled { opacity: 0.4; }
+.tl-act[aria-pressed='true'] { color: var(--bx-acc); }
+.tl-act[aria-pressed='true'] svg { fill: currentColor; }
+.tl-act.danger { border-color: var(--bx-danger); color: var(--bx-danger); font-weight: 700; }
 
-#frame { box-shadow: 0 0 0 0 transparent; transition: box-shadow var(--bx-dur-base) ease; }
-#frame::before { transition: opacity var(--bx-dur-base) ease; }
-/* The live card glows; a saved one is a plain bright frame with its name set into the top edge, so the two cannot be mistaken. */
-body[data-saved] #frame { box-shadow: 0 0 0 2px var(--bx-fg); }
-body[data-saved] #frame::before { opacity: 0; }
-#frame::after {
-  content: 'Saved clip';
-  position: absolute;
-  left: 14px;
-  top: -10px;
-  z-index: 44;
-  padding: 2px 8px;
-  background: var(--bx-fg);
-  color: var(--bx-ground);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  line-height: 14px;
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--bx-dur-base) ease;
+@media (max-width: 900px) {
+  .tl-bar { grid-template-columns: minmax(0, 1fr) auto; }
+  .tl-bar-step { display: none; }
 }
-body[data-saved] #frame::after { opacity: 1; }
-body[data-saved='screenshot'] #frame::after { content: 'Saved screenshot'; }
-/* The card has its own edge now; the clip preview's accent line would be a second one. */
-#timeline-library-preview .preview-frame { display: none; }
 
 /* ---- the clip preview's controls, restated for this page ---- */
 /* The names the clip preview's stylesheet paints with (the editor's sheet gives them; this page does not carry it). */
@@ -253,38 +207,6 @@ body[data-saved='screenshot'] #frame::after { content: 'Saved screenshot'; }
 #timeline-library-preview .preview-pause:hover { background: none; border: 0; opacity: 1; }
 #timeline-library-preview .preview-pause svg { width: 34px; height: 34px; }
 
-/* The file's name and its two actions: one glass cluster each, the same height, 12 px from the edge on both sides. */
-#timeline-library-preview .preview-actions { padding: 0; gap: 0; }
-#timeline-library-preview .tl-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 100%;
-  padding: 0 14px;
-  border: 0;
-  background: transparent;
-  color: var(--bx-fg);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-}
-#timeline-library-preview .tl-action + .tl-action { border-left: 1px solid color-mix(in srgb, var(--bx-fg) 16%, transparent); }
-#timeline-library-preview .tl-action:hover { background: var(--accent-soft); color: var(--bx-acc); border-color: color-mix(in srgb, var(--bx-fg) 16%, transparent); }
-#timeline-library-preview .tl-action svg { flex: none; }
-
-/* The way back, at the left of the line the library names itself on. */
-#library-context .tl-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 10px 0 6px;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-}
-#library-context strong { letter-spacing: 0.08em; }
-
 #timeline-library-preview .bx-slider { display: flex; align-items: center; gap: 12px; }
 #timeline-library-preview .bx-slider-main { flex: 1; min-width: 0; }
 #timeline-library-preview .bx-slider-track { position: relative; display: block; width: 100%; height: 20px; cursor: pointer; }
@@ -318,11 +240,23 @@ body[data-saved='screenshot'] #frame::after { content: 'Saved screenshot'; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tl-lib,
-  body.library-selected #frame { animation: none; }
-  .tl-lib,
-  #timeline-library-preview,
-  #frame,
-  #frame::before,
-  #frame::after { transition: none; }
+  #timeline-library, .tl-ambient { animation: none; transition: none; }
+}
+
+/* Light themes: only a tint of the picture reaches the ground, so the words stay dark on light; the player itself is
+   dark, as a player is, with its controls in light ink. */
+:root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) .tl-ambient { opacity: 0.14; }
+:root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) #timeline-library-preview {
+  --bx-ground: #0c0c0d;
+  --bx-tile: #18181a;
+  --bx-raised: #242427;
+  --bx-fg: #f4f4f2;
+  --bx-muted: #b4b2ae;
+  --bx-line: #55555a;
+  --line-strong: #6a6a70;
+  --bx-canvas: var(--bx-ground);
+  --bx-surface: var(--bx-tile);
+  --bx-ink: var(--bx-fg);
+  --bx-faint: var(--bx-muted);
+  --bx-line-strong: var(--line-strong);
 }

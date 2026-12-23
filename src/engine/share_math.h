@@ -15,6 +15,9 @@ namespace bx {
 // anything above 500 MiB (Nitro's) is capped there.
 int64_t share_limit_bytes(int limit_mib);
 
+// One AAC track at 128 kbit/s: the mix, which is the track Discord's player plays.
+inline constexpr int kShareAudioKbps = 128;
+
 // How a clip is sent so it fits under `limit_bytes`.
 struct ShareFit {
   bool fits = false;     // false: even the smallest picture would be under the floor rate
@@ -36,6 +39,26 @@ ShareFit share_fit(double duration_seconds, int64_t source_bytes, int source_wid
 // picture down is the only thing that makes a clip smaller. Same rates, same aspect, never larger than
 // `fit`; width and height stay 0 when the ladder has no step left.
 ShareFit share_fit_smaller(const ShareFit& fit);
+
+// A fit that must re-encode even when the file's own bytes already fit the cap: the same arithmetic
+// as share_fit, never its copy shortcut.
+ShareFit share_fit_reencode(double duration_seconds, int source_width, int source_height, int64_t limit_bytes);
+
+// An explicit Discord fit separates the three decisions: whether the bytes fit, whether the file
+// carries stems to drop, and whether its video can be copied into an MP4 without re-encoding.
+// Original bytes are sent unchanged only when the file fits and has at most one audio stream.
+bool share_has_stems(int audio_streams);
+bool share_video_copyable(const std::string& video_codec);
+enum class ShareFitAction { copy, remux, reencode };
+ShareFitAction share_fit_action(bool fits_limit, int audio_streams, bool video_copyable);
+
+// True only for a screenshot path the share sheet recognises as an image. An explicit fit may send
+// a recognised screenshot as it is when it fits; an unreadable clip is never assumed to be one.
+bool share_is_image_path(const std::string& path);
+
+// An explicit fit trusts the media probe only when it succeeded and counted every audio stream.
+// An unknown count (-1) never becomes "no audio" and never passes the file through untouched.
+bool share_probe_trusted(bool probe_ok, int audio_stream_count);
 
 // True only for Discord's own webhook address: https, discord.com / ptb / canary / discordapp.com on the
 // default port, /api[/vN]/webhooks/<digits>/<token>, and nothing else around it - no credentials, no

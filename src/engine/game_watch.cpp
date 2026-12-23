@@ -21,6 +21,9 @@ std::string normalize_exe(const std::string& value) {
   return name;
 }
 
+// Call of Duty names a new executable every year, so the family is known by its ending.
+bool cod_name(const std::string& name) { return name.size() > 4 && name.compare(name.size() - 4, 4, "-cod") == 0; }
+
 // Rewind's denylist, carried over: a denylist not an allowlist, so an unknown fullscreen app is still a
 // candidate. Load-bearing entries are the overlays (RTSS/Afterburner draw on top of a game and would
 // win detection outright) and the launchers (Steam sits fullscreen while a game runs).
@@ -103,8 +106,77 @@ std::vector<std::string> exclusion_entries(const std::vector<std::string>& user_
   return combined;
 }
 
+// Online games with a strong anti-cheat (decided with the owner, 2026-12-21; only VALORANT blocked by default since
+// 2026-12-22). Image names as Discord's public
+// detectable-games list gives them (rainbowsix_vulkan from its Siege entry).
+const std::vector<HookOffGame>& builtin_hook_off() {
+  static const std::vector<HookOffGame> games = {
+      {"Apex Legends", {"r5apex", "r5apex_dx12"}},
+      {"ARC Raiders", {"pioneergame"}},
+      {"Battlefield 2042", {"bf2042"}},
+      {"Battlefield 6", {"bf6"}},
+      {"Call of Duty", {"cod", "cod22-cod", "cod23-cod", "cod25-cod", "mp23-cod", "sp22-cod", "sp23-cod",
+                        "sp24-cod", "sp25-cod"}},
+      {"Counter-Strike 2", {"cs2"}},
+      {"DayZ", {"dayz_x64"}},
+      {"Delta Force", {"deltaforceclient-win64-shipping"}},
+      {"Escape from Tarkov", {"escapefromtarkov", "escapefromtarkovarena"}},
+      {"Fortnite", {"fortniteclient-win64-shipping", "fortniteclient-win64-shipping_eac_eos"}},
+      {"League of Legends", {"league of legends"}},
+      {"PUBG: Battlegrounds", {"tslgame", "tslgame_be", "tslgame_uc"}},
+      {"Rainbow Six Siege", {"rainbowsix", "rainbowsix_be", "rainbowsix_vulkan", "rainbowsixgame"}},
+      {"Rust", {"rustclient"}},
+      {"The Finals", {"discovery"}},
+      {"VALORANT", {"valorant-win64-shipping"}, true},
+  };
+  return games;
+}
+
+bool game_hook_off(const std::string& exe, const std::vector<std::string>& names,
+                   const std::vector<std::string>& allowed) {
+  if (game_process_excluded(exe, names)) return true;
+  const std::string name = normalized_exe_name(exe);
+  // Blocking any one executable of a preselected game blocks them all, next year's Call of Duty included.
+  const HookOffGame* game = hook_builtin_game(name);
+  if (game && std::any_of(names.begin(), names.end(),
+                          [&](const std::string& entry) { return hook_builtin_game(entry) == game; })) {
+    return true;
+  }
+  for (const std::string& entry : allowed) {
+    if (normalized_exe_name(entry) == name) return false;
+  }
+  return game && game->blocked;
+}
+
+const HookOffGame* hook_builtin_game(const std::string& exe) {
+  const std::string name = normalized_exe_name(exe);
+  for (const HookOffGame& game : builtin_hook_off()) {
+    for (const char* builtin : game.exes) {
+      if (name == builtin || (cod_name(name) && cod_name(builtin))) return &game;
+    }
+  }
+  return nullptr;
+}
+
+bool hook_game_blocked(const HookOffGame& game, const std::vector<std::string>& names,
+                       const std::vector<std::string>& allowed) {
+  return std::any_of(game.exes.begin(), game.exes.end(),
+                     [&](const char* exe) { return game_hook_off(exe, names, allowed); });
+}
+
+void hook_game_set(const HookOffGame& game, bool block, std::vector<std::string>& names, std::vector<std::string>& allowed) {
+  const auto ours = [&](const std::string& entry) { return hook_builtin_game(entry) == &game; };
+  names.erase(std::remove_if(names.begin(), names.end(), ours), names.end());
+  allowed.erase(std::remove_if(allowed.begin(), allowed.end(), ours), allowed.end());
+  if (block == game.blocked) return;
+  std::vector<std::string>& list = block ? names : allowed;
+  list.insert(list.end(), game.exes.begin(), game.exes.end());
+}
+
 std::string normalized_exe_name(const std::string& value) {
-  size_t first = 0, last = value.size();
+  // A path picked in Explorer is kept by its file name, which is what a running process is compared with.
+  const size_t slash = value.find_last_of("\\/");
+  size_t first = slash == std::string::npos ? 0 : slash + 1, last = value.size();
   while (first < last && std::isspace(static_cast<unsigned char>(value[first]))) ++first;
   while (last > first && std::isspace(static_cast<unsigned char>(value[last - 1]))) --last;
   return normalize_exe(value.substr(first, last - first));
@@ -125,6 +197,40 @@ bool game_process_excluded(const std::string& exe, const std::vector<std::string
   return false;
 }
 
+bool game_process_included(const std::string& exe, const std::vector<std::string>& included,
+                           const std::vector<std::string>& excluded) {
+  if (exe.empty() || included.empty()) return false;
+  const std::string name = normalized_exe_name(exe);
+  if (name.empty()) return false;
+  return std::any_of(included.begin(), included.end(), [&](const std::string& entry) {
+    return normalized_exe_name(entry) == name;
+  }) && !game_process_excluded(exe, excluded);
+}
+
+bool game_windowed_eligible(const std::string& exe, const std::vector<std::string>& included,
+                            const std::vector<std::string>& excluded) {
+  // Match the Windows game clients, including the Steam builds. Jagex's launcher is a separate process.
+  static const std::vector<std::string> known_clients = {"runescape", "rs2client", "osclient"};
+  return game_process_included(exe, known_clients, excluded) || game_process_included(exe, included, excluded);
+}
+
+bool game_can_auto_remember(const std::string& exe, const std::vector<std::string>& included,
+                           const std::vector<std::string>& excluded, const std::vector<std::string>& ignored) {
+  return !game_process_excluded(exe, excluded) && !game_process_included(exe, included, {}) &&
+         !game_process_included(exe, ignored, {});
+}
+
+std::vector<std::string> game_auto_remember_cleared(const std::vector<std::string>& ignored,
+                                                    const std::string& exe) {
+  const std::string name = normalized_exe_name(exe);
+  std::vector<std::string> kept;
+  kept.reserve(ignored.size());
+  for (const std::string& entry : ignored) {
+    if (normalized_exe_name(entry) != name) kept.push_back(entry);
+  }
+  return kept;
+}
+
 std::string screenshot_game_title(const std::string& exe, const std::string& title, bool fullscreen,
                                   const std::vector<std::string>& extra) {
   if (!fullscreen || game_process_excluded(exe, extra)) return {};
@@ -132,8 +238,8 @@ std::string screenshot_game_title(const std::string& exe, const std::string& tit
 }
 
 GameCaptureDecision game_capture_observe(GameCaptureState& state, uint32_t now_ms, const std::string& exe,
-                                         const std::string& title, bool fullscreen, bool excluded, bool active_alive) {
-  const bool candidate = !exe.empty() && fullscreen && !excluded && !game_process_excluded(exe);
+                                         const std::string& title, bool eligible_window, bool excluded, bool active_alive) {
+  const bool candidate = !exe.empty() && eligible_window && !excluded && !game_process_excluded(exe);
   auto clear_candidate = [&state] {
     state.candidate_exe.clear();
     state.candidate_title.clear();

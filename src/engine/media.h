@@ -6,20 +6,28 @@
 // exactly one frame and hands it to WIC (the encoder the screenshot path already uses).
 #pragma once
 
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "audio_leak.h"
 #include "media_math.h"
+#include "media_color.h"
+#include "media_gate.h"
 #include "platform.h"
 #include "../shared/json.h"
 
 struct AVCodecContext;
 struct AVCodecParameters;
 struct AVFormatContext;
+struct AVFrame;
 struct AVPacket;
+struct AVRational;
 
 namespace bx {
 
@@ -36,6 +44,24 @@ int send_video_packet(AVCodecContext* decoder, const AVPacket* packet, bool fix)
 // format is known afterwards.
 bool learn_video_format(AVFormatContext* format, int stream_index);
 
+// The graphics card's decoder through Windows' own video interface (D3D11VA), which every vendor's driver
+// offers. A ready decoder, or null when no card here takes the stream. It never switches to the processor by
+// itself: what the card cannot decode is an error, and the caller starts over in software.
+AVCodecContext* open_d3d11_decoder(const AVCodecParameters* parameters, AVRational time_base);
+bool decodes_on_d3d11(const AVCodecContext* decoder);
+// Copies a frame that is still on a card (CUDA or D3D11) into ordinary memory. `software` is reused.
+bool read_back_frame(const AVFrame* card, AVFrame* software);
+
+// True when an encoder that has just been opened will write a file that plays: its stream header is there
+// when the container needs one, and it does not pad the picture by more than AV1's two rows at 1080.
+bool encoder_is_usable(const AVCodecContext* encoder);
+// Gives an encoder that takes its pictures from the card (Direct3D 12) somewhere to put them. False when
+// this PC has no such device. `pixels` is an FFmpeg AVPixelFormat; it is an int so this header stays free of
+// FFmpeg headers. The device is made once: every part of a join and every copy opens an encoder.
+bool give_card_frames(AVCodecContext* encoder, int pixels);
+// The pixels the filter chain has to end in for this encoder, as an FFmpeg AVPixelFormat.
+int encoder_input_format(const AVCodecContext* encoder);
+
 struct MediaInfo {
   bool ok = false;
   std::string reason;       // why not, when ok is false
@@ -43,7 +69,9 @@ struct MediaInfo {
   int width = 0;
   int height = 0;
   std::string video_codec;  // "h264", "av1", â€¦
+  VideoColorInfo video_color;  // stream-reported color tags; not independent bitstream verification
   std::string audio_codec;
+  int audio_stream_count = -1;  // every audio stream in the file; -1 until the probe succeeds
   // The video stream's rate, from the stream or the container's average less the sound; 0 when neither says.
   int video_kbps = 0;
 };
@@ -54,9 +82,15 @@ struct MediaInfo {
 // listing cannot flood the log. Decoding is untouched: the av_log level is left as it is.
 void media_install_log_callback();
 
-// Reads the container: duration, the video stream's size and both codec names.
-MediaInfo media_probe(const std::string& path);
+// The gate wait constants shared by the media functions and their callers.
+inline constexpr std::chrono::seconds kInteractiveWait{8};  // a listing, a thumbnail, a preview
+inline constexpr std::chrono::seconds kSaveWait{180};       // a clip's trim, a range export
+
+// Reads the container: duration, the video stream's size, codec and reported color tags, both codec
+// names, and the exact count of audio streams.
+MediaInfo media_probe(const std::string& path, std::chrono::seconds wait = kInteractiveWait);
 // Every video keyframe in the file, in seconds: the editor draws them as ticks and Alt snaps cuts to them.
+// Safe to call while holding media_lock(): the gate is recursive.
 bool media_keyframes(const std::string& path, std::vector<double>& times, std::string& error);
 
 // The thumbnail box: the requested width, the source's aspect ratio, never upscaled, always even.
@@ -73,6 +107,10 @@ bool media_thumbnail(const std::string& path, const std::string& output_path, in
 // The loudness of a file's sound, one linear RMS value (0..1) per second from its start: the loudest audio track
 // wins each second. Empty with no error when the file has no audio. Decodes audio only, on one thread.
 bool media_loudness(const std::string& path, std::vector<float>& rms_per_second, std::string& error);
+
+// Decodes the best audio stream as 48 kHz mono floats, stopping after max_seconds + 1 s collected. The extra
+// second covers the leading-silence trim in sound_prepare. Empty with an error when the file has no audio.
+bool media_decode_sound(const std::string& path, double max_seconds, std::vector<float>& mono48k, std::string& error);
 
 // An image (or a video's first frame) as BGRA, fitted inside a `box`-pixel square and never upscaled:
 // what the interface draws for thumbnails and the screenshot preview.
@@ -96,9 +134,14 @@ bool media_trim(const std::string& path, const std::string& output_path, double 
 // `rate_may_differ` is for the parts of one replay save that crossed an encoder swap (plan 008): the frame rate and time base of a part are its
 // encoder's own (a frame-rate divisor halves them) and every packet is rescaled into the first part's time base as it is copied, so only those two
 // are not compared. Everything else a join must share (codec, size, pixel format, sound) still is.
+// `audio_map` (0-based audio ordinals: output audio stream i copies input audio ordinal map[i]) replaces the
+// copy's audio stream order; null or empty keeps every stream in input order. Entries out of range are ignored.
 bool media_concat(const std::vector<std::string>& files, const std::string& output_path, double start_in_first,
                   double end_in_last, std::string& error, double* first_keyframe_seconds = nullptr,
-                  size_t* dropped_head = nullptr, bool rate_may_differ = false);
+                  size_t* dropped_head = nullptr, bool rate_may_differ = false,
+                  const std::vector<int>* audio_map = nullptr, bool video_aligned_seams = false,
+                  const std::vector<std::string>* own_first_files = nullptr, int spare_track = -1,
+                  const std::vector<SpareSpan>* spare_spans = nullptr);
 
 // What a Timeline save asks a child process to join, so the engine's own media lock stays free while the
 // copy runs. `start_in_first_seconds` and `end_in_last_seconds` are local to the first and last file.
@@ -110,6 +153,16 @@ struct MediaJoinRequest {
   // A caller that owns the join's output as a finished file asks for the inputs' track labels to be
   // bound to it. A child whose output is a staging file for another publisher leaves this off.
   bool carry_audio_labels = false;
+  // 0-based audio ordinals: output audio stream i copies input audio ordinal audio_map[i]. Empty keeps all.
+  std::vector<int> audio_map;
+  // With `audio_map`: audio ordinal `spare_track` feeds output track 1 inside these stretches (ms of the one
+  // input file), its own first track outside them (audio_leak.h).
+  int spare_track = -1;
+  std::vector<SpareSpan> spare_spans;
+  // A Timeline save's chunks are one continuous capture rotated into files: each seam advances by
+  // the video end, so a chunk's audio tail cannot leave a hole before the next first frame
+  // (media_math.h join_cursor_advance). Every other join keeps the longest-end advance.
+  bool video_aligned_seams = false;
 };
 
 // The file a `--media-join` child writes its outcome to, beside the video it made: `<output>.join.json`.
@@ -149,6 +202,28 @@ inline bool parse_media_join_request(const Json& spec, MediaJoinRequest& request
   request.start_in_first_seconds = spec["start_in_first"].as_double(0.0);
   request.end_in_last_seconds = spec["end_in_last"].as_double(request.start_in_first_seconds);
   request.carry_audio_labels = spec["carry_audio_labels"].as_bool(false);
+  request.video_aligned_seams = spec["video_aligned_seams"].as_bool(false);
+  if (spec.has("audio_map")) {
+    const Json& map = spec["audio_map"];
+    if (!map.is_array()) {
+      error = "audio_map must be a list of track numbers";
+      return false;
+    }
+    for (const Json& entry : map.items()) {
+      const double value = entry.as_double(-1.0);
+      if (!entry.is_number() || value < 0.0 || value != std::floor(value) ||
+          value > static_cast<double>(std::numeric_limits<int>::max())) {
+        error = "audio_map must be a list of track numbers";
+        return false;
+      }
+      request.audio_map.push_back(static_cast<int>(value));
+    }
+  }
+  if (spec.has("spare_spans") &&
+      !parse_spare_spans(spec["spare_spans"].as_string(), request.spare_track, request.spare_spans)) {
+    error = "spare_spans is not readable";
+    return false;
+  }
   // Both cuts are offsets inside their own file, so they are only comparable when one file holds the whole
   // range. Comparing them across a range of files refused every Timeline save whose first chunk gave up more
   // than the last one did - a 20 s range ending a few hundred ms into its last chunk, for one, with the
@@ -173,6 +248,7 @@ struct MediaJoinResult {
   std::string error;
   double first_keyframe_seconds = -1.0;
   size_t dropped_head = 0;
+  std::vector<std::string> missed;  // sound heard that no clean track carries (audio_leak.h)
 };
 
 // The command line a join child is started as, by a test that must exercise the deadline without a real
@@ -226,6 +302,14 @@ inline bool media_join_process(const MediaJoinRequest& request, MediaJoinResult&
   // finished file has its wish reach it: without this the flag never left the parent and a join of clips
   // with unlike sound was written with no labels at all.
   if (request.carry_audio_labels) spec.set("carry_audio_labels", Json(true));
+  if (request.video_aligned_seams) spec.set("video_aligned_seams", Json(true));
+  if (!request.audio_map.empty()) {
+    Json map = Json::array();
+    for (int track : request.audio_map) map.push(Json(track));
+    spec.set("audio_map", std::move(map));
+  }
+  if (!request.spare_spans.empty())
+    spec.set("spare_spans", Json(format_spare_spans(request.spare_track, request.spare_spans)));
   const std::string dumped = spec.dump();
   FILE* spec_file = _wfopen(media_join_wide(spec_path).c_str(), L"wb");
   if (!spec_file) {
@@ -329,6 +413,11 @@ inline bool media_join_process(const MediaJoinRequest& request, MediaJoinResult&
   result.first_keyframe_seconds = reply["first_keyframe"].as_double(-1.0);
   const int64_t dropped = reply["dropped_head"].as_int(0);
   result.dropped_head = dropped > 0 ? static_cast<size_t>(dropped) : 0;
+  if (reply["missed"].is_array()) {
+    for (const Json& entry : reply["missed"].items()) {
+      if (entry.is_string()) result.missed.push_back(entry.as_string());
+    }
+  }
   if (!result.ok) {
     DeleteFileA(request.output.c_str());
     DeleteFileA((request.output + ".part").c_str());

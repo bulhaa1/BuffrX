@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <obs.h>
@@ -207,29 +208,163 @@ double system_loopback_rms(uint32_t milliseconds) {
   return result;
 }
 
-std::wstring fixture_path() {
-  wchar_t path[MAX_PATH * 2]{};
-  const DWORD length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(sizeof(path) / sizeof(path[0])));
-  std::wstring full(path, length);
-  const size_t slash = full.find_last_of(L"\\/");
-  return (slash == std::wstring::npos ? std::wstring() : full.substr(0, slash + 1)) +
-         L"buffrx-audio-fixture.exe";
+uint64_t process_created_ms(HANDLE process) {
+  if (!process) return 0;
+  FILETIME creation{}, exit{}, kernel{}, user{};
+  if (!GetProcessTimes(process, &creation, &exit, &kernel, &user)) return 0;
+  ULARGE_INTEGER ticks{};
+  ticks.LowPart = creation.dwLowDateTime;
+  ticks.HighPart = creation.dwHighDateTime;
+  return ticks.QuadPart / 10000ULL;  // the snapshot's AutoProcessNode::created_ms epoch
 }
 
+std::string narrow_utf8(const std::wstring& text) {
+  if (text.empty()) return std::string();
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
+                                        nullptr, nullptr);
+  if (bytes <= 0) return std::string();
+  std::string out(static_cast<size_t>(bytes), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), bytes, nullptr,
+                      nullptr);
+  return out;
+}
+
+std::vector<wchar_t> fixture_environment(const std::wstring& dependency_dir) {
+  std::vector<wchar_t> environment;
+  std::wstring old_path;
+  LPWCH block = GetEnvironmentStringsW();
+  if (block) {
+    for (const wchar_t* entry = block; *entry; entry += std::wcslen(entry) + 1) {
+      if (_wcsnicmp(entry, L"PATH=", 5) == 0) {
+        old_path.assign(entry + 5);
+        continue;
+      }
+      environment.insert(environment.end(), entry, entry + std::wcslen(entry) + 1);
+    }
+    FreeEnvironmentStringsW(block);
+  }
+  std::wstring path = L"PATH=" + dependency_dir;
+  if (!old_path.empty()) {
+    path += L";";
+    path += old_path;
+  }
+  environment.insert(environment.end(), path.begin(), path.end());
+  environment.push_back(L'\0');
+  environment.push_back(L'\0');
+  return environment;
+}
+
+// A private copy of the fixture under a neutral name. The product excludes buffrx-* executables from
+// process capture, so the worker test must run a renamed copy; its dependencies stay reachable through
+// PATH, and cleanup is scoped to the test.
+struct FixtureCopy {
+  std::wstring directory_;
+  std::wstring exe_;
+  std::wstring name_;
+  std::wstring dependency_dir_;
+  bool ready_ = false;
+  std::string error_;
+
+  explicit FixtureCopy(const wchar_t* leaf = nullptr) {
+    wchar_t self[32768]{};
+    const DWORD length =
+        GetModuleFileNameW(nullptr, self, static_cast<DWORD>(sizeof(self) / sizeof(self[0])));
+    if (length == 0 || length >= sizeof(self) / sizeof(self[0])) {
+      error_ = "the test executable path could not be read";
+      return;
+    }
+    const std::wstring test_path(self, length);
+    const size_t slash = test_path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+      error_ = "the test executable directory could not be resolved";
+      return;
+    }
+    dependency_dir_ = test_path.substr(0, slash + 1);
+    const std::wstring source = dependency_dir_ + L"buffrx-audio-fixture.exe";
+    if (GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      error_ = "the audio fixture was not found beside the test";
+      return;
+    }
+
+    std::vector<wchar_t> temp(32768);
+    const DWORD temp_length = GetTempPathW(static_cast<DWORD>(temp.size()), temp.data());
+    if (temp_length == 0 || temp_length >= temp.size()) {
+      error_ = "the temporary directory could not be read";
+      return;
+    }
+    std::wstring root(temp.data(), temp_length);
+    if (!root.empty() && root.back() != L'\\' && root.back() != L'/') root.push_back(L'\\');
+    const unsigned long pid = GetCurrentProcessId();
+    const uint64_t tick = GetTickCount64();
+    for (unsigned attempt = 0; attempt < 1000; ++attempt) {
+      const std::wstring candidate = root + L"buffrx-process-audio-" + std::to_wstring(pid) + L"-" +
+                                     std::to_wstring(tick) + L"-" + std::to_wstring(attempt);
+      if (CreateDirectoryW(candidate.c_str(), nullptr)) {
+        directory_ = candidate;
+        break;
+      }
+      if (GetLastError() != ERROR_ALREADY_EXISTS) {
+        error_ = "the private fixture directory could not be created";
+        return;
+      }
+    }
+    if (directory_.empty()) {
+      error_ = "no unique private fixture directory was available";
+      return;
+    }
+    name_ = leaf && *leaf ? std::wstring(leaf)
+                          : L"AudioProbe-" + std::to_wstring(pid) + L"-" + std::to_wstring(tick) + L".exe";
+    exe_ = directory_ + L"\\" + name_;
+    if (!CopyFileW(source.c_str(), exe_.c_str(), TRUE)) {
+      error_ = "the audio fixture could not be copied to the private directory";
+      cleanup();
+      return;
+    }
+    ready_ = true;
+  }
+
+  ~FixtureCopy() { cleanup(); }
+  FixtureCopy(const FixtureCopy&) = delete;
+  FixtureCopy& operator=(const FixtureCopy&) = delete;
+
+  bool ready() const { return ready_; }
+  const std::string& error() const { return error_; }
+  const std::wstring& exe_path() const { return exe_; }
+  const std::wstring& exe_name() const { return name_; }
+  std::string exe_name_utf8() const { return narrow_utf8(name_); }
+  const std::wstring& dependency_dir() const { return dependency_dir_; }
+
+  void cleanup() {
+    ready_ = false;
+    if (!exe_.empty()) {
+      DeleteFileW(exe_.c_str());
+      exe_.clear();
+    }
+    if (!directory_.empty()) {
+      RemoveDirectoryW(directory_.c_str());
+      directory_.clear();
+    }
+  }
+};
+
 struct Fixture {
+  Fixture(std::wstring exe, std::wstring dependency_dir)
+      : exe_(std::move(exe)), dependency_dir_(std::move(dependency_dir)) {}
+
   HANDLE process = nullptr;
   uint32_t pid = 0;
 
   bool start(double hertz) {
-    const std::wstring exe = fixture_path();
     wchar_t frequency[32];
     std::swprintf(frequency, sizeof(frequency) / sizeof(frequency[0]), L"%.0f", hertz);
-    std::wstring command = L"\"" + exe + L"\" tone " + frequency;
+    std::wstring command = L"\"" + exe_ + L"\" tone " + frequency;
+    std::vector<wchar_t> environment = fixture_environment(dependency_dir_);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION info{};
-    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
-                        &startup, &info)) {
+    const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    if (!CreateProcessW(exe_.c_str(), command.data(), nullptr, nullptr, FALSE, flags,
+                        environment.empty() ? nullptr : environment.data(), nullptr, &startup, &info)) {
       std::printf("  fixture did not start (%lu)\n", static_cast<unsigned long>(GetLastError()));
       return false;
     }
@@ -238,6 +373,8 @@ struct Fixture {
     pid = info.dwProcessId;
     return true;
   }
+
+  uint64_t created_ms() const { return process_created_ms(process); }
 
   void kill() {
     if (!process) return;
@@ -248,6 +385,10 @@ struct Fixture {
   }
 
   ~Fixture() { kill(); }
+
+ private:
+  std::wstring exe_;
+  std::wstring dependency_dir_;
 };
 
 bool wait_until(const std::function<bool()>& predicate, uint32_t timeout_ms) {
@@ -326,7 +467,12 @@ int main() {
   std::printf("process audio source (live)\n");
   std::printf("  (quiet 440 Hz and 880 Hz tones play for about nine seconds in total)\n");
 
-  Fixture first;
+  FixtureCopy fixture;
+  if (!fixture.ready()) {
+    std::printf("  fixture copy failed: %s\n", fixture.error().c_str());
+    return 1;
+  }
+  Fixture first(fixture.exe_path(), fixture.dependency_dir());
   expect(first.start(440.0), "the first fixture starts");
   if (!first.process) return 1;
   Sleep(400);
@@ -338,8 +484,47 @@ int main() {
   if (!make_obs()) return 1;
   bx::register_process_audio_source();
 
+  // A copy renamed to the Windows audio host or a virtual mixer is refused before activation, and no
+  // worker thread or audio callback is allowed to start.
+  for (const wchar_t* blocked_name : {L"audiodg.exe", L"SteelSeriesSonar.exe"}) {
+    FixtureCopy blocked(blocked_name);
+    if (!blocked.ready()) {
+      expect(false, "a blocked-name fixture copy is created in its private directory");
+      continue;
+    }
+    Fixture blocked_process(blocked.exe_path(), blocked.dependency_dir());
+    expect(blocked_process.start(440.0), "a blocked-name fixture starts");
+    if (!blocked_process.process) continue;
+    obs_data_t* blocked_settings = obs_data_create();
+    obs_data_set_int(blocked_settings, bx::kProcessAudioPidSetting,
+                     static_cast<long long>(blocked_process.pid));
+    obs_source_t* refused = obs_source_create(bx::kProcessAudioSourceId, "blocked process audio test",
+                                               blocked_settings, nullptr);
+    obs_data_release(blocked_settings);
+    expect(refused != nullptr, "the source definition can be queried for a blocked process");
+    if (refused) {
+      const bx::ProcessAudioState refused_state = wait_ready(refused, 3000);
+      expect(refused_state.failed && refused_state.permanent && !refused_state.ready,
+             "a blocked target is refused permanently before activation");
+      const bool host_name = std::wstring(blocked_name).find(L"audiodg") != std::wstring::npos;
+      expect(host_name ? refused_state.error.find("audiodg") != std::string::npos ||
+                             refused_state.error.find("Windows audio host") != std::string::npos
+                       : refused_state.error.find("SteelSeries Sonar") != std::string::npos,
+             "the refusal names the blocked Windows component or mixer");
+      obs_source_release(refused);
+    }
+    blocked_process.kill();
+  }
+
+  const uint64_t first_created_ms = first.created_ms();
+  expect(first_created_ms != 0, "the fixture creation time uses the snapshot epoch");
+  const std::string first_exe_name = fixture.exe_name_utf8();
+  expect(!first_exe_name.empty(), "the fixture copy has a UTF-8 executable name");
   obs_data_t* settings = obs_data_create();
   obs_data_set_int(settings, bx::kProcessAudioPidSetting, first.pid);
+  obs_data_set_string(settings, bx::kProcessAudioExeSetting, first_exe_name.c_str());
+  obs_data_set_int(settings, bx::kProcessAudioCreatedMsSetting,
+                   static_cast<long long>(first_created_ms));
   obs_source_t* source = obs_source_create(bx::kProcessAudioSourceId, "process audio test", settings, nullptr);
   obs_data_release(settings);
   expect(source != nullptr, "the source definition creates a source");
@@ -368,12 +553,53 @@ int main() {
   std::printf("  first: %llu frames, rms %.4f, %.0f Hz\n", static_cast<unsigned long long>(first_frames), first_rms,
               first_hz);
 
-  Fixture second;
+  // A pid-only update for the same process keeps the validated capture. Changing the creation identity on
+  // the same PID is revalidated and refused before a new worker activates.
+  obs_data_t* same_pid = obs_data_create();
+  obs_data_set_int(same_pid, bx::kProcessAudioPidSetting, first.pid);
+  const uint64_t same_begin_frames = sink.frames;
+  obs_source_update(source, same_pid);
+  obs_data_release(same_pid);
+  Sleep(300);
+  const bx::ProcessAudioState kept = bx::process_audio_state(source);
+  expect(kept.ready && !kept.failed && sink.frames > same_begin_frames,
+         "a same-PID update without identity fields keeps the capture running");
+
+  obs_data_t* same_identity = obs_data_create();
+  obs_data_set_int(same_identity, bx::kProcessAudioPidSetting, first.pid);
+  obs_data_set_string(same_identity, bx::kProcessAudioExeSetting, first_exe_name.c_str());
+  obs_data_set_int(same_identity, bx::kProcessAudioCreatedMsSetting,
+                   static_cast<long long>(first_created_ms));
+  const uint64_t same_identity_begin = sink.frames;
+  obs_source_update(source, same_identity);
+  obs_data_release(same_identity);
+  Sleep(300);
+  const bx::ProcessAudioState matching = bx::process_audio_state(source);
+  expect(matching.ready && !matching.failed && sink.frames > same_identity_begin,
+         "a same-PID update with the matching identity keeps the capture running");
+
+  obs_data_t* changed_identity = obs_data_create();
+  obs_data_set_int(changed_identity, bx::kProcessAudioPidSetting, first.pid);
+  obs_data_set_string(changed_identity, bx::kProcessAudioExeSetting, first_exe_name.c_str());
+  obs_data_set_int(changed_identity, bx::kProcessAudioCreatedMsSetting,
+                   static_cast<long long>(first_created_ms + 1));
+  obs_source_update(source, changed_identity);
+  obs_data_release(changed_identity);
+  const bx::ProcessAudioState changed = wait_ready(source, 3000);
+  expect(changed.failed && changed.permanent && changed.error.find("changed") != std::string::npos,
+         "a same-PID update with a changed creation time is refused before activation");
+
+  Fixture second(fixture.exe_path(), fixture.dependency_dir());
   expect(second.start(880.0), "the second fixture starts");
   Sleep(400);
   sink.reset();
+  const uint64_t second_created_ms = second.created_ms();
+  expect(second_created_ms != 0, "the second fixture creation time uses the snapshot epoch");
   obs_data_t* retarget = obs_data_create();
   obs_data_set_int(retarget, bx::kProcessAudioPidSetting, second.pid);
+  obs_data_set_string(retarget, bx::kProcessAudioExeSetting, fixture.exe_name_utf8().c_str());
+  obs_data_set_int(retarget, bx::kProcessAudioCreatedMsSetting,
+                   static_cast<long long>(second_created_ms));
   const uint64_t update_begin = GetTickCount64();
   obs_source_update(source, retarget);
   const uint64_t update_ms = GetTickCount64() - update_begin;
@@ -419,7 +645,7 @@ int main() {
   // and both of their trees (audio_auto.h); the host captures each tree with its own source inside one
   // private scene. Two copies of the same fixture at different tones prove the bus carries both, and each
   // tree's capture carries only its own sound (no tree recorded twice).
-  Fixture twin;
+  Fixture twin(fixture.exe_path(), fixture.dependency_dir());
   expect(twin.start(880.0), "a second fixture of the same executable starts");
   Sleep(400);
   obs_source_t* first_tree = make_source(first.pid, "lane tree 440");

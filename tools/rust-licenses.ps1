@@ -13,7 +13,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $CargoHome) { $CargoHome = Join-Path $root 'work\cargo' }
 if (-not $Out) { $Out = Join-Path $root 'runtime\licenses\buffrx-share-THIRD-PARTY.txt' }
 
-$env:RUSTUP_HOME = Join-Path $root 'work\rustup'
+$env:RUSTUP_HOME = if ($env:BUFFRX_RUST_ROOT) { Join-Path $env:BUFFRX_RUST_ROOT 'rustup' } else { Join-Path $root 'work\rustup' }
 $env:CARGO_HOME = $CargoHome
 $env:PATH = (Join-Path $CargoHome 'bin') + ';' + $env:PATH
 # Only the crates that reach the Windows build, not the other platforms' dependencies.

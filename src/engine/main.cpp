@@ -4,6 +4,7 @@
 // 250 ms tick. It deliberately knows nothing about windows except the hidden message window it needs
 // for tray and hotkey messages â€” the product keeps running with the UI closed.
 #include <windows.h>
+#include <obs.h>
 #include <psapi.h>
 #include <shellapi.h>
 
@@ -13,8 +14,11 @@
 #include <cstdio>
 #include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <string>
@@ -30,6 +34,7 @@
 #include "../shared/json.h"
 #include "../shared/log.h"
 #include "crash_log.h"
+#include "crash_ring.h"
 #include "libobs_guard.h"
 #include "driver_fault.h"
 #include "encoder_choice.h"
@@ -41,23 +46,30 @@
 #include "export_job_json.h"
 #include "gpu.h"
 #include "hotkey_enable.h"
+#include "hook_files.h"
 #include "commands.h"
+#include "compat_selftest.h"
+#include "clean_restart.h"
 #include "library.h"
 #include "lock_watch.h"
 #include "log_policy.h"
 #include "loop_wait.h"
 #include "media.h"
 #include "media_export.h"
+#include "media_preview.h"
 #include "link.h"
 #include "share.h"
 #include "obs_host.h"
+#include "saved_replay.h"
 #include "platform.h"
 #include "recovery_policy.h"
+#include "speed_check.h"
 #include "screenshot.h"
 #include "toast.h"
 #include "ui/ui_format.h"
 #include "rec_mark.h"
 #include "audio_sessions.h"
+#include "audio_silence.h"
 #include "profile_probe.h"
 #include "ui/ui_host.h"
 #include "work_queue.h"
@@ -92,6 +104,49 @@ std::string pipe_name() {
   return chosen.rfind("\\\\.\\pipe\\", 0) == 0 ? chosen : "\\\\.\\pipe\\" + chosen;
 }
 
+// A display that powers off and back on without a sleep does not send PBT_APMRESUME*, so the sleep handler
+// never sees it. A message-only window subscribes to the two display power GUIDs; its handler only records
+// the wake and queues the existing capture recheck, never rebuilding anything on the window thread.
+bx::DisplayWakeState g_display_wake;
+std::function<void()> g_display_wake_replan;
+
+const GUID kConsoleDisplayState = {0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x28, 0xc2, 0x4d, 0x24, 0x7c, 0x6f, 0xd9}};
+const GUID kMonitorPowerOn = {0x02731015, 0x4510, 0x4526, {0x99, 0xe6, 0xe5, 0xa1, 0x7e, 0xbd, 0xae, 0x1a}};
+
+LRESULT CALLBACK display_power_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == WM_POWERBROADCAST && wparam == PBT_POWERSETTINGCHANGE && lparam) {
+    const auto* setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
+    const bool watched = InlineIsEqualGUID(setting->PowerSetting, kConsoleDisplayState) ||
+                         InlineIsEqualGUID(setting->PowerSetting, kMonitorPowerOn);
+    // Windows also sends the current state on registration. Only an off-to-on transition is a wake.
+    static bool was_off = false;
+    if (!watched || setting->DataLength < sizeof(DWORD)) return TRUE;
+    const DWORD state = setting->Data[0];
+    if (state == 0) was_off = true;
+    if (state == 1 && was_off) {
+      was_off = false;
+      g_display_wake.on(GetTickCount());
+      BX_LOG_NOTE("the displays woke without a sleep; rechecking the capture");
+      if (g_display_wake_replan) g_display_wake_replan();
+    }
+    return TRUE;
+  }
+  return DefWindowProcA(hwnd, message, wparam, lparam);
+}
+
+bool start_display_power_watcher() {
+  WNDCLASSA klass{};
+  klass.lpfnWndProc = display_power_wndproc;
+  klass.hInstance = GetModuleHandle(nullptr);
+  klass.lpszClassName = "BuffrX display power";
+  if (!RegisterClassA(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+  HWND window = CreateWindowA(klass.lpszClassName, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, klass.hInstance, nullptr);
+  if (!window) return false;
+  const bool console = RegisterPowerSettingNotification(window, &kConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE) != nullptr;
+  const bool monitor = RegisterPowerSettingNotification(window, &kMonitorPowerOn, DEVICE_NOTIFY_WINDOW_HANDLE) != nullptr;
+  return console || monitor;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -118,6 +173,16 @@ int main(int argc, char** argv) {
     // Windows starts a link handler in whatever folder the browser was in; the engine works from its own.
     SetCurrentDirectoryA(executable_directory().c_str());
   }
+  CleanRestartArgs clean;
+  const bool clean_restart = has_argument(argc, argv, "--clean-restart");
+  if (clean_restart) {
+    if (!parse_clean_restart_args(argc, argv, clean)) return 2;
+    std::string error;
+    if (!wait_clean_predecessor(clean, error)) {
+      std::fprintf(stderr, "BuffrX clean restart: %s\n", error.c_str());
+      return 1;
+    }
+  }
   // BuffrX started itself after libobs ended the engine (libobs_guard.cpp): the dying engine's single-instance mutex goes with its
   // process, so wait for that, then give the driver a moment. After the --open-link guard above, so a link can never reach it.
   bool relaunched = false;
@@ -128,6 +193,7 @@ int main(int argc, char** argv) {
   }
   const bool package_smoke = has_argument(argc, argv, "--package-smoke-test");
   const bool capture_smoke = has_argument(argc, argv, "--capture-smoke-test");
+  const bool speed_check_child = has_argument(argc, argv, "--speed-check");
   const bool print_version = has_argument(argc, argv, "--version");
   const bool autostart = has_argument(argc, argv, "--autostart");
   // Windows relaunched us after a crash (RegisterApplicationRestart): show what survived and do not start capturing
@@ -135,7 +201,7 @@ int main(int argc, char** argv) {
   const bool restarted = has_argument(argc, argv, "--restarted");
 
   if (print_version) {
-    std::printf("BuffrX engine 0.1.0-alpha.1\n");
+    std::printf("BuffrX engine %s\n", kEngineVersion);
     return 0;
   }
 
@@ -168,11 +234,120 @@ int main(int argc, char** argv) {
   if (!runtime_override.empty()) runtime_root = runtime_override;
 
   CreateDirectoryA((data_root + "\\logs").c_str(), nullptr);
-  Log::instance().open(data_root + "\\logs\\engine.log");
+  Log::instance().open(data_root + (speed_check_child ? "\\logs\\speed_check.log" : "\\logs\\engine.log"));
+  // The profile folder holds the person's name: it never reaches the file, so a log can be attached to a public issue.
+  {
+    std::vector<std::pair<std::string, std::string>> private_text;
+    std::string profile = environment("USERPROFILE");
+    while (profile.size() > 3 && (profile.back() == '\\' || profile.back() == '/')) profile.pop_back();
+    if (profile.size() > 3) {
+      private_text.emplace_back(profile, "%USERPROFILE%");
+      std::string slashed = profile;
+      std::replace(slashed.begin(), slashed.end(), '\\', '/');
+      private_text.emplace_back(slashed, "%USERPROFILE%");
+    }
+    const std::string machine = environment("COMPUTERNAME");
+    if (machine.size() >= 3) private_text.emplace_back(machine, "<this pc>");
+    Log::instance().set_redactions(std::move(private_text));
+  }
+  if (has_argument(argc, argv, "--hook-report")) {
+    // Round 1 item 6: one redacted JSON document for the AMD tester. No libobs, no writes, no network. The optional
+    // argument is a game's exe; only the names of files beside it are read as an anti-cheat hint.
+    std::string exe_path;
+    for (int i = 1; i + 1 < argc; ++i) {
+      if (std::strcmp(argv[i], "--hook-report") == 0) {
+        exe_path = argv[i + 1];
+        break;
+      }
+    }
+    std::vector<std::pair<std::string, std::string>> redactions;
+    std::string profile = environment("USERPROFILE");
+    while (profile.size() > 3 && (profile.back() == '\\' || profile.back() == '/')) profile.pop_back();
+    if (profile.size() > 3) {
+      redactions.emplace_back(profile, "%USERPROFILE%");
+      std::string slashed = profile;
+      std::replace(slashed.begin(), slashed.end(), '\\', '/');
+      redactions.emplace_back(std::move(slashed), "%USERPROFILE%");
+    }
+    const std::string machine = environment("COMPUTERNAME");
+    if (machine.size() >= 3) redactions.emplace_back(machine, "<this pc>");
+    redactions.emplace_back(data_root, "<data root>");
+    redactions.emplace_back(runtime_root, "<runtime root>");
+    const std::string programdata = environment("PROGRAMDATA");
+    if (programdata.size() > 3) redactions.emplace_back(programdata, "<program data>");
+    std::printf("%s\n", buffrx::hook_report_collect(runtime_root, exe_path, redactions).c_str());
+    return 0;
+  }
+  const ULONGLONG engine_started_ms = GetTickCount64();
+  {
+    // One line at the top of every log file the run writes: which build this is, on what.
+    char windows_text[32] = {0};
+    DWORD windows_size = sizeof(windows_text);
+    RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber", RRF_RT_REG_SZ, nullptr,
+                 windows_text, &windows_size);
+    char header[200];
+    std::snprintf(header, sizeof(header), "BuffrX %s started, portable=%s, Windows build %s, test data root=%s", kEngineVersion,
+                  portable ? "yes" : "no", windows_text[0] ? windows_text : "unknown", override_root.empty() ? "no" : "yes");
+    Log::instance().begin_run(header);
+  }
   install_crash_handler();
+  // Every normal return from here on is an intentional exit, including the short-lived media jobs and
+  // probe modes; unwinding from an exception still lets the exit trace report the callers.
+  struct CleanExitOnReturn {
+    ~CleanExitOnReturn() {
+      if (std::uncaught_exceptions() == 0) bx::crash_log_mark_clean_exit();
+    }
+  } clean_exit_on_return;
   BX_LOG_INFO("BuffrX engine starting (portable=%s, data=%s, runtime=%s)", portable ? "yes" : "no", data_root.c_str(),
               runtime_root.c_str());
   BX_LOG_INFO("the engine's main thread is %u", GetCurrentThreadId());
+  if (speed_check_child) return bx::run_speed_check_child(runtime_root, data_root);
+
+  if (has_argument(argc, argv, "--obs-init-smoke-test")) {
+    if (override_root.empty()) { std::fprintf(stderr, "BUFFRX_DATA_ROOT required\n"); return 2; }
+    const std::string only = environment("BUFFRX_TEST_OBS_PHASE");
+    if (!only.empty() && only != "success" && only != "startup" && only != "video" && only != "modules" && only != "scene" && only != "outputs") {
+      std::fprintf(stderr, "BUFFRX_TEST_OBS_PHASE must name a test phase\n"); return 2;
+    }
+    Config config{};
+    config.clips_dir = data_root + "/clips";
+    config.screenshots_dir = data_root + "/screenshots";
+    apply_path_defaults(config, data_root);
+    ObsHost host;
+    std::string error;
+    const std::string phase = only.empty() ? "success" : only;
+    if (phase != "success") {
+      host.enable_init_test_injection();
+      SetEnvironmentVariableA("BUFFRX_TEST_OBS_INIT", phase.c_str());
+      const bool failed = !host.initialize(runtime_root, data_root, config, error);
+      SetEnvironmentVariableA("BUFFRX_TEST_OBS_INIT", nullptr);
+      const bool clean = !obs_initialized();
+      std::printf("phase=%s failed=%d clean=%d error=%s\n", phase.c_str(), failed, clean, error.c_str());
+      std::fflush(stdout);
+      if (!failed || !clean) return 3;
+    }
+    if (phase == "success" || phase == "startup" || phase == "video") {
+      error.clear();
+      const bool started = host.initialize(runtime_root, data_root, config, error);
+      host.shutdown();
+      host.shutdown();
+      const bool stopped = !obs_initialized();
+      std::printf("phase=%s started=%d double_shutdown_clean=%d error=%s\n", phase.c_str(), started, stopped, error.c_str());
+      if (!started || !stopped) return 4;
+    }
+    auto refused = [&](ObsHost& candidate, const char* label) {
+      error.clear();
+      const bool started = candidate.initialize(runtime_root, data_root, config, error);
+      const bool clean = !obs_initialized();
+      const bool restart = error.find("restart") != std::string::npos;
+      std::printf("phase=%s %s refused=%d clean=%d restart_required=%d error=%s\n", phase.c_str(), label, !started, clean, restart, error.c_str());
+      return !started && clean && restart;
+    };
+    if (!refused(host, "same_host")) return 5;
+    ObsHost other;
+    if (!refused(other, "new_host")) return 6;
+    return 0;
+  }
 
   if (has_argument(argc, argv, "--update-probe")) {
     // One fetch of the release feed, printed for a probe. Never part of the product's own path.
@@ -237,6 +412,21 @@ int main(int argc, char** argv) {
       return std::string();
     };
     auto has_flag = [&](const char* flag) { return std::find(args.begin(), args.end(), flag) != args.end(); };
+    if (has_flag("--compat-selftest")) {
+      std::string report_file;
+      std::string selftest_error;
+      const bool ok = bx::compat_selftest_run(data_root, report_file, selftest_error);
+      if (ok) std::printf("BUFFRX_SELFTEST_OK\n");
+      else std::printf("BUFFRX_SELFTEST_FAIL %s\n", selftest_error.c_str());
+      return ok ? 0 : 6;
+    }
+    // Only short-lived media jobs should yield CPU and I/O bandwidth to the game.
+    // Not PROCESS_MODE_BACKGROUND_BEGIN: it also hard-caps the working set at 32 MB, and an HDR->SDR export
+    // (16-bit RGB frames) then spent most of its time in page faults, 50 s instead of 7 s for a 6 s clip.
+    if (args.size() > 1 && args[1].starts_with("--media-")) {
+      SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+      SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);  // the reads and writes run here
+    }
     if (has_flag("--media-info")) {
       const MediaDetails details = media_details(argument_after("--media-info", 1));
       Json json = Json::object();
@@ -249,6 +439,15 @@ int main(int argc, char** argv) {
       json.set("fps", Json(details.fps));
       json.set("video_codec", Json(details.video_codec));
       json.set("video_kbps", Json(details.video_kbps));
+      Json color = Json::object();
+      color.set("bit_depth", Json(details.video_color.bit_depth));
+      color.set("primaries", Json(color_primaries_name(details.video_color.primaries)));
+      color.set("transfer", Json(color_transfer_name(details.video_color.transfer)));
+      color.set("matrix", Json(color_matrix_name(details.video_color.matrix)));
+      color.set("range", Json(color_range_name(details.video_color.range)));
+      color.set("classification", Json(video_color_class_name(details.video_color.classification)));
+      color.set("conflict", Json(details.video_color.conflict));
+      json.set("video_color", color);
       json.set("bytes", Json(details.bytes));
       json.set("modified", Json(details.modified));
       // The file's own audio layout (audio_layout.h): the editor labels and mixes from this, never from
@@ -444,6 +643,7 @@ int main(int argc, char** argv) {
       std::printf("%s\n", json.dump().c_str());
       return ok ? 0 : 3;
     }
+    if (has_flag("--media-live")) return media_live_main();
     if (has_flag("--media-export")) {
       // The job is a JSON file (ExportJob's fields), so no path or number is ever split by a shell.
       const std::string job_path = argument_after("--media-export", 1);
@@ -477,6 +677,7 @@ int main(int argc, char** argv) {
           apply_path_defaults(media_config, data_root);
           library_init(library_paths_from(media_config, data_root));
           session_store_init(sessions_dir(media_config));
+          session_store_set_recovered_filter(silence_recovered_backup);
         } else {
           BX_LOG_WARN("replacement backup will stay beside the original: settings could not be read: %s", config_error.c_str());
         }
@@ -543,7 +744,7 @@ int main(int argc, char** argv) {
 
   // An engine on its own data root (a test, a probe) is not the person's BuffrX: it must be able to run
   // beside the one they are using, as the acceptance harness and the benchmarks already assume.
-  if (!package_smoke && !capture_smoke && environment("BUFFRX_DATA_ROOT").empty()) {
+  if (!speed_check_child && !package_smoke && !capture_smoke && environment("BUFFRX_DATA_ROOT").empty()) {
     if (!acquire_single_instance()) {
       BX_LOG_INFO("another engine instance is already running");
       // Started again from the launcher (BuffrX opened a second time): the running engine shows its
@@ -581,7 +782,7 @@ int main(int argc, char** argv) {
   // Apply only after single-instance arbitration: a second launch must show the running engine instead.
   const bool apply_probe = has_argument(argc, argv, "--apply-update");
   const bool normal_start = autostart || has_argument(argc, argv, "--show") || apply_probe;
-  if (kAutoUpdate && normal_start && !has_argument(argc, argv, "--update-resume") &&
+  if (kAutoUpdate && normal_start && !clean_restart && !has_argument(argc, argv, "--update-resume") &&
       update_marker_exists(data_root) && run_update_apply(data_root, runtime_root, kEngineVersion, autostart) == 0) {
     release_single_instance();
     return 0;
@@ -589,6 +790,19 @@ int main(int argc, char** argv) {
   if (apply_probe) {
     release_single_instance();
     return 1;
+  }
+
+  if (!speed_check_child && open_link.empty() && !package_smoke && !capture_smoke &&
+      !has_argument(argc, argv, "--compat-report") && !has_argument(argc, argv, "--benchmark-seconds") &&
+      !has_argument(argc, argv, "--apply-update") && !has_argument(argc, argv, "--update-resume") &&
+      environment("BUFFRX_NO_GOVERNOR").empty() && environment("BUFFRX_NO_SPEED_CHECK").empty()) {
+    Config startup_config;
+    std::string startup_error;
+    if (load_config(data_root + "\\config.json", startup_config, startup_error)) {
+      apply_path_defaults(startup_config, data_root);
+      if (startup_config.start_buffering && startup_config.codec_auto_picked && startup_config.codec_h264_default_migrated)
+        bx::run_startup_speed_check(data_root, startup_config);
+    }
   }
 
   ObsHost host;
@@ -620,19 +834,17 @@ int main(int argc, char** argv) {
     }
     return result == ERROR_SUCCESS || result == ERROR_CANCELLED ? 0 : 2;
   }
-  // Load-time reality check: a persisted window or game target that no longer exists â€” or that
-  // resolves to this process â€” falls back to display for this session. The flip is deliberately NOT
-  // falls back to display. The fallback is written to the config like the runtime one
-  // (`check_capture_target`), so the user picks again rather than keeping a dead target that would fail
-  // the same way on every launch.
+  // Validate the saved source and keep a temporarily missing pinned window selected.
   {
     std::string target_reason;
     if (!validate_capture_target(config, target_reason)) {
-      BX_LOG_WARN("capture target falling back to display: %s", target_reason.c_str());
-      // Recording the desktop when the user asked for a game is the wrong picture: say it, once, naming why.
-      startup_notes.emplace_back("Recording the whole screen",
-                                 "The window you picked is not available, so BuffrX records the whole screen. "
-                                 "Pick a window or a game again on the Video page when it is running.");
+      if (config.capture_mode == "window") {
+        BX_LOG_NOTE("waiting for the selected capture window: %s", target_reason.c_str());
+      } else {
+        BX_LOG_WARN("capture target falling back to display: %s", target_reason.c_str());
+        startup_notes.emplace_back("Recording the whole screen",
+                                   "The capture target is not available. Pick a source under Settings > Capture.");
+      }
     }
   }
 
@@ -650,12 +862,35 @@ int main(int argc, char** argv) {
     }
   }
 
+  // An older clips folder is tidied once into Layout A (library_layout.h) before the library and the session store open on it:
+  // Display Capture becomes Desktop, Shared with me becomes Received, sessions becomes Timeline, and an edit joins its clip.
+  // Renames only: nothing is deleted or overwritten, and a file that cannot be placed stays where it is.
+  // An engine on an isolated data root (a test, a smoke run, a probe: BUFFRX_DATA_ROOT) never tidies unless BUFFRX_TIDY_LAYOUT is set:
+  // with no clips folder in its own config it would be the person's real Videos\BuffrX, and a test run once tidied it.
+  if (override_root.empty() || !environment("BUFFRX_TIDY_LAYOUT").empty()) {
+    LayoutRoots roots;
+    roots.clips_dir = config.clips_dir;
+    roots.shots_dir = config.screenshots_dir;
+    const LayoutReport tidied = layout_tidy(roots, recordings_base_dir(config), data_root);
+    if (tidied.renamed + tidied.moved > 0) {
+      startup_notes.emplace_back("Your clips folder was tidied",
+                                 "BuffrX renamed or moved " + std::to_string(tidied.renamed + tidied.moved) +
+                                     " folders and files into the new layout. Nothing was deleted.");
+    }
+  }
   library_init(library_paths_from(config, data_root));
   // Sessions live under the recordings folder: one directory per recording, holding its chunks and the
   // index that recovery, retention and range export all read. The clips directory itself is created
   // here so the store can refuse a root whose parent does not exist instead of inventing one.
   CreateDirectoryA(config.clips_dir.c_str(), nullptr);
   session_store_init(sessions_dir(config));
+  // Set before anything reads a session: a read is what recovers a crashed one's chunks.
+  session_store_set_recovered_filter(silence_recovered_backup);
+  // Read once now: what a crash left is recovered (and its backup copy silenced) at this start, not at the next look.
+  {
+    std::string listing_error;
+    session_store_load(listing_error);
+  }
   // Retention runs once at start, before the buffer exists: nothing is being recorded yet.
   if (config.recordings_budget_gb > 0) {
     std::vector<std::string> pruned;
@@ -665,8 +900,13 @@ int main(int argc, char** argv) {
                   remaining, prune_error);
   }
 
-  protocol.apply_hotkeys();
+  if (!package_smoke) protocol.apply_hotkeys();
 
+  host.set_display_recovery_chain(clean.chain);
+  if (restore_display_follow_after_restart(clean.chain, config.capture_mode, config.auto_game_capture, config.timeline_minutes) &&
+      !protocol.restore_startup_display_follow(error)) {
+    BX_LOG_WARN("could not restore display follow: %s", error.c_str());
+  }
   if (!host.initialize(runtime_root, data_root, config, error)) {
     BX_LOG_ERROR("engine failed to start: %s", error.c_str());
     if (capture_smoke) {
@@ -765,8 +1005,10 @@ int main(int argc, char** argv) {
   // Whether the asked-for chime plays (the sound setting, or a card skipped over a game) is the toast's call.
   // `panel_in_front`: a BuffrX window is really in front of the user (ui_host.foreground_is_ours()) and draws its own
   // card for a saved clip or screenshot. A panel that is merely open does not count: it used to swallow the card.
-  // `capture_active`: the buffer, a recording or Timeline is writing, so the chime is held out of the clip (the card
-  // still draws).
+  // `capture_active`: the buffer, a recording or Timeline is writing, so the chime follows Sound while recording (the
+  // card still draws when cards are enabled). The master switch stays the first gate: a legacy profile with
+  // notifications off remains fully muted even when its stored sound preference is still true. With hidden cards on,
+  // no card draws and requested chimes still follow the sound and recording flags; hiding never forces sound.
   auto notify = [&, ui_config](ToastKind kind, const std::string& title, const std::string& detail,
                                ToastChime chime = ToastChime::none, bool panel_in_front = false) {
     const Config settings = ui_config->get();
@@ -774,7 +1016,7 @@ int main(int argc, char** argv) {
     toast.show(kind, title, detail, chime, settings.notification_sound, toast_colors(settings.theme),
                settings.notify_over_fullscreen, panel_in_front, false,
                host.buffer_wanted() || host.recording_busy() || host.timeline_writer_active(),
-               settings.notify_sound_while_recording);
+               settings.notify_sound_while_recording, !settings.hide_notification_cards);
   };
   auto folder_of = [](const std::string& path) {
     const size_t slash = path.find_last_of("\\/");
@@ -828,8 +1070,9 @@ int main(int argc, char** argv) {
     else if (title == "UPDATE READY") {
       const Config settings = ui_config->get();
       if (settings.notifications)
-        toast.show(ToastKind::success, title, detail, ToastChime::none, false, toast_colors(settings.theme),
-                   settings.notify_over_fullscreen, ui_host.foreground_is_ours(), false, false, false);
+        toast.show(ToastKind::update, title, detail, ToastChime::none, false, toast_colors(settings.theme),
+                   settings.notify_over_fullscreen, ui_host.foreground_is_ours(), false, false, false,
+                   !settings.hide_notification_cards);
     }
     else notify(ToastKind::info, title, detail);
   };
@@ -837,13 +1080,6 @@ int main(int argc, char** argv) {
   // Which connected pipe clients are an interface or an editor (named in their hello).
   std::map<int, std::string> client_roles;
   std::mutex roles_mutex;
-  auto has_client = [&](const std::string& role) {
-    std::lock_guard<std::mutex> lock(roles_mutex);
-    for (const auto& entry : client_roles) {
-      if (entry.second == role) return true;
-    }
-    return false;
-  };
   // Brings a view forward: "main" (the panel), "tray" (the quick panel by the tray), "compact" (the quick
   // panel, opened without the tray). The windows are this process's own, so the tray click's right to take
   // the foreground is already ours.
@@ -858,10 +1094,14 @@ int main(int argc, char** argv) {
   uint32_t editor_launched_at = 0;
   uint32_t editor_hello_at = 0;
   std::vector<PendingEditor> editor_pending;
+  std::atomic<bool> clean_restart_quit{false};
   protocol.editor_router = [&](const std::vector<std::string>& files, bool preview) {
+    std::scoped_lock lock(roles_mutex, editor_mutex);
+    if (protocol.restarting()) return true;
     if (!server.running()) return false;
-    if (!has_client("editor")) {
-      std::lock_guard<std::mutex> lock(editor_mutex);
+    const bool editor_connected = std::any_of(client_roles.begin(), client_roles.end(),
+        [](const auto& entry) { return entry.second == "editor"; });
+    if (!editor_connected) {
       if (editor_launched_at && GetTickCount() - editor_launched_at < 15000) {
         editor_pending.push_back(PendingEditor{files, preview});
         return true;
@@ -918,7 +1158,7 @@ int main(int argc, char** argv) {
     emit(Protocol::make_event(name, data));
     // A clip that arrived while the panel was hidden or another app was in front still says so.
     if (name == "link.received" && !data["file"].as_string().empty() && !data["id"].as_string().empty()) {
-      notify(ToastKind::success, "Clip from a friend", "In your clips, under Shared with me", ToastChime::saved,
+      notify(ToastKind::success, "Clip from a friend", "In your clips, under Received", ToastChime::saved,
              ui_host.foreground_is_ours());
     }
     // A clip over 300 MB waits for a yes: if no window is on screen the question has nowhere to be asked.
@@ -986,7 +1226,10 @@ int main(int argc, char** argv) {
                       refusal.set("ok", Json(false));
                       refusal.set("error", Json("the engine is busy; try again"));
                       server.send(client, refusal.dump());
-                    })) {
+                    },
+                    // A save waits for the open segment and copies for as long as the clip needs. A label that happens
+                    // to name it only sends that command down the slower lane.
+                    [](const std::string& payload) { return payload.find("\"timeline.save\"") != std::string::npos; })) {
     BX_LOG_ERROR("protocol server could not start");
     fatal_notice("Another copy of BuffrX may already be running.\n\nLook for it in the tray, next to the clock. "
                  "To start this copy instead, right-click that icon, choose Quit, then open BuffrX again.\n\nDetails are in: " +
@@ -998,8 +1241,62 @@ int main(int argc, char** argv) {
   // Tray and hotkey commands route through the same code paths the protocol uses.
   HotkeyEnable hotkey_enable;
   std::atomic<int> swap_level{0};  // the effort step the next "encoder_swap" action builds (host.take_encoder_swap_due)
+  enum class RestartOutcome { deferred, launch_failed, started };
+  auto restart_successor = [&](bool automatic, const DisplayRecoveryChain& chain, std::string& restart_error,
+                               bool driver_reset = false, bool record = false) {
+    std::scoped_lock editor_lock(roles_mutex, editor_mutex);
+    const bool editor_connected = std::any_of(client_roles.begin(), client_roles.end(),
+        [](const auto& entry) { return entry.second == "editor"; });
+    if (editor_connected || !editor_pending.empty() ||
+        (editor_launched_at && GetTickCount() - editor_launched_at < 15000)) {
+      restart_error = "close the editor before restarting";
+      return RestartOutcome::deferred;
+    }
+    if (!protocol.begin_restart(restart_error, automatic)) return RestartOutcome::deferred;
+    struct CancelGate { Protocol& p; bool armed = true; ~CancelGate() { if (armed) p.cancel_restart(); } } cancel{protocol};
+    try {
+      if (driver_reset && !reserve_driver_restart(restart_error)) return RestartOutcome::launch_failed;
+      PendingSuccessor successor;
+      const wchar_t* exe = !override_root.empty() && !environment("BUFFRX_TEST_RESTART_SPAWN_FAIL").empty()
+                               ? L"Z:/buffrx-nonexistent-restart-test.exe" : nullptr;
+      if (launch_clean_successor(host.buffer_wanted() || protocol.game_waiting(), ui_host.any_visible(),
+                                 successor, restart_error, exe, 5000, chain, record)) {
+        clean_restart_quit.store(true);
+        successor.commit();
+        cancel.armed = false;
+        ui_host.wake();
+        return RestartOutcome::started;
+      }
+    } catch (const std::exception& e) { restart_error = e.what(); }
+    catch (...) { restart_error = "unexpected restart error"; }
+    return RestartOutcome::launch_failed;
+  };
+  std::optional<uint32_t> recording_lost_ms;  // when a recording was closed because its graphics device was lost
+  bool close_editor_told = false;
   auto run_action = [&](const QueuedAction& job) {
     const std::string& action = job.name;
+    if (action == "screenshot") {
+      // take_screenshot holds the engine lock only for its capture phase and its saved callback
+      // and encodes outside it, so it cannot run under the lock this worker otherwise takes for
+      // every action: it locks itself, briefly, twice. The format read and the session marker
+      // take the same lock here, as they did when the whole press held it.
+      if (protocol.update_shutting_down() || protocol.restarting()) return;
+      std::string format;
+      {
+        std::lock_guard<std::mutex> lock(protocol.engine_mutex());
+        format = config.screenshot_format;
+      }
+      std::string path;
+      std::string action_error;
+      if (protocol.take_screenshot(format, path, action_error)) {
+        std::lock_guard<std::mutex> lock(protocol.engine_mutex());
+        protocol.mark("screenshot.take", path.substr(path.find_last_of("\\/") + 1));
+      } else {
+        BX_LOG_WARN("screenshot failed: %s", action_error.c_str());
+        notify(ToastKind::warning, "Screenshot not saved", action_error, ToastChime::alert, ui_host.foreground_is_ours());
+      }
+      return;
+    }
     // The same engine lock a protocol command takes: a hotkey and a pipe command never race on libobs.
     const uint32_t asked = GetTickCount();
     std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
@@ -1007,8 +1304,40 @@ int main(int argc, char** argv) {
       BX_LOG_WARN("the %s action waited %u ms for the engine", action.c_str(), GetTickCount() - asked);
     }
     const LockWatch::Scope held(engine_lock_watch(), "the " + action + " action");
-    if (protocol.update_shutting_down()) return;
+    if (protocol.update_shutting_down() || protocol.restarting()) return;
     std::string action_error;
+    if (action == "capture_recover") {
+      host.recover_capture_source(job.ticket, action_error);
+      if (!action_error.empty()) BX_LOG_WARN("capture source recovery failed: %s", action_error.c_str());
+      return;
+    }
+    if (action == "recover_capture_device") {
+      if (!host.capture_device_needs_restart()) return;
+      // The recording cannot go on without the device: its file is closed here and the next start carries on in a new one. A restart
+      // that has to wait longer than two minutes does not begin a recording nobody expects any more.
+      if (host.recording_busy()) {
+        host.stop_recording();
+        recording_lost_ms = GetTickCount();
+      }
+      const bool record = recording_lost_ms && GetTickCount() - *recording_lost_ms < 120000;
+      const auto outcome = restart_successor(true, {}, action_error, true, record);
+      if (outcome == RestartOutcome::deferred) {
+        host.defer_capture_device_restart();
+        if (!close_editor_told && action_error.find("editor") != std::string::npos) {
+          close_editor_told = true;
+          notify(ToastKind::warning, "Close the editor", "The graphics driver restarted. BuffrX must restart to record again.", ToastChime::alert);
+        }
+      }
+      if (outcome == RestartOutcome::launch_failed) {
+        BX_LOG_WARN("graphics device recovery stopped: %s", action_error.c_str());
+        notify(ToastKind::warning, "Graphics device unavailable", action_error, ToastChime::none);
+      }
+      return;
+    }
+    if (action == "probe_capture_device") {
+      host.probe_capture_device();
+      return;
+    }
     auto enable_off_feature = [&](bool timeline) {
       const bool start_buffer = !host.buffer_wanted();
       const char* feature = timeline ? "timeline" : "buffer";
@@ -1052,14 +1381,6 @@ int main(int argc, char** argv) {
       } else {
         // A hotkey press the engine could not honour was only logged: nothing on screen, nothing to hear.
         notify(ToastKind::warning, "Clip not saved", action_error, ToastChime::alert, ui_host.foreground_is_ours());
-      }
-    } else if (action == "screenshot") {
-      std::string path;
-      if (protocol.take_screenshot(config.screenshot_format, path, action_error)) {
-        protocol.mark("screenshot.take", path.substr(path.find_last_of("\\/") + 1));
-      } else {
-        BX_LOG_WARN("screenshot failed: %s", action_error.c_str());
-        notify(ToastKind::warning, "Screenshot not saved", action_error, ToastChime::alert, ui_host.foreground_is_ours());
       }
     } else if (action == "toggle_record") {
       // One press starts or stops a standalone recording, independent of Timeline.
@@ -1108,12 +1429,30 @@ int main(int argc, char** argv) {
       }
     } else if (action == "deep_idle") {
       host.enter_deep_idle();
+    } else if (action == "capture_topology") {
+      host.refresh_capture_topology();
+    } else if (action == "recover_mic") {
+      host.recover_mic();
     } else if (action == "display_replan") {
-      // The display being followed is not on the running device's card (or arrived since it was made): the
-      // device moves, which is a video reset. The host says a failure once (and once more when it stops trying),
-      // so a retry every half minute is not a card every half minute.
+      // Recheck the current display and route on the worker before deciding whether a successor is needed.
       if (!host.rebuild_for_display(action_error)) {
         BX_LOG_WARN("the display rebuild failed: %s", action_error.c_str());
+        action_error.clear();
+      }
+      DisplayDeviceRestartRequest request;
+      if (host.take_display_device_restart(request)) {
+        const auto outcome = restart_successor(true, request.chain, action_error);
+        if (outcome == RestartOutcome::started)
+          BX_LOG_NOTE("display recovery handoff key=%s attempt=%u target=%s", request.chain.key.c_str(),
+                      request.chain.attempts, request.target.c_str());
+        if (outcome == RestartOutcome::launch_failed) host.note_display_restart_failure(action_error);
+        action_error.clear();
+      }
+    } else if (action == "hdr_auto_replan") {
+      // Auto's captured screen changed HDR state: the rebuild is a video reset, so it runs here on the
+      // action worker. A held rebuild gate refuses and rearms; never wait on it.
+      if (!host.rebuild_for_auto_hdr(action_error)) {
+        BX_LOG_WARN("the auto dynamic range rebuild did not happen: %s", action_error.c_str());
         action_error.clear();
       }
     } else if (action == "resume") {
@@ -1133,6 +1472,8 @@ int main(int argc, char** argv) {
       // The session locked. Stopping the buffer takes the engine lock and libobs, so the window thread that
       // heard the notification only queued this.
       if (config.pause_on_lock) host.stop_buffer();
+    } else if (action == "remember_captured_game") {
+      protocol.remember_captured_game(job.exe, job.title);
     } else if (action == "game_only_pause") {
       protocol.pause_for_game_wait();
     } else if (action == "game_only_resume") {
@@ -1190,23 +1531,15 @@ int main(int argc, char** argv) {
         enable_off_feature(false);
       } else if (host.timeline_state() == TimelineState::Writing && host.add_marker("marker", "", session_id, marker, action_error)) {
         if (config.notifications) toast.show(ToastKind::info, "Marked", "", ToastChime::none, false,
-                                              toast_colors(config.theme), config.notify_over_fullscreen, false, true);
+                                              toast_colors(config.theme), config.notify_over_fullscreen, false, true, false,
+                                              true, !config.hide_notification_cards);
       } else {
         if (action_error.empty()) action_error = "Timeline is not recording";
         notify(ToastKind::warning, "Marker not added", action_error);
       }
     } else if (action == "restart_engine") {
-      // `engine.restart` handed this here so its reply is written before libobs is torn down: the same teardown
-      // and start as before, on this worker instead of the command's pipe thread. The status broadcast at the end
-      // of this action is the one the client waits for, and `job.was_buffering` is the buffer it had running.
-      host.shutdown();
-      if (!host.initialize(runtime_root, data_root, config, action_error)) {
-        action_error = "the engine could not be restarted: " + action_error;
-        notify(ToastKind::warning, "Restart failed", action_error, ToastChime::alert);
-      } else if (job.was_buffering) {
-        std::string buffer_error;
-        if (!host.start_buffer(buffer_error)) BX_LOG_WARN("buffer did not restart: %s", buffer_error.c_str());
-      }
+      restart_successor(false, {}, action_error);
+      if (!action_error.empty()) notify(ToastKind::warning, "Restart unavailable", action_error, ToastChime::alert);
     } else if (action == "stop_output_test") {
       // The probe's stop (BUFFRX_TEST_STOP_OUTPUT_MS): the same call the Stop key makes (Protocol::record_pressed),
       // on this worker and under the engine lock, so a stop libobs does not answer stalls exactly what it stalls
@@ -1249,9 +1582,11 @@ int main(int argc, char** argv) {
 
   auto run_command = [&](int command) {
     switch (command) {
+      case PlatformWindow::kDisplayChanged: host.mark_capture_topology_dirty(); break;
       case PlatformWindow::kMenuOpenUi: show_ui("main"); break;
       case PlatformWindow::kMenuTrayPanel: show_ui("tray"); break;
       case PlatformWindow::kMenuOpenEditor: {
+        if (protocol.restarting()) break;
         DWORD editor_pid = 0;
         if (!protocol.editor_router || !protocol.editor_router({}, false)) launch_editor({}, data_root, editor_pid);
         break;
@@ -1281,18 +1616,29 @@ int main(int argc, char** argv) {
         PostQuitMessage(0);
         break;
       case PlatformWindow::kMenuQuitNow:
-        // Windows is ending the session (WM_ENDSESSION). No box and no wait: the stops are queued and the loop
-        // ends at once, so a logoff is never held up by a recording.
+        // Windows is ending the session (WM_ENDSESSION), with no box. It may end this process as soon as the message
+        // is answered, so accepted saves get the few seconds it allows to be written and filed first.
+        for (const uint32_t began = GetTickCount(); GetTickCount() - began < bx::kSessionEndDrainMs; Sleep(20)) {
+          std::unique_lock<std::mutex> engine_lock(protocol.engine_mutex(), std::try_to_lock);
+          if (!engine_lock) continue;
+          const uint32_t waited = GetTickCount() - began;
+          if (waited >= bx::kSessionEndDrainMs) break;
+          host.drain_saves(bx::kSessionEndDrainMs - waited);
+          if (!host.save_busy() && actions.outstanding() == 0) break;
+        }
+        // The stops are queued and the loop ends at once, so a logoff is never held up by a recording.
         queue_action("quit_now");
         emit(Protocol::make_event("app.quit", Json::object()));
         PostQuitMessage(0);
         break;
       case 100:  // session locked
+        host.set_capture_session_locked(true);
         // The controller poller has its own lock, so this is safe here; stopping the buffer is not, and is queued.
         protocol.pause_controller_hotkeys(true);
         queue_action("pause_for_lock");
         break;
       case 101:  // session unlocked
+        host.set_capture_session_locked(false);
         protocol.pause_controller_hotkeys(false);
         queue_action("resume_after_lock");
         break;
@@ -1314,13 +1660,26 @@ int main(int argc, char** argv) {
   // Sleep and wake reach the engine as a queued action, never on the window thread: the wake rebuild takes seconds
   // and the engine lock. A sleep itself needs nothing done - everything is thrown away by the time it wakes.
   window.set_power_handler([&](bool resumed) {
+    host.set_capture_sleeping(!resumed);
     if (resumed) queue_action("resume");
   });
+  // A monitor that powers off without a sleep never reaches the handler above. The second window watches
+  // the display power GUIDs and queues the same capture recheck, once now and once four seconds later.
+  g_display_wake_replan = [queue_action] { queue_action("display_replan"); };
+  if (!start_display_power_watcher()) BX_LOG_WARN("display power notifications are unavailable: a monitor power-off will not recheck the capture");
   window.add_tray_icon("BuffrX - buffering");
   // A click on a notification brings BuffrX forward.
   if (!toast.create([&] { show_ui("main"); }, runtime_root + "\\data\\buffrx\\fonts")) {
     BX_LOG_WARN("notification window could not be created");
   }
+  toast.set_sound_resolver([ui_config, data_root](ToastChime chime) -> bx::SoundBytes {
+    bx::SoundEvent event = bx::SoundEvent::saved;
+    if (!bx::sound_event_of(chime, event)) return nullptr;
+    const Config settings = ui_config->get();
+    const auto found = settings.sound_custom.find(bx::sound_event_key(event));
+    return bx::notice_sound(event, bx::sound_set_for(event, settings.sound_set, settings.sound_event_set),
+                            found == settings.sound_custom.end() ? std::string() : found->second, data_root);
+  });
   // What the start found wrong, now that a card can draw it.
   for (const auto& note : startup_notes) notify(ToastKind::warning, note.first, note.second);
   // The mark that says a manual recording is running. It is a window of the engine's own, so it is
@@ -1338,6 +1697,7 @@ int main(int argc, char** argv) {
   const bool driver_crash_card = buffrx::crash_marker_read(crash_marker_path, driver_crash) && !driver_crash.card.empty();
   std::string driver_crash_detail;
   const std::string running_marker = data_root + "\\engine.running";
+  const std::string ring_path = data_root + "\\logs\\last-run.ring";
   if (GetFileAttributesA(running_marker.c_str()) != INVALID_FILE_ATTRIBUTES) {
     buffrx::RecoveryFacts facts;
     // The container check is the engine's own (clip_check.h) and reads the file, so it is bounded to the newest
@@ -1360,8 +1720,35 @@ int main(int argc, char** argv) {
       if (driver_crash_card) driver_crash_detail = buffrx::recovery_notice_text(facts);
       else notify(ToastKind::info, "Welcome back", buffrx::recovery_notice_text(facts), ToastChime::saved);
     }
-    BX_LOG_WARN("the last run did not exit cleanly: %d clips and %d screenshots checked, %d damaged",
+    // What the marker says the last run was doing (and its run id, to find that run's lines in the older log files).
+    std::string last_run_text;
+    {
+      std::ifstream marker(running_marker, std::ios::binary);
+      const std::string marker_text((std::istreambuf_iterator<char>(marker)), std::istreambuf_iterator<char>());
+      const std::string phase = marker_phase_read(marker_text);
+      const std::string run = marker_run_read(marker_text);
+      if (!phase.empty()) last_run_text = " (run " + run + " was last " + phase + ")";
+    }
+    BX_LOG_WARN("the last run did not exit cleanly%s: %d clips and %d screenshots checked, %d damaged", last_run_text.c_str(),
                 facts.clips_ok + facts.damaged, facts.screenshots_ok + facts.damaged, facts.damaged);
+    // What that run said last, kept by the system in a mapped file: the log of a run that was killed ends before the cause.
+    {
+      std::string ring_run;
+      const std::string ring_text = CrashRing::load(ring_path, &ring_run);
+      std::vector<std::string> ring_lines;
+      for (size_t from = 0; from < ring_text.size();) {
+        size_t to = ring_text.find('\n', from);
+        if (to == std::string::npos) to = ring_text.size();
+        if (to > from) ring_lines.push_back(ring_text.substr(from, to - from));
+        from = to + 1;
+      }
+      if (!ring_lines.empty()) {
+        const size_t first = ring_lines.size() > 60 ? ring_lines.size() - 60 : 0;
+        BX_LOGT_NOTE("last-run", "the last %zu lines run %s kept before it ended:", ring_lines.size() - first,
+                     ring_run.empty() ? "(unknown)" : ring_run.c_str());
+        for (size_t i = first; i < ring_lines.size(); ++i) BX_LOGT_NOTE("last-run", "%s", ring_lines[i].c_str());
+      }
+    }
   }
   if (driver_crash_card) {
     const buffrx::CrashCard card = buffrx::crash_card_text(driver_crash.card, driver_crash.message);
@@ -1389,7 +1776,7 @@ int main(int argc, char** argv) {
   // and that is what buffer_state "starting" means.
   // A relaunch after a libobs crash only happens when something was capturing, and its card says the buffer runs again:
   // it starts even when the person's own start setting is off.
-  if ((config.start_buffering || relaunched) && !restarted) {
+  if (clean_restart ? clean.buffer : ((config.start_buffering || relaunched) && !restarted)) {
     std::string buffer_error;
     {
       // Already in a game when BuffrX starts (started at sign-in with the game running, or launched after it):
@@ -1404,6 +1791,16 @@ int main(int argc, char** argv) {
     }
   } else {
     BX_LOG_INFO("started with the buffer off (start_buffering is false)");
+  }
+  if (clean.record) {
+    std::string record_error;
+    std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
+    if (host.start_recording(record_error)) {
+      BX_LOG_NOTE("the recording carries on in a new file after the graphics device was lost");
+    } else {
+      BX_LOG_WARN("the recording did not carry on after the graphics device was lost: %s", record_error.c_str());
+      notify(ToastKind::warning, "Recording stopped", "The graphics driver restarted and the recording could not go on.", ToastChime::alert);
+    }
   }
 
   if (has_argument(argc, argv, "--compat-report")) {
@@ -1462,6 +1859,7 @@ int main(int argc, char** argv) {
       for (int slice = 0; slice < 4; ++slice) {
         Sleep(250);
         host.tick();
+        if (host.device_reset_recovery_due()) actions.push(QueuedAction{"recover_capture_device"});
       }
       if ((second + 1) % 60 == 0) {
         const EngineStats progress = host.stats();
@@ -1566,9 +1964,23 @@ int main(int argc, char** argv) {
   // The marker an unclean end leaves behind. It is written once the engine is really running (every probe and smoke
   // test has returned by now) and deleted by the clean exit at the end of this function, so its presence at the next
   // start means the last run was killed, crashed or lost power.
-  {
+  // The marker also says what the engine was doing when it last changed state, so the next start can say where a run died.
+  std::string last_phase;
+  auto set_phase = [&](const std::string& phase) {
+    last_phase = phase;
     std::ofstream marker(running_marker, std::ios::binary | std::ios::trunc);
-    marker << static_cast<unsigned long>(GetCurrentProcessId()) << "\n";
+    marker << static_cast<unsigned long>(GetCurrentProcessId()) << "\n" << marker_phase_line(Log::instance().run_id(), phase);
+  };
+  set_phase("starting up");
+  // From here on the last lines are kept in a mapped file (crash_ring.h), read by the next start if this run is cut short.
+  if (CrashRing::instance().start(ring_path, Log::instance().run_id())) Log::instance().set_recent_sink(&crash_ring_sink);
+  {
+    // Where the machine stands, once: the graphics card the run will use.
+    for (const GpuAdapterInfo& adapter : gpu_adapters()) {
+      if (adapter.software) continue;
+      BX_LOGT_NOTE("run", "GPU %d: %s, driver %s, %llu MB", adapter.index, adapter.name.c_str(), adapter.driver.c_str(),
+                   static_cast<unsigned long long>(adapter.dedicated_bytes / (1024 * 1024)));
+    }
   }
   // Started by Windows at sign-in: the panel opens unless the user asked to start in the tray. The
   // Run entry is rewritten when it is on (a moved package fixes its own path); it is never removed
@@ -1603,7 +2015,9 @@ int main(int argc, char** argv) {
   host.on_notice = [&](const std::string& title, const std::string& detail) {
     // A buffer saved after a fault is a save, and over a fullscreen game the card is skipped: the chime is then
     // the only thing that says the footage is safe.
-    notify(ToastKind::info, title, detail,
+    // Nothing records until the person knows: those two draw over a fullscreen game as well.
+    const bool nothing_records = title == "Recording can't start" || title == "Restart BuffrX";
+    notify(nothing_records ? ToastKind::warning : ToastKind::info, title, detail,
            title == "Buffer saved" ? ToastChime::saved : ToastChime::none);
   };
   bool paused_for_battery = false;
@@ -1646,14 +2060,27 @@ int main(int argc, char** argv) {
     heartbeat = now;
     if (now - last_tick >= 250) {
       last_tick = now;
-      std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
+      // A worker can hold the engine lock through a rebuild. Keep pumping the window in the meantime.
+      std::unique_lock<std::mutex> engine_lock(protocol.engine_mutex(), std::try_to_lock);
+      if (!engine_lock.owns_lock()) return;
       const uint32_t tick_started = GetTickCount();
       lock_wait_ms = tick_started - now;
       const LockWatch::Scope held(engine_lock_watch(), "the tick");
+      if (protocol.restarting()) { window.retry_pending(); return; }
       // The tick is the engine's heartbeat. If something in it throws, the engine says so and keeps
       // beating: a thrown exception here would otherwise end the process, and the capture with it.
       guarded("the engine tick", [&] {
         host.tick();
+        // Both stay due until the worker has run them: a few slots at most, so a save key is never crowded out.
+        if (host.mic_recovery_due()) actions.push_if_below(QueuedAction{"recover_mic"}, 4);
+        if (host.device_reset_recovery_due()) actions.push_if_below(QueuedAction{"recover_capture_device"}, 5);
+        if (host.take_device_probe_due() && !actions.push(QueuedAction{"probe_capture_device"}))
+          host.device_probe_queue_refused();
+        const auto recovery_ticket = host.take_capture_recovery_due();
+        if (host.take_capture_topology_dirty() && !actions.push(QueuedAction{"capture_topology"}))
+          host.mark_capture_topology_dirty();
+        if (recovery_ticket.valid && !actions.push(QueuedAction{"capture_recover", false, false, recovery_ticket}))
+          host.capture_recovery_queue_refused(recovery_ticket);
         // The settings the window and notification threads read, taken under the lock they are written under.
         ui_config->set(config);
         // The encoder cannot keep up and the next step down is due: it rebuilds the encoder, so it is not done here.
@@ -1669,7 +2096,30 @@ int main(int argc, char** argv) {
         // Idle long enough: the canvas drops to the idle rate (a video reset, so not on this thread either).
         if (host.take_deep_idle_due()) queue_action("deep_idle");
         // The followed display is not on the running device's own card: moving the device is a video reset.
-        if (host.take_display_replan_due()) queue_action("display_replan");
+        if (host.take_display_replan_due() && !actions.push(QueuedAction{"display_replan"})) host.rearm_display_replan();
+        if (host.take_hdr_auto_replan_due() && !actions.push(QueuedAction{"hdr_auto_replan"})) host.rearm_hdr_auto_replan();
+        // The second check after a display woke without a sleep, four seconds after the first.
+        if (g_display_wake.take_recheck(GetTickCount())) {
+          BX_LOG_NOTE("the display wake's second capture check is due");
+          queue_action("display_replan");
+        }
+        // Probe for the wake path: nobody can power a monitor off from a test engine, so BUFFRX_TEST_DISPLAY_WAKE_MS
+        // runs the same queued recheck and its four-second follow-up once, that long into the run.
+        {
+          static const uint32_t wake_after_ms = [] {
+            char text[32];
+            if (GetEnvironmentVariableA("BUFFRX_TEST_DISPLAY_WAKE_MS", text, sizeof(text)) == 0) return 0u;
+            return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+          }();
+          static const uint32_t wake_started = GetTickCount();
+          static bool wake_fired = false;
+          if (wake_after_ms && !wake_fired && GetTickCount() - wake_started > wake_after_ms) {
+            wake_fired = true;
+            BX_LOG_NOTE("BUFFRX_TEST_DISPLAY_WAKE_MS: rechecking the capture as a display wake does");
+            g_display_wake.on(GetTickCount());
+            queue_action("display_replan");
+          }
+        }
         // A probe, not a setting: a real sleep cannot be produced on demand, so BUFFRX_TEST_RESUME_MS queues the
         // action the power broadcast queues, once, that many milliseconds into the run.
         {
@@ -1725,6 +2175,18 @@ int main(int argc, char** argv) {
         if (host.take_recording_start_due()) queue_action("start_recording");
         const uint32_t poll_started = GetTickCount();
         protocol.poll_game(now);
+        {
+          std::string remember_exe, remember_title;
+          if (protocol.take_remembered_game(remember_exe, remember_title)) {
+            QueuedAction job{"remember_captured_game"};
+            job.exe = std::move(remember_exe);
+            job.title = std::move(remember_title);
+            if (!actions.push(job)) {
+              BX_LOG_WARN("the remember game action was dropped: too many waiting");
+              protocol.restore_remembered_game(job.exe, job.title);
+            }
+          }
+        }
         // Games only: the buffer pauses when the game is gone and starts on the next one. The decision is a few reads
         // here; the stop and the start are libobs work, so the action worker carries them out.
         switch (protocol.game_only_tick(now)) {
@@ -1734,6 +2196,7 @@ int main(int argc, char** argv) {
         }
         // The Timeline preview is its own process: its id goes when its window does.
         protocol.poll_timeline_preview(now);
+        protocol.retry_unsaved();
         // Timeline's own tick, beside the game's: it writes while the buffer runs, whatever is in front.
         protocol.poll_timeline(now);
         // The game BuffrX is capturing, for the Current game audio slot, and the one card an unresolved
@@ -1749,17 +2212,41 @@ int main(int argc, char** argv) {
         // The mark follows what was asked to be kept: a manual recording, or a Timeline clip that is still
         // open. Timeline writing by itself marks nothing. A request still waiting for its first frame is
         // not a recording yet: no dot until it runs.
-        const EngineStats mark_stats = host.stats();
-        rec_mark.set_recording(
-            recording_dot_visible(mark_stats.recording && !mark_stats.recording_pending));
+        const OutputStats output = host.output_stats();
+        // The dot is a topmost window over the game: not over a game that ships with an anti-cheat (the tray icon says it instead).
+        rec_mark.set_recording(recording_dot_visible(output.recording && !output.recording_pending) &&
+                               protocol.anticheat_in_front().empty());
         // Anything the graphics backend raised while it worked is written down here, where the C
         // runtime is safe to use - the handler itself may not touch it.
         report_fault();
+        // What the engine is doing, said when it changes (so a log reads as a story) and kept in the running marker (so a
+        // death says where). A comparison of two small strings; nothing is written while the state holds.
+        {
+          std::string phase = "buffer " + output.buffer_state;
+          if (output.recording) phase += ", recording";
+          if (paused_for_battery) phase += ", paused for battery";
+          if (phase != last_phase) {
+            BX_LOGT_NOTE("state", "%s -> %s", last_phase.c_str(), phase.c_str());
+            set_phase(phase);
+          }
+          // One line every ten minutes while the buffer runs: a slow leak or a creeping backlog shows before the failure.
+          static uint32_t last_health = GetTickCount();
+          const uint32_t health_now = GetTickCount();
+          if (output.buffer_active && health_now - last_health >= 10u * 60u * 1000u) {
+            last_health = health_now;
+            const EngineStats health = host.stats();
+            BX_LOGT_NOTE("health", "%s",
+                         health_line(static_cast<uint64_t>(health.process_mb), health.ring_ram_bytes / (1024 * 1024),
+                                     health.ring_disk_bytes / (1024 * 1024), health.video_frames, health.dropped_frames,
+                                     health.video_lagged)
+                             .c_str());
+          }
+        }
       });
       tick_ms = GetTickCount() - tick_started;
       // Pause on battery, and come back on mains power (it used to stay paused for good).
       const bool battery = config.pause_on_battery && on_battery_power();
-      if (battery && !paused_for_battery && host.stats().buffer_active) {
+      if (battery && !paused_for_battery && host.output_stats().buffer_active) {
         host.stop_buffer();
         paused_for_battery = true;
         notify(ToastKind::info, "Buffer paused", "Running on battery");
@@ -1787,11 +2274,14 @@ int main(int argc, char** argv) {
     uint64_t seq = 0;      // counts builds; the window thread takes each once
     bool emit = false;     // the status text changed since the window thread last sent one
     Json status;
-    Json timeline;
-    EngineStats stats;
+    OutputStats output;
+    std::string recording_target;
+    bool game_wait = false;  // games only holds the buffer for the next game: the tray says so instead of "off"
   } beat;
   std::thread status_worker([&] {
     std::string last_text;
+    bool was_recording = false;
+    std::string recording_target;
     for (;;) {
       {
         std::unique_lock<std::mutex> lock(beat.mutex);
@@ -1805,13 +2295,17 @@ int main(int argc, char** argv) {
         listening = beat.listening;
       }
       Json status;
-      Json timeline;
-      EngineStats stats;
+      OutputStats output;
+      bool game_wait = false;
       {
         std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
         if (listening) status = protocol.status_json();
-        timeline = protocol.timeline_status_json();
-        stats = host.stats();
+        output = host.output_stats();
+        if (output.recording != was_recording) {
+          recording_target = host.stats().capture_target;
+          was_recording = output.recording;
+        }
+        game_wait = protocol.game_waiting();
       }
       bool changed = false;
       if (listening) {
@@ -1826,8 +2320,9 @@ int main(int argc, char** argv) {
         beat.seq++;
         beat.emit = beat.emit || changed;  // kept until the window thread has sent it
         beat.status = std::move(status);
-        beat.timeline = std::move(timeline);
-        beat.stats = stats;
+        beat.output = output;
+        beat.recording_target = recording_target;
+        beat.game_wait = game_wait;
       }
       ui_host.wake();
     }
@@ -1848,12 +2343,16 @@ int main(int argc, char** argv) {
     // Everything below is on the window thread and uses only what the worker built.
     Json status;
     bool send = false;
-    EngineStats stats;
+    OutputStats stats;
+    std::string recording_target;
+    bool game_wait = false;
     {
       std::lock_guard<std::mutex> lock(beat.mutex);
       if (beat.seq == beat_seen) return;
       beat_seen = beat.seq;
-      stats = beat.stats;
+      stats = beat.output;
+      game_wait = beat.game_wait;
+      if (stats.recording != last_recording) recording_target = beat.recording_target;
       if (listening && beat.emit) {
         status = beat.status;
         send = true;
@@ -1862,7 +2361,7 @@ int main(int argc, char** argv) {
     }
     ui_host.set_buffer_active(stats.buffer_active);
     if (send) emit(Protocol::make_event("status", status));
-    std::string tooltip = stats.buffer_active ? "BuffrX - buffering" : "BuffrX - buffer stopped";
+    std::string tooltip = stats.buffer_active ? "BuffrX - buffering" : game_wait ? "BuffrX - waiting for a game" : "BuffrX - buffer stopped";
     if (stats.recording) tooltip += " + recording";
     tooltip += " | " + std::to_string(static_cast<int>(stats.capture_fps)) + " fps";
     if (stats.dropped_frames > 0) tooltip += " | " + std::to_string(stats.dropped_frames) + " dropped";
@@ -1872,7 +2371,7 @@ int main(int argc, char** argv) {
     const Config settings = ui_settings();
     TrayMenuState tray;
     tray.theme = settings.theme;
-    tray.buffer_state = stats.buffer_state;
+    tray.buffer_state = game_wait && stats.buffer_state == "off" ? "waiting" : stats.buffer_state;
     tray.recording = stats.recording;
     tray.running_seconds = stats.recording_seconds;
     // A quick clip is a save from the ring and never longer than the buffer: the menu says the listed length it will
@@ -1881,9 +2380,9 @@ int main(int argc, char** argv) {
     window.set_tray_state(tray);
     // One place says it: the key, the panel button and a share receiver all end in the same state change.
     if (stats.recording && !last_recording) {
-      notify(ToastKind::success, "Recording started", stats.capture_target, ToastChime::started);
+      notify(ToastKind::success, "Recording started", recording_target, ToastChime::started);
     } else if (!stats.recording && last_recording) {
-      notify(ToastKind::success, "Recording saved", stats.capture_target, ToastChime::stopped);
+      notify(ToastKind::success, "Recording saved", recording_target, ToastChime::stopped);
     }
     last_recording = stats.recording;
   };
@@ -1893,8 +2392,10 @@ int main(int argc, char** argv) {
   uint32_t last_mic_meter_sample = last_meter_sample;
   auto audio_beat = [&](uint32_t now) {
     const bool wanted = ui_host.audio_meter_visible();
+    if (!wanted && !meter_requested) return;
+    std::unique_lock<std::mutex> engine_lock(protocol.engine_mutex(), std::try_to_lock);
+    if (!engine_lock.owns_lock()) return;
     if (wanted != meter_requested) {
-      std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
       host.set_audio_metering(wanted);
       meter_requested = wanted;
       meters_were_active = false;
@@ -1945,7 +2446,7 @@ int main(int argc, char** argv) {
   while (!quit) {
     // An update was told to restart the app (`update.install`): the same clean stop and quit as the tray's
     // Quit, plus the installer behind it. Checked here, on the window thread, where PostQuitMessage belongs.
-    if (protocol.take_update_quit()) {
+    if (clean_restart_quit.exchange(false) || protocol.take_update_quit()) {
       emit(Protocol::make_event("app.quit", Json::object()));
       PostQuitMessage(0);
     }
@@ -2015,13 +2516,10 @@ int main(int argc, char** argv) {
     if (now - last_disk_check >= kDiskCheckMs) {
       last_disk_check = now;
       // Pipe threads change the config under the engine lock; copy what the check needs.
-      std::string clips_dir;
-      int min_free_gb = 1;
-      {
-        std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
-        clips_dir = config.clips_dir;
-        min_free_gb = config.min_free_gb;
-      }
+      // The last tick already copied these settings under the engine lock.
+      const auto settings = ui_settings();
+      const std::string& clips_dir = settings.clips_dir;
+      const int min_free_gb = settings.min_free_gb;
       const int64_t free_bytes = volume_free_bytes(clips_dir);
       const int64_t floor = static_cast<int64_t>(std::max(1, min_free_gb)) * 1024 * 1024 * 1024;
       if (free_bytes > 0 && free_bytes < floor && !low_disk_warned) {
@@ -2050,6 +2548,7 @@ int main(int argc, char** argv) {
       BX_LOG_WARN("the engine's window thread stalled for %u ms (window %u ms, waiting for the engine lock %u ms, "
                   "tick %u ms; %u messages in %u ms, the frame %u ms)",
                   loop_ms, window_ms, lock_wait_ms, tick_ms, messages, pump_ms, frame_ms);
+      if (loop_ms > 3000) Log::instance().dump_recent("a main-loop stall");
     }
     // Not a fixed sleep: a window with frames to draw waits for the display's next frame, an idle one for the next
     // message or request (at most 20 ms), so a click does not wait for the end of a sleep.
@@ -2075,10 +2574,15 @@ int main(int argc, char** argv) {
     }
   }
 
+  g_display_wake_replan = {};
   BX_LOG_INFO("engine shutting down");
+  crash_log_mark_clean_exit();
+  BX_LOGT_NOTE("run", "clean exit after %llu s", static_cast<unsigned long long>((GetTickCount64() - engine_started_ms) / 1000));
   protocol.stop_update_download();  // The worker's notifier refers to UI objects that are about to be stopped.
   // A clean exit says so: the next start has nothing to warn about and shows no card.
   DeleteFileA(running_marker.c_str());
+  Log::instance().set_recent_sink(nullptr);
+  CrashRing::instance().finish(ring_path);
   actions.stop();  // what was pressed is finished first: a save the user asked for is still filed
   {
     std::lock_guard<std::mutex> lock(beat.mutex);
@@ -2088,6 +2592,13 @@ int main(int argc, char** argv) {
   status_worker.join();
   detector_running = false;
   detector.join();
+  compat_selftest_cancel();
+  {
+    // A save accepted just before Quit is still in the ring: it is written while the buffer runs and the
+    // callbacks have somewhere to go. host.shutdown() stops the buffer, which drops what is still pending.
+    std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
+    host.drain_saves(bx::kQuitDrainMs);
+  }
   ui_host.stop();
   server.stop();
   protocol.set_share(nullptr);
@@ -2098,6 +2609,7 @@ int main(int argc, char** argv) {
   window.remove_tray_icon();
   host.shutdown();
   release_single_instance();
+  Log::instance().flush_repeats();
   return 0;
 }
 

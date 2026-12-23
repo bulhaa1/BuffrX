@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include <audioclient.h>
+#include <avrt.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 
@@ -24,8 +25,11 @@
 #include <vector>
 
 #include <obs.h>
+#include <util/platform.h>
 
 #include "../shared/log.h"
+#include "audio_router.h"
+#include "audio_stall.h"
 
 namespace bx {
 namespace {
@@ -36,6 +40,7 @@ namespace {
 constexpr wchar_t kProcessLoopbackDevice[] = L"VAD\\Process_Loopback";
 constexpr int32_t kActivationProcessLoopback = 1;
 constexpr int32_t kLoopbackIncludeTree = 0;
+constexpr int32_t kLoopbackExcludeTree = 1;
 
 struct ProcessLoopbackParams {
   DWORD target_pid;
@@ -67,10 +72,81 @@ std::string hresult_text(HRESULT hr) {
   return text;
 }
 
+struct ProcessIdentity {
+  std::string exe;  // file name only, empty when unreadable
+  uint64_t created_ms = 0;
+  bool exe_known = false;
+  bool created_known = false;
+};
+
+ProcessIdentity query_process_identity(HANDLE process) {
+  ProcessIdentity out;
+  std::vector<wchar_t> path(32768);
+  DWORD size = static_cast<DWORD>(path.size());
+  if (QueryFullProcessImageNameW(process, 0, path.data(), &size) && size > 0) {
+    const std::wstring full(path.data(), size);
+    const size_t slash = full.find_last_of(L"\\/");
+    const std::wstring leaf = slash == std::wstring::npos ? full : full.substr(slash + 1);
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, leaf.data(), static_cast<int>(leaf.size()), nullptr, 0,
+                                          nullptr, nullptr);
+    if (bytes > 0) {
+      out.exe.resize(static_cast<size_t>(bytes));
+      WideCharToMultiByte(CP_UTF8, 0, leaf.data(), static_cast<int>(leaf.size()), out.exe.data(), bytes,
+                          nullptr, nullptr);
+      out.exe_known = true;
+    }
+  }
+  FILETIME creation{}, exit{}, kernel{}, user{};
+  if (GetProcessTimes(process, &creation, &exit, &kernel, &user)) {
+    ULARGE_INTEGER ticks{};
+    ticks.LowPart = creation.dwLowDateTime;
+    ticks.HighPart = creation.dwHighDateTime;
+    out.created_ms = ticks.QuadPart / 10000ULL;
+    out.created_known = true;
+  }
+  return out;
+}
+
+// Refuses a process that is not the identity the host planned, or is an infrastructure target. A blocked
+// target is a permanent decision, never a retry storm or an access prompt.
+bool validate_process_target(HANDLE process, const std::string& expected_exe, uint64_t expected_created_ms,
+                             std::string& error) {
+  const ProcessIdentity actual = query_process_identity(process);
+  if (!actual.exe_known || actual.exe.empty()) {
+    error = "the process identity could not be read before capture started";
+    return false;
+  }
+  switch (audio_target_kind(actual.exe)) {
+    case AudioTargetKind::own:
+      error = "BuffrX's own playback is not a capturable process";
+      return false;
+    case AudioTargetKind::windows_audio_host:
+      error = "the Windows audio host (audiodg.exe) is not a capturable process";
+      return false;
+    case AudioTargetKind::virtual_mixer:
+      error = "the virtual mixer " + audio_target_name(actual.exe) + " is not a capturable process";
+      return false;
+    case AudioTargetKind::allowed:
+      break;
+  }
+  if (!expected_exe.empty() && audio_exe_key(actual.exe) != audio_exe_key(expected_exe)) {
+    error = "the process changed before capture started";
+    return false;
+  }
+  if (expected_created_ms != 0 &&
+      (!actual.created_known || actual.created_ms != expected_created_ms)) {
+    error = "the process changed before capture started";
+    return false;
+  }
+  return true;
+}
+
 struct Status {
   std::atomic<uint32_t> pid{0};
   std::atomic<bool> ready{false};
   std::atomic<bool> failed{false};
+  std::atomic<bool> permanent{false};  // a failure no retry can fix (unsupported, refused, the process is gone)
+  std::atomic<uint64_t> last_sound_ms{0};
   mutable std::mutex mutex;
   std::string error;  // guarded by mutex
 
@@ -86,13 +162,15 @@ struct Status {
     std::lock_guard<std::mutex> lock(mutex);
     error.clear();
     failed.store(false);
+    permanent.store(false);
     ready.store(true);
   }
   void mark_stopped() { ready.store(false); }
-  void mark_failed(std::string text) {
+  void mark_failed(std::string text, bool is_permanent = false) {
     std::lock_guard<std::mutex> lock(mutex);
     error = std::move(text);
     ready.store(false);
+    permanent.store(is_permanent);
     failed.store(true);
   }
 };
@@ -216,6 +294,9 @@ struct SourceData {
   std::thread worker;
   HANDLE stop = nullptr;
   uint32_t pid = 0;
+  bool exclude = false;
+  std::string expected_exe;          // empty when the caller did not know it
+  uint64_t expected_created_ms = 0;  // 0 when the caller did not know it
   std::mutex retarget;  // one update at a time; a retarget waits for the old thread to finish
 };
 
@@ -228,6 +309,7 @@ struct CaptureContext {
   SourceData* data;
   HANDLE process;
   uint32_t pid;
+  bool exclude;
 };
 
 // A retry is only for a device that may come back; an unsupported activation is reported at once so the
@@ -248,7 +330,7 @@ bool activation_is_permanent(HRESULT hr) {
   }
 }
 
-HRESULT activate_process_client(uint32_t pid, HANDLE stop, IAudioClient** client) {
+HRESULT activate_process_client(uint32_t pid, int32_t mode, HANDLE stop, IAudioClient** client) {
   *client = nullptr;
   const ActivateAudioInterfaceAsyncFn activate = activate_audio_interface_async();
   if (!activate) return E_NOTIMPL;
@@ -260,7 +342,7 @@ HRESULT activate_process_client(uint32_t pid, HANDLE stop, IAudioClient** client
   ActivationParams params{};
   params.type = kActivationProcessLoopback;
   params.loopback.target_pid = pid;
-  params.loopback.mode = kLoopbackIncludeTree;
+  params.loopback.mode = mode;
   PROPVARIANT activate_params{};
   activate_params.vt = VT_BLOB;
   activate_params.blob.cbSize = sizeof(params);
@@ -298,7 +380,8 @@ CaptureResult capture_once(CaptureContext& context, HANDLE stop, bool& ran) {
   Status& status = *context.data->status;
 
   IAudioClient* client = nullptr;
-  HRESULT hr = activate_process_client(context.pid, stop, &client);
+  HRESULT hr = activate_process_client(context.pid, context.exclude ? kLoopbackExcludeTree : kLoopbackIncludeTree, stop,
+                                       &client);
   if (hr == E_ABORT) return CaptureResult::stopped;
   if (FAILED(hr)) {
     status.set_error("process audio activation failed (" + hresult_text(hr) + ")");
@@ -388,6 +471,10 @@ CaptureResult capture_once(CaptureContext& context, HANDLE stop, bool& ran) {
         if (silence.size() < samples) silence.resize(samples);
         std::fill(silence.begin(), silence.begin() + static_cast<std::ptrdiff_t>(samples), 0.0f);
         buffer = reinterpret_cast<BYTE*>(silence.data());
+      } else {
+        const float* samples = reinterpret_cast<const float*>(buffer);
+        if (std::any_of(samples, samples + static_cast<size_t>(frames) * channels, [](float s) { return s != 0.0f; }))
+          status.last_sound_ms.store(GetTickCount64(), std::memory_order_relaxed);
       }
 
       obs_source_audio audio{};
@@ -398,7 +485,8 @@ CaptureResult capture_once(CaptureContext& context, HANDLE stop, bool& ran) {
       audio.format = AUDIO_FORMAT_FLOAT;
       // WASAPI reports 100-nanosecond units. A discontinuity is a gap the timestamp already names;
       // libobs places the packet by it, so no packet is dropped or repeated here.
-      audio.timestamp = timestamp * 100;
+      audio.timestamp = loopback_packet_ns((packet_flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0, timestamp,
+                                           os_gettime_ns(), frames, rate);
       obs_source_output_audio(context.data->source, &audio);
 
       capture->ReleaseBuffer(frames);
@@ -422,7 +510,7 @@ CaptureResult capture_once(CaptureContext& context, HANDLE stop, bool& ran) {
   return result;
 }
 
-void capture_main(SourceData* data, uint32_t pid, HANDLE stop, HANDLE process) {
+void capture_main(SourceData* data, uint32_t pid, bool exclude, HANDLE stop, HANDLE process) {
   const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   if (FAILED(com)) {
     data->status->mark_failed("COM could not be started for process audio (" + hresult_text(com) + ")");
@@ -432,13 +520,17 @@ void capture_main(SourceData* data, uint32_t pid, HANDLE stop, HANDLE process) {
 
   DWORD code = 0;
   if (!GetExitCodeProcess(process, &code) || code != STILL_ACTIVE) {
-    data->status->mark_failed("the process has exited");
+    data->status->mark_failed("the process has exited", true);
     CloseHandle(process);
     CoUninitialize();
     return;
   }
 
-  CaptureContext context{data, process, pid};
+  CaptureContext context{data, process, pid, exclude};
+  // A game that fills every core must not starve the sound: Windows schedules this thread with other audio work. A machine
+  // that refuses keeps the normal priority.
+  DWORD task = 0;
+  const HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Audio", &task);
   int attempt = 0;
   for (;;) {
     bool ran = false;
@@ -447,10 +539,10 @@ void capture_main(SourceData* data, uint32_t pid, HANDLE stop, HANDLE process) {
     if (ran) attempt = 0;
     if (result == CaptureResult::stopped || result == CaptureResult::process_exited ||
         result == CaptureResult::permanent) {
-      if (result == CaptureResult::process_exited) data->status->mark_failed("the process exited");
+      if (result == CaptureResult::process_exited) data->status->mark_failed("the process exited", true);
       if (result == CaptureResult::permanent) {
         data->status->mark_failed(data->status->get_error().empty() ? "process audio is not supported"
-                                                                   : data->status->get_error());
+                                                                   : data->status->get_error(), true);
       }
       break;
     }
@@ -463,29 +555,42 @@ void capture_main(SourceData* data, uint32_t pid, HANDLE stop, HANDLE process) {
     const DWORD waited = WaitForMultipleObjects(2, waits, FALSE, 400u * static_cast<DWORD>(attempt));
     if (waited == WAIT_OBJECT_0) break;
     if (waited == WAIT_OBJECT_0 + 1) {
-      data->status->mark_failed("the process exited");
+      data->status->mark_failed("the process exited", true);
       break;
     }
   }
 
+  if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
   CloseHandle(process);
   CoUninitialize();
 }
 
 void start_worker(SourceData* data) {
-  if (data->pid == 0 || !data->stop) return;
+  const bool exclude = data->exclude;
+  const uint32_t pid = exclude ? GetCurrentProcessId() : data->pid;
+  if (pid == 0 || !data->stop) return;
   ResetEvent(data->stop);
-  data->status->pid.store(data->pid);
-  const uint32_t pid = data->pid;
+  data->status->pid.store(pid);
   HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!process) {
     data->status->mark_failed("the process could not be opened (" +
-                              hresult_text(HRESULT_FROM_WIN32(GetLastError())) + ")");
+                                  hresult_text(HRESULT_FROM_WIN32(GetLastError())) + ")",
+                              true);
     return;
+  }
+  if (!exclude) {
+    std::string identity_error;
+    if (!validate_process_target(process, data->expected_exe, data->expected_created_ms, identity_error)) {
+      CloseHandle(process);
+      data->status->mark_failed(std::move(identity_error), true);
+      return;
+    }
   }
   const HANDLE stop = data->stop;
   try {
-    data->worker = std::thread([data, pid, stop, process] { capture_main(data, pid, stop, process); });
+    data->worker = std::thread([data, pid, exclude, stop, process] {
+      capture_main(data, pid, exclude, stop, process);
+    });
   } catch (...) {
     CloseHandle(process);
     data->status->mark_failed("the process audio thread could not be started");
@@ -506,15 +611,37 @@ uint32_t read_pid(obs_data_t* settings) {
   return static_cast<uint32_t>(pid);
 }
 
+std::string read_expected_exe(obs_data_t* settings) {
+  const char* value = settings ? obs_data_get_string(settings, kProcessAudioExeSetting) : nullptr;
+  return value ? std::string(value) : std::string();
+}
+
+uint64_t read_expected_created_ms(obs_data_t* settings) {
+  const int64_t value = settings ? obs_data_get_int(settings, kProcessAudioCreatedMsSetting) : 0;
+  return value > 0 ? static_cast<uint64_t>(value) : 0;
+}
+
+bool read_exclude(obs_data_t* settings) {
+  return settings && obs_data_get_bool(settings, kProcessAudioExcludeSetting);
+}
+
 const char* process_audio_name(void*) { return "Application audio"; }
 
-void process_audio_defaults(obs_data_t* settings) { obs_data_set_default_int(settings, kProcessAudioPidSetting, 0); }
+void process_audio_defaults(obs_data_t* settings) {
+  obs_data_set_default_int(settings, kProcessAudioPidSetting, 0);
+  obs_data_set_default_string(settings, kProcessAudioExeSetting, "");
+  obs_data_set_default_int(settings, kProcessAudioCreatedMsSetting, 0);
+  obs_data_set_default_bool(settings, kProcessAudioExcludeSetting, false);
+}
 
 void* process_audio_create(obs_data_t* settings, obs_source_t* source) {
   SourceData* data = new SourceData;
   data->source = source;
   data->status = std::make_shared<Status>();
   data->pid = read_pid(settings);
+  data->exclude = read_exclude(settings);
+  data->expected_exe = read_expected_exe(settings);
+  data->expected_created_ms = read_expected_created_ms(settings);
   data->status->pid.store(data->pid);
   data->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!data->stop) {
@@ -549,11 +676,29 @@ void process_audio_update(void* object, obs_data_t* settings) {
   if (!data) return;
   const uint32_t pid = read_pid(settings);
   std::lock_guard<std::mutex> lock(data->retarget);
-  if (pid == data->pid) return;
+  const bool same_pid = pid == data->pid;
+  const bool exclude = read_exclude(settings);
+  const bool same_exclude = exclude == data->exclude;
+  const std::string expected_exe =
+      settings && obs_data_has_user_value(settings, kProcessAudioExeSetting)
+          ? read_expected_exe(settings)
+          : (same_pid ? data->expected_exe : std::string());
+  const uint64_t expected_created_ms =
+      settings && obs_data_has_user_value(settings, kProcessAudioCreatedMsSetting)
+          ? read_expected_created_ms(settings)
+          : (same_pid ? data->expected_created_ms : 0);
+  if (same_exclude && same_pid && expected_exe == data->expected_exe &&
+      expected_created_ms == data->expected_created_ms) {
+    return;
+  }
   stop_worker(data);
   data->pid = pid;
-  data->status->pid.store(pid);
+  data->exclude = exclude;
+  data->expected_exe = expected_exe;
+  data->expected_created_ms = expected_created_ms;
+  data->status->pid.store(exclude ? GetCurrentProcessId() : pid);
   data->status->failed.store(false);
+  data->status->permanent.store(false);
   data->status->set_error("");
   start_worker(data);
 }
@@ -599,6 +744,8 @@ ProcessAudioState process_audio_state(obs_source* source) {
   out.pid = status->pid.load();
   out.ready = status->ready.load();
   out.failed = status->failed.load();
+  out.permanent = status->permanent.load();
+  out.last_sound_ms = status->last_sound_ms.load();
   out.error = status->get_error();
   return out;
 }

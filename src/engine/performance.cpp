@@ -27,7 +27,17 @@ Config apply_performance_plan(const Config& user, const PerformancePlan& plan) {
   // One track is the point of this mode for the legacy desktop mix. Automatic mode keeps its separation:
   // the person asked for separate tracks in the editor, and the video preset must not silently merge them
   // back into one desktop track. Its six encoders cost more; that is measured, not hidden (docs/measurement.md).
-  if (user.audio_capture_mode == "auto") {
+  if (user.mixer_enabled) {
+    // The universal mixer owns its selected sources, capture mode, legacy routes and track count. Never
+    // widen its capture or collapse its tracks: the mixer's own routing remains in force for the plan.
+    out.audio_capture_mode = user.audio_capture_mode;
+    out.audio_apps = user.audio_apps;
+    out.audio_tracks = user.audio_tracks;
+    out.separate_tracks = user.separate_tracks;
+    out.mixer_enabled = user.mixer_enabled;
+    out.audio_sources = user.audio_sources;
+    out.audio_bitrate_kbps = plan.audio_bitrate_kbps;
+  } else if (user.audio_capture_mode == "auto") {
     out.audio_capture_mode = "auto";
     out.audio_tracks = 6;
     out.audio_bitrate_kbps = plan.audio_bitrate_kbps;

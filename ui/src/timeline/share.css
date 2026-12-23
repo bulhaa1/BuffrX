@@ -1,0 +1,57 @@
+/* The Timeline's Share sheet (share.tsx): the panel's own sheet (ui_parts.cpp, share_sheet) in the Cinema look. */
+#timeline-share-host { position: fixed; inset: 0; z-index: 100; }
+.timeline-share-backdrop { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; background: rgb(0 0 0 / 0.7); }
+.timeline-share {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(486px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  padding: 18px 16px 16px;
+  background: var(--bx-ground);
+  border: 2px solid var(--bx-acc);
+  box-shadow: 0 30px 90px rgb(0 0 0 / 0.8);
+  color: var(--bx-fg);
+  animation: timeline-share-rise var(--bx-dur-base) cubic-bezier(0.215, 0.61, 0.355, 1) backwards;
+}
+@keyframes timeline-share-rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+#timeline-share-title { font-size: 15px; font-weight: 800; letter-spacing: 0.08em; }
+.timeline-share p { margin: 0; color: var(--bx-muted); font-size: 12px; }
+.timeline-share p.timeline-share-error { color: var(--bx-danger); }
+.timeline-share-picture { position: relative; flex: none; aspect-ratio: 16 / 9; max-height: 34vh; background: #000; }
+.timeline-share-picture video, .timeline-share-picture img { width: 100%; height: 100%; object-fit: contain; }
+.timeline-share-picture > span { position: absolute; left: 6px; bottom: 6px; padding: 0 5px; background: rgb(0 0 0 / 0.74); color: #fff; font-size: 11px; line-height: 16px; }
+.timeline-share-still, .timeline-share-still > div { width: 100%; height: 100%; }
+.timeline-share-still > div { display: grid; place-items: center; }
+.timeline-share-name { display: flex; justify-content: space-between; gap: 12px; }
+.timeline-share-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline-share-name span { flex: none; color: var(--bx-muted); font-size: 12px; }
+.timeline-share-seg { display: flex; flex: none; background: var(--glass); border: 1px solid var(--glass-edge); }
+.timeline-share-seg button { flex: 1; justify-content: center; height: 36px; border: 0; background: transparent; font-weight: 700; }
+.timeline-share-seg button[aria-pressed='true'], .timeline-share-seg button[aria-pressed='true']:hover { background: var(--bx-fg); color: var(--bx-ground); }
+.timeline-share-content { display: flex; flex-direction: column; gap: 10px; }
+.timeline-share-head { font-size: 11px; font-weight: 700; letter-spacing: 0.1em; color: var(--bx-muted); }
+.timeline-share-content label { display: flex; align-items: center; gap: 8px; }
+.timeline-share-content label select { margin-left: auto; }
+.timeline-share input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var(--bx-acc); }
+.timeline-share input:not([type='checkbox']), .timeline-share select {
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  color: var(--bx-fg);
+  background: var(--glass);
+  border: 1px solid var(--glass-edge);
+  border-radius: 0;
+  font: inherit;
+  text-transform: inherit;
+}
+.timeline-share input[readonly] { text-transform: none; }
+.timeline-share select option { background: var(--bx-tile); }
+.timeline-share footer { display: flex; justify-content: flex-end; gap: 8px; }
+.timeline-share footer button { height: 40px; padding: 0 18px; font-weight: 700; border-color: var(--glass-edge); background: var(--glass); }
+.timeline-share footer button.primary { background: var(--bx-acc); border-color: var(--bx-acc); color: var(--bx-on); font-weight: 800; }
+.timeline-share footer button:disabled { opacity: 0.45; }
+.timeline-share footer button:first-child { margin-right: auto; }
+@media (prefers-reduced-motion: reduce) { .timeline-share { animation: none; } }

@@ -11,11 +11,14 @@
 
 #include <cstdint>
 
+#include "game_hook.h"
+
 namespace buffrx {
 
-// How long a record request waits for the capture source's first frame. A game hook gets six seconds
-// before the engine falls back to the game's window, and the fallback needs a moment to deliver.
-constexpr uint32_t kRecordingStartTimeoutMs = 15000;
+// How long a record request waits for the capture source's first frame. A game hook gets kHookFallbackMs
+// before the engine falls back to the game's window; the window then needs time to deliver and the tick to
+// observe it.
+constexpr uint32_t kRecordingStartTimeoutMs = kHookFallbackMs + 5000;
 
 enum class RecordingAction {
   none,     // no request is waiting

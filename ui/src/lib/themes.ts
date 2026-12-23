@@ -1,4 +1,4 @@
-// The fourteen theme ids, the same table as src/engine/themes.h (the colours live in themes.css, which
+// The sixteen theme ids, the same table as src/engine/themes.h (the colours live in themes.css, which
 // the engine tests hold to that table). Clutch is the main theme.
 export const THEME_IDS = [
   'clutch',
@@ -15,6 +15,8 @@ export const THEME_IDS = [
   'ghillie',
   'sandstorm',
   'arcade',
+  'sorbet',
+  'harbor',
 ] as const
 
 export type ThemeId = (typeof THEME_IDS)[number]

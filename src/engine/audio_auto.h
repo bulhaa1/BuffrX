@@ -25,10 +25,15 @@
 //    lane may be taken by the captured game first.
 //  - An excluded program stays excluded even when it has no session; there is no desktop-loopback
 //    fallback. If process audio is unsupported, the isolation is off and the status says why.
+//  - Group layout (AutoAudioInputs::group_layout): track 3 is always the Desktop bus (every remaining
+//    program, system sounds and pinned preferences with no session), track 4 is the captured game, track 5
+//    is at most one program moved to its own track, and track 6 is a hidden spare copy. Preferences add
+//    `place` ("own", "desktop") and `pinned`; this layout never reads or writes the lane memory.
 #pragma once
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -40,12 +45,16 @@ struct AutoAudioPref {
   double volume = 1.0;
   bool muted = false;
   bool excluded = false;
+  std::string place;        // "" default | "own" | "desktop" | "selected" (record with Desktop off)
+  bool pinned = false;
   bool operator==(const AutoAudioPref& other) const {
-    return volume == other.volume && muted == other.muted && excluded == other.excluded;
+    return volume == other.volume && muted == other.muted && excluded == other.excluded &&
+           place == other.place && pinned == other.pinned;
   }
   bool operator!=(const AutoAudioPref& other) const { return !(*this == other); }
 };
 using AutoAudioPrefs = std::map<std::string, AutoAudioPref>;
+inline constexpr const char* kWindowsSoundsKey = "windows-sounds";
 
 // The lower-case executable name a preference is keyed by ("Discord.exe" -> "discord.exe").
 std::string auto_pref_key(const std::string& exe);
@@ -63,6 +72,7 @@ struct AutoAudioSession {
   bool active = false;
   bool system_sounds = false;
   uint64_t changed_ms = 0;
+  std::string endpoint_id;  // the render endpoint IMMDevice id the session was found on
 };
 
 // One process in the snapshot the grouping reads. `parent_pid` and `created_ms` identify the tree; a
@@ -73,6 +83,14 @@ struct AutoProcessNode {
   std::string exe;
   uint64_t created_ms = 0;
 };
+
+// Whether `pid` is `root` or started under it.
+bool auto_pid_in_tree(const std::map<uint32_t, AutoProcessNode>& nodes, uint32_t root, uint32_t pid);
+
+// The one process tree the backup copy can leave out in place of BuffrX's: the only running tree of an excluded
+// program, made of that program alone and not holding `self`. 0 when there is none or more than one.
+uint32_t auto_spare_leave_out(const std::vector<AutoProcessNode>& processes, const std::set<std::string>& excluded,
+                              uint32_t self);
 
 // One process tree a group captures. `created_ms` is the identity of the process behind `pid`: a reused
 // id with a new creation time is a different program, and the host replaces that capture rather than
@@ -97,11 +115,15 @@ inline bool auto_root_retain(const AutoAudioRoot& existing, const AutoAudioRoot&
 struct AutoAudioApp {
   std::string exe;
   std::string name;
-  std::string state;  // connected | waiting | failed
+  std::string state;  // connected | waiting | closed | failed
   uint32_t pid = 0;   // the first of the program's process trees, at this snapshot
   double volume = 1.0;
   bool muted = false;
   std::vector<AutoAudioRoot> roots;  // every disjoint process tree of this executable
+  std::string key;                   // lower-case exe, or kWindowsSoundsKey
+  bool capturable = true;
+  std::string note;
+  bool game = false;  // group layout: the captured game (track 4 unless placed in Desktop)
 };
 
 struct AutoAudioLane {
@@ -130,7 +152,11 @@ struct AutoAudioPlan {
   bool unsupported = false;
   std::string error;
   std::vector<AutoAudioLane> lanes;            // only lanes that carry something now
+  std::vector<AutoAudioApp> removed;           // group layout: excluded preference keys
   std::vector<AutoAudioUncaptured> uncaptured;
+  // Known audio routers that had a session: their exe replays every other app, so they get no lane and
+  // never join Other audio. Display names, in encounter order without duplicates.
+  std::vector<std::string> left_out_routers;
 };
 
 // The lane each program was given, kept across snapshots so arrivals do not reshuffle the mixer.
@@ -148,6 +174,11 @@ struct AutoAudioInputs {
   // The group controls: applied to every Other audio member in addition to its own saved gain.
   double other_volume = 1.0;
   bool other_muted = false;
+  bool group_layout = false;     // the redesigned Desktop/Game/own/spare layout
+  bool desktop_on = true;        // group layout: the Desktop source is enabled
+  std::vector<std::string> device_endpoints;  // render endpoint ids recorded by an extra output device
+  bool group_game_track = true;
+  bool group_app_track = true;
 };
 
 // The plan a snapshot produces. Pure: no COM, no libobs, no device. `memory` is updated in place with
@@ -183,6 +214,22 @@ bool auto_own_process(const AutoProcessNode& node, const std::map<uint32_t, Auto
 // Whether a capture failure means "this Windows cannot do process audio" rather than "this program
 // failed once": the status uses it to say unsupported instead of naming one app.
 bool auto_error_is_unsupported(const std::string& error);
+
+// A lane's process capture that failed (process_audio_source.cpp gives up after three quick tries) is made again when the
+// failure can pass: a device switch, a wake from sleep, the audio service restarting. The delay grows to a cap and the
+// retry never stops, so a lane that comes back late still comes back; each try costs one activation.
+// Not retried: a failure the capture itself called permanent (an unsupported or refused activation, a process that cannot
+// be opened, a program that exited - the plan drops its lane when its session goes). The capture decides, in one place
+// (process_audio_source.cpp), so there is no second list of error texts to drift. `tries` is how many times this root was
+// made again since it last worked; `last_try_ms` is when (0 for never).
+inline uint64_t auto_capture_retry_delay_ms(int tries) {
+  const int step = tries < 0 ? 0 : tries > 3 ? 3 : tries;
+  return 3000ull << step;  // 3 s, 6 s, 12 s, then 24 s
+}
+inline bool auto_capture_retry_due(bool failed, bool permanent, int tries, uint64_t now_ms, uint64_t last_try_ms) {
+  if (!failed || permanent) return false;
+  return last_try_ms == 0 || now_ms < last_try_ms || now_ms - last_try_ms >= auto_capture_retry_delay_ms(tries);
+}
 
 // The stable source id of an automatic lane. A recorded file's sidecar names these, not a program that
 // happened to be on the lane at one moment: the lane is what was recorded, and its title summarises who

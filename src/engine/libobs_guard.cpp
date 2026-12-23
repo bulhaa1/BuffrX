@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <map>
 #include <mutex>
@@ -12,12 +13,14 @@
 #include <utility>
 #include <vector>
 
+#include <obs.h>
 #include <util/base.h>
 
 #include "../shared/files.h"
 #include "../shared/log.h"
 #include "compat_report.h"
 #include "driver_fault.h"
+#include "game_hook.h"
 
 namespace bx {
 namespace {
@@ -32,6 +35,10 @@ buffrx::LogLimiter g_limiter;
 std::mutex g_blocks_mutex;
 std::vector<std::pair<std::string, std::string>> g_blocks;  // oldest first
 constexpr size_t kBlockKeep = 8;
+std::mutex g_probe_mutex;
+std::string g_probe_note;
+std::mutex g_start_mutex;
+std::string g_start_key, g_start_id;  // the encoder being started; empty when none is
 
 // Runs on whichever thread libobs logs from: no engine lock, no call into libobs, a bounded buffer.
 void log_handler(int level, const char* format, va_list args, void*) {
@@ -51,10 +58,36 @@ void log_handler(int level, const char* format, va_list args, void*) {
     BX_LOG_NOTE("libobs: %s", message);
     return;
   }
+  if (buffrx::is_encoder_probe_line(message)) {
+    // Why AMF or QSV was skipped: a debug or info line OBS would drop, kept at note level and in the report.
+    {
+      std::lock_guard<std::mutex> lock(g_probe_mutex);
+      g_probe_note = message;
+    }
+    BX_LOG_NOTE("libobs: %s", message);
+    return;
+  }
+  if (level == LOG_INFO && buffrx::hook_log_is_noteworthy(message)) {
+    // Attach, graphics API and inject-helper exit codes are the three facts a hook diagnosis needs. They arrive as
+    // INFO from win-capture; keep them at note level in engine.log, through the same limiter as warnings.
+    int suppressed = 0;
+    bool admit = false;
+    {
+      std::lock_guard<std::mutex> lock(g_limiter_mutex);
+      admit = g_limiter.admit(message, GetTickCount(), suppressed);
+    }
+    if (suppressed > 0) BX_LOG_WARN("libobs: %d similar hook lines suppressed", suppressed);
+    if (admit) BX_LOG_NOTE("libobs: %s", message);
+    return;
+  }
   if (level > LOG_WARNING) {
     // Info and debug follow the engine's own policy: stderr only.
     if (level == LOG_INFO) BX_LOG_INFO("libobs: %s", message);
     else BX_LOG_DEBUG("libobs: %s", message);
+    return;
+  }
+  if (buffrx::is_libobs_noise_line(message)) {
+    BX_LOG_DEBUG("libobs: %s", message);
     return;
   }
   if (buffrx::is_device_lost_line(message)) {
@@ -113,14 +146,33 @@ void crash_handler(const char* format, va_list args, void*) {
   buffrx::crash_marker_read(g_marker_path, before);
   buffrx::CrashDecision decision = buffrx::crash_decide(before.history, wanted, now);
   if (decision.relaunch && !relaunch_allowed_here()) decision.relaunch = false;
-  const buffrx::CrashMarker marker = buffrx::crash_marker_after(before, message, wanted, now, decision);
+  buffrx::CrashMarker marker = buffrx::crash_marker_after(before, message, wanted, now, decision);
+  if (std::unique_lock<std::mutex> lock(g_start_mutex, std::try_to_lock); lock) {
+    buffrx::crash_marker_count_encoder(marker, g_start_key, g_start_id);
+  }
   write_file_atomic(g_marker_path, buffrx::crash_marker_to_json(marker).dump(2));
   BX_LOG_ERROR("libobs crashed: %s", decision.relaunch ? "BuffrX starts again" : "BuffrX does not start again by itself");
   if (decision.relaunch) spawn_relaunch();
   TerminateProcess(GetCurrentProcess(), 5);
 }
 
+// libobs asks a UI thread for some work. Running it blindly could change behaviour, so for now it is only named.
+void drop_ui_task(obs_task_t task, void*, bool) {
+  static std::atomic<int> said{0};
+  if (said.fetch_add(1) >= 8) return;
+  HMODULE module = nullptr;
+  char path[MAX_PATH] = "unknown";
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCSTR>(task), &module))
+    GetModuleFileNameA(module, path, MAX_PATH);
+  const char* slash = std::strrchr(path, '\\');
+  BX_LOG_WARN("a libobs UI task was dropped: %s+0x%llx", slash ? slash + 1 : path,
+              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(task) - reinterpret_cast<uintptr_t>(module)));
+}
+
 }  // namespace
+
+void note_dropped_ui_tasks() { obs_set_ui_task_handler(drop_ui_task); }
 
 void install_libobs_handlers(const std::string& data_root) {
   g_marker_path = data_root + "\\driver_crash.json";
@@ -136,7 +188,53 @@ std::string libobs_encoder_settings_block(const std::string& encoder_name) {
   return std::string();
 }
 
+void libobs_encoder_starting(const std::string& key, const std::string& id) {
+  std::lock_guard<std::mutex> lock(g_start_mutex);
+  g_start_key = key;
+  g_start_id = id;
+}
+
+void libobs_encoder_start_over(bool runs) {
+  std::string key, id;
+  {
+    std::lock_guard<std::mutex> lock(g_start_mutex);
+    key.swap(g_start_key);
+    id.swap(g_start_id);
+  }
+  buffrx::CrashMarker marker;
+  if (!runs || key.empty() || !buffrx::crash_marker_read(g_marker_path, marker)) return;
+  if (marker.encoder_key != key || marker.encoder_id != id) return;
+  buffrx::crash_marker_forget_encoder(marker);
+  write_file_atomic(g_marker_path, buffrx::crash_marker_to_json(marker).dump(2));
+}
+
+std::string libobs_encoder_probe_note() {
+  std::lock_guard<std::mutex> lock(g_probe_mutex);
+  return g_probe_note;
+}
+
 unsigned long libobs_device_lost_at_ms() { return g_device_lost_at.load(); }
+
+void libobs_note_device_lost() {
+  const unsigned long now = GetTickCount();
+  g_device_lost_at = now == 0 ? 1 : now;
+}
+
+bool reserve_driver_restart(std::string& error) {
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  buffrx::CrashMarker before;
+  buffrx::crash_marker_read(g_marker_path, before);
+  const auto decision = buffrx::crash_decide(before.history, true, now);
+  if (!decision.relaunch) {
+    error = "The graphics device was lost again after a recent automatic restart. Restart BuffrX when ready.";
+    return false;
+  }
+  auto marker = buffrx::crash_marker_after(before, "capture device remained removed", true, now, decision);
+  marker.card.clear();  // The normal handoff exits cleanly and has no crash card to show.
+  if (write_file_atomic(g_marker_path, buffrx::crash_marker_to_json(marker).dump(2))) return true;
+  error = "Could not save the graphics driver restart history.";
+  return false;
+}
 
 void libobs_set_capture_wanted(bool wanted) { g_capture_wanted = wanted; }
 

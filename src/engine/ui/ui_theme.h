@@ -36,6 +36,7 @@ struct Fonts {
   ImFont* display = nullptr;   // ExtraBold 22 (the game being captured, a Settings heading)
   ImFont* numbers = nullptr;   // ExtraBold 40 (the dial's seconds)
   ImFont* big = nullptr;       // ExtraBold 32 (the quick panel's seconds)
+  ImFont* reading = nullptr;   // Verdana 15, normal case (What's new descriptions)
 };
 
 // Fills `atlas` for one window at `scale`. `extra` are characters seen in the library (game folders,
@@ -50,7 +51,7 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
                  Fonts& fonts);
 
 // After the atlas is built (the backend builds it when it creates its device objects): lower case draws as capitals.
-void capitalise_glyphs(ImFontAtlas* atlas);
+void capitalise_glyphs(ImFontAtlas* atlas, const ImFont* keep_case);
 
 void apply_style(const Palette& palette, float scale);
 

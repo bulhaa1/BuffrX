@@ -35,6 +35,11 @@ PerformancePlan performance_plan();
 // user's object is not touched.
 Config apply_performance_plan(const Config& user, const PerformancePlan& plan);
 
+// Both the full video configuration and the capture-fit poll honor the HDR layer first.
+constexpr bool performance_layer_applies(PerformanceWhen when, bool game_active, bool hdr_requested, bool force_sdr) {
+  return (!hdr_requested || force_sdr) && (when == PerformanceWhen::always || game_active);
+}
+
 struct PerformanceDecision {
   bool active = false;    // whether the mode should be on
   bool deferred = false;  // the change is waiting for a recording to end

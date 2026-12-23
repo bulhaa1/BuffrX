@@ -1,12 +1,17 @@
 # Drives the real editor (Tauri shell + WebView2) against a frozen private runtime and disposable data,
 # and runs the audio mixer probe in tools/audio-mixer-cdp-probe.mjs for one fixture.
 #
-#   powershell -File tools/audio-mixer-runtime-probe.ps1 -Phase agg|import|mix|long
+#   powershell -File tools/audio-mixer-runtime-probe.ps1 -Phase agg|import|mix|long|spare [-Ffmpeg <ffmpeg.exe>]
+#
+# The spare phase opens "Backup Copy.mp4": a clip whose track 1 is the backup copy (copy clip B kept by
+# tools/audio-spare-probe.ps1 -Keep, with its sidecar and its timestamps, into clips\Recordings).
 #
 # Nothing here touches a running BuffrX: the engine and the editor are this script's own PIDs, on their
 # own BUFFRX_PIPE and BUFFRX_DATA_ROOT. The live runtime\bin\64bit DLLs are never written.
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('agg', 'import', 'mix', 'long')][string]$Phase,
+  [Parameter(Mandatory = $true)][ValidateSet('agg', 'import', 'mix', 'long', 'spare')][string]$Phase,
+  # ffmpeg.exe, needed only by the spare phase to tell its two tones apart.
+  [string]$Ffmpeg = '',
   [string]$FrozenRoot = '',
   [string]$DataRoot = '',
   [int]$Port = 9347,
@@ -24,7 +29,7 @@ $clips = Join-Path $DataRoot 'clips'
 $pipe = "buffrx-audio-mix-$PID"
 New-Item -ItemType Directory -Force -Path $artifacts | Out-Null
 
-$fixtures = @{ agg = 'Desktop Record.mp4'; import = 'Imported Pair.mp4'; mix = 'Incomplete Mix.mp4'; long = 'Long Desktop Name.mp4' }
+$fixtures = @{ agg = 'Desktop Record.mp4'; import = 'Imported Pair.mp4'; mix = 'Incomplete Mix.mp4'; long = 'Long Desktop Name.mp4'; spare = 'Backup Copy.mp4' }
 $clip = Join-Path $clips ('Recordings\' + $fixtures[$Phase])
 if (-not (Test-Path $clip)) { throw "the fixture is missing: $clip (run the fixture step first)" }
 if (-not (Test-Path $engineExe) -or -not (Test-Path $editorExe)) { throw "the frozen runtime is missing: $FrozenRoot" }
@@ -65,7 +70,8 @@ try {
     "--data=$DataRoot",
     "--engine=$engineExe",
     "--clips=$clips",
-    "--artifacts=$artifacts"
+    "--artifacts=$artifacts",
+    "--ffmpeg=$Ffmpeg"
   )
   & node $node
   $code = $LASTEXITCODE

@@ -1,37 +1,45 @@
-// The screenshot editor: turn and flip, crop, draw (pen, arrow, box, text) and hide (a blur brush or box with four effects),
-// colour, zoom, and undo. What is drawn is a stack of operations replayed over the picture (lib/image_ops.ts); the colour and
-// the crop sit on top of it and are applied when the picture is saved. Saved as a copy in the Edits folder, or over the
-// original after a confirm.
+// The screenshot editor: a rail of tools, the picture, and crop and colour beside it with the saves under them. What is
+// drawn stays a mark that can be picked up again (lib/image_ops.ts); colour and crop sit on top and are applied when the
+// picture is saved or copied. Nothing is kept until it is saved: a copy beside the picture, or over the original after a
+// confirm.
 
 import clsx from 'clsx'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Icon, type IconName } from '../components/icons'
 import { Button, DialogBox, IconButton, Segmented, Slider, Tabs } from '../components/ui'
 import { engine } from '../lib/api'
 import { mediaUrl, shell } from '../lib/bridge'
 import { canShareSaved, shareThenLeave } from '../lib/editor-share'
+import { copyFolder, editName } from '../lib/filename'
 import { fileName, stem } from '../lib/format'
-import { applyOp, boxOf, copyOf, drawOp, replay, traceArea, type Area, type DrawOp, type Effect, type Op, type Point } from '../lib/image_ops'
+import {
+  boundsOfMark, handlesOf, markAt, moveHandle, moveMark, nextStep, paint, turnMark, turned,
+  type Area, type Effect, type Mark, type Point, type Turn,
+} from '../lib/image_ops'
 import type { Crop } from '../lib/sequence'
 import { saveScreenshot } from '../lib/shot_save'
 import { attempt, toast } from '../lib/store'
-import { ASPECTS, CropOverlay, centredCrop, uniquePath, useFitted } from './editor-parts'
-import { Section } from './inspector-tabs'
+import { ASPECTS, CropOverlay, blobBase64, centredCrop, keepKeys, releaseTab, useFitted } from './editor-parts'
+import { Section, Shape, Tiles } from './inspector-tabs'
 
-type Tool = 'pen' | 'arrow' | 'box' | 'text' | 'blur'
+type Tool = 'select' | 'arrow' | 'box' | 'circle' | 'pen' | 'marker' | 'text' | 'step' | 'hide'
 
-const TOOLS: { id: Tool; label: string; icon: IconName; key: string }[] = [
-  { id: 'pen', label: 'Pen', icon: 'edit', key: 'P' },
-  { id: 'arrow', label: 'Arrow', icon: 'arrow', key: 'A' },
-  { id: 'box', label: 'Box', icon: 'square', key: 'R' },
-  { id: 'text', label: 'Text', icon: 'text', key: 'T' },
-  { id: 'blur', label: 'Hide', icon: 'blur', key: 'B' },
+const TOOLS: { id: Tool; label: string; icon: IconName; key: string; hint: string }[] = [
+  { id: 'select', label: 'Select', icon: 'cursor', key: 'v', hint: 'Click a mark to move, resize, recolor or delete it.' },
+  { id: 'arrow', label: 'Arrow', icon: 'arrow', key: 'a', hint: 'Drag on the picture.' },
+  { id: 'box', label: 'Box', icon: 'square', key: 'r', hint: 'Drag on the picture.' },
+  { id: 'circle', label: 'Circle', icon: 'circle', key: 'o', hint: 'Drag on the picture.' },
+  { id: 'pen', label: 'Pen', icon: 'edit', key: 'p', hint: 'Drag on the picture.' },
+  { id: 'marker', label: 'Marker', icon: 'marker', key: 'h', hint: 'Drag over what to highlight.' },
+  { id: 'text', label: 'Text', icon: 'text', key: 't', hint: 'Click the picture, type, press Enter.' },
+  { id: 'step', label: 'Steps', icon: 'step', key: 'n', hint: 'Each click places the next number.' },
+  { id: 'hide', label: 'Hide', icon: 'blur', key: 'b', hint: 'Drag over what to hide.' },
 ]
 
 const EFFECTS: { value: Effect; label: string }[] = [
-  { value: 'mosaic', label: 'Mosaic' },
+  { value: 'mosaic', label: 'Pixelate' },
   { value: 'blur', label: 'Blur' },
-  { value: 'frost', label: 'Frost' },
   { value: 'solid', label: 'Solid' },
 ]
 
@@ -39,7 +47,7 @@ const EFFECTS: { value: Effect; label: string }[] = [
 const COLORS = ['#ff4d5e', '#ffd23f', '#3ddc84', '#4da3ff', '#ffffff', '#111111']
 
 /** Every size is per 1280 px of picture width, so a mark looks the same on a 1080p shot and a 4K one. */
-const START_SIZES = { pen: 6, arrow: 6, box: 5, text: 34, brush: 48, strength: 16 }
+const START_SIZES = { pen: 6, arrow: 6, box: 5, circle: 5, marker: 0, text: 34, step: 44, brush: 48, strength: 16 }
 type Sizes = typeof START_SIZES
 
 const FLAT = { brightness: 100, contrast: 100, saturation: 100 }
@@ -48,66 +56,82 @@ const MAX_ZOOM = 32
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
 
-/** One size, with a sample of what it draws beside the slider: a line as thick as the pen, "Aa" as big as the text, a ring
- *  as wide as the brush. */
-function SizeControl({ label, value, min, max, onChange, preview }: {
-  label: string
-  value: number
-  min: number
-  max: number
-  onChange: (value: number) => void
-  preview: React.ReactNode
-}) {
-  return (
-    <Section title={label} aside={<span className="num text-[13px] text-ink">{value}</span>}>
-      <div className="flex items-center gap-3">
-        <div className="grid h-10 w-[64px] shrink-0 place-items-center overflow-hidden border border-line bg-canvas">{preview}</div>
-        <Slider label={label} value={value} min={min} max={max} step={1} onChange={onChange} onCommit={onChange} className="flex-1" />
-      </div>
-    </Section>
-  )
+/** Everything that changes the picture is one undo history. The crop counts while a shape is chosen. */
+interface Doc {
+  turns: Turn[]
+  marks: Mark[]
+  adjust: typeof FLAT
+  aspect: string
+  crop: Crop
 }
+const EMPTY: Doc = { turns: [], marks: [], adjust: FLAT, aspect: 'off', crop: { x: 0, y: 0, width: 0, height: 0 } }
+const ratioOf = (aspect: string) => ASPECTS.find((a) => a.value === aspect)?.ratio ?? null
 
-export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChange, onShared }: {
+const ADJUST = [
+  { key: 'brightness', label: 'Brightness', track: 'linear-gradient(90deg, #111, #eee)' },
+  { key: 'contrast', label: 'Contrast', track: undefined },
+  { key: 'saturation', label: 'Saturation', track: 'linear-gradient(90deg, #777, #ff4d5e)' },
+] as const
+
+const TURNS = [
+  { turn: 'ccw', icon: 'rotateCcw', label: 'Left', title: 'Turn left' },
+  { turn: 'cw', icon: 'rotateCw', label: 'Right', title: 'Turn right' },
+  { turn: 'h', icon: 'flipH', label: 'Mirror', title: 'Flip left to right' },
+  { turn: 'v', icon: 'flipV', label: 'Flip', title: 'Flip top to bottom' },
+] as const
+
+/** What a drag on the picture is doing. */
+type Drag =
+  | { type: 'draw'; mark: Mark }
+  | { type: 'move'; index: number; mark: Mark; from: Point }
+  | { type: 'end'; index: number; mark: Mark; end: 0 | 1 }
+
+export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips, onBack, onDirtyChange, onShared }: {
   path: string
   clipsDir: string
+  /** The library's folders (clips, screenshots, recordings): a copy goes beside its picture only inside one of them. */
+  libraryRoots: string[]
+  /** The titlebar's slot for the picture's name and the editor's main actions. */
+  header: HTMLElement | null
   /** A file is over the window. */
   hover: boolean
   /** How many clips wait in the sequence behind this screenshot. */
   clips: number
   onBack: () => void
+  /** True while the picture holds changes no save has written. */
   onDirtyChange: (dirty: boolean) => void
   /** The panel's Share sheet is open on this image: leave the editor for it. */
   onShared?: () => void
 }) {
   const stage = useRef<HTMLDivElement>(null)
-  const base = useRef<HTMLCanvasElement>(null)
-  const overlay = useRef<HTMLCanvasElement>(null)
+  const canvas = useRef<HTMLCanvasElement>(null)
   const typingInput = useRef<HTMLInputElement>(null)
   const [img, setImg] = useState<HTMLImageElement | null>(null)
   const [failed, setFailed] = useState(false)
-  const [ops, setOps] = useState<Op[]>([])
-  const [undone, setUndone] = useState<Op[]>([])
-  /** Bumped by every change to the drawing, so "is this save still current" never compares two different pictures as equal. */
+  const [history, setHistory] = useState<{ past: Doc[]; doc: Doc; future: Doc[] }>({ past: [], doc: EMPTY, future: [] })
+  const doc = history.doc
+  const [selected, setSelected] = useState<number | null>(null)
+  /** Bumped by every change to the drawing, so "is this save still current" never compares two pictures as equal. */
   const [version, setVersion] = useState(0)
-  const [tab, setTab] = useState<'edit' | 'draw' | 'color' | 'export'>('edit')
-  const [tool, setTool] = useState<Tool>('pen')
+  const [tab, setTab] = useState<'crop' | 'color'>('crop')
+  const [tool, setTool] = useState<Tool>('arrow')
   const [color, setColor] = useState(COLORS[0])
   const [sizes, setSizes] = useState<Sizes>(START_SIZES)
-  const [area, setArea] = useState<'brush' | 'box'>('brush')
+  const [area, setArea] = useState<'brush' | 'box'>('box')
   const [effect, setEffect] = useState<Effect>('mosaic')
   const [typing, setTyping] = useState<{ at: Point; value: string } | null>(null)
   // As in the clip editor: a shape other than Off shows its frame and the save uses it; Off undoes it.
-  const [aspect, setAspect] = useState('off')
-  const [crop, setCrop] = useState<Crop>({ x: 0, y: 0, width: 0, height: 0 })
-  const [adjust, setAdjust] = useState(FLAT)
+  const { aspect, crop, adjust } = doc
   const [view, setView] = useState({ zoom: 1, x: 0, y: 0 })
   const [grab, setGrab] = useState<'idle' | 'ready' | 'panning'>('idle')
   const [busy, setBusy] = useState(false)
+  // Replace original rewrites the picture and drops the marks: nothing may be drawn while it does.
+  const [replacing, setReplacing] = useState(false)
+  const replacingRef = useRef(replacing)
+  replacingRef.current = replacing
   const saving = useRef(false)
   const [saved, setSaved] = useState<string | null>(null)
   const [savedSignature, setSavedSignature] = useState('')
-  const [savedShareable, setSavedShareable] = useState(false)
   const [confirmReplace, setConfirmReplace] = useState(false)
 
   useEffect(() => {
@@ -118,48 +142,197 @@ export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChang
     image.src = mediaUrl(path)
   }, [path])
 
-  // The picture with every operation applied. One more operation is drawn on a copy of the last result; an undo, a redo or
-  // a first look replays the stack. It is rebuilt when the stack changes, never while one is being drawn: that is painted
-  // on the overlay.
-  const lastBake = useRef<{ ops: Op[]; canvas: HTMLCanvasElement } | null>(null)
-  const baked = useMemo(() => {
-    if (!img) return null
-    const previous = lastBake.current
-    let canvas: HTMLCanvasElement
-    if (previous && ops.length === previous.ops.length + 1 && previous.ops.every((op, i) => op === ops[i])) {
-      const next = ops[ops.length - 1]
-      canvas = applyOp(next.kind === 'rotate' || next.kind === 'flip' ? previous.canvas : copyOf(previous.canvas), next)
-    } else canvas = replay(img, ops)
-    lastBake.current = { ops, canvas }
-    return canvas
-  }, [img, ops])
-  const natural = { width: baked?.width ?? 0, height: baked?.height ?? 0 }
-  const fitted = useFitted(stage, natural.width, natural.height)
-  useEffect(() => {
-    const canvas = base.current
-    if (!canvas || !baked) return
-    canvas.width = baked.width
-    canvas.height = baked.height
-    canvas.getContext('2d')!.drawImage(baked, 0, 0)
-    if (overlay.current) {
-      overlay.current.width = baked.width
-      overlay.current.height = baked.height
-    }
-  }, [baked])
-
-  const ratio = ASPECTS.find((a) => a.value === aspect)?.ratio ?? null
-  useEffect(() => {
-    if (natural.width) setCrop(centredCrop(natural.width, natural.height, ratio))
-  }, [ratio, natural.width, natural.height])
+  const turns = doc.turns.join()
+  const picture = useMemo(() => (img ? turned(img, turns ? (turns.split(',') as Turn[]) : []) : null), [img, turns])
+  const natural = { width: picture?.width ?? 0, height: picture?.height ?? 0 }
   const cropOn = aspect !== 'off'
-  const cropping = cropOn && natural.width > 0 && (crop.width < natural.width || crop.height < natural.height)
+  const cropping = cropOn && natural.width > 0 && crop.width > 0 && (crop.width < natural.width || crop.height < natural.height)
+  const cropShown = cropOn && tab === 'crop' && natural.width > 0
+  // Off the Crop tab the stage shows what will be saved.
+  const shown = cropping && !cropShown ? crop : { x: 0, y: 0, ...natural }
+  const fitted = useFitted(stage, shown.width, shown.height)
+  const scale = Math.max(1, natural.width / 1280)
+
+  // ---------------------------------------------------------------- history
+
+  /** The document as it was when the gesture in hand began: a whole drag or slider run is one step of undo. */
+  const before = useRef<Doc | null>(null)
+  const preview = (next: Doc) => {
+    before.current ??= doc
+    setHistory((h) => ({ ...h, doc: next }))
+    setVersion((v) => v + 1)
+  }
+  const commit = (next: Doc) => {
+    const from = before.current ?? doc
+    before.current = null
+    // A drag that ended where it began is not a step.
+    if (JSON.stringify(from) === JSON.stringify(next)) return setHistory((h) => ({ ...h, doc: next }))
+    setHistory((h) => ({ past: [...h.past.slice(-99), from], doc: next, future: [] }))
+    setVersion((v) => v + 1)
+  }
+  const undo = () => {
+    before.current = null
+    setSelected(null)
+    setHistory((h) => (h.past.length ? { past: h.past.slice(0, -1), doc: h.past[h.past.length - 1], future: [h.doc, ...h.future] } : h))
+    setVersion((v) => v + 1)
+  }
+  const redo = () => {
+    before.current = null
+    setSelected(null)
+    setHistory((h) => (h.future.length ? { past: [...h.past, h.doc], doc: h.future[0], future: h.future.slice(1) } : h))
+    setVersion((v) => v + 1)
+  }
+  const add = (mark: Mark) => {
+    commit({ ...doc, marks: [...doc.marks, mark] })
+    setSelected(doc.marks.length)
+  }
+  const withMark = (index: number, mark: Mark): Doc => ({ ...doc, marks: doc.marks.map((m, i) => (i === index ? mark : m)) })
+  const remove = () => {
+    if (selected === null || !doc.marks[selected]) return
+    commit({ ...doc, marks: doc.marks.filter((_, i) => i !== selected) })
+    setSelected(null)
+  }
+  const transform = (turn: Turn) => {
+    if (!picture) return
+    const size = turn === 'cw' || turn === 'ccw' ? { width: natural.height, height: natural.width } : natural
+    // The crop turns with the picture; a locked shape is centred again after a quarter turn, which would tip it over.
+    const turnedCrop = !cropOn ? doc.crop
+      : turn === 'h' ? { ...crop, x: natural.width - crop.x - crop.width }
+        : turn === 'v' ? { ...crop, y: natural.height - crop.y - crop.height }
+          : ratioOf(aspect) !== null ? centredCrop(size.width, size.height, ratioOf(aspect))
+            : turn === 'cw' ? { x: natural.height - crop.y - crop.height, y: crop.x, width: crop.height, height: crop.width }
+              : { x: crop.y, y: natural.width - crop.x - crop.width, width: crop.height, height: crop.width }
+    commit({ ...doc, turns: [...doc.turns, turn], marks: doc.marks.map((mark) => turnMark(mark, turn, natural.width, natural.height)), crop: turnedCrop })
+  }
+  const shape = (value: string) => {
+    if (picture) commit({ ...doc, aspect: value, crop: value === 'off' ? EMPTY.crop : centredCrop(natural.width, natural.height, ratioOf(value)) })
+  }
+  const settle = () => {
+    if (before.current) commit(doc)
+  }
+
+  const chosen = selected === null ? null : (doc.marks[selected] ?? null)
+
+  // ---------------------------------------------------------------- the picture
+
+  const dragging = useRef<Drag | null>(null)
+  const textStart = useRef<Point | null>(null)
+  const typed = (): Mark | null => (typing?.value.trim() ? { kind: 'text', color, size: sizes.text * scale, at: typing.at, text: typing.value } : null)
+  /** The picture with its marks, and whatever is being drawn or typed. */
+  const repaint = () => {
+    const element = canvas.current
+    if (!element || !picture) return
+    const drag = dragging.current
+    const extra = drag?.type === 'draw' ? drag.mark : typed()
+    paint(element, picture, extra ? [...doc.marks, extra] : doc.marks)
+  }
+  useEffect(repaint, [picture, doc, typing, color, sizes.text]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const toPicture = (event: React.PointerEvent): Point => {
+    const rect = canvas.current!.getBoundingClientRect()
+    return { x: ((event.clientX - rect.left) / rect.width) * natural.width, y: ((event.clientY - rect.top) / rect.height) * natural.height }
+  }
+  /** Picture pixels to one screen pixel. */
+  const perPixel = () => shown.width / Math.max(1, fitted.width * view.zoom)
+
+  const newMark = (at: Point): Mark => {
+    if (tool === 'pen') return { kind: 'pen', color, width: sizes.pen * scale, points: [at] }
+    if (tool === 'marker') return { kind: 'marker', color, from: at, to: at }
+    if (tool === 'hide') {
+      const hidden: Area = area === 'brush' ? { type: 'brush', points: [at], width: sizes.brush * scale } : { type: 'box', from: at, to: at }
+      return { kind: 'obscure', effect, strength: sizes.strength * scale, color, area: hidden }
+    }
+    return { kind: tool as 'arrow' | 'box' | 'circle', color, width: sizes[tool as 'arrow' | 'box' | 'circle'] * scale, from: at, to: at }
+  }
+
+  const onDown = (event: React.PointerEvent) => {
+    if (event.button !== 0 || !picture) return
+    const at = toPicture(event)
+    event.currentTarget.setPointerCapture(event.pointerId)
+    const slack = 8 * perPixel()
+    // The selected mark's ends can be grabbed with any tool.
+    const ends = chosen && handlesOf(chosen)
+    const end = ends?.findIndex((p) => Math.hypot(p.x - at.x, p.y - at.y) <= 10 * perPixel()) ?? -1
+    if (selected !== null && chosen && end >= 0) {
+      dragging.current = { type: 'end', index: selected, mark: chosen, end: end as 0 | 1 }
+      return
+    }
+    if (tool === 'select') {
+      const index = markAt(doc.marks, at, slack)
+      setSelected(index < 0 ? null : index)
+      if (index >= 0) dragging.current = { type: 'move', index, mark: doc.marks[index], from: at }
+      return
+    }
+    setSelected(null)
+    if (tool === 'text') {
+      // The text box opens when the button is released: opening it now would hand focus to the picture, which closes it again.
+      textStart.current = at
+      return
+    }
+    if (tool === 'step') return add({ kind: 'step', color, size: sizes.step * scale, at, n: nextStep(doc.marks) })
+    dragging.current = { type: 'draw', mark: newMark(at) }
+    repaint()
+  }
+  const onMove = (event: React.PointerEvent) => {
+    const drag = dragging.current
+    if (!drag) return
+    const at = toPicture(event)
+    if (drag.type === 'move') return preview(withMark(drag.index, moveMark(drag.mark, at.x - drag.from.x, at.y - drag.from.y)))
+    if (drag.type === 'end') return preview(withMark(drag.index, moveHandle(drag.mark, drag.end, at)))
+    const mark = drag.mark
+    if (mark.kind === 'pen') mark.points.push(at)
+    else if (mark.kind === 'obscure') {
+      if (mark.area.type === 'brush') mark.area.points.push(at)
+      else mark.area.to = at
+    } else if (mark.kind !== 'step' && mark.kind !== 'text') mark.to = at
+    repaint()
+  }
+  const onUp = () => {
+    if (textStart.current) {
+      const at = textStart.current
+      textStart.current = null
+      finishText(true)
+      setTyping({ at, value: '' })
+      return
+    }
+    const drag = dragging.current
+    dragging.current = null
+    if (!drag) return
+    if (drag.type !== 'draw') {
+      if (before.current) commit(doc)
+      return
+    }
+    const mark = drag.mark
+    const box = boundsOfMark(mark)
+    // A click that drew nothing is not a mark.
+    const tiny = mark.kind !== 'pen' && !(mark.kind === 'obscure' && mark.area.type === 'brush') && Math.max(box.width, box.height) < 10 * scale
+    if (tiny) repaint()
+    else add(mark)
+  }
+  const finishText = (keep: boolean) => {
+    const mark = typed()
+    setTyping(null)
+    if (keep && mark) add(mark)
+  }
+  // The text box takes the keyboard as soon as it exists.
+  const typingOpen = typing !== null
+  useEffect(() => {
+    if (typingOpen) typingInput.current?.focus()
+  }, [typingOpen])
+
+  // ---------------------------------------------------------------- crop, colour, and keeping it all
+
+  const ratio = ratioOf(aspect)
   const graded = adjust.brightness !== 100 || adjust.contrast !== 100 || adjust.saturation !== 100
-  const filter = `brightness(${adjust.brightness}%) contrast(${adjust.contrast}%) saturate(${adjust.saturation}%)`
-  const changed = ops.length > 0 || cropping || graded
-  const editSignature = JSON.stringify([version, cropping && crop, adjust])
-  const editSignatureRef = useRef(editSignature)
-  editSignatureRef.current = editSignature
-  useEffect(() => { onDirtyChange(changed && savedSignature !== editSignature) }, [changed, editSignature, savedSignature, onDirtyChange])
+  const filter = graded ? `brightness(${adjust.brightness}%) contrast(${adjust.contrast}%) saturate(${adjust.saturation}%)` : 'none'
+  const changed = doc.marks.length > 0 || doc.turns.length > 0 || cropping || filter !== 'none'
+  const signature = JSON.stringify([version, cropping && crop, filter])
+  const signatureRef = useRef(signature)
+  signatureRef.current = signature
+
+  const dirty = changed && savedSignature !== signature
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange])
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange])
 
   // ---------------------------------------------------------------- zoom
 
@@ -170,14 +343,14 @@ export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChang
     return { zoom: next.zoom, x: clamp(next.x, -reach.x, reach.x), y: clamp(next.y, -reach.y, reach.y) }
   }
   /** Zoom by a factor (or to the fit, or to one picture pixel per screen pixel), around a point of the screen. */
-  const zoomBy = (how: number | 'fit' | 'actual', around?: { x: number; y: number }) => {
+  const zoomBy = (how: number | 'fit' | 'actual', point?: { x: number; y: number }) => {
     if (how === 'fit') return setView({ zoom: 1, x: 0, y: 0 })
     setView((current) => {
-      const zoom = clamp(how === 'actual' ? natural.width / Math.max(1, fitted.width) : current.zoom * how, MIN_ZOOM, MAX_ZOOM)
+      const zoom = clamp(how === 'actual' ? shown.width / Math.max(1, fitted.width) : current.zoom * how, MIN_ZOOM, MAX_ZOOM)
       const rect = stage.current?.getBoundingClientRect()
-      const point = rect && around ? { x: around.x - (rect.left + rect.width / 2), y: around.y - (rect.top + rect.height / 2) } : { x: 0, y: 0 }
-      const ratio = zoom / current.zoom
-      return keep({ zoom, x: point.x - ratio * (point.x - current.x), y: point.y - ratio * (point.y - current.y) })
+      const at = rect && point ? { x: point.x - (rect.left + rect.width / 2), y: point.y - (rect.top + rect.height / 2) } : { x: 0, y: 0 }
+      const by = zoom / current.zoom
+      return keep({ zoom, x: at.x - by * (at.x - current.x), y: at.y - by * (at.y - current.y) })
     })
   }
   const zoomRef = useRef(zoomBy)
@@ -196,177 +369,114 @@ export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChang
   // Pan: the middle button, or Space and the left one, so neither the crop frame nor a drawing tool is in the way.
   const spaceHeld = useRef(false)
   const panning = useRef<{ x: number; y: number; from: { x: number; y: number } } | null>(null)
-  const percent = Math.round((natural.width ? fitted.width / natural.width : 1) * view.zoom * 100)
-
-  // ---------------------------------------------------------------- the drawing
-
-  const change = (nextOps: Op[], nextUndone: Op[]) => {
-    setOps(nextOps)
-    setUndone(nextUndone)
-    setVersion((v) => v + 1)
-  }
-  const commit = (op: Op) => change([...ops, op], [])
-  const undo = () => ops.length > 0 && change(ops.slice(0, -1), [...undone, ops[ops.length - 1]])
-  const redo = () => undone.length > 0 && change([...ops, undone[undone.length - 1]], undone.slice(0, -1))
-  // A turn or a flip keeps the crop: the crop effect recentres it on the new picture size, so the
-  // shape chosen before the transform is still the shape saved after it.
-  const transform = (op: Op) => commit(op)
-
-  const scale = Math.max(1, natural.width / 1280)
-  const live = useRef<DrawOp | null>(null)
-  const textStart = useRef<Point | null>(null)
-  /** The overlay: the mark being drawn, the shape being hidden, or the text being typed. */
-  const paint = () => {
-    const canvas = overlay.current
-    const ctx = canvas?.getContext('2d')
-    if (!canvas || !ctx) return
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
-    const op = live.current
-    if (op?.kind === 'obscure') {
-      // The effect itself is made on release; while the pointer is down the area is shown as a veil with an outline.
-      ctx.save()
-      ctx.fillStyle = 'rgba(255,255,255,0.22)'
-      ctx.strokeStyle = 'rgba(255,255,255,0.22)'
-      traceArea(ctx, op.area)
-      if (op.area.type === 'box') {
-        const { x, y, width, height } = boxOf(op.area.from, op.area.to, canvas.width, canvas.height)
-        ctx.setLineDash([10 * scale, 7 * scale])
-        ctx.lineWidth = 2 * scale
-        ctx.strokeStyle = '#ffffff'
-        ctx.strokeRect(x, y, width, height)
-      }
-      ctx.restore()
-    } else if (op) drawOp(ctx, op)
-    else if (typing?.value) drawOp(ctx, { kind: 'text', color, size: sizes.text * scale, at: typing.at, text: typing.value })
-  }
-  useEffect(paint) // eslint-disable-line react-hooks/exhaustive-deps -- repaints whenever the typed text, colour or size changes
-
-  const toPicture = (event: React.PointerEvent): Point => {
-    const rect = overlay.current!.getBoundingClientRect()
-    return { x: ((event.clientX - rect.left) / rect.width) * natural.width, y: ((event.clientY - rect.top) / rect.height) * natural.height }
-  }
-  const onDown = (event: React.PointerEvent) => {
-    if (event.button !== 0 || !baked) return
-    const at = toPicture(event)
-    event.currentTarget.setPointerCapture(event.pointerId)
-    if (tool === 'text') {
-      // The text box opens when the button is released: opening it now would hand focus to the picture, which closes it again.
-      textStart.current = at
-      return
-    }
-    if (tool === 'blur') {
-      const hidden: Area = area === 'brush' ? { type: 'brush', points: [at], width: sizes.brush * scale } : { type: 'box', from: at, to: at }
-      live.current = { kind: 'obscure', effect, strength: sizes.strength * scale, color, area: hidden }
-    } else if (tool === 'pen') live.current = { kind: 'pen', color, width: sizes.pen * scale, points: [at] }
-    else live.current = { kind: tool, color, width: sizes[tool] * scale, from: at, to: at }
-    paint()
-  }
-  const onMove = (event: React.PointerEvent) => {
-    const op = live.current
-    if (!op) return
-    const at = toPicture(event)
-    if (op.kind === 'pen') op.points.push(at)
-    else if (op.kind === 'obscure') {
-      if (op.area.type === 'brush') op.area.points.push(at)
-      else op.area.to = at
-    } else if (op.kind === 'arrow' || op.kind === 'box') op.to = at
-    paint()
-  }
-  const onUp = () => {
-    if (textStart.current) {
-      const at = textStart.current
-      textStart.current = null
-      if (typing) finishText(true)
-      setTyping({ at, value: '' })
-      return
-    }
-    const op = live.current
-    live.current = null
-    paint()
-    if (!op) return
-    let keepIt = true
-    if (op.kind === 'arrow' || op.kind === 'box') keepIt = Math.hypot(op.to.x - op.from.x, op.to.y - op.from.y) > 6 * scale
-    else if (op.kind === 'obscure' && op.area.type === 'box') keepIt = Math.abs(op.area.to.x - op.area.from.x) > 4 * scale && Math.abs(op.area.to.y - op.area.from.y) > 4 * scale
-    if (keepIt) commit(op)
-  }
-  const finishText = (keep: boolean) => {
-    const entry = typing
-    setTyping(null)
-    if (keep && entry && entry.value.trim()) commit({ kind: 'text', color, size: sizes.text * scale, at: entry.at, text: entry.value })
-  }
-  // The text box takes the keyboard as soon as it exists.
-  const typingOpen = typing !== null
-  useEffect(() => {
-    if (typingOpen) typingInput.current?.focus()
-  }, [typingOpen])
+  const percent = Math.round((shown.width ? fitted.width / shown.width : 1) * view.zoom * 100)
+  // Another shape on the stage starts fitted: an old pan would leave it off to one side.
+  useEffect(() => setView({ zoom: 1, x: 0, y: 0 }), [shown.width, shown.height])
 
   // ---------------------------------------------------------------- saving
 
+  /** The picture as it is saved: cropped, then coloured. */
+  const render = (): HTMLCanvasElement => {
+    const full = document.createElement('canvas')
+    paint(full, picture!, doc.marks)
+    const from = cropping ? crop : { x: 0, y: 0, width: full.width, height: full.height }
+    const out = document.createElement('canvas')
+    out.width = from.width
+    out.height = from.height
+    const context = out.getContext('2d')!
+    context.filter = filter
+    context.drawImage(full, from.x, from.y, from.width, from.height, 0, 0, from.width, from.height)
+    return out
+  }
+
   // The panel draws the sheet; the editor leaves only after the engine accepted the file, so a refused share
-  // does not take the person away from the picture. Save & share and Share saved image both end here.
+  // does not take the person away from the picture.
   const shareFile = useCallback((file: string) => {
     void attempt('The share sheet did not open',
                  () => shareThenLeave(() => engine.share(file), () => onShared?.()))
   }, [onShared])
 
-  const save = useCallback(async (replace: boolean, share = false) => {
-    if (saving.current || !baked || (!replace && !clipsDir)) return
+  const save = async (replace: boolean, share = false) => {
+    if (saving.current || !picture || (!replace && !clipsDir)) return
     saving.current = true
     setBusy(true)
+    setReplacing(replace)
+    let swapping = false
     try {
+      const jpeg = /\.jpe?g$/i.test(path)
+      let data = ''
       // The signature is read before the picture is encoded: the file this save writes is that picture, never
       // an edit made while the write is in flight.
-      const { written: target, saved: signature, current } = await saveScreenshot({
-        signature: () => editSignatureRef.current,
+      const { written: target, saved: at, current } = await saveScreenshot({
+        signature: () => signatureRef.current,
         write: async () => {
-          const picture = cropping ? crop : { x: 0, y: 0, width: baked.width, height: baked.height }
-          const canvas = document.createElement('canvas')
-          canvas.width = picture.width
-          canvas.height = picture.height
-          const context = canvas.getContext('2d')!
-          context.filter = filter
-          context.drawImage(baked, picture.x, picture.y, picture.width, picture.height, 0, 0, picture.width, picture.height)
-          const jpeg = /\.jpe?g$/i.test(path)
-          const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, jpeg ? 'image/jpeg' : 'image/png', 0.95))
-          if (!blob) throw new Error('the image could not be encoded')
-          const target = replace ? path : await uniquePath(`${clipsDir}\\Edits\\${stem(path)}-edit.${jpeg ? 'jpg' : 'png'}`)
-          // Base64, not one JSON number per byte: a 4K picture is millions of numbers and froze the window.
-          const bytes = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader()
-            reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''))
-            reader.onerror = () => reject(reader.error ?? new Error('the image could not be read'))
-            reader.readAsDataURL(blob)
-          })
+          data = await blobBase64(render(), jpeg ? 'image/jpeg' : 'image/png')
+          // Beside the picture it was made from, so a game's screenshots and their edits stay together.
+          const desired = replace ? path : `${copyFolder(path, clipsDir, libraryRoots)}\\${editName(stem(path))}.${jpeg ? 'jpg' : 'png'}`
           // `bytesBase64`, not `bytes_base64`: Tauri reads a command's parameters in camelCase.
-          await shell('write_image', { path: target, bytesBase64: bytes })
-          return target
+          return await shell<string>('write_image', { path: desired, bytesBase64: data, replace })
         },
       })
       setSaved(target)
-      setSavedSignature(signature)
-      setSavedShareable(!replace)
-      toast('success', 'Saved', fileName(target))
+      setSavedSignature(at)
+      toast('success', replace ? 'Original replaced' : 'Saved', fileName(target))
       void engine.notifyLibrary().catch(() => undefined)
-      if (share && canShareSaved(signature, current, !replace)) shareFile(target)
-      else if (share) toast('info', 'Image saved', 'Your edit changed while saving. Save it again to share the latest version.')
+      if (replace) {
+        // The file now holds the edit: keeping the marks would draw them on it a second time.
+        const next = new Image()
+        swapping = true
+        next.onerror = () => setReplacing(false)
+        next.onload = () => {
+          setReplacing(false)
+          setImg(next)
+          setHistory({ past: [], doc: EMPTY, future: [] })
+          setSelected(null)
+        }
+        next.src = `data:image/${jpeg ? 'jpeg' : 'png'};base64,${data}`
+      } else if (share) {
+        if (canShareSaved(at, current, true)) shareFile(target)
+        else toast('info', 'Image saved', 'Your edit changed while saving. Save it again to share the latest version.')
+      }
     } catch (error) {
       toast('error', 'The image was not saved', error instanceof Error ? error.message : String(error))
     } finally {
       saving.current = false
       setBusy(false)
+      if (!swapping) setReplacing(false)
     }
-  }, [baked, clipsDir, cropping, crop, filter, path, shareFile])
+  }
 
-  const saveRef = useRef(save)
-  saveRef.current = save
-  const actions = useRef({ undo, redo })
-  actions.current = { undo, redo }
+  const copy = async () => {
+    if (!picture) return
+    try {
+      const blob = new Promise<Blob>((resolve, reject) => render().toBlob((b) => (b ? resolve(b) : reject(new Error('the image could not be encoded'))), 'image/png'))
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+      toast('success', 'Picture copied')
+    } catch (error) {
+      toast('error', 'The picture was not copied', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  // ---------------------------------------------------------------- keys
+
+  const pickTool = (next: Tool) => {
+    finishText(true)
+    setTool(next)
+    if (next !== 'select') setSelected(null)
+    // The crop frame covers the picture: a tool puts it away.
+    if (cropShown) setTab('color')
+  }
+  const actions = useRef({ undo, redo, remove, save, copy, pickTool })
+  actions.current = { undo, redo, remove, save, copy, pickTool }
   useEffect(() => {
     const typingNow = (event: KeyboardEvent) => {
       const target = event.target instanceof Element ? event.target : null
-      return !!target?.closest('input, textarea, select, [role="dialog"], [role="slider"], [role="tab"], [role="menu"], [role="listbox"]')
+      if (target?.closest('input:not([type="range"]), textarea, select, [role="dialog"], [role="menu"], [role="listbox"]')) return true
+      // A slider or a tab keeps only the keys that move it: tools, Space and Undo still work after using one.
+      return /^(Arrow|Home|End|Page)/.test(event.key) && !!target?.closest('input[type="range"], [role="slider"], [role="tab"]')
     }
     const onKey = (event: KeyboardEvent) => {
+      if (replacingRef.current) return
       if (typingNow(event)) return
       // Space and Enter belong to a focused control: a button must still be pressable from the keyboard.
       const focused = event.target instanceof Element ? event.target : null
@@ -381,7 +491,8 @@ export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChang
       if (event.ctrlKey || event.metaKey) {
         if (key === 'z' && !event.shiftKey) actions.current.undo()
         else if (key === 'y' || (key === 'z' && event.shiftKey)) actions.current.redo()
-        else if (key === 's') void saveRef.current(false, event.shiftKey)
+        else if (key === 's') void actions.current.save(false, event.shiftKey)
+        else if (key === 'c') void actions.current.copy()
         else return
         event.preventDefault()
         return
@@ -391,11 +502,12 @@ export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChang
       else if (event.key === '-' || event.key === '_') zoomRef.current(0.8)
       else if (event.key === '0') zoomRef.current('fit')
       else if (event.key === '1') zoomRef.current('actual')
+      else if (event.key === 'Delete' || event.key === 'Backspace') actions.current.remove()
+      else if (event.key === 'Escape') setSelected(null)
       else {
-        const chosen = TOOLS.find((entry) => entry.key.toLowerCase() === key)
-        if (!chosen) return
-        setTab('draw')
-        setTool(chosen.id)
+        const next = TOOLS.find((entry) => entry.key === key)
+        if (!next) return
+        actions.current.pickTool(next.id)
       }
       event.preventDefault()
     }
@@ -412,162 +524,177 @@ export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChang
     }
   }, [])
 
-  const drawing = tab === 'draw' && grab === 'idle'
-  const set = (key: keyof Sizes) => (value: number) => setSizes((current) => ({ ...current, [key]: value }))
-  const lineSample = (value: number) => <span className="block w-[44px]" style={{ height: clamp(value * 0.8, 2, 26), backgroundColor: color }} />
-  const markColors = (
-    <Section title="Color">
-      <div className="flex gap-1.5">
-        {COLORS.map((value) => (
-          <button
-            type="button"
-            key={value}
-            aria-label={`Color ${value}`}
-            aria-pressed={color === value}
-            onClick={() => setColor(value)}
-            className={clsx('h-7 w-7 border', color === value && 'outline outline-2 outline-offset-2 outline-accent')}
-            style={{ backgroundColor: value, borderColor: 'var(--bx-line-strong)' }}
-          />
-        ))}
-      </div>
-    </Section>
-  )
+  // ---------------------------------------------------------------- the option bar
 
-  const draw = (
+  // What the bar's controls act on: the selected mark, or what the chosen tool will draw next.
+  const hidden = chosen?.kind === 'obscure' ? chosen : null
+  const showEffect = hidden ? true : !chosen && tool === 'hide'
+  const currentEffect = hidden?.effect ?? effect
+  const showColor = showEffect ? currentEffect === 'solid' : chosen ? true : tool !== 'select'
+  const currentColor = chosen?.color ?? color
+  const sizeKey: keyof Sizes | null = showEffect
+    ? currentEffect === 'solid' ? null : 'strength'
+    : chosen
+      ? chosen.kind === 'marker' || chosen.kind === 'obscure' ? null : chosen.kind
+      : tool === 'select' || tool === 'marker' || tool === 'hide' ? null : tool
+  const sizeRange = sizeKey === 'text' ? [12, 120] : sizeKey === 'step' ? [24, 120] : sizeKey === 'strength' ? [4, 60] : [1, 30]
+  const sizeOf = (): number => {
+    if (chosen && sizeKey) {
+      const value = chosen.kind === 'obscure' ? chosen.strength : chosen.kind === 'text' || chosen.kind === 'step' ? chosen.size : chosen.kind === 'marker' ? 0 : chosen.width
+      return Math.round(value / scale)
+    }
+    return sizeKey ? sizes[sizeKey] : 0
+  }
+  const resized = (value: number): Mark | null => {
+    if (!chosen) return null
+    if (chosen.kind === 'obscure') return { ...chosen, strength: value * scale }
+    if (chosen.kind === 'text' || chosen.kind === 'step') return { ...chosen, size: value * scale }
+    return chosen.kind === 'marker' ? null : { ...chosen, width: value * scale }
+  }
+  const setSize = (value: number, done: boolean) => {
+    if (sizeKey) setSizes((current) => ({ ...current, [sizeKey]: value }))
+    const mark = resized(value)
+    if (!mark || selected === null) return
+    if (done) commit(withMark(selected, mark))
+    else preview(withMark(selected, mark))
+  }
+  const pickColor = (value: string) => {
+    setColor(value)
+    if (chosen && selected !== null) commit(withMark(selected, { ...chosen, color: value }))
+  }
+  const pickEffect = (value: Effect) => {
+    setEffect(value)
+    if (hidden && selected !== null) commit(withMark(selected, { ...hidden, effect: value }))
+  }
+
+  const cropTab = (
     <div className="editor-sections">
-      <Section title="Tool">
-        <div className="grid grid-cols-5 gap-1">
-          {TOOLS.map((entry) => (
-            <button
-              type="button"
-              key={entry.id}
-              title={`${entry.label} (${entry.key})`}
-              aria-pressed={tool === entry.id}
-              onClick={() => setTool(entry.id)}
-              className={clsx('flex h-[52px] flex-col items-center justify-center gap-1 border text-[12px] font-bold', tool === entry.id ? 'border-accent bg-accent text-on-accent' : 'border-line text-muted hover:bg-raised hover:text-ink')}
-            >
-              <Icon name={entry.icon} size={16} />
-              {entry.label}
+      <Section title="Crop" aside={<span className="num text-[12px] text-muted">{cropping ? `${crop.width}×${crop.height}` : `${natural.width}×${natural.height}`}</span>}>
+        <Tiles
+          label="Crop shape"
+          value={aspect}
+          onChange={shape}
+          options={ASPECTS.map((a) => ({ value: a.value, label: a.label, art: <Shape ratio={a.ratio ?? (natural.width / natural.height || 16 / 9)} dashed={a.ratio === null} /> }))}
+        />
+        {cropOn && <div className="mt-2 text-[12px] text-muted">Drag the frame on the picture.</div>}
+      </Section>
+      <Section title="Turn">
+        <div className="grid grid-cols-4 gap-1.5">
+          {TURNS.map((entry) => (
+            <button type="button" key={entry.turn} title={entry.title} aria-label={entry.title} disabled={!picture} className="editor-tile" onClick={() => transform(entry.turn)}>
+              <span className="grid h-7 place-items-center"><Icon name={entry.icon} size={18} /></span>
+              <b>{entry.label}</b>
             </button>
           ))}
         </div>
-      </Section>
-      {/* The options of the chosen tool rise and fade in when the tool changes (keyed: a new tool remounts them). */}
-      <div key={tool} className="bx-tab-enter">
-      {tool === 'blur' && (
-        <>
-          <Section title="Hide with">
-            <Segmented label="Area" size="sm" className="flex w-full [&>button]:flex-1" value={area} onChange={setArea} options={[{ value: 'brush', label: 'Brush' }, { value: 'box', label: 'Box' }]} />
-            <div className="mt-3">
-              <Segmented label="Effect" size="sm" className="flex w-full [&>button]:flex-1 [&>button]:px-0" value={effect} onChange={setEffect} options={EFFECTS} />
-            </div>
-          </Section>
-          {area === 'brush' && (
-            <SizeControl label="Brush size" value={sizes.brush} min={8} max={160} onChange={set('brush')} preview={<span className="block rounded-full border border-ink" style={{ width: clamp(sizes.brush / 5, 4, 32), height: clamp(sizes.brush / 5, 4, 32) }} />} />
-          )}
-          {effect !== 'solid' && (
-            <SizeControl
-              label={effect === 'mosaic' ? 'Block size' : 'Strength'}
-              value={sizes.strength}
-              min={4}
-              max={60}
-              onChange={set('strength')}
-              preview={effect === 'mosaic'
-                ? <span className="block h-[28px] w-[28px]" style={{ backgroundImage: 'conic-gradient(var(--bx-fg) 25%, var(--bx-muted) 0 50%, var(--bx-fg) 0 75%, var(--bx-muted) 0)', backgroundSize: `${clamp(sizes.strength / 2, 3, 14)}px ${clamp(sizes.strength / 2, 3, 14)}px` }} />
-                : <span className="block h-[16px] w-[16px] bg-ink" style={{ filter: `blur(${clamp(sizes.strength / 8, 0.5, 6)}px)` }} />}
-            />
-          )}
-          {effect === 'solid' && markColors}
-        </>
-      )}
-      {tool !== 'blur' && markColors}
-      {(tool === 'pen' || tool === 'arrow' || tool === 'box') && (
-        <SizeControl label="Thickness" value={sizes[tool]} min={1} max={30} onChange={set(tool)} preview={lineSample(sizes[tool])} />
-      )}
-      {tool === 'text' && (
-        <SizeControl label="Text size" value={sizes.text} min={12} max={120} onChange={set('text')} preview={<span className="font-bold leading-none" style={{ color, fontSize: clamp(sizes.text * 0.5, 10, 30) }}>Aa</span>} />
-      )}
-      <p className="px-3 pb-3 text-[13px] leading-relaxed text-muted">
-        {tool === 'text' ? 'Click the picture, type, press Enter.' : tool === 'blur' ? `Drag over what to hide with the ${area}.` : 'Drag on the picture.'}
-      </p>
-      </div>
-    </div>
-  )
-
-  const edit = (
-    <div className="editor-sections">
-      <Section title="Crop" aside={<span className="num text-[13px] text-muted">{cropping ? `${crop.width}×${crop.height}` : `${natural.width}×${natural.height}`}</span>}>
-        <Segmented
-          label="Crop shape"
-          size="sm"
-          className="flex w-full [&>button]:flex-1 [&>button]:px-0"
-          value={aspect}
-          onChange={setAspect}
-          options={ASPECTS.map((a) => ({ value: a.value, label: a.label }))}
-        />
-        {cropOn && <div className="mt-2 text-[13px] leading-relaxed text-muted">Drag the frame on the picture to place it.</div>}
       </Section>
     </div>
   )
 
   const colorTab = (
     <div className="editor-sections">
-      <Section title="Color" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!graded} onPress={() => setAdjust(FLAT)}>Reset</Button>}>
-        <div className="flex flex-col gap-1.5">
-          {(['brightness', 'contrast', 'saturation'] as const).map((key) => (
-            <div key={key} className="flex items-center gap-3">
-              <span className="label w-[92px] shrink-0">{key}</span>
-              <Slider label={key} value={adjust[key]} min={0} max={200} step={5} onChange={(value) => setAdjust((a) => ({ ...a, [key]: value }))} onCommit={(value) => setAdjust((a) => ({ ...a, [key]: value }))} format={(value) => `${value}%`} className="flex-1" />
-            </div>
-          ))}
+      <Section title="Color" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!graded} onPress={() => commit({ ...doc, adjust: FLAT })}>Reset</Button>}>
+        <div className="flex flex-col gap-2.5">
+          {ADJUST.map(({ key, label, track }) => {
+            const off = adjust[key] - 100
+            const set = (value: number) => ({ ...doc, adjust: { ...adjust, [key]: value } })
+            return (
+              <div key={key} onDoubleClick={() => commit(set(100))}>
+                <div className="flex items-baseline justify-between">
+                  <span className={clsx('text-[12px] font-bold', off ? 'text-ink' : 'text-muted')}>{label}</span>
+                  <span className={clsx('num text-[12px] font-bold', off ? 'text-accent' : 'text-faint')}>{off > 0 ? `+${off}` : off}</span>
+                </div>
+                <Slider label={label} value={adjust[key]} min={0} max={200} step={5} centred track={track} onChange={(value) => preview(set(value))} onCommit={(value) => commit(set(value))} />
+              </div>
+            )
+          })}
         </div>
       </Section>
     </div>
   )
 
-  const exporting = (
-    <div className="editor-sections">
-      <div className="editor-actions flex flex-col gap-2 p-4">
-        <Button variant="primary" icon="share" isDisabled={!changed || busy || !clipsDir} onPress={() => void save(false, true)}>{busy ? 'Saving…' : 'Save & share'}</Button>
-        <Button icon="save" isDisabled={!changed || busy || !clipsDir} onPress={() => void save(false)}>Save a copy</Button>
-        {!clipsDir && <div className="text-[13px] text-warn">The clips folder is unavailable. Check the engine connection.</div>}
-        <Button variant="ghost" isDisabled={!changed || busy} onPress={() => setConfirmReplace(true)}>Replace original…</Button>
-        {saved && (
-          <div className="border-t border-line pt-3">
-            <div className="mb-2 truncate text-[13px] font-bold" title={saved}>Saved · {fileName(saved)}</div>
-            {savedSignature !== editSignature && <div className="mb-2 text-[13px] text-muted">Your edit has changed since this save.</div>}
-            {savedShareable
-              ? <Button variant="primary" icon="share" isDisabled={!canShareSaved(savedSignature, editSignature, savedShareable)} onPress={() => saved && shareFile(saved)}>Share saved image</Button>
-              : <div className="text-[13px] text-muted">Save a copy to share this edit.</div>}
-          </div>
-        )}
-      </div>
-    </div>
-  )
+  const drawing = !replacing && !cropShown && grab === 'idle'
+  const bounds = chosen ? boundsOfMark(chosen) : null
+  const percentX = (x: number) => `${(x / natural.width) * 100}%`
+  const percentY = (y: number) => `${(y / natural.height) * 100}%`
 
   return (
-    <div className="editor-workspace flex h-full min-h-0 gap-2">
-      <div data-drop className={clsx('pane flex min-w-0 flex-1 flex-col pt-3', hover && 'is-focused')}>
+    <div inert={replacing} onMouseDown={keepKeys} onClickCapture={releaseTab} className="editor-workspace shot-shell h-full min-h-0">
+      <div className="pane flex min-h-0 flex-col items-stretch gap-0.5 overflow-y-auto px-1 pb-1 pt-3" role="toolbar" aria-label="Drawing tools" aria-orientation="vertical">
+        {TOOLS.map((entry) => (
+          <button
+            type="button"
+            key={entry.id}
+            title={`${entry.label} (${entry.key.toUpperCase()})`}
+            aria-pressed={tool === entry.id}
+            onClick={() => pickTool(entry.id)}
+            className={clsx('flex shrink-0 flex-col items-center gap-1 py-1.5 text-[10px] font-bold', tool === entry.id ? 'bg-accent text-on-accent' : 'text-muted hover:bg-raised hover:text-ink')}
+          >
+            <Icon name={entry.icon} size={16} />
+            {entry.label}
+          </button>
+        ))}
+      </div>
+
+      <div data-drop className={clsx('pane flex min-h-0 min-w-0 flex-col pt-3', hover && 'is-focused')}>
         <h3 className="pane-title">screenshot</h3>
-        <div className="flex h-10 shrink-0 items-center gap-0.5 border-b border-line px-2">
-          <IconButton icon="undo" label="Undo (Ctrl+Z)" isDisabled={ops.length === 0} onPress={undo} />
-          <IconButton icon="undo" label="Redo (Ctrl+Y)" className="-scale-x-100" isDisabled={undone.length === 0} onPress={redo} />
-          <span className="mx-2 h-5 w-px bg-line" aria-hidden="true" />
-          <IconButton icon="rotateCcw" label="Turn left" isDisabled={!baked} onPress={() => transform({ kind: 'rotate', direction: 'ccw' })} />
-          <IconButton icon="rotateCw" label="Turn right" isDisabled={!baked} onPress={() => transform({ kind: 'rotate', direction: 'cw' })} />
-          <IconButton icon="flipH" label="Flip left to right" isDisabled={!baked} onPress={() => transform({ kind: 'flip', axis: 'h' })} />
-          <IconButton icon="flipV" label="Flip top to bottom" isDisabled={!baked} onPress={() => transform({ kind: 'flip', axis: 'v' })} />
-          <span className="mx-2 h-5 w-px bg-line" aria-hidden="true" />
-          <IconButton icon="zoomOut" label="Zoom out (-)" isDisabled={!baked || view.zoom <= MIN_ZOOM} onPress={() => zoomBy(0.8)} />
-          <button type="button" title="Fit the picture (0)" onClick={() => zoomBy('fit')} className="num h-7 min-w-[52px] px-1 text-[13px] font-bold text-ink hover:bg-raised">{percent}%</button>
-          <IconButton icon="zoomIn" label="Zoom in (+)" isDisabled={!baked || view.zoom >= MAX_ZOOM} onPress={() => zoomBy(1.25)} />
-          <button type="button" title="Actual size, one picture pixel to a screen pixel (1)" onClick={() => zoomBy('actual')} className="num h-7 px-1.5 text-[13px] text-muted hover:bg-raised hover:text-ink">1:1</button>
+        <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line px-3 py-1">
+          {showEffect && (
+            <>
+              <Segmented label="Hide with" size="sm" className="editor-words" value={currentEffect} onChange={pickEffect} options={EFFECTS} />
+              {!hidden && <Segmented label="Area" size="sm" className="editor-words" value={area} onChange={setArea} options={[{ value: 'box', label: 'Box' }, { value: 'brush', label: 'Brush' }]} />}
+            </>
+          )}
+          {showColor && (
+            <div className="flex gap-1.5">
+              {COLORS.map((value) => (
+                <button
+                  type="button"
+                  key={value}
+                  aria-label={`Color ${value}`}
+                  aria-pressed={currentColor === value}
+                  onClick={() => pickColor(value)}
+                  className={clsx('h-5 w-5 border', currentColor === value && 'outline outline-2 outline-offset-2 outline-accent')}
+                  style={{ backgroundColor: value, borderColor: 'var(--bx-line-strong)' }}
+                />
+              ))}
+            </div>
+          )}
+          {sizeKey && (
+            <Slider label={sizeKey === 'strength' ? 'Strength' : 'Size'} value={sizeOf()} min={sizeRange[0]} max={sizeRange[1]} step={1} onChange={(v) => setSize(v, false)} onCommit={(v) => setSize(v, true)} format={String} className="w-[180px]" />
+          )}
+          {!hidden && !chosen && tool === 'hide' && area === 'brush' && (
+            <Slider label="Brush size" value={sizes.brush} min={8} max={160} step={1} onChange={(v) => setSizes((s) => ({ ...s, brush: v }))} onCommit={(v) => setSizes((s) => ({ ...s, brush: v }))} format={String} className="w-[180px]" />
+          )}
+          {chosen?.kind === 'text' && selected !== null && (
+            <input
+              className="field min-w-[160px]"
+              aria-label="Text of the selected mark"
+              value={chosen.text}
+              onChange={(event) => preview(withMark(selected, { ...chosen, text: event.target.value }))}
+              onBlur={() => before.current && commit(doc)}
+              onKeyDown={(event) => event.key === 'Enter' && event.currentTarget.blur()}
+            />
+          )}
+          {chosen ? (
+            <button type="button" className="editor-tool" title="Delete this mark (Delete)" onClick={remove}><Icon name="trash" size={15} />Delete</button>
+          ) : (
+            !showColor && !showEffect && <span className="text-[12px] text-muted">{TOOLS.find((entry) => entry.id === tool)?.hint}</span>
+          )}
           <div className="flex-1" />
-          <Button variant="primary" icon="chevronLeft" className="h-7" title="Close the screenshot and return to the clips" onPress={onBack}>{clips > 0 ? `Back to clips (${clips})` : 'Back'}</Button>
+          <div className="flex items-center gap-0.5">
+            <IconButton icon="zoomOut" label="Zoom out (-)" isDisabled={!picture || view.zoom <= MIN_ZOOM} onPress={() => zoomBy(0.8)} />
+            <button type="button" title="Fit the picture (0)" onClick={() => zoomBy('fit')} className="num h-7 min-w-[52px] px-1 text-[13px] font-bold text-ink hover:bg-raised">{percent}%</button>
+            <IconButton icon="zoomIn" label="Zoom in (+)" isDisabled={!picture || view.zoom >= MAX_ZOOM} onPress={() => zoomBy(1.25)} />
+            <button type="button" title="Actual size, one picture pixel to a screen pixel (1)" onClick={() => zoomBy('actual')} className="num h-7 px-1.5 text-[13px] text-muted hover:bg-raised hover:text-ink">1:1</button>
+          </div>
+          <button type="button" className="editor-tool" title="Close the screenshot and return to the clips" onClick={onBack}>
+            <Icon name="chevronLeft" size={15} />{clips > 0 ? `Back to clips (${clips})` : 'Back'}
+          </button>
         </div>
         <div
           ref={stage}
-          className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas p-4"
+          className="relative min-h-0 min-w-0 flex-1 overflow-hidden p-4"
           style={{ cursor: grab === 'panning' ? 'grabbing' : grab === 'ready' ? 'grab' : undefined }}
           onPointerDownCapture={(event) => {
             if (!(event.button === 1 || (event.button === 0 && spaceHeld.current))) return
@@ -594,17 +721,29 @@ export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChang
               className="absolute left-1/2 top-1/2"
               style={{ width: fitted.width * view.zoom, height: fitted.height * view.zoom, transform: `translate(calc(-50% + ${view.x}px), calc(-50% + ${view.y}px))`, transition: panning.current ? 'none' : 'width var(--bx-dur-fast) var(--bx-ease-out), height var(--bx-dur-fast) var(--bx-ease-out), transform var(--bx-dur-fast) var(--bx-ease-out)' }}
             >
-              <canvas ref={base} className="absolute inset-0 h-full w-full" style={{ filter, imageRendering: percent >= 200 ? 'pixelated' : 'auto' }} />
+              <div className="absolute" style={{ width: `${(natural.width / shown.width) * 100 || 100}%`, height: `${(natural.height / shown.height) * 100 || 100}%`, left: `${(-shown.x / shown.width) * 100 || 0}%`, top: `${(-shown.y / shown.height) * 100 || 0}%` }}>
               <canvas
-                ref={overlay}
-                className={clsx('absolute inset-0 h-full w-full touch-none', drawing && 'cursor-crosshair')}
-                style={{ pointerEvents: drawing ? 'auto' : 'none' }}
+                ref={canvas}
+                className={clsx('absolute inset-0 h-full w-full touch-none', drawing && (tool === 'select' ? 'cursor-default' : 'cursor-crosshair'))}
+                style={{ filter, imageRendering: percent >= 200 ? 'pixelated' : 'auto', pointerEvents: drawing ? 'auto' : 'none', clipPath: cropping && !cropShown ? `inset(${percentY(crop.y)} ${percentX(natural.width - crop.x - crop.width)} ${percentY(natural.height - crop.y - crop.height)} ${percentX(crop.x)})` : undefined }}
                 onPointerDown={onDown}
                 onPointerMove={onMove}
                 onPointerUp={onUp}
                 onPointerCancel={onUp}
               />
-              {cropOn && !drawing && natural.width > 0 && <CropOverlay frame={natural} crop={crop} onCrop={setCrop} ratio={ratio} />}
+              {bounds && drawing && natural.width > 0 && (
+                <>
+                  <div className="pointer-events-none absolute border border-dashed border-accent" style={{ left: percentX(bounds.x), top: percentY(bounds.y), width: percentX(bounds.width), height: percentY(bounds.height) }} />
+                  {handlesOf(chosen!)?.map((point, i) => (
+                    <div key={i} className="pointer-events-none absolute h-[9px] w-[9px] -translate-x-1/2 -translate-y-1/2 border border-on-accent bg-accent" style={{ left: percentX(point.x), top: percentY(point.y) }} />
+                  ))}
+                </>
+              )}
+              {cropShown && (
+                <div className="contents" onPointerUp={settle} onPointerCancel={settle} onKeyUp={settle}>
+                  <CropOverlay frame={natural} crop={crop} onCrop={(next) => preview({ ...doc, crop: next })} ratio={ratio} />
+                </div>
+              )}
               {typing && (
                 <input
                   ref={typingInput}
@@ -619,28 +758,53 @@ export function ImageEditor({ path, clipsDir, hover, clips, onBack, onDirtyChang
                   }}
                   onBlur={() => finishText(true)}
                   className="field absolute z-10 min-w-[180px] bx-pop-in"
-                  style={{ left: `${(typing.at.x / natural.width) * 100}%`, top: `${(typing.at.y / natural.height) * 100}%` }}
+                  style={{ left: percentX(typing.at.x), top: percentY(typing.at.y) }}
                 />
               )}
+              </div>
             </div>
           )}
         </div>
       </div>
-      <aside className="pane editor-inspector flex shrink-0 flex-col">
-        <h3 className="pane-title">tools</h3>
+
+      <aside className="pane editor-inspector flex min-h-0 shrink-0 flex-col">
+        <h3 className="pane-title">picture</h3>
         <Tabs
-          label="Screenshot tools"
+          label="Picture tools"
           value={tab}
           onChange={setTab}
           className="mt-1"
           tabs={[
-            { id: 'edit', label: 'Edit', icon: 'crop', content: edit },
-            { id: 'draw', label: 'Draw', icon: 'edit', content: draw },
+            { id: 'crop', label: 'Crop', icon: 'crop', content: cropTab },
             { id: 'color', label: 'Color', icon: 'palette', content: colorTab },
-            { id: 'export', label: 'Export', icon: 'share', content: exporting },
           ]}
         />
+        <div className="editor-actions flex shrink-0 flex-col gap-2 border-t border-line p-4">
+          <button type="button" className="editor-save justify-center" title="Save a copy (Ctrl+S)" disabled={!changed || busy || !clipsDir} onClick={() => void save(false)}><Icon name="save" size={15} />{busy ? 'Saving…' : 'Save a copy'}</button>
+          <button type="button" className="editor-tool is-outline justify-center" title="Save a copy and share it (Ctrl+Shift+S)" disabled={!changed || busy || !clipsDir} onClick={() => void save(false, true)}><Icon name="share" size={15} />Save &amp; share</button>
+          {saved && savedSignature === signature && saved !== path && (
+            <Button icon="share" onPress={() => shareFile(saved)}>Share saved image</Button>
+          )}
+          <Button variant="ghost" isDisabled={!changed || busy} onPress={() => setConfirmReplace(true)}>Replace original…</Button>
+          {!clipsDir && <div className="text-[13px] text-warn">The clips folder is unavailable. Check the engine connection.</div>}
+        </div>
       </aside>
+
+      {header && createPortal(
+        <>
+          <span className="min-w-0 truncate text-[12px] text-muted" title={path}>
+            <b className="text-ink">{stem(path)}</b> <span className="num ml-2">{natural.width}×{natural.height}</span>
+          </span>
+          <div className="flex-1" />
+          <div className="editor-group">
+            <IconButton icon="undo" label="Undo (Ctrl+Z)" isDisabled={!history.past.length || replacing} onPress={undo} />
+            <IconButton icon="undo" label="Redo (Ctrl+Y)" className="-scale-x-100" isDisabled={!history.future.length || replacing} onPress={redo} />
+          </div>
+          <button type="button" className="editor-tool" title="Copy the picture (Ctrl+C)" disabled={!picture} onClick={() => void copy()}><Icon name="copy" size={15} />Copy</button>
+        </>,
+        header,
+      )}
+
       <DialogBox
         isOpen={confirmReplace}
         onClose={() => setConfirmReplace(false)}

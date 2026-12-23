@@ -352,6 +352,7 @@ public:
     std::vector<RingEntry> entries;
     std::vector<Packet> refs;
     std::map<uint32_t, ChunkRec> chunks;  // the chunk files the snapshot's chunk entries may be in
+    int64_t sys_offset_us = 0;            // system time minus the ring's clock, when the view was taken
     ReplayStore* store = nullptr;
     SaveJob() = default;
     SaveJob(const SaveJob&) = delete;
@@ -364,26 +365,24 @@ public:
     }
   };
 
-  std::unique_ptr<SaveJob> begin_save(int seconds = 0) {
+  std::unique_ptr<SaveJob> begin_save(int seconds = 0, int late_ms = 0) {
     auto job = std::make_unique<SaveJob>();
     std::lock_guard<std::mutex> lock(mutex_);
     job->store = this;
-    job->entries = index_.snapshot();
+    job->sys_offset_us = last_pushed_sys_ - last_pushed_dts_;
+    const int64_t duration_us = static_cast<int64_t>(seconds) * 1000000ll;
+    // Chunk records count their pictures from the newest end, so a save through them is not cut short of it.
+    const bool linked = std::any_of(probes_.begin(), probes_.end(), [](const Probe& probe) { return probe.link.linked; });
+    const size_t end_entry = index_.save_end(linked ? 0 : static_cast<int64_t>(late_ms) * 1000ll, duration_us);
+    const size_t first_entry = index_.save_start(duration_us, end_entry);
     // The part out of RAM (disk and chunk records, one prefix) is the oldest footage, so the cut below is usually inside it; what is left
     // of the RAM packets starts after it.
-    const size_t out_of_ram = out_of_ram_prefix(job->entries);
-    size_t first_entry = 0;
-    if (seconds > 0 && !job->entries.empty()) {
-      const int64_t want = job->entries.back().dts_usec - static_cast<int64_t>(seconds) * 1000000ll;
-      for (size_t i = 0; i < job->entries.size(); ++i) {
-        const RingEntry& entry = job->entries[i];
-        if (entry.video && entry.video_keyframe && entry.dts_usec <= want) first_entry = i;
-      }
-      if (first_entry > 0) job->entries.erase(job->entries.begin(), job->entries.begin() + static_cast<std::ptrdiff_t>(first_entry));
-    }
+    const size_t out_of_ram = index_.nonram_count();
+    job->entries = index_.snapshot(first_entry, end_entry);
     const size_t ram_skip = first_entry > out_of_ram ? first_entry - out_of_ram : 0;
     job->refs.reserve(packets_.size() > ram_skip ? packets_.size() - ram_skip : 0);
-    for (size_t i = ram_skip; i < packets_.size(); ++i) job->refs.push_back(Ops::add_ref(packets_[i]));
+    const size_t ram_end = end_entry > out_of_ram ? std::min(end_entry - out_of_ram, packets_.size()) : 0;
+    for (size_t i = ram_skip; i < ram_end; ++i) job->refs.push_back(Ops::add_ref(packets_[i]));
     for (const Probe& probe : probes_) {
       if (!probe.link.linked) continue;
       ChunkRec rec;
@@ -444,6 +443,7 @@ public:
       }
       skipping = false;
       offsets.apply(fields);
+      fields.ring_us = entries[i].dts_usec;
       if (!sink(static_cast<const PacketFields&>(fields))) return report;
       ++report.written;
     }
@@ -512,6 +512,7 @@ public:
       }
       skipping = false;
       offsets.apply(fields);
+      fields.ring_us = subset[k].dts_usec;
       if (!sink(static_cast<const PacketFields&>(fields))) return report;
       ++report.written;
     }

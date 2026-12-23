@@ -268,7 +268,67 @@ ClipCheck check_mp4(FILE* file, int64_t file_size) {
   return result;
 }
 
+// The 32-bit number at `at`, or 0 when it cannot be read.
+uint32_t read_word(FILE* file, int64_t at) {
+  uint8_t bytes[4] = {0};
+  if (_fseeki64(file, at, SEEK_SET) != 0 || std::fread(bytes, 1, 4, file) != 4) return 0;
+  return (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
+         (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
+}
+
+struct FragmentTracks {
+  uint32_t video = 0;       // the video track's id, from moov
+  uint32_t track = 0;       // the id of the trak being walked
+  bool fragments = false;   // at least one moof
+  bool pictured = false;    // one of them carries the video track
+  std::vector<uint32_t> in_fragments;
+};
+
+void walk_tracks(FILE* file, int64_t file_size, int64_t begin, int64_t end, int depth, FragmentTracks& found) {
+  int64_t at = begin;
+  while (depth <= 6 && at + 8 <= end) {
+    Box box;
+    if (!read_box(file, file_size, at, box)) return;
+    switch (box.type) {
+      case 0x6D6F6F66u:  // moof
+        found.fragments = true;
+        walk_tracks(file, file_size, box.begin, box.end, depth + 1, found);
+        break;
+      case 0x6D6F6F76u:  // moov
+      case 0x7472616Bu:  // trak
+      case 0x6D646961u:  // mdia
+      case 0x74726166u:  // traf
+        walk_tracks(file, file_size, box.begin, box.end, depth + 1, found);
+        break;
+      case 0x746B6864u:  // tkhd: the id follows the two times, 4 or 8 bytes each by version
+        found.track = read_word(file, box.begin + ((read_word(file, box.begin) >> 24) == 1 ? 20 : 12));
+        break;
+      case 0x68646C72u:  // hdlr
+        if (read_word(file, box.begin + 8) == 0x76696465u) found.video = found.track;  // vide
+        break;
+      case 0x74666864u:  // tfhd
+        found.in_fragments.push_back(read_word(file, box.begin + 4));
+        break;
+      default: break;
+    }
+    if (box.end <= at) return;
+    at = box.end;
+  }
+}
+
 }  // namespace
+
+bool mp4_video_missing(const std::string& path) {
+  FILE* file = std::fopen(path.c_str(), "rb");
+  if (!file) return false;
+  const int64_t size = file_size_of(file);
+  FragmentTracks found;
+  // Small files only: a piece without one picture is a few kilobytes of sound.
+  if (size > 0 && size <= 256 * 1024) walk_tracks(file, size, 0, size, 0, found);
+  std::fclose(file);
+  return found.fragments && found.video != 0 &&
+         std::find(found.in_fragments.begin(), found.in_fragments.end(), found.video) == found.in_fragments.end();
+}
 
 ClipCheck check_clip_file(const std::string& path) {
   ClipCheck result;

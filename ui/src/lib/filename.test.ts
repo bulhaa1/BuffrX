@@ -1,7 +1,7 @@
 // The export tab's file name: one Windows name, always .mp4, never a path or a device. Run with `npm test`.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { exportFileName } from './filename.ts'
+import { copyFolder, editName, exportFileName } from './filename.ts'
 
 test('a plain name is saved as typed, with the extension added', () => {
   assert.deepEqual(exportFileName('Replay-edit'), { name: 'Replay-edit.mp4', error: '' })
@@ -46,4 +46,28 @@ test('a trailing dot is refused; a dot inside the name is not', () => {
 test('a name too long for Windows says so', () => {
   assert.ok(exportFileName('a'.repeat(201)).error)
   assert.equal(exportFileName('a'.repeat(200)).error, '')
+})
+
+test('a copy is saved beside the file it came from', () => {
+  assert.equal(copyFolder('C:\\Videos\\BuffrX\\Counter-Strike 2\\Replay 2026-11-12 15-05-40.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX\\Counter-Strike 2')
+  assert.equal(copyFolder('C:/Videos/BuffrX/Desktop/x.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX\\Desktop')
+  assert.equal(copyFolder('x.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX')
+})
+
+test('a file dropped from outside the library is copied into the clips folder, where exports are allowed', () => {
+  assert.equal(copyFolder('C:\\Users\\x\\Downloads\\a.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX')
+  const roots = ['C:\\Videos\\BuffrX', 'D:\\Shots']
+  assert.equal(copyFolder('D:\\Shots\\Counter-Strike 2\\s.png', 'C:\\Videos\\BuffrX', roots), 'D:\\Shots\\Counter-Strike 2')
+  assert.equal(copyFolder('C:\\Videos\\BuffrX-old\\a.mp4', 'C:\\Videos\\BuffrX', roots), 'C:\\Videos\\BuffrX')
+  assert.equal(copyFolder('c:/videos/buffrx/CS2/a.mp4', 'C:\\Videos\\BuffrX', roots), 'c:\\videos\\buffrx\\CS2')
+})
+
+test('a copy of the Timeline footage goes to the clips folder, never into the Timeline', () => {
+  assert.equal(copyFolder('C:\\Videos\\BuffrX\\Timeline\\BuffrX 2026-11-12 10-00-00\\media\\a.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX')
+  assert.equal(copyFolder('C:\\Videos\\BuffrX\\sessions\\BuffrX 2026-11-12 10-00-00\\media', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX')
+  assert.equal(copyFolder('C:\\Videos\\BuffrX\\Timeline\\a.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX\\Timeline')
+})
+
+test('an edit is named for its clip', () => {
+  assert.equal(editName('Replay 2026-11-12 15-05-40'), 'Replay 2026-11-12 15-05-40 (edit)')
 })

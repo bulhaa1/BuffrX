@@ -18,12 +18,16 @@
 // The aggregate mix: BuffrX records track 1 as the whole mix and the tracks after it as the sources it
 // was mixed from. When every source of that mix is one of those tracks, the mix can be recomputed from
 // the edited levels exactly (audio_mix_plan); when it is not, the mix is kept as it was recorded and a
-// level change is refused rather than quietly misrepresented.
+// level change is refused rather than quietly misrepresented. A track with role `isolated` is recorded
+// beside the mix, not mixed into it: it has nonempty sources disjoint from the mix and does not count
+// toward the mix's completeness.
 #pragma once
 
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "audio_leak.h"
 
 namespace bx {
 
@@ -47,7 +51,7 @@ bool media_identity(const std::string& path, MediaIdentity& identity);
 
 struct AudioTrackLabel {
   int index = 0;                     // 1-based, as the sidecar and the product count tracks
-  std::string role;                  // mix | desktop | microphone | application | combined | empty | track
+  std::string role;                  // mix | desktop | microphone | application | combined | empty | isolated | track
   std::string title;                 // "BuffrX Mix", "Discord", ...; empty for an import
   std::vector<std::string> sources;  // desktop | microphone | app:<exe>
 };
@@ -57,9 +61,12 @@ struct AudioLayout {
   bool buffrx = false;
   // Track 1 is the whole mix. Only a BuffrX sidecar can say so.
   bool aggregate = false;
-  // Every source of the mix is exactly one of the tracks after it.
+  // Every source of the mix appears exactly once among the non-isolated tracks after it, and no
+  // non-isolated track holds another source.
   bool complete = false;
   std::vector<AudioTrackLabel> tracks;  // one per audio stream, in stream order
+  // Spans of the sound a save could not put on a clean track (audio_leak.h), in ms relative to the file's start.
+  std::vector<LeakInterval> leaks;
 };
 
 // The labels of a file, for an editor that is about to show and mix it. `audio_streams` is how many
@@ -69,6 +76,8 @@ AudioLayout read_audio_layout(const std::string& media_path, int audio_streams);
 
 // The labels a sidecar holds, with no stream count to compare: used by a join that carries them to its
 // output. True only for this product's own sidecar, version 2, bound to this exact file.
+// The labels a writer left beside a file a crash kept from being bound. No identity check.
+bool read_pending_audio_layout(const std::string& media_path, AudioLayout& layout);
 bool read_bound_audio_layout(const std::string& media_path, AudioLayout& layout);
 
 // Generic labels for a file whose tracks nothing describes, so a caller has one shape to draw.
@@ -130,8 +139,9 @@ bool same_audio_layout(const AudioLayout& left, const AudioLayout& right);
 //   source is the same in every input keeps that identity (a desktop lane stays a desktop lane). A lane
 //   whose source changes between inputs is named generically and gets one synthetic logical source id of
 //   its own, `join:track:<ordinal>`: the id names the output lane, never a physical source, so no input's
-//   label is claimed for another's sound. When every input is complete, the mix can still be rebuilt
-//   exactly from the output's own stems.
+//   label is claimed for another's sound. Isolated lanes keep their isolated role and never enter the
+//   mix; every input must place isolated lanes at the same ordinals or the join is refused. When every
+//   input is complete, the mix can still be rebuilt exactly from the output's own stems.
 // - Some of those aggregates are incomplete (the mix holds sound no stem carries): the mix-first meaning
 //   is kept, the layout is marked incomplete with `join:unlisted` in the mix's sources, and every level
 //   change stays refused. Playback uses the mix alone, so nothing is heard twice.
@@ -145,5 +155,20 @@ struct JoinAudioLayout {
   std::string error;      // non-empty: the join must not be made
 };
 JoinAudioLayout join_audio_layout(const std::vector<AudioLayout>& inputs);
+
+// The spare decision for a join whose run is `run` (the layouts actually joined, from `first_index_in_request`
+// in the request). A run file's window is cut at `start_in_first_seconds` only in the request's first file,
+// and at `end_in_last_seconds` only in the run's last. `track_count` and `spare_index` are the joined output's.
+SpareDecision decide_join_spare(const std::vector<AudioLayout>& run, size_t first_index_in_request,
+                                double start_in_first_seconds, double end_in_last_seconds, int track_count,
+                                int spare_index);
+
+// The spare decision for a joined output that holds a track whose sources are exactly {"spare"}.
+// False when `joined` has no such track.
+bool join_spare_decision(const AudioLayout& joined, const std::vector<AudioLayout>& run, size_t first_index_in_request,
+                         double start_in_first_seconds, double end_in_last_seconds, SpareDecision& decision);
+
+// The labels after a spare map (the layout twin of plan_after_spare, audio_routing.h).
+AudioLayout layout_after_spare(const AudioLayout& layout, const SpareDecision& decision);
 
 }  // namespace bx
