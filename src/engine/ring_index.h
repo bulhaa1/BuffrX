@@ -237,12 +237,43 @@ public:
   // Where the writer may not go: the tail, or earlier while a save reads the disk part.
   int64_t floor() const { return pin_ >= 0 ? std::min(pin_, tail()) : tail(); }
 
-  // A save's view: a copy of every entry, and a pin on the oldest disk record so the writer cannot lap it while the save reads.
   uint16_t oldest_epoch(uint16_t fallback) const { return entries_.empty() ? fallback : entries_.front().epoch; }
 
-  std::vector<RingEntry> snapshot() {
+  // Find the last eligible keyframe in arrival order. Timestamps can move backwards within that order.
+  // How many entries a save takes when it was pressed `late_us` ago: those up to the press. It is never cut short for
+  // that: when the ring no longer holds the whole length before the press, the end moves later instead.
+  size_t save_end(int64_t late_us, int64_t duration_us) const {
+    if (late_us <= 0 || duration_us <= 0 || entries_.empty()) return entries_.size();
+    int64_t cut = entries_.back().dts_usec - late_us;
+    for (const RingEntry& entry : entries_) {
+      if (!entry.video || !entry.video_keyframe) continue;
+      cut = std::max(cut, entry.dts_usec + duration_us);
+      break;
+    }
+    for (size_t end = entries_.size(); end > 0; --end) {
+      if (entries_[end - 1].dts_usec <= cut) return end;
+    }
+    return entries_.size();
+  }
+
+  size_t save_start(int64_t duration_us, size_t end_entry = SIZE_MAX) const {
+    const size_t count = std::min(end_entry, entries_.size());
+    if (duration_us <= 0 || count == 0) return 0;
+    const int64_t want = entries_[count - 1].dts_usec - duration_us;
+    for (size_t end = count; end > 0; --end) {
+      const RingEntry& entry = entries_[end - 1];
+      if (entry.video && entry.video_keyframe && entry.dts_usec <= want) return end - 1;
+    }
+    return 0;
+  }
+
+  // A save's view: copy its entries and keep the existing disk pin for the duration of the save.
+  std::vector<RingEntry> snapshot(size_t first_entry = 0, size_t end_entry = SIZE_MAX) {
     pin_ = disk_count_ > 0 ? disk_offs_.front() : -1;
-    return std::vector<RingEntry>(entries_.begin(), entries_.end());
+    const size_t end = std::min(end_entry, entries_.size());
+    const size_t first = std::min(first_entry, end);
+    return std::vector<RingEntry>(entries_.begin() + static_cast<std::ptrdiff_t>(first),
+                                  entries_.begin() + static_cast<std::ptrdiff_t>(end));
   }
   void release_pin() { pin_ = -1; }
 

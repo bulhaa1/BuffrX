@@ -10,7 +10,7 @@
 param(
   [int]$Minutes = 3,
   [string]$GameLike = 'KovaaK',
-  [string]$GameExe = 'D:\KovaaKs.v3.9.10\KovaaKs.v3.9.10\FPSAimTrainer.exe',
+  [string]$GameExe = $env:BUFFRX_GAME_EXE,
   [string]$GameProcess = 'FPSAimTrainer-Win64-Shipping',
   [string]$EngineExe = 'buffrx-engine.exe',
   [string]$Ffprobe = 'ffprobe',
@@ -33,6 +33,7 @@ $engine = $null
 $failure = ''
 try {
   if (-not $NoLaunch) {
+    if (-not $GameExe) { Say 'Set BUFFRX_GAME_EXE (or pass -GameExe) to the game executable'; exit 2 }
     if (-not (Test-Path $GameExe)) { Say "game not found: $GameExe"; exit 2 }
     Say "launching $GameExe"
     Start-Process $GameExe | Out-Null

@@ -15,6 +15,7 @@ export interface TimelineChunk {
 export interface TimelineSession {
   id: string
   title: string
+  hdr?: boolean
   availableStartMs: number
   availableEndMs: number
   chunks: TimelineChunk[]
@@ -22,12 +23,16 @@ export interface TimelineSession {
 
 /**
  * The Timeline session a launch path belongs to: `timeline.preview` hands the preview the session's media
- * folder (`<data root>\sessions\<id>\media`), so the id is the component after `sessions`. Empty for an
- * ordinary clip, which is every other path.
+ * folder (`<clips>\Timeline\<id>\media`, `sessions` in a folder not yet tidied), so the id is the component after
+ * `Timeline`. Empty for an ordinary clip, which is every other path.
  */
 export function sessionIdOf(path: string): string {
   const parts = path.split(/[\\/]/)
-  const at = parts.findIndex((part) => part.toLowerCase() === 'sessions')
+  // `timeline` counts only with the media folder after its id: a game folder can be called Timeline, `sessions` has always counted.
+  const at = parts.findIndex((part, index) => {
+    const name = part.toLowerCase()
+    return name === 'sessions' || (name === 'timeline' && parts[index + 2]?.toLowerCase() === 'media')
+  })
   return at >= 0 && at + 1 < parts.length ? parts[at + 1] : ''
 }
 
@@ -35,6 +40,7 @@ export function sessionIdOf(path: string): string {
 export interface TimelineSessionSummary {
   id: string
   title: string
+  hdr?: boolean
   startedAt: number
   endedAt: number
   bytes: number

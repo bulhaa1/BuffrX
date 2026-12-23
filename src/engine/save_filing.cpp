@@ -17,6 +17,7 @@ SaveFiling file_saved_clip(const std::string& saved_path, int seconds, bool whol
   std::replace(path.begin(), path.end(), '/', '\\');
   const MediaInfo info = media.probe(path);
   result.video_kbps = info.video_kbps;
+  result.audio_streams = info.audio_stream_count;
   double start = 0.0;
   // The ring cuts the clip at a keyframe before it writes, so the file already starts on one and the streams already
   // start at zero: the room the cut can leave is one keyframe interval, and a copy to remove it would write the whole

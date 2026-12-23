@@ -30,6 +30,9 @@ public:
   // The texture for a file fitted in a `box`-pixel square: 0 while it loads, and `failed` once it
   // cannot be read. `size` is the decoded size in pixels.
   ImTextureID get(const std::string& path, int box, ImVec2* size = nullptr, bool* failed = nullptr);
+  // The icon Windows shows for a program, by its file name (the full path comes from app_paths.h): 0 while it loads, and
+  // 0 for good when the program has not been seen or has no icon, so the caller keeps its own glyph.
+  ImTextureID icon(const std::string& exe, int box);
   // Interface thread, once a frame: uploads what the worker decoded. True when a new image is ready.
   bool upload(int most, const Create& create);  // at most `most` textures per call
   // Keeps the most recently drawn textures within `max_bytes` of BGRA (four bytes a pixel); frees the oldest until

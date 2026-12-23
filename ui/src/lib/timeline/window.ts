@@ -111,3 +111,18 @@ export function holeJump(ranges: [number, number][], at: number, maxHole = HOLE_
   }
   return null
 }
+
+/**
+ * Where Clip may start: the footage's start, or the start of the stretch the playhead is in when the hole
+ * before it would be most of a `lengthMs` clip. Clip then runs forward from there instead of cutting nothing.
+ */
+export function clipStart(chunks: TimelineChunk[], playheadMs: number, lo: number, lengthMs: number): number {
+  let start = lo
+  let end = lo
+  for (const chunk of [...chunks].sort((a, b) => a.startMs - b.startMs)) {
+    if (chunk.startMs > playheadMs) break
+    if (chunk.startMs - end > GAP_MS) start = chunk.startMs
+    end = Math.max(end, chunk.endMs)
+  }
+  return start > lo && playheadMs - start < lengthMs / 2 ? start : lo
+}

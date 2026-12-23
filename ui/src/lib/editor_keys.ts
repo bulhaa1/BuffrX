@@ -36,6 +36,8 @@ export type EditorAction =
   | 'help'
   | 'fullscreen'
   | 'exitFullscreen'
+  | 'compare'
+  | 'snapshot'
 
 export interface KeyLike {
   key: string
@@ -87,6 +89,8 @@ export function editorAction(event: KeyLike): EditorAction | null {
     case '\\': return 'zoomFit'
     case 'r': return 'resetTrim'
     case 'f': return 'fullscreen'
+    case 'v': return shift ? null : 'compare'
+    case 'p': return shift ? null : 'snapshot'
     case 'Escape': return 'exitFullscreen'
     case '?': case 'F1': return 'help'
     default: return null
@@ -107,6 +111,8 @@ export const SHORTCUTS: { group: string; items: Shortcut[] }[] = [
     items: [
       { keys: 'Space', label: 'Play or pause', action: 'play', press: { key: ' ' } },
       { keys: 'F / Esc', label: 'Full screen, and back', action: 'fullscreen', press: { key: 'f' } },
+      { keys: 'V', label: 'Compare with the original', action: 'compare', press: { key: 'v' } },
+      { keys: 'P', label: 'Save the frame as a screenshot', action: 'snapshot', press: { key: 'p' } },
       { keys: 'Left / Right', label: 'Back or forward 1 s', action: 'back1', press: { key: 'ArrowLeft' } },
       { keys: 'Shift+Left / Right', label: 'Back or forward 5 s', action: 'back5', press: { key: 'ArrowLeft', shiftKey: true } },
       { keys: ', / .', label: 'One frame back or forward', action: 'frameBack', press: { key: ',' } },
@@ -121,8 +127,10 @@ export const SHORTCUTS: { group: string; items: Shortcut[] }[] = [
       { keys: 'S / C / B', label: 'Cut at the playhead', action: 'split', press: { key: 'c' } },
       { keys: 'Delete', label: 'Delete the part (the clip if alone)', action: 'delete', press: { key: 'Delete' } },
       { keys: 'Shift+Delete', label: 'Remove the clip', action: 'removeClip', press: { key: 'Delete', shiftKey: true } },
-      { keys: 'I / O', label: 'Set the part start or end', action: 'markIn', press: { key: 'i' } },
+      { keys: 'I / O', label: 'Set start or end at the playhead', action: 'markIn', press: { key: 'i' } },
       { keys: 'R', label: 'Reset the trim', action: 'resetTrim', press: { key: 'r' } },
+      { keys: 'Drag a kept part', label: 'Slide it through the clip' },
+      { keys: 'Alt+drag an end', label: 'Snap it to a keyframe' },
       { keys: 'Alt+Left / Right', label: 'Move the clip earlier or later', action: 'earlier', press: { key: 'ArrowLeft', altKey: true } },
       { keys: 'Ctrl+Z', label: 'Undo', action: 'undo', press: { key: 'z', ctrlKey: true } },
       { keys: 'Ctrl+Y', label: 'Redo', action: 'redo', press: { key: 'y', ctrlKey: true } },

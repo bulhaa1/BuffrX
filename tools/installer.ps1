@@ -1,6 +1,6 @@
 # Builds BuffrX-Setup.exe (Inno Setup 6) from dist\BuffrX-<version>, and the portable zip beside it.
 #
-#   powershell -File tools/installer.ps1 -Version 0.6.0
+#   powershell -File tools/installer.ps1
 #
 # Inno Setup is pinned and staged into work/toolchain like every other build tool. Nothing here touches
 # the machine outside the repository.
@@ -10,7 +10,7 @@
 # sake; trim from package.ps1 instead.
 
 param(
-  [string]$Version = '0.6.0',
+  [string]$Version = '0.7.0',
   [string]$OutDir = 'dist',
   [switch]$NoZip,
   [switch]$StageToolsOnly
@@ -90,8 +90,12 @@ $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 if (-not $checkRoot.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'invalid installer check directory' }
 New-Item -ItemType Directory -Path $checkRoot | Out-Null
 $previousDataRoot = $env:BUFFRX_DATA_ROOT
+$previousPipe = $env:BUFFRX_PIPE
+$previousRuntimeRoot = $env:BUFFRX_RUNTIME_ROOT
 try {
   $env:BUFFRX_DATA_ROOT = $checkRoot
+  $env:BUFFRX_PIPE = 'buffrx-installer-smoke-' + [guid]::NewGuid().ToString('N')
+  Remove-Item Env:\BUFFRX_RUNTIME_ROOT -ErrorAction SilentlyContinue
   $stdout = Join-Path $checkRoot 'smoke.out'
   $stderr = Join-Path $checkRoot 'smoke.err'
   $engine = Join-Path $src 'bin\64bit\buffrx-engine.exe'
@@ -103,6 +107,8 @@ try {
   }
 } finally {
   $env:BUFFRX_DATA_ROOT = $previousDataRoot
+  $env:BUFFRX_PIPE = $previousPipe
+  $env:BUFFRX_RUNTIME_ROOT = $previousRuntimeRoot
   Remove-Item -LiteralPath $checkRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 

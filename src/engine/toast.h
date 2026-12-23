@@ -6,23 +6,28 @@
 // never takes focus. Over a fullscreen game, borderless included, a topmost card can cost the game its
 // independent flip and stutter the game and the clip, so there the card is skipped unless the person asked
 // for it (notify_over_fullscreen). A chime plays for a notice that asked for one when the sound setting is on,
-// and also when its card was skipped over a game, because then the chime is the only way to know a clip was
-// saved; each event has its own, so the ear says which one it was. While the buffer, a recording or Timeline is
-// capturing, no chime plays - the card still draws - because the sound would be recorded into the clip. A notice
-// that asked for no sound makes none, drawn or skipped. A click brings BuffrX forward. One card at a time: a new
-// notification replaces the one on screen.
+// and also when its card was skipped over a game while cards are enabled, because then the chime is the only way to
+// know a clip was saved; each event has its own, so the ear says which one it was. Hidden desktop cards are an
+// opt-in sound-only mode: no card is drawn, and a hidden card never forces a chime when sound is off. While the
+// buffer, a recording or Timeline is capturing, the chime follows Sound while recording; the card still draws when
+// cards are enabled. A notice that asked for no sound makes none, drawn or skipped. A click brings BuffrX forward.
+// One card at a time: a new notification replaces the one on screen.
 #pragma once
 
 #include <windows.h>
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "sound_sets.h"
 
 namespace bx {
 
-enum class ToastKind { success, info, warning };
+enum class ToastKind { success, info, warning, update };  // update: a new version waits, so its card stays longer
 
 // Which sound a notice asks for. `none` is the default of every notice: a background notice (the buffer
 // lowered its peak, an encoder step) is a card and nothing else - over a game, where the card is skipped, it
@@ -30,8 +35,10 @@ enum class ToastKind { success, info, warning };
 enum class ToastChime { none, saved, quick, shot, started, stopped, alert };
 inline bool toast_plays_sound(ToastChime chime) { return chime != ToastChime::none; }
 // The chime plays when the notice asked for one and the person has the sound on - or the card was skipped over
-// a fullscreen game, where nothing else says the clip was saved. Never while the buffer, a recording or Timeline
-// is capturing: the chime would be recorded into the clip.
+// a fullscreen game while cards are enabled (the old fullscreen exception), where nothing else says the clip was
+// saved. A hidden-cards skip is not passed as `card_skipped`, so muted hidden cards never force sound. Never while
+// the buffer, a recording or Timeline is capturing unless Sound while recording is on: the sound would be recorded
+// into the clip.
 inline bool toast_should_play(ToastChime chime, bool sound_enabled, bool card_skipped, bool capture_active,
                                 bool sound_while_capturing = false) {
   if (!toast_plays_sound(chime)) return false;
@@ -52,20 +59,22 @@ inline bool toast_card_visible(ToastKind kind, bool over_fullscreen, bool show_o
 // What happens to one notice's card. `skip_panel`: a BuffrX window is really in front of the user and draws its own
 // card for a clip or screenshot saved, so the desktop card would be a second one. A warning never defers to the
 // panel (it has no card for a hotkey failure), and a panel that is merely open - minimized, behind a game - is not
-// "in front": it used to swallow the card and the chime together.
-enum class ToastCardDecision { draw, skip_fullscreen, skip_panel };
+// "in front": it used to swallow the card and the chime together. `skip_hidden`: the person opted into no desktop
+// cards; every card, warnings included, is suppressed, and this skip never forces a chime.
+enum class ToastCardDecision { draw, skip_fullscreen, skip_panel, skip_hidden };
 
 inline ToastCardDecision toast_card_decision(ToastKind kind, bool over_fullscreen, bool show_over_fullscreen,
-                                             bool panel_in_front) {
+                                             bool panel_in_front, bool cards_enabled = true) {
+  if (!cards_enabled) return ToastCardDecision::skip_hidden;
   if (panel_in_front && kind != ToastKind::warning) return ToastCardDecision::skip_panel;
   return toast_card_visible(kind, over_fullscreen, show_over_fullscreen) ? ToastCardDecision::draw
                                                                          : ToastCardDecision::skip_fullscreen;
 }
 
 // Whether the chime plays: only for a notice that asked for one, when the sound is on - or when the card was skipped
-// over a fullscreen game, where the chime is the only sign. The panel's own card is silent, but it is in front of
-// the user, so nothing is forced then. `capture_active` holds every chime: the buffer, a recording or Timeline is
-// writing, and the sound would end up in the file.
+// over a fullscreen game while cards are enabled, where the chime is the only sign. A panel or hidden-cards skip
+// never forces it: sound off stays silent in hidden-cards mode. `capture_active` holds every chime unless Sound while
+// recording is on: the buffer, a recording or Timeline is writing, and the sound would end up in the file.
 inline bool toast_chime_plays(ToastCardDecision decision, ToastChime chime, bool sound_enabled, bool capture_active,
                                bool sound_while_capturing = false) {
   return toast_should_play(chime, sound_enabled, decision == ToastCardDecision::skip_fullscreen, capture_active,
@@ -93,8 +102,24 @@ bool fullscreen_app_running();
 
 // A short chime as a complete in-memory WAV (44.1 kHz, 16-bit mono), played with PlaySound from memory, no
 // file on disk. Saved is Rewind's two notes (1046.5 Hz, then 1568 Hz 60 ms later); started climbs, stopped
-// falls, an alert is two flat pulses. `none` is an empty sound that is never played.
+// falls, an alert is two flat pulses. `none` is an empty sound that is never played. This is the air_classic
+// set kept for callers of the original chime table.
 const std::vector<uint8_t>& toast_chime_wav(ToastChime chime);
+
+// Maps a notice's chime request to a sound event; `none` maps to nothing.
+bool sound_event_of(ToastChime chime, SoundEvent& out);
+
+using SoundBytes = std::shared_ptr<const std::vector<uint8_t>>;
+// The WAV for one event: the custom file when `custom_leaf` names a playable file in <data_root>\sounds\,
+// else the set's own sound.
+SoundBytes notice_sound(SoundEvent event, const std::string& set, const std::string& custom_leaf,
+                        const std::string& data_root);
+// The set's synthesized sound, rendered once on first use and cached.
+SoundBytes set_sound(const std::string& set, SoundEvent event);
+// Plays one complete in-memory WAV asynchronously; keeps its bytes alive until the next play.
+void play_sound(const SoundBytes& wav);
+// The GetTickCount64 window of the last sound play_sound started: {0, 0} before the first.
+std::pair<uint64_t, uint64_t> own_sound_window();
 
 class Toast {
 public:
@@ -105,16 +130,20 @@ public:
   // `font_dir` holds the interface's JetBrains Mono files; without them the card is set in Consolas.
   bool create(std::function<void()> on_click, const std::string& font_dir = std::string());
   void destroy();
+  // Resolves the bytes for each requested chime when a notice is shown, on the caller's thread.
+  void set_sound_resolver(std::function<SoundBytes(ToastChime)> resolver);
 
   // Thread-safe: queues the card to the window's thread. `detail` is one line under the title.
   // `chime` is what the notice asks for; `sound_enabled` is the person's setting. `show_over_fullscreen` draws
   // the card even over a fullscreen game (the person's choice, at the cost described above). `panel_in_front`: a
   // BuffrX window is really in front of the user (UiHost::foreground_is_ours) and draws its own card for a success
-  // or info notice. `capture_active`: the buffer, a recording or Timeline is writing, so the chime is held (the card
-  // still draws). Every notice logs what was decided.
+  // or info notice. `capture_active`: the buffer, a recording or Timeline is writing, so the chime follows
+  // sound_while_capturing while the card still draws when cards are enabled. `cards_enabled` false is the hidden-
+  // cards opt-in: no card draws, the notice still logs its chime decision, and a muted notice stays silent. Every
+  // notice logs what was decided.
   void show(ToastKind kind, const std::string& title, const std::string& detail, ToastChime chime, bool sound_enabled,
             const ToastColors& colors, bool show_over_fullscreen = false, bool panel_in_front = false, bool compact = false,
-            bool capture_active = false, bool sound_while_capturing = true);
+            bool capture_active = false, bool sound_while_capturing = true, bool cards_enabled = true);
 
 private:
   struct Card;
@@ -128,6 +157,7 @@ private:
 
   HWND window_ = nullptr;
   std::function<void()> on_click_;
+  std::function<SoundBytes(ToastChime)> sound_resolver_;
   std::string font_dir_;
   // The rendered card, kept for the fades: a DIB section selected into a memory DC.
   HDC memory_dc_ = nullptr;

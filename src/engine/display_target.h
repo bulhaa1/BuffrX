@@ -136,6 +136,22 @@ inline bool device_outputs_have(const std::vector<std::string>& outputs, const s
 // Whether the running device can duplicate `device`. `known` says whether the adapter's output list was actually
 // read: an enumeration that failed is no evidence that a screen is missing, and rebuilding the video every two
 // seconds on no evidence costs more than the mistake it guards.
+enum class DeviceReachability { unknown, reachable, unreachable };
+
+// Readiness must belong to the selected target; an old source may still be visible during a swap.
+inline bool display_device_restart_eligible(const std::string& method, DeviceReachability reachability,
+                                            bool physical_owner_known, bool source_ready,
+                                            bool source_is_current_target, uint64_t target_age_ms) {
+  if (method == "wgc" || reachability != DeviceReachability::unreachable || !physical_owner_known) return false;
+  if (method == "dxgi") return true;
+  if (method != "auto") return false;
+  return !(source_ready && source_is_current_target) && target_age_ms >= 5000;
+}
+
+inline DeviceReachability device_reachability(const std::vector<std::string>& outputs, bool known, const std::string& device) {
+  if (!known || device.empty()) return DeviceReachability::unknown;
+  return device_outputs_have(outputs, device) ? DeviceReachability::reachable : DeviceReachability::unreachable;
+}
 inline bool device_can_duplicate(const std::vector<std::string>& outputs, bool known, const std::string& device) {
   if (device.empty()) return false;
   if (!known) return true;
@@ -226,6 +242,29 @@ inline bool display_switch_needs_replan(const Config& before, const Config& afte
     if (!explicit_switch) return false;  // the follow layer's own swap: the source is fitted to the running canvas
     return display_native_size_needs_replan(target_width, target_height, canvas_width, canvas_height, output_configured);
   }
+  if (target_width <= 0 || target_height <= 0) return false;
+  if (output_configured) return !same_picture_shape(target_width, target_height, canvas_width, canvas_height);
+  return target_width != canvas_width || target_height != canvas_height;
+}
+
+// How long a stitched capture waits before it tries again for a screen that could not be captured and was left out.
+constexpr uint32_t kStitchRetryMs = 30000;
+
+// Whether the stitched all-displays capture is built again: the desk it was built for is not the desk now (a screen
+// added, removed, moved or resized), or a screen was left out because it could not be captured and the wait is over,
+// so it rejoins once it works. A single display never takes part. The clock may wrap: the unsigned difference holds.
+inline bool stitch_rebuild_due(bool stitched_now, const std::string& built_signature, const std::string& desk_signature,
+                               bool screens_left_out, uint32_t now_ms, uint32_t built_at_ms, uint32_t retry_ms) {
+  if (!stitched_now) return false;
+  if (built_signature != desk_signature) return true;
+  return screens_left_out && now_ms - built_at_ms >= retry_ms;
+}
+
+inline bool display_all_toggle_needs_replan(bool all_displays_toggled, bool display_mode, int target_width,
+                                            int target_height, int canvas_width, int canvas_height,
+                                            bool canvas_is_output, bool output_configured) {
+  if (!all_displays_toggled || !display_mode) return false;
+  if (canvas_is_output) return false;
   if (target_width <= 0 || target_height <= 0) return false;
   if (output_configured) return !same_picture_shape(target_width, target_height, canvas_width, canvas_height);
   return target_width != canvas_width || target_height != canvas_height;

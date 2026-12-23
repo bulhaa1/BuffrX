@@ -11,6 +11,7 @@ namespace bx {
 
 // A day between automatic checks. A manual "check now" ignores it.
 inline constexpr int64_t kUpdateIntervalMs = 24LL * 60 * 60 * 1000;
+inline constexpr int64_t kUpdateFailedIntervalMs = 60LL * 60 * 1000;
 
 // Automatic download and install (update_policy.h). Three download tries two minutes apart, three install
 // tries before the product stops trying and explains itself, and room on the disk before a byte is fetched.
@@ -141,15 +142,22 @@ inline bool update_is_newer(const std::string& tag, const std::string& current) 
 }
 
 // True when a check has never run, when the stored time is in the future (a clock that moved), or when a
-// day has passed. Both times are wall clock, in milliseconds.
-inline bool update_check_due(int64_t last_ms, int64_t now_ms) {
+// day has passed. A check that failed is owed again after an hour: the network is often not up yet at
+// sign-in. Both times are wall clock, in milliseconds.
+inline bool update_check_due(int64_t last_ms, int64_t now_ms, bool failed = false) {
   if (last_ms <= 0) return true;
   if (last_ms > now_ms) return true;
-  return now_ms - last_ms >= kUpdateIntervalMs;
+  return now_ms - last_ms >= (failed ? kUpdateFailedIntervalMs : kUpdateIntervalMs);
 }
 
-inline bool update_should_check(bool visible, bool buffering, bool checking, int64_t last_ms, int64_t now_ms) {
-  return (visible || buffering) && !checking && update_check_due(last_ms, now_ms);
+inline bool update_should_check(bool visible, bool buffering, bool checking, int64_t last_ms, int64_t now_ms,
+                                bool failed = false) {
+  return (visible || buffering) && !checking && update_check_due(last_ms, now_ms, failed);
+}
+
+// A release tag as it is shown and compared with the running version: "v0.7.1" is "0.7.1".
+inline std::string update_version_text(const std::string& tag) {
+  return !tag.empty() && (tag.front() == 'v' || tag.front() == 'V') ? tag.substr(1) : tag;
 }
 
 // The panel's icon: a newer version than the one running, which the user has not already been shown.
@@ -163,6 +171,10 @@ inline bool update_should_offer(const std::string& latest, const std::string& of
 inline bool update_is_installable(const std::string& latest, const std::string& current, const std::string& digest) {
   return update_is_newer(latest, current) && !digest.empty();
 }
+
+// A forced check while the automatic worker waits between download tries wakes that wait. It never starts a
+// second worker or shortens the automatic wait.
+inline bool update_check_wakes_retry(bool force, bool retry_waiting) { return force && retry_waiting; }
 
 // The badge itself: while a newer release is known it stays, even after the person pressed Later. Later
 // dismisses the prompt, not the update.
@@ -189,6 +201,11 @@ inline bool update_should_open_notes(const std::string& version_now, const std::
   if (version_now.empty() || pending_version.empty()) return false;
   if (pending_version != version_now) return false;
   return version_seen != version_now;
+}
+
+// Keep the running release's notes for replay, even after its automatic prompt was dismissed.
+inline bool update_notes_stale(const std::string& pending_version, const std::string& version_now) {
+  return !pending_version.empty() && pending_version != version_now;
 }
 
 }  // namespace bx

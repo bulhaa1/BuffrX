@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "../src/engine/display_target.h"
+#include "../src/engine/command_policy.h"
+#include "../src/engine/display_recovery.h"
 
 namespace {
 
@@ -172,6 +174,9 @@ void test_native_size_follow() {
 void test_device_outputs() {
   std::printf("display: what the running device can see\n");
   const std::vector<std::string> outputs = {"\\\\.\\DISPLAY1"};
+  check(bx::device_reachability(outputs, false, "screen") == bx::DeviceReachability::unknown, "failed snapshot is unknown");
+  check(bx::device_reachability(outputs, true, "\\\\.\\DISPLAY1") == bx::DeviceReachability::reachable, "snapshot proves reachable");
+  check(bx::device_reachability(outputs, true, "\\\\.\\DISPLAY2") == bx::DeviceReachability::unreachable, "snapshot identifies missing screen");
   check(bx::device_outputs_have(outputs, "\\\\.\\DISPLAY1"), "a device's own output list covers its screens");
   check(!bx::device_outputs_have(outputs, "\\\\.\\DISPLAY2"), "a screen on another card is not in the list");
   check(!bx::device_outputs_have({}, "\\\\.\\DISPLAY1"), "no listed output covers nothing");
@@ -355,6 +360,26 @@ void test_topology_reset() {
 }  // namespace
 
 int main() {
+  check(bx::restore_display_follow_after_restart({"0123456789abcdef", 1}, "game", true, 30), "recovery restores game display follow");
+  check(!bx::restore_display_follow_after_restart({}, "game", true, 30), "ordinary restart does not restore follow");
+  check(!bx::restore_display_follow_after_restart({"0123456789abcdef", 1}, "display", true, 30), "display mode needs no game follow");
+  check(!bx::restore_display_follow_after_restart({"0123456789abcdef", 1}, "game", false, 30), "disabled game follow stays disabled");
+  check(!bx::restore_display_follow_after_restart({"0123456789abcdef", 1}, "game", true, 0), "disabled Timeline stays on game");
+  check(!bx::pipeline_rebuild_allowed(true, true, false), "derived display reset waits for recording");
+  check(!bx::pipeline_rebuild_allowed(true, false, true), "output reset waits for accepted save");
+  check(bx::pipeline_rebuild_allowed(false, true, true), "source swap and live audio remain allowed");
+  using R = bx::DeviceReachability;
+  check(!bx::display_device_restart_eligible("wgc", R::unreachable, true, false, false, 6000), "WGC never restarts");
+  check(!bx::display_device_restart_eligible("dxgi", R::unknown, true, false, false, 6000), "unknown snapshot does not restart");
+  check(!bx::display_device_restart_eligible("dxgi", R::unreachable, false, false, false, 6000), "unknown ownership does not restart");
+  check(!bx::display_device_restart_eligible("dxgi", R::reachable, true, false, false, 6000), "reachable does not restart");
+  check(bx::display_device_restart_eligible("dxgi", R::unreachable, true, false, false, 0), "DXGI unreachable restarts");
+  check(!bx::display_device_restart_eligible("auto", R::unreachable, true, true, true, 6000), "ready current Auto source stays");
+  check(!bx::display_device_restart_eligible("auto", R::unreachable, true, false, false, 4999), "Auto waits for warmup");
+  check(bx::display_device_restart_eligible("auto", R::unreachable, true, true, false, 5000), "old target readiness does not protect new target");
+  check(bx::display_device_restart_eligible("auto", R::unreachable, true, false, true, 5000), "unready current Auto source restarts after grace");
+  check(!bx::display_device_restart_eligible("auto", R::unreachable, true, true, true, 5000), "ready current Auto source stays at grace boundary");
+
   check(!bx::display_replan_due("", "screen", 0, 1000, 0, 30000, 3, true),
         "an automatic display rebuild waits while a manual recording runs");
   check(bx::display_replan_due("", "screen", 0, 1000, 0, 30000, 3, false),

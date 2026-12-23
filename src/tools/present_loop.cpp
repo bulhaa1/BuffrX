@@ -7,6 +7,7 @@
 //
 //   buffrx-present-loop.exe --seconds 60 [--width 1280] [--height 720] [--vsync 1] [--fullscreen 1]
 //                           [--probe 1] [--motion 1] [--cap 144] [--load 600] [--settle 10]
+//                           [--hdr-pattern pq|scrgb]
 //
 // --settle S leaves the first S seconds out of the reported average and 1% low, so a run that starts something (an
 // engine, a capture) measures only the steady state.
@@ -26,19 +27,29 @@
 // limits the presentation rate the way a game's frame limiter does, so the capture can be tested
 // against a source that is not at the display's rate.
 //
+// --hdr-pattern pq|scrgb replaces the picture with the deterministic HDR test pattern from hdr_fixture.h in a
+// windowed flip-model swap chain. `pq` uses R10G10B10A2 with ST.2084/BT.2020; `scrgb` uses
+// R16G16B16A16_FLOAT with linear BT.709 (1.0 = 80 nits). The colour space must pass
+// CheckColorSpaceSupport for present and SetColorSpace1; otherwise the tool reports the failure and exits.
+// --exclusive is refused with --hdr-pattern.
+//
 // The window is also a capture target for the engine: window capture of it is the "buffering on" case.
 #include <windows.h>
 
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
+#include <dxgi1_4.h>
 
 #include <d3dcompiler.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
+
+#include "hdr_fixture.h"
 
 namespace {
 
@@ -80,6 +91,63 @@ double now_seconds() {
   return static_cast<double>(counter.QuadPart) / static_cast<double>(frequency.QuadPart);
 }
 
+bool make_hdr_pattern_texture(ID3D11Device* device, int width, int height, bx::hdr_fixture::Pattern pattern,
+                              ID3D11Texture2D** output, HRESULT* result) {
+  using namespace bx::hdr_fixture;
+  const bool pq = pattern == Pattern::pq;
+  const size_t bytes_per_pixel = pq ? 4 : 8;
+  const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+  std::vector<unsigned char> data(pixels * bytes_per_pixel);
+  auto put = [&](int x, int y, double r, double g, double b) {
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    unsigned char* dst = data.data() +
+                         (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * bytes_per_pixel;
+    if (pq) {
+      const uint32_t word = encode_pq_pixel(r, g, b);
+      std::memcpy(dst, &word, sizeof(word));
+    } else {
+      const uint64_t word = encode_scrgb_pixel(r, g, b);
+      std::memcpy(dst, &word, sizeof(word));
+    }
+  };
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) put(x, y, 0.0, 0.0, 0.0);
+  }
+  for (int i = 0; i < kNeutralCount; ++i) {
+    const Rect rect = neutral_patch(width, height, i);
+    const double nits = kNeutralNits[i];
+    for (int y = rect.y0; y < rect.y1; ++y) {
+      for (int x = rect.x0; x < rect.x1; ++x) put(x, y, nits, nits, nits);
+    }
+  }
+  for (int i = 0; i < kColorCount; ++i) {
+    const Rect rect = color_patch(width, height, i);
+    for (int y = rect.y0; y < rect.y1; ++y) {
+      for (int x = rect.x0; x < rect.x1; ++x) put(x, y, kColors[i].r, kColors[i].g, kColors[i].b);
+    }
+  }
+  const Rect ramp = ramp_rect(width, height);
+  for (int x = ramp.x0; x < ramp.x1; ++x) {
+    const double nits = ramp_nits_at_offset(x - ramp.x0, ramp.x1 - ramp.x0);
+    for (int y = ramp.y0; y < ramp.y1; ++y) put(x, y, nits, nits, nits);
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = static_cast<UINT>(width);
+  desc.Height = static_cast<UINT>(height);
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = pq ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = 0;
+  D3D11_SUBRESOURCE_DATA initial{};
+  initial.pSysMem = data.data();
+  initial.SysMemPitch = static_cast<UINT>(static_cast<size_t>(width) * bytes_per_pixel);
+  initial.SysMemSlicePitch = static_cast<UINT>(data.size());
+  *result = device->CreateTexture2D(&desc, &initial, output);
+  return SUCCEEDED(*result);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -119,6 +187,22 @@ int main(int argc, char** argv) {
   has_argument(argc, argv, "--probe", probe);
   has_argument(argc, argv, "--motion", motion);
   has_argument(argc, argv, "--cap", cap);
+  bool hdr_requested = false;
+  bx::hdr_fixture::Pattern hdr_pattern{};
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--hdr-pattern") != 0) continue;
+    const char* value = i + 1 < argc ? argv[i + 1] : nullptr;
+    if (!bx::hdr_fixture::parse_pattern(value, hdr_pattern)) {
+      std::printf("PRESENT_LOOP_FAIL hdr-pattern %s\n", value ? value : "(missing)");
+      return 1;
+    }
+    hdr_requested = true;
+    break;
+  }
+  if (hdr_requested && exclusive) {
+    std::printf("PRESENT_LOOP_FAIL hdr-pattern requires windowed swap chain\n");
+    return 1;
+  }
 
   WNDCLASSEXA cls{};
   cls.cbSize = sizeof(cls);
@@ -168,7 +252,10 @@ int main(int argc, char** argv) {
   DXGI_SWAP_CHAIN_DESC1 swap_desc{};
   swap_desc.Width = static_cast<UINT>(width);
   swap_desc.Height = static_cast<UINT>(height);
-  swap_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  const DXGI_FORMAT hdr_format = hdr_pattern == bx::hdr_fixture::Pattern::pq
+                                     ? DXGI_FORMAT_R10G10B10A2_UNORM
+                                     : DXGI_FORMAT_R16G16B16A16_FLOAT;
+  swap_desc.Format = hdr_requested ? hdr_format : DXGI_FORMAT_B8G8R8A8_UNORM;
   swap_desc.SampleDesc.Count = 1;
   swap_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
   swap_desc.BufferCount = 2;
@@ -179,6 +266,39 @@ int main(int argc, char** argv) {
   if (FAILED(hr)) {
     std::printf("PRESENT_LOOP_FAIL swapchain 0x%08lX\n", static_cast<unsigned long>(hr));
     return 1;
+  }
+  if (hdr_requested) {
+    const char* pattern_name = hdr_pattern == bx::hdr_fixture::Pattern::pq ? "pq" : "scrgb";
+    const DXGI_COLOR_SPACE_TYPE color_space = hdr_pattern == bx::hdr_fixture::Pattern::pq
+                                                   ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                                   : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    IDXGISwapChain3* swap3 = nullptr;
+    const HRESULT qi = swap->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swap3));
+    if (FAILED(qi) || !swap3) {
+      std::printf("PRESENT_LOOP_FAIL hdr_color_space pattern=%s unsupported no_swapchain3 hr=0x%08lX\n", pattern_name,
+                  static_cast<unsigned long>(qi));
+      return 1;
+    }
+    UINT support = 0;
+    const HRESULT check = swap3->CheckColorSpaceSupport(color_space, &support);
+    if (FAILED(check) || (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0) {
+      std::printf("PRESENT_LOOP_FAIL hdr_color_space pattern=%s unsupported support=0x%X hr=0x%08lX\n", pattern_name,
+                  support, static_cast<unsigned long>(check));
+      swap3->Release();
+      return 1;
+    }
+    const HRESULT set = swap3->SetColorSpace1(color_space);
+    if (FAILED(set)) {
+      std::printf("PRESENT_LOOP_FAIL hdr_color_space pattern=%s unsupported set_failed support=0x%X hr=0x%08lX\n",
+                  pattern_name, support, static_cast<unsigned long>(set));
+      swap3->Release();
+      return 1;
+    }
+    const char* space_name = hdr_pattern == bx::hdr_fixture::Pattern::pq ? "RGB_FULL_G2084_NONE_P2020"
+                                                                        : "RGB_FULL_G10_NONE_P709";
+    std::printf("PRESENT_LOOP_HDR pattern=%s color_space=%s support=0x%X\n", pattern_name, space_name, support);
+    std::fflush(stdout);
+    swap3->Release();
   }
   if (exclusive) {
     hr = swap->SetFullscreenState(TRUE, nullptr);
@@ -217,6 +337,14 @@ int main(int argc, char** argv) {
       FAILED(device->CreateRenderTargetView(back_buffer, nullptr, &target))) {
     std::printf("PRESENT_LOOP_FAIL render target\n");
     return 1;
+  }
+  ID3D11Texture2D* hdr_texture = nullptr;
+  if (hdr_requested) {
+    HRESULT texture_result = S_OK;
+    if (!make_hdr_pattern_texture(device, width, height, hdr_pattern, &hdr_texture, &texture_result)) {
+      std::printf("PRESENT_LOOP_FAIL hdr_texture hr=0x%08lX\n", static_cast<unsigned long>(texture_result));
+      return 1;
+    }
   }
 
   struct Block {
@@ -310,13 +438,21 @@ int main(int argc, char** argv) {
     }
   }
   ID3D11DeviceContext1* context1 = nullptr;
-  if (probe || motion) context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&context1));
+  if (probe || motion || hdr_requested) {
+    context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&context1));
+  }
+  if (hdr_requested && !context1) {
+    std::printf("PRESENT_LOOP_FAIL hdr_pattern requires ID3D11DeviceContext1\n");
+    return 1;
+  }
   const int cell = std::max(4, height / 36), margin = std::max(2, height / 180), pitch = cell + std::max(1, height / 360);
 
   std::vector<double> frame_times;
   frame_times.reserve(static_cast<size_t>(seconds) * 600);
   const double start = now_seconds();
   double previous = start;
+  std::printf("PRESENT_LOOP_START tick=%llu\n", static_cast<unsigned long long>(GetTickCount64()));
+  std::fflush(stdout);
   int frames = 0;
   int settled_frames = 0;
   bool was_exclusive = exclusive != 0;
@@ -343,7 +479,22 @@ int main(int argc, char** argv) {
     const double now = now_seconds();
     if (now - start >= seconds) break;
 
-    if (load > 0) {
+    if (hdr_requested) {
+      context->CopyResource(back_buffer, hdr_texture);
+      const bx::hdr_fixture::Rect marker = bx::hdr_fixture::marker_rect(width, height, frames);
+      if (marker.x1 > marker.x0 && marker.y1 > marker.y0) {
+        const D3D11_RECT marker_rect = {marker.x0, marker.y0, marker.x1, marker.y1};
+        float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (hdr_pattern == bx::hdr_fixture::Pattern::pq) {
+          color[0] = color[1] = color[2] =
+              static_cast<float>(bx::hdr_fixture::pq_oetf(bx::hdr_fixture::kMarkerNits));
+        } else {
+          color[0] = color[1] = color[2] =
+              static_cast<float>(bx::hdr_fixture::scrgb_value(bx::hdr_fixture::kMarkerNits));
+        }
+        context1->ClearView(target, color, &marker_rect, 1);
+      }
+    } else if (load > 0) {
       GpuQuery& q = gpu_queries[gpu_slot];
       if (q.disjoint) {
         context->Begin(q.disjoint);
@@ -429,6 +580,13 @@ int main(int argc, char** argv) {
       ++settled_frames;
       frame_times.push_back((now - previous) * 1000.0);
     }
+    // A freeze is a single long frame that no average shows: say when it happened and how long it lasted, so a test
+    // that swaps or kills the capturing process can tie a stall to the moment it did that (hook-plan H5).
+    if ((now - previous) * 1000.0 > 250.0) {
+      std::printf("PRESENT_LOOP_STALL at=%.2f ms=%.0f tick=%llu\n", now - start, (now - previous) * 1000.0,
+                  static_cast<unsigned long long>(GetTickCount64()));
+      std::fflush(stdout);
+    }
     previous = now;
   }
 
@@ -450,6 +608,7 @@ int main(int argc, char** argv) {
   if (load_ps) load_ps->Release();
   if (load_constants) load_constants->Release();
   if (context1) context1->Release();
+  if (hdr_texture) hdr_texture->Release();
   target->Release();
   back_buffer->Release();
   if (exclusive) swap->SetFullscreenState(FALSE, nullptr);

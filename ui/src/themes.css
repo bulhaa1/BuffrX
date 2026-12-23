@@ -1,4 +1,4 @@
-/* The fourteen themes, one block each, selected by data-theme on :root. The same ids and colours as
+/* The sixteen themes, one block each, selected by data-theme on :root. The same ids and colours as
  * src/engine/themes.h, which the engine tests hold this file to: change both together.
  * Roles: ground (behind the panes), tile (a pane), raised (a control on a pane), line (a pane's seam),
  * fg (text), muted (secondary text), acc (the accent), on (text on the accent), ok / warn / danger
@@ -227,4 +227,36 @@
   --bx-warn: #ffd23f;
   --bx-danger: #ff2e63;
   --bx-rec: #ff2e63;
+}
+
+:root[data-theme='sorbet'] {
+  color-scheme: light;
+  --bx-ground: #eadfd9;
+  --bx-tile: #fbf4ef;
+  --bx-raised: #f3e7e0;
+  --bx-line: #d5c0b7;
+  --bx-fg: #2b1c22;
+  --bx-muted: #67535b;
+  --bx-acc: #b83259;
+  --bx-on: #fff7f8;
+  --bx-ok: #2f6d4f;
+  --bx-warn: #8a5a0a;
+  --bx-danger: #a92c2c;
+  --bx-rec: #b83259;
+}
+
+:root[data-theme='harbor'] {
+  color-scheme: dark;
+  --bx-ground: #0d1114;
+  --bx-tile: #141a1f;
+  --bx-raised: #1c242b;
+  --bx-line: #2e3a44;
+  --bx-fg: #e8eef2;
+  --bx-muted: #93a3ae;
+  --bx-acc: #e9b872;
+  --bx-on: #241306;
+  --bx-ok: #7fd1b9;
+  --bx-warn: #e9b872;
+  --bx-danger: #ff6b7a;
+  --bx-rec: #ff6b7a;
 }

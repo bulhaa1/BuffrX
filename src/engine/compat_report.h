@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../shared/json.h"
+#include "gpu_policy.h"
 
 namespace bx {
 
@@ -49,6 +50,8 @@ struct CompatFacts {
   std::string hags;  // "on", "off" or "unknown"
   std::vector<CompatAdapter> adapters;
   std::string libobs_adapter_reason;
+  std::string libobs_adapter_luid = "unknown";
+  std::string encoder_probe_note;  // the latest reason AMF or QSV was skipped; empty when none
   std::vector<CompatEncoder> encoders;
   std::string running_encoder;  // empty when none runs
   std::vector<std::pair<std::string, Json>> running_settings;
@@ -106,6 +109,67 @@ inline bool compat_looks_private(const std::string& text) {
 
 inline std::string compat_text(const std::string& text) { return compat_looks_private(text) ? std::string("(removed)") : text; }
 
+// The settings that explain a fault and name nobody, for the bug report: every switch and number, and the strings chosen
+// from a fixed set. Paths, device ids, window and game names are other strings or lists, so they stay out by construction.
+inline Json bundle_settings_json(const Json& config) {
+  static const char* const choices[] = {"capture_mode",    "stretch_mode",      "codec",           "encoder",
+                                        "quality",         "peak_mode",         "video_preset",    "encoder_mode",
+                                        "display_method",  "scale_filter",      "dynamic_range",   "audio_capture_mode",
+                                        "container",       "screenshot_format", "performance_when"};
+  Json out = Json::object();
+  for (const auto& [key, value] : config.fields()) {
+    bool keep = value.is_bool() || value.is_number();
+    for (const char* choice : choices) keep = keep || (value.is_string() && key == choice);
+    if (keep) out.set(key, value);
+  }
+  return out;
+}
+
+// The engine's live status for the bug report, without what names a game, a window or a program: the capture target, the
+// detected game and the audio slots are dropped, and each audio source is told by its kind and state only.
+inline Json bundle_state_json(const Json& status, const Json& config) {
+  Json out = Json::object();
+  for (const char* key : {"buffering", "buffer_state", "asleep", "game_wait", "recording", "capture_ready", "encoder",
+                          "encoder_control", "performance", "hdr", "stats"}) {
+    if (status.has(key)) out.set(key, status[key]);
+  }
+  const auto without = [](const Json& object, const std::string& dropped) {
+    Json kept = Json::object();
+    for (const auto& [key, value] : object.fields()) {
+      if (key != dropped) kept.set(key, value);
+    }
+    return kept;
+  };
+  out.set("capture", without(status["capture"], "target"));
+  out.set("timeline", without(status["timeline"], "game"));
+  out.set("last_error", Json(compat_text(status["last_error"].as_string())));
+  const Json& game = status["game"];
+  Json detection = Json::object();
+  detection.set("capturing_game", game["capturing_game"]);
+  detection.set("auto_capture", game["auto_capture"]);
+  detection.set("hook_miss", without(game["hook_miss"], "exe"));
+  out.set("game", detection);
+  Json sources = Json::array();
+  for (const Json& state : status["audio"]["source_states"].items()) {
+    Json source = Json::object();
+    for (const Json& saved : config["audio_sources"].items()) {
+      if (saved["id"].as_string() != state["id"].as_string()) continue;
+      source.set("kind", saved["kind"]);
+      source.set("enabled", saved["enabled"]);
+      source.set("muted", saved["muted"]);
+      source.set("mono", Json(saved["mono"].as_bool(false)));
+      const std::string device = saved["device_id"].as_string();
+      source.set("default_device", Json(device.empty() || device == "default"));
+    }
+    source.set("state", state["state"]);
+    source.set("track", state["track"]);
+    source.set("problem", Json(compat_text(state["problem"].as_string())));
+    sources.push(source);
+  }
+  out.set("audio_sources", sources);
+  return out;
+}
+
 inline Json compat_strings(const std::vector<std::string>& list) {
   Json out = Json::array();
   for (const std::string& item : list) out.push(Json(compat_text(item)));
@@ -143,6 +207,23 @@ inline bool compat_is_hybrid(const std::vector<CompatAdapter>& adapters) {
   return real >= 2 && small && big;
 }
 
+inline Json driver_notes_json(const std::vector<GpuDriverPolicyNote>& notes) {
+  Json out = Json::array();
+  for (const GpuDriverPolicyNote& note : notes) {
+    Json item = Json::object();
+    item.set("code", Json(note.code));
+    Json codecs = Json::array();
+    for (const std::string& codec : note.codecs) codecs.push(Json(codec));
+    item.set("codecs", codecs);
+    item.set("current", Json(note.current));
+    item.set("required", Json(note.required));
+    item.set("blocking", Json(note.blocking));
+    item.set("message", Json(note.message));
+    out.push(item);
+  }
+  return out;
+}
+
 inline Json compat_report_json(const CompatFacts& facts) {
   Json out = Json::object();
   out.set("report_version", Json(1));
@@ -172,10 +253,13 @@ inline Json compat_report_json(const CompatFacts& facts) {
       if (output.rfind("\\\\.\\DISPLAY", 0) == 0 && output.size() < 24) outputs.push(Json(output));
     }
     item.set("outputs", outputs);
+    item.set("driver_notes", driver_notes_json(gpu_driver_policy_notes(compat_vendor(adapter.vendor_id), adapter.driver)));
     adapters.push(item);
   }
   out.set("adapters", adapters);
   out.set("libobs_adapter_reason", Json(compat_text(facts.libobs_adapter_reason)));
+  out.set("libobs_adapter_luid", Json(facts.libobs_adapter_luid));
+  out.set("encoder_probe_note", Json(compat_text(facts.encoder_probe_note)));
 
   Json encoders = Json::array();
   for (const CompatEncoder& encoder : facts.encoders) {
@@ -232,12 +316,16 @@ inline Json compat_report_json(const CompatFacts& facts) {
 // The short human summary: the lines a maintainer reads first.
 inline std::string compat_report_text(const CompatFacts& facts) {
   std::string text = "BuffrX compatibility report\n";
+  text += "libobs_adapter_luid: " + facts.libobs_adapter_luid + "\n";
   text += "BuffrX " + compat_text(facts.buffrx_version) + ", libobs " + compat_text(facts.obs_version) + ", Windows build " +
           std::to_string(facts.windows_build) + ", HAGS " + (facts.hags.empty() ? "unknown" : compat_text(facts.hags)) + "\n";
   for (const CompatAdapter& adapter : facts.adapters) {
     text += std::string(adapter.used_by_libobs ? "* " : "  ") + compat_text(adapter.name) + " (" + compat_vendor(adapter.vendor_id) + " " +
             compat_hex(adapter.vendor_id, 4) + ":" + compat_hex(adapter.device_id, 4) + "), driver " + compat_text(adapter.driver) + ", " +
             std::to_string(adapter.dedicated_bytes / (1024 * 1024)) + " MB\n";
+    for (const GpuDriverPolicyNote& note : gpu_driver_policy_notes(compat_vendor(adapter.vendor_id), adapter.driver)) {
+      text += "  Note: " + note.message + "\n";
+    }
   }
   if (!facts.libobs_adapter_reason.empty()) text += "libobs uses the starred adapter: " + compat_text(facts.libobs_adapter_reason) + "\n";
   if (compat_is_hybrid(facts.adapters)) text += "Two graphics adapters: likely a laptop with an integrated and a discrete GPU.\n";

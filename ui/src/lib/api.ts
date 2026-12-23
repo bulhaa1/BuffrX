@@ -113,6 +113,8 @@ export interface MediaItem {
   thumbnail: string // file name in the thumbnails folder, '' when none yet
   folder: string
   kind: 'clip' | 'screenshot'
+  recording?: boolean
+  hdr?: boolean
 }
 
 /**
@@ -124,6 +126,7 @@ export interface TimelineFootage {
   minutes: number
   session: string
   title: string
+  hdr?: boolean
   availableStartMs: number
   availableEndMs: number
   bytes: number
@@ -189,7 +192,7 @@ export interface WindowTarget {
 
 const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path
 
-function media(items: unknown, kind: 'clip' | 'screenshot'): MediaItem[] {
+function media(items: unknown, kind: 'clip' | 'screenshot', recording = false): MediaItem[] {
   return (Array.isArray(items) ? items : []).map((raw) => {
     const item = raw as Json
     return {
@@ -201,6 +204,8 @@ function media(items: unknown, kind: 'clip' | 'screenshot'): MediaItem[] {
       thumbnail: item.thumbnail ? fileName(String(item.thumbnail)) : '',
       folder: String(item.folder ?? ''),
       kind,
+      recording: recording || Boolean(item.recording),
+      hdr: Boolean(item.hdr),
     }
   })
 }
@@ -220,6 +225,16 @@ export const engine = {
   screenshot: (format: 'png' | 'jpg' = 'png') => call<{ file: string }>('screenshot.take', { format }),
 
   clips: () => call('clips.list').then((data) => media(data, 'clip')),
+  recordings: () => call('recordings.list').then((data) => media(data, 'clip', true)),
+  // Every saved video for the editor and Timeline libraries: clips and recordings are separate tabs
+  // in the panel, one video list where both can be edited and joined.
+  videos: async () => {
+    const [clips, recordings] = await Promise.all([
+      call('clips.list').then((data) => media(data, 'clip')),
+      call('recordings.list').then((data) => media(data, 'clip', true)),
+    ])
+    return [...clips, ...recordings].sort((a, b) => b.mtime - a.mtime)
+  },
   screenshots: () => call('screenshots.list').then((data) => media(data, 'screenshot')),
   rename: (item: MediaItem, name: string) =>
     call<{ file: string }>(item.kind === 'clip' ? 'clips.rename' : 'screenshots.rename', { file: item.file, name }),
@@ -242,10 +257,12 @@ export const engine = {
   // The ordinary preview plays a session as it was recorded. Its Trim button opens the Timeline over the game.
   timeline: (session: string) =>
     call<Json>('timeline.get', { session, list: true }).then((data) => {
-      const reply = fromEngine<Omit<TimelineFootage, 'title'> & { sessions?: { id: string; title: string }[] }>(data)
+      const reply = fromEngine<Omit<TimelineFootage, 'title'> & { sessions?: { id: string; title: string; hdr?: boolean }[] }>(data)
+      const found = (reply.sessions ?? []).find((entry) => entry.id === reply.session)
       return {
         ...reply,
-        title: (reply.sessions ?? []).find((entry) => entry.id === reply.session)?.title ?? '',
+        title: found?.title ?? '',
+        hdr: Boolean(found?.hdr ?? reply.hdr),
       } satisfies TimelineFootage
     }),
   openTimeline: (session: string) => call('timeline.open', { session }),

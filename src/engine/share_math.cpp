@@ -92,7 +92,7 @@ ShareFit share_fit(double duration_seconds, int64_t source_bytes, int source_wid
     return fit;
   }
   // One AAC track at 128 kbit/s: the mix, which is the track Discord's player plays.
-  fit.audio_kbps = 128;
+  fit.audio_kbps = kShareAudioKbps;
   const double budget = static_cast<double>(limit_bytes) * 8.0 / 1000.0 * 0.92 / duration_seconds;
   const double video = budget - fit.audio_kbps;
   // The steps on the short side, from the clip's own size down. The floor is the rate below which a
@@ -150,6 +150,35 @@ ShareFit share_fit_smaller(const ShareFit& fit) {
   smaller.audio_kbps = fit.audio_kbps;
   smaller.fits = true;
   return smaller;
+}
+
+ShareFit share_fit_reencode(double duration_seconds, int source_width, int source_height, int64_t limit_bytes) {
+  // Zero source bytes skips share_fit's copy shortcut: the rate is planned for a real encode.
+  return share_fit(duration_seconds, 0, source_width, source_height, limit_bytes);
+}
+
+bool share_has_stems(int audio_streams) { return audio_streams > 1; }
+
+bool share_video_copyable(const std::string& video_codec) {
+  return video_codec == "h264" || video_codec == "hevc" || video_codec == "av1" || video_codec == "mpeg4";
+}
+
+ShareFitAction share_fit_action(bool fits_limit, int audio_streams, bool video_copyable) {
+  if (!fits_limit || audio_streams < 0) return ShareFitAction::reencode;
+  if (!share_has_stems(audio_streams)) return ShareFitAction::copy;
+  return video_copyable ? ShareFitAction::remux : ShareFitAction::reencode;
+}
+
+bool share_is_image_path(const std::string& path) {
+  const size_t slash = path.find_last_of("\\/");
+  const size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return false;
+  const std::string extension = lower(path.substr(dot));
+  return extension == ".png" || extension == ".jpg" || extension == ".jpeg";
+}
+
+bool share_probe_trusted(bool probe_ok, int audio_stream_count) {
+  return probe_ok && audio_stream_count >= 0;
 }
 
 bool discord_webhook_valid(const std::string& url) {  size_t from = 0, to = 0;

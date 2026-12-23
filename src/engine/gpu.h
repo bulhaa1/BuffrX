@@ -8,6 +8,18 @@
 
 namespace bx {
 
+struct GpuLuid {
+  uint32_t low = 0;
+  int32_t high = 0;
+  bool known = false;
+};
+// Caller owns the graphics context and device lifetime.
+GpuLuid gpu_device_luid(void* device);
+std::string gpu_luid_text(GpuLuid luid);
+inline bool same_gpu_luid(GpuLuid a, GpuLuid b) {
+  return a.known && b.known && a.low == b.low && a.high == b.high;
+}
+
 // 0x10DE NVIDIA, 0x1002 AMD/ATI, 0x8086 Intel; anything else is "other".
 std::string gpu_vendor_from_id(uint32_t vendor_id);
 
@@ -37,8 +49,13 @@ struct GpuAdapterInfo {
   uint32_t device_id = 0;
   std::string name;
   std::string driver;
+  GpuLuid luid;
 };
 std::vector<GpuAdapterInfo> gpu_adapters();
+inline int find_gpu_adapter(const std::vector<GpuAdapterInfo>& adapters, GpuLuid luid) {
+  for (const auto& adapter : adapters) if (same_gpu_luid(adapter.luid, luid)) return adapter.index;
+  return -1;
+}
 
 // The adapter libobs is given. A display capture needs the adapter its display hangs off; anything else
 // (a game, a window) runs on the card with the most memory, which on a laptop is the discrete one and not

@@ -50,6 +50,20 @@ inline std::string wide_to_utf8(const std::wstring& text) {
 // The same path as Windows' own UTF-16, for the APIs that take a wide string (WIC, the DLL directory).
 inline std::wstring wide_path(const std::string& path) { return utf8_to_wide(path); }
 
+// Runs a file operation, and runs it again for a moment if another reader holds the file. A clip is
+// opened briefly by the engine itself - its length is read after a save, a thumbnail is decoded when a
+// card scrolls into view - and FFmpeg opens without sharing delete, so a rename or a delete landing in
+// that instant failed with "could not be renamed" although nothing was wrong. A virus scanner does the same to a new program file.
+template <typename Operation>
+bool retry_while_shared(Operation operation, int retries = 20) {
+  for (int attempt = 0;; ++attempt) {
+    if (operation()) return true;
+    const DWORD error = GetLastError();
+    if ((error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) || attempt >= retries) return false;
+    Sleep(100);
+  }
+}
+
 // Writes `text` to `path` through a unique temporary beside it, then moves it into place. Returns false
 // when the temporary could not be made, the write came up short (a full disk) or the move failed; the
 // temporary is deleted and whatever was at `path` is left untouched. Callers say why in their own words.

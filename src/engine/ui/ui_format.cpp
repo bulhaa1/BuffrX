@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <iterator>
 #include <string>
@@ -49,6 +50,8 @@ std::string format_span(double seconds) {
   return rest ? std::to_string(minutes) + "m " + std::to_string(rest) + "s" : std::to_string(minutes) + "m";
 }
 
+bool capture_delivers(const std::string& method) { return !method.empty() && method != "none" && method != "pending"; }
+
 std::string format_ago(int64_t unix_seconds, int64_t now_unix_seconds) {
   if (unix_seconds <= 0) return {};
   const int64_t elapsed = now_unix_seconds > unix_seconds ? now_unix_seconds - unix_seconds : 0;
@@ -78,7 +81,23 @@ std::string format_bytes(double value) {
   return text;
 }
 
-std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds) {
+std::string short_title(const std::string& stem) {
+  static const char shape[] = "dddd-dd-dd?dd-dd-dd";  // d: a digit, ?: what parts the date from the time
+  constexpr size_t length = sizeof(shape) - 1;
+  for (size_t at = 0; at + length <= stem.size(); ++at) {
+    size_t i = 0;
+    for (; i < length; ++i) {
+      const char c = stem[at + i], want = shape[i];
+      if (want == 'd' ? c < '0' || c > '9' : want == '?' ? !std::strchr(" _T-", c) || !c : c != want) break;
+    }
+    if (i < length) continue;
+    const size_t end = stem.find_last_not_of(" _-", at ? at - 1 : 0);
+    return at == 0 || end == std::string::npos ? stem : stem.substr(0, end + 1);
+  }
+  return stem;
+}
+
+std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds, bool with_time) {
   if (unix_seconds <= 0) return std::string();
   std::time_t when = static_cast<std::time_t>(unix_seconds), now = static_cast<std::time_t>(now_unix_seconds);
   std::tm at{}, today{};
@@ -87,8 +106,8 @@ std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds) {
   auto same_day = [](const std::tm& a, const std::tm& b) {
     return a.tm_year == b.tm_year && a.tm_yday == b.tm_yday;
   };
-  if (same_day(at, today)) {
-    // The time of day in the user's own format ("12:46 PM", "12:46").
+  // The time of day in the user's own format ("12:46 PM", "12:46").
+  auto time_of_day = [&at]() -> std::string {
     SYSTEMTIME system{};
     system.wYear = static_cast<WORD>(at.tm_year + 1900);
     system.wMonth = static_cast<WORD>(at.tm_mon + 1);
@@ -104,16 +123,18 @@ std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds) {
     char text[16];
     std::snprintf(text, sizeof(text), "%d:%02d", at.tm_hour, at.tm_min);
     return text;
-  }
+  };
+  if (same_day(at, today)) return time_of_day();
+  const std::string tail = with_time ? ", " + time_of_day() : std::string();
   std::tm yesterday = today;
   yesterday.tm_mday -= 1;
   yesterday.tm_isdst = -1;
   std::time_t yesterday_time = std::mktime(&yesterday);
   std::tm yesterday_local{};
   localtime_s(&yesterday_local, &yesterday_time);
-  if (same_day(at, yesterday_local)) return "Yesterday";
+  if (same_day(at, yesterday_local)) return "Yesterday" + std::string(tail);
   static const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  return std::string(months[at.tm_mon]) + " " + std::to_string(at.tm_mday);
+  return std::string(months[at.tm_mon]) + " " + std::to_string(at.tm_mday) + tail;
 }
 
 namespace {
@@ -313,12 +334,18 @@ StatusLine status_line(const Json& status, bool connected) {
     line.text = "Stopping the buffer\xE2\x80\xA6";
   } else if (status["game_wait"].as_bool()) {
     line.tone = Tone::idle;
-    line.text = "Waiting for a game";
+    line.text = "Games only: waiting for a game";
   } else {
     line.tone = Tone::idle;
     line.text = "Buffer paused";
   }
   return line;
+}
+
+buffrx::GameOnlyShow game_only_state(const Json& status, const Json& config) {
+  const std::string state = status["buffer_state"].as_string("off");
+  return buffrx::game_only_show(config["game_only"].as_bool() && config["auto_game_capture"].as_bool(), state == "on",
+                                state == "starting", status["game_wait"].as_bool());
 }
 
 std::string rename_problem(const std::string& name) {
@@ -494,7 +521,7 @@ TimelineStatus timeline_status(const std::string& state, const std::string& game
   if (state == "writing") {
     status.tone = 1;
     status.headline = game.empty() ? "Recording the desktop" : "Recording " + game;
-    status.detail = "Keeping " + kept + " on the disk. Desktop and microphone sound are included unless muted.";
+    status.detail = "Keeping " + kept + " on the disk. Sound and microphone are included unless muted.";
   } else if (state == "paused_no_game") {
     status.tone = 2;
     status.headline = "Waiting for a game";

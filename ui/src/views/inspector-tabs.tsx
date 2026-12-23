@@ -1,19 +1,20 @@
-// What each tab of the editor's inspector holds. Edit, Color and Speed change the active clip and write
-// through `update`; Export is the one place the whole sequence is saved from.
+// What each tab of the editor's inspector holds. Edit, Color and Effects change the clips; Export sets how
+// the sequence is saved and shows the save's progress. Sound is in the mixer pane (Mixer.tsx).
 
 import clsx from 'clsx'
-import { useEffect, useRef } from 'react'
-import { Button, Segmented, Select, Slider, StepSlider } from '../components/ui'
-import { Icon } from '../components/icons'
-import { audioDefaults, audioIsEdited, audioLayout, audioRows, isUnknownMultitrack, mixLockReason, trackName, wheelLevel, type AudioRow } from '../lib/audio'
+import { Button, Segmented, Select, Slider } from '../components/ui'
+import { Icon, type IconName } from '../components/icons'
 import { duration, fileName } from '../lib/format'
-import { clipOutputLength, FLAT, type Crop, type Grade, type SequenceClip } from '../lib/sequence'
+import type { HdrExportChoice, HdrExportPlan } from '../lib/hdr-export'
+import { clipOutputLength, clipVideoColor, type Crop, type SequenceClip } from '../lib/sequence'
+import { COLOR_KEYS, EFFECT_KEYS, hasColor, LIGHT_KEYS, type Look } from '../lib/look'
 import { keptLength } from '../lib/segments'
+import { sizeText, type MakeFor } from '../lib/export_size'
 import { ASPECTS, QUALITY, SPEEDS } from './editor-parts'
 
-/** A change to the look every clip shares: the colour grade, or the crop (a shape for each clip to centre, or a frame placed on the active one). */
+/** A change to the picture: colour and effects (on one clip or all), or the crop every clip shares. */
 export interface LookPatch {
-  grade?: Grade
+  look?: Partial<Look>
   aspect?: string
   ratio?: number | null
   crop?: Crop
@@ -27,8 +28,8 @@ export function NothingToEdit() {
 export function Section({ title, aside, children }: { title: string; aside?: React.ReactNode; children: React.ReactNode }) {
   return (
     <div className="inspector-section">
-      <div className="mb-2 flex h-6 items-center justify-between">
-        <span className="label">{title}</span>
+      <div className="mb-2.5 flex min-h-6 items-center justify-between gap-2">
+        <span className="section-title">{title}</span>
         {aside}
       </div>
       {children}
@@ -36,308 +37,144 @@ export function Section({ title, aside, children }: { title: string; aside?: Rea
   )
 }
 
-/** A channel's level: a native range laid flat across its row, so the arrows, Home/End and Page keys reach it
- *  without a second keyboard path. The track fills to the level in the accent (index.css, .fader-h), so the
- *  value reads at a glance; the percentage sits beside it.
- *
- *  The wheel belongs to the fader and its value, never to the pane: one notch is five points, and a
- *  trackpad's small deltas add up before the level moves (lib/audio.ts `wheelLevel`). The listener is
- *  attached to the element itself because React's wheel handler runs in the root's passive listener,
- *  where `preventDefault` is refused - and the pane must not scroll with the same gesture. */
-function Fader({ name, track, value, muted, onChange }: {
-  name: string
-  /** The track's ordinal in the file: the timeline's lane points at this control. Absent for the combined level. */
-  track?: number
-  /** 0..200, as the percentage the person sees. */
-  value: number
-  /** Drawn dim: the level is kept, but nothing of this channel is heard. */
-  muted: boolean
-  onChange: (value: number) => void
-}) {
-  const area = useRef<HTMLInputElement>(null)
-  const carried = useRef(0)
-  const shown = useRef(value)
-  shown.current = value
-  const write = useRef(onChange)
-  write.current = onChange
-  useEffect(() => {
-    const element = area.current
-    if (!element) return
-    const onWheel = (event: WheelEvent) => {
-      // A sideways or empty gesture belongs to the pane; so does a zoom gesture. Only a plain vertical
-      // wheel over the level is the level's.
-      if (!event.deltaY || event.ctrlKey || event.metaKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
-      const next = wheelLevel(shown.current, carried.current, event.deltaY, event.deltaMode)
-      carried.current = next.carried
-      event.preventDefault()
-      event.stopPropagation()
-      // A gesture that did not cross a notch writes nothing: the edit is not touched by a scroll that
-      // did not move the level, so no undo step and no gain is written for it.
-      if (next.value !== shown.current) {
-        // Taken here as well as on the next render, so two notches within one frame both count.
-        shown.current = next.value
-        write.current(next.value)
-      }
-    }
-    element.addEventListener('wheel', onWheel, { passive: false })
-    return () => element.removeEventListener('wheel', onWheel)
-  }, [])
-  return (
-    <input
-      ref={area}
-      type="range"
-      data-audio-track={track}
-      className={clsx('fader fader-h block h-4 w-full min-w-0', muted && 'opacity-45')}
-      style={{ '--fill': `${value / 2}%` } as React.CSSProperties}
-      aria-label={`Volume of ${name}`}
-      aria-valuetext={value === 0 ? 'Mute' : `${value}%`}
-      title={`Volume of ${name}: drag, or scroll over it`}
-      min={0}
-      max={200}
-      step={5}
-      value={value}
-      onChange={(event) => onChange(Number(event.target.value))}
-    />
-  )
-}
-
-/** One channel of the clip's mixer: its name, the percentage and the toggles on one line, and the level across the
- *  whole width under them, so the slider is as long as the pane allows. Every channel has the same two lines, so
- *  names, values, buttons and levels line up down the list. */
-function ChannelRow({ name, track, value, muted, soloed, onChange, children, strong }: {
-  name: string
-  track?: number
-  value: number
-  muted: boolean
-  soloed?: boolean
-  onChange: (value: number) => void
-  /** The row's toggles, at its right end. */
-  children?: React.ReactNode
-  /** The combined row: its name in ink, the sources under it a step quieter. */
-  strong?: boolean
+/** Choices as large cells, each with a picture of what it does. */
+export function Tiles<T extends string>({ label, value, onChange, options }: {
+  label: string
+  value: T
+  onChange: (value: T) => void
+  options: { value: T; label: string; art: React.ReactNode; hint?: string }[]
 }) {
   return (
-    <div data-muted={muted || undefined} className={clsx('flex flex-col gap-1 px-2.5 pb-2 pt-1.5', soloed && 'bg-accent-soft')}>
-      <div className="flex h-7 items-center gap-2">
-        <span
-          className={clsx('min-w-0 flex-1 truncate text-[12px] font-bold leading-none', muted ? 'text-warn' : soloed ? 'text-accent' : strong ? 'text-ink' : 'text-muted')}
-          title={name}
-        >
-          {name}
-        </span>
-        <span className={clsx('num shrink-0 text-right text-[12px] leading-none', muted ? 'text-warn' : 'text-ink')} title="Scroll over the level to set it">
-          {muted ? 'MUTED' : `${value}%`}
-        </span>
-        <div className="flex shrink-0 items-center gap-0.5">{children}</div>
-      </div>
-      <Fader name={name} track={track} value={value} muted={muted} onChange={onChange} />
+    <div role="radiogroup" aria-label={label} className="grid grid-cols-3 gap-1.5">
+      {options.map((option) => (
+        <button type="button" key={option.value} role="radio" aria-checked={option.value === value} className="editor-tile" onClick={() => onChange(option.value)}>
+          <span className="grid h-7 place-items-center">{option.art}</span>
+          <b>{option.label}</b>
+          {option.hint && <span>{option.hint}</span>}
+        </button>
+      ))}
     </div>
   )
 }
 
-/** A square toggle on a channel row: pressed draws it in its colour, at rest it is a quiet icon. */
-function RowToggle({ icon, pressed, tone, label, title, onPress }: {
-  icon: 'speaker' | 'speakerOff' | 'eye' | 'chevronDown' | 'chevronRight'
-  pressed: boolean
-  tone: 'warn' | 'accent' | 'plain'
-  label: string
-  title: string
-  onPress: () => void
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={tone === 'plain' ? undefined : pressed}
-      aria-expanded={tone === 'plain' ? pressed : undefined}
-      aria-label={label}
-      title={title}
-      onClick={onPress}
-      className={clsx(
-        'grid h-7 w-7 place-items-center border transition-colors duration-[var(--bx-dur-fast)]',
-        pressed && tone === 'warn' ? 'border-warn bg-warn-soft text-warn'
-          : pressed && tone === 'accent' ? 'border-accent bg-accent-soft text-accent'
-            : 'border-transparent text-muted hover:bg-raised hover:text-ink',
-      )}
-    >
-      <Icon name={icon} size={14} />
-    </button>
-  )
+/** A crop shape drawn as the rectangle it keeps. */
+export function Shape({ ratio, dashed }: { ratio: number; dashed?: boolean }) {
+  const width = Math.round(Math.min(34, 26 * ratio))
+  const height = Math.round(width / ratio)
+  return <span aria-hidden className={clsx('block border-2 border-current', dashed && 'border-dashed')} style={{ width, height }} />
 }
 
-export function EditTab({ clip, update, look, audioExpanded, onAudioExpanded }: {
+export function EditTab({ clip, look, update }: {
   clip: SequenceClip
-  update: (patch: Partial<SequenceClip>) => void
   look: (patch: LookPatch) => void
-  /** The one audio fold, shared with the timeline: closed is one combined level, open is one card per source. */
-  audioExpanded: boolean
-  onAudioExpanded: (open: boolean) => void
+  update: (patch: Partial<SequenceClip>) => void
 }) {
   const cropOn = clip.aspect !== 'off'
   const cropping = clip.crop.width > 0 && (clip.crop.width < clip.width || clip.crop.height < clip.height)
-  return (
-    <div className="editor-sections">
-      <Section title="Crop · all clips" aside={<span className="num text-[13px] text-muted">{cropping ? `${clip.crop.width}×${clip.crop.height}` : `${clip.width}×${clip.height}`}</span>}>
-        <Segmented
-          label="Crop shape"
-          size="sm"
-          className="flex w-full [&>button]:flex-1 [&>button]:px-0"
-          value={clip.aspect}
-          onChange={(value) => look({ aspect: value, ratio: ASPECTS.find((a) => a.value === value)?.ratio ?? null })}
-          options={ASPECTS.map((a) => ({ value: a.value, label: a.label }))}
-        />
-        {cropOn && <div className="mt-2 text-[13px] leading-relaxed text-muted">Drag the frame on the picture to place it.</div>}
-        {cropping && (
-          <svg viewBox={`0 0 ${clip.width} ${clip.height}`} preserveAspectRatio="xMidYMid meet" style={{ aspectRatio: `${clip.width} / ${clip.height}` }} className="mt-3 w-full border border-line bg-canvas text-line-strong" aria-label="The frame this clip keeps">
-            <rect x="1" y="1" width={Math.max(1, clip.width - 2)} height={Math.max(1, clip.height - 2)} className="fill-raised" stroke="currentColor" strokeWidth={1} vectorEffect="non-scaling-stroke" />
-            <rect x={clip.crop.x} y={clip.crop.y} width={clip.crop.width} height={clip.crop.height} className="text-accent" fill="none" stroke="currentColor" strokeWidth={2} vectorEffect="non-scaling-stroke" />
-          </svg>
-        )}
-      </Section>
-      {clip.audio.length > 0 && (() => {
-        const layout = audioLayout(clip.audio)
-        const rows = audioRows(clip.audio, layout)
-        const strips = rows.filter((row) => row.kind === 'source')
-        const locked = rows.filter((row) => row.kind === 'locked')
-        const reason = mixLockReason(layout)
-        const defaults = audioDefaults(clip.audio)
-        const changed = audioIsEdited(clip.audio, clip.volumes, clip.muted, clip.master) || clip.solo.some(Boolean)
-        const toggle = (list: boolean[], index: number) => list.map((on, i) => (i === index ? !on : on))
-        // The overall level is one control for what the clip plays now, never a guess at a hidden mix.
-        // A locked mix keeps its truthful restriction: no master control is offered that the export refuses.
-        const combined = Math.round((clip.master ?? 1) * 100)
-        const setCombined = (value: number) => update({ master: value / 100 })
-        const hasSources = strips.length > 0
-        const expands = strips.length > 1
-        const showSources = expands && audioExpanded
-        const listening = strips.filter(({ index }) => clip.solo[index])
-        const listeningNames = listening.map(({ track, index }) => trackName(track, index)).join(', ')
-        // One row per source, all in one bordered list: the combined level first when there is more than one
-        // source, with the fold that shows the sources under it. The eye is offered only when more than one plays.
-        const renderStrip = ({ track, index }: AudioRow) => {
-          const name = trackName(track, index)
-          const muted = !!clip.muted[index]
-          const soloed = !!clip.solo[index]
-          const percent = Math.round((clip.volumes[index] ?? 1) * 100)
-          const set = (value: number) => update({ volumes: clip.volumes.map((x, i) => (i === index ? value / 100 : x)) })
-          return (
-            <ChannelRow key={track.index} name={name} track={index} value={percent} muted={muted} soloed={soloed} onChange={set} strong={!expands}>
-              <RowToggle
-                icon={muted ? 'speakerOff' : 'speaker'}
-                pressed={muted}
-                tone="warn"
-                label={`Mute ${name}`}
-                title={`${muted ? 'Unmute' : 'Mute'} ${name}: applies to the preview and saved file`}
-                onPress={() => update({ muted: toggle(clip.muted, index) })}
-              />
-              {expands && (
-                <RowToggle
-                  icon="eye"
-                  pressed={soloed}
-                  tone="accent"
-                  label={`Listen alone to ${name}`}
-                  title={`${soloed ? 'Stop listening alone to' : 'Listen alone to'} ${name} (preview only)`}
-                  onPress={() => update({ solo: toggle(clip.solo, index) })}
-                />
-              )}
-            </ChannelRow>
-          )
-        }
-        return (
-          <Section
-            title="Audio"
-            aside={<Button variant="ghost" className="!h-6" isDisabled={!changed} onPress={() => update(defaults)}>Reset</Button>}
-          >
-            {rows.length === 0 && <p className="text-[13px] leading-relaxed text-muted">No sound on this file's tracks.</p>}
-            {isUnknownMultitrack(clip.audio) && (
-              <p className="mb-2 text-[12px] leading-snug text-muted" title="These tracks are independent and have no labels. Unmute another track to mix it in.">
-                Unlabelled tracks. Track 1 plays first.
-              </p>
-            )}
-            {hasSources && (
-              <div
-                className="divide-y divide-line border border-line bg-canvas"
-                title={`Levels and mutes are saved${rows.some((row) => row.kind === 'derived') ? ', and the saved file combines these tracks' : ''}.${expands ? ' The eye plays one source alone, in the preview only.' : ''}`}
-              >
-                {expands && (
-                  <ChannelRow name="Combined" value={combined} muted={false} onChange={setCombined} strong>
-                    <RowToggle
-                      icon={audioExpanded ? 'chevronDown' : 'chevronRight'}
-                      pressed={audioExpanded}
-                      tone="plain"
-                      label={`${audioExpanded ? 'Hide' : 'Show'} the ${strips.length} audio sources`}
-                      title={`${audioExpanded ? 'Hide' : 'Show'} each source (${strips.length})`}
-                      onPress={() => onAudioExpanded(!audioExpanded)}
-                    />
-                    {/* The eye's width, so the combined percentage lines up with each source's. */}
-                    <span className="w-7" aria-hidden="true" />
-                  </ChannelRow>
-                )}
-                {(!expands || showSources) && strips.map(renderStrip)}
-              </div>
-            )}
-            {listening.length > 0 && (
-              <div className="mt-2 flex items-center justify-between gap-2 border border-accent bg-accent-soft px-2 py-1 text-[12px] text-accent" role="status">
-                <span className="min-w-0 truncate" title={`Preview only: ${listeningNames}`}>Preview only: {listeningNames}</span>
-                <button type="button" className="btn btn-ghost !h-6 shrink-0 !px-1" onClick={() => update({ solo: clip.solo.map(() => false) })}>Clear</button>
-              </div>
-            )}
-            {locked.length > 0 && (
-              <div className="mt-2 flex flex-col gap-1">
-                {locked.map((row) => (
-                  <div key={row.index} className="flex items-center justify-between gap-2 text-[13px] leading-snug text-muted">
-                    <span className="min-w-0 break-words" title={trackName(row.track, row.index)}>{trackName(row.track, row.index)}</span>
-                    <span className="shrink-0 text-faint">Levels locked</span>
-                  </div>
-                ))}
-              </div>
-            )}
-            {reason && <p className="mt-2 text-[13px] leading-snug text-muted">{reason}</p>}
-          </Section>
-        )
-      })()}
-    </div>
-  )
-}
-
-export function ColorTab({ clip, look }: { clip: SequenceClip; look: (patch: LookPatch) => void }) {
-  const graded = clip.grade.brightness !== 100 || clip.grade.contrast !== 100 || clip.grade.saturation !== 100
-  return (
-    <div className="editor-sections">
-      <Section title="Color · all clips" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!graded} onPress={() => look({ grade: FLAT })}>Reset</Button>}>
-        <div className="flex flex-col gap-1.5">
-          {(['brightness', 'contrast', 'saturation'] as const).map((key) => (
-            <div key={key} className="flex items-center gap-3">
-              <span className="label w-[92px] shrink-0">{key}</span>
-              <Slider
-                label={key}
-                value={clip.grade[key]}
-                min={0}
-                max={200}
-                step={5}
-                onChange={(value) => look({ grade: { ...clip.grade, [key]: value } })}
-                onCommit={(value) => look({ grade: { ...clip.grade, [key]: value } })}
-                format={(value) => `${value}%`}
-                className="flex-1"
-              />
-            </div>
-          ))}
-        </div>
-      </Section>
-    </div>
-  )
-}
-
-export function SpeedTab({ clip, update }: { clip: SequenceClip; update: (patch: Partial<SequenceClip>) => void }) {
   const retimed = clip.speed !== 1
   return (
     <div className="editor-sections">
-      <Section title="Speed" aside={<span className="num text-[13px] text-muted">{duration(keptLength(clip.parts))}{retimed && ` → ${duration(clipOutputLength(clip))}`}</span>}>
-        <StepSlider label="Speed" value={String(clip.speed)} onChange={(value) => update({ speed: Number(value) })} options={SPEEDS.map((s) => ({ value: String(s), label: `${s}x` }))} />
-        <p className="mt-3 text-[13px] leading-relaxed text-muted">One speed for the whole clip. Split it first to give each part its own.</p>
+      <Section title="Crop · all clips" aside={<span className="num text-[12px] text-muted">{cropping ? `${clip.crop.width}×${clip.crop.height}` : `${clip.width}×${clip.height}`}</span>}>
+        <Tiles
+          label="Crop shape"
+          value={clip.aspect}
+          onChange={(value) => look({ aspect: value, ratio: ASPECTS.find((a) => a.value === value)?.ratio ?? null })}
+          options={ASPECTS.map((a) => ({ value: a.value, label: a.label, art: <Shape ratio={a.ratio ?? (clip.width / clip.height || 16 / 9)} dashed={a.ratio === null} /> }))}
+        />
+        {cropOn && <div className="mt-2 text-[12px] text-muted">Drag the frame on the picture.</div>}
+      </Section>
+      <Section title="Speed" aside={<span className="num text-[12px] text-muted">{duration(keptLength(clip.parts))}{retimed && <b className="text-accent"> → {duration(clipOutputLength(clip))}</b>}</span>}>
+        <Segmented label="Speed" className="editor-chips" value={String(clip.speed)} onChange={(value) => update({ speed: Number(value) })} options={SPEEDS.map((value) => ({ value: String(value), label: `${value}×` }))} />
       </Section>
     </div>
   )
 }
+
+/** Which clips a slider changes. */
+export type Scope = 'one' | 'all'
+
+function ScopeChoice({ scope, onScope }: { scope: Scope; onScope: (scope: Scope) => void }) {
+  return (
+    <div className="inspector-section !pb-0">
+      <Segmented label="Apply to" className="editor-chips" value={scope} onChange={onScope} options={[{ value: 'all', label: 'All clips' }, { value: 'one', label: 'This clip' }]} />
+    </div>
+  )
+}
+
+/** The colours a slider moves between, where it has a direction worth seeing. */
+const TRACKS: Partial<Record<keyof Look, string>> = {
+  exp: 'linear-gradient(90deg, #111, #eee)',
+  temp: 'linear-gradient(90deg, #3d7bff, #777, #ff9a3d)',
+  tint: 'linear-gradient(90deg, #3ecf6a, #777, #e25bd0)',
+  vib: 'linear-gradient(90deg, #777, #ff5d5d, #ffd23d, #4ad6a0)',
+  sat: 'linear-gradient(90deg, #777, #ff4d5e)',
+}
+
+function LookSliders({ keys, clip, min, look }: { keys: readonly (readonly [keyof Look, string])[]; clip: SequenceClip; min: number; look: (patch: LookPatch) => void }) {
+  return (
+    <div className="flex flex-col gap-2.5">
+      {keys.map(([key, name]) => (
+        <div key={key} onDoubleClick={() => look({ look: { [key]: 0 } })}>
+          <div className="flex items-baseline justify-between">
+            <span className={clsx('text-[12px] font-bold', clip.look[key] ? 'text-ink' : 'text-muted')}>{name}</span>
+            <span className={clsx('num text-[12px] font-bold', clip.look[key] ? 'text-accent' : 'text-faint')}>{min < 0 && clip.look[key] > 0 ? `+${clip.look[key]}` : clip.look[key]}</span>
+          </div>
+          <Slider
+            label={name}
+            value={clip.look[key]}
+            min={min}
+            max={100}
+            step={5}
+            centred={min < 0}
+            track={TRACKS[key]}
+            onChange={(value) => look({ look: { [key]: value } })}
+            onCommit={(value) => look({ look: { [key]: value } })}
+          />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+interface LookTab {
+  clip: SequenceClip
+  look: (patch: LookPatch) => void
+  scope: Scope
+  onScope: (scope: Scope) => void
+}
+
+const HDR_NOTE = <p className="mt-3 text-[12px] leading-relaxed text-muted">An HDR clip with a look saves in SDR.</p>
+const isHdr = (clip: SequenceClip) => ['hdr', 'pq', 'hlg'].includes(clipVideoColor(clip).classification)
+
+export function ColorTab({ clip, look, scope, onScope }: LookTab) {
+  const reset = [...LIGHT_KEYS, ...COLOR_KEYS].map(([key]) => [key, 0])
+  return (
+    <div className="editor-sections">
+      <ScopeChoice scope={scope} onScope={onScope} />
+      <Section title="Light">
+        <LookSliders keys={LIGHT_KEYS} clip={clip} min={-100} look={look} />
+      </Section>
+      <Section title="Color" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!hasColor(clip.look)} onPress={() => look({ look: Object.fromEntries(reset) })}>Reset</Button>}>
+        <LookSliders keys={COLOR_KEYS} clip={clip} min={-100} look={look} />
+        {isHdr(clip) && HDR_NOTE}
+      </Section>
+    </div>
+  )
+}
+
+export function EffectsTab({ clip, look, scope, onScope }: LookTab) {
+  const set = EFFECT_KEYS.some(([key]) => clip.look[key] > 0)
+  return (
+    <div className="editor-sections">
+      <ScopeChoice scope={scope} onScope={onScope} />
+      <Section title="Effects" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!set} onPress={() => look({ look: Object.fromEntries(EFFECT_KEYS.map(([key]) => [key, 0])) })}>Reset</Button>}>
+        <LookSliders keys={EFFECT_KEYS} clip={clip} min={0} look={look} />
+      </Section>
+    </div>
+  )
+}
+
+export type { MakeFor }
 
 export interface ExportPanel {
   clips: number
@@ -347,14 +184,22 @@ export interface ExportPanel {
   onName: (value: string) => void
   /** Why the typed name cannot be saved; empty when it can. */
   nameError: string
+  /** Where the file is headed; it sets the shape and the size. */
+  makeFor: MakeFor
+  onMakeFor: (value: MakeFor) => void
   quality: number
   onQuality: (value: number) => void
   resolution: string
   onResolution: (value: string) => void
+  hdr: HdrExportPlan
+  hdrChoice: HdrExportChoice
+  onHdrChoice: (value: HdrExportChoice) => void
   /** The picture that sets the output shape, for the size choices. */
   frameHeight: number
   frameWidth: number
   exportable: boolean
+  /** About how many bytes the save will come to; 0 when it cannot be said. */
+  estimate: number
   busy: boolean
   clipsDir: string
   /** Why the sequence cannot be joined, when it cannot. */
@@ -362,8 +207,8 @@ export interface ExportPanel {
   replacing: boolean
   progress: { id: number; value: number }[]
   onCancel: (id: number) => void
-  onSave: (share: boolean) => void
   onReplace: () => void
+  onSave: (share: boolean) => void
   done: string | null
   doneStale: boolean
   doneShareable: boolean
@@ -377,10 +222,21 @@ export function ExportTab(p: ExportPanel) {
   return (
     <div className="editor-sections flex min-h-full flex-col">
       <div inert={p.replacing} className="flex-1">
-        <Section title="Quality">
-          <Select label="Quality" value={p.quality} onChange={p.onQuality} options={QUALITY.map((q) => ({ value: q.value, label: q.label, hint: q.hint }))} className="w-full" />
+        <Section title="Make it for">
+          <Tiles
+            label="Make it for"
+            value={p.makeFor}
+            onChange={p.onMakeFor}
+            options={([['original', 'Original', 'film', 'As edited'], ['discord', 'Discord', 'share', 'Under 10 MB'], ['shorts', 'Shorts', 'crop', '9:16 tall']] as [MakeFor, string, IconName, string][])
+              .map(([value, label, icon, hint]) => ({ value, label, hint, art: <Icon name={icon} size={20} /> }))}
+          />
         </Section>
-        <Section title="Size">
+        {p.makeFor !== 'discord' && (
+          <Section title="Quality">
+            <Select label="Quality" value={p.quality} onChange={p.onQuality} options={QUALITY.map((q) => ({ value: q.value, label: q.label, hint: q.hint }))} className="w-full" />
+          </Section>
+        )}
+        {p.makeFor === 'original' && <Section title="Size">
           <Select
             label="Output size"
             value={p.resolution}
@@ -399,7 +255,23 @@ export function ExportTab(p: ExportPanel) {
               {p.clips} clips, joined in order.
             </p>
           )}
-        </Section>
+        </Section>}
+        {p.hdr.show && (
+          <Section title="HDR">
+            <Select
+              label="HDR"
+              value={p.hdr.keepAllowed ? p.hdrChoice : 'sdr'}
+              onChange={(value) => p.onHdrChoice(value as HdrExportChoice)}
+              isDisabled={!p.hdr.keepAllowed}
+              options={[
+                { value: 'keep', label: 'Keep HDR', hint: '10-bit HDR, best on HDR screens and YouTube' },
+                { value: 'sdr', label: 'SDR', hint: 'Plays the same everywhere' },
+              ]}
+              className="w-full"
+            />
+            {p.hdr.note && <p className="mt-2 text-[12px] leading-snug text-muted">{p.hdr.note}</p>}
+          </Section>
+        )}
         <Section title="File name">
           <input
             id="export-name"
@@ -414,11 +286,11 @@ export function ExportTab(p: ExportPanel) {
           />
           {p.nameError
             ? <p id="export-name-error" className="mt-2 text-[13px] leading-snug text-warn">{p.nameError}</p>
-            : <p id="export-name-hint" className="mt-2 text-[12px] leading-snug text-faint" title=".mp4 is added when it is left off.">Saved in Edits as .mp4</p>}
+            : <p id="export-name-hint" className="mt-2 text-[12px] leading-snug text-faint" title=".mp4 is added when it is left off.">Saved beside the original as .mp4</p>}
         </Section>
         {p.warning && <p className="px-3 py-3 text-[13px] leading-snug text-warn">{p.warning}</p>}
       </div>
-      <div className="editor-actions flex shrink-0 flex-col gap-2 border-t border-line p-4">
+      <div className="editor-actions sticky bottom-0 z-10 flex shrink-0 flex-col gap-2 border-t border-line p-4">
         {p.progress.length > 0 ? (
           <div className="border-2 border-accent bg-canvas p-3">
             {p.progress.map((entry) => (
@@ -436,8 +308,8 @@ export function ExportTab(p: ExportPanel) {
           </div>
         ) : (
           <>
-            <Button variant="primary" icon="save" isDisabled={!p.exportable || p.busy || !!p.nameError} onPress={() => p.onSave(false)}>Save a copy</Button>
-            <Button icon="share" isDisabled={!p.exportable || p.busy || !!p.nameError} onPress={() => p.onSave(true)}>Save & share</Button>
+            <button type="button" className="editor-save justify-center" disabled={!p.exportable || p.busy || !!p.nameError} title="Save a copy (Ctrl+S)" onClick={() => p.onSave(false)}><Icon name="save" size={15} />Save a copy{p.estimate > 0 && <span className="num opacity-70" title="About this large. Easy footage comes out smaller.">≈ {sizeText(p.estimate)}</span>}</button>
+            <button type="button" className="editor-tool is-outline justify-center" disabled={!p.exportable || p.busy || !!p.nameError} onClick={() => p.onSave(true)}><Icon name="share" size={15} />Save &amp; share</button>
             {p.canReplace && <Button variant="ghost" isDisabled={!p.exportable || p.busy} onPress={p.onReplace}>Replace original…</Button>}
             {!p.clipsDir && <div className="text-[13px] text-warn">The clips folder is unavailable. Check the engine connection.</div>}
           </>

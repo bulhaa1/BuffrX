@@ -3,12 +3,16 @@
 #include <obs.h>
 #include <windows.h>
 
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+
 #include <algorithm>
 
 #include "../shared/files.h"
 #include "../shared/log.h"
 #include "compat_report.h"
 #include "encoder_choice.h"
+#include "encoder_settings.h"
 #include "gpu.h"
 #include "libobs_guard.h"
 #include "obs_host.h"
@@ -49,13 +53,105 @@ std::string hags_state() {
   return mode == 2 ? "on" : mode == 1 ? "off" : "unknown";
 }
 
+// Channels and rate of each active sound device, as Windows mixes it: a mic on one channel of an interface shows here.
+std::string sound_device_formats() {
+  std::string text;
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  IMMDeviceEnumerator* devices = nullptr;
+  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                 reinterpret_cast<void**>(&devices))) &&
+      devices) {
+    for (const EDataFlow flow : {eRender, eCapture}) {
+      IMMDevice* preferred = nullptr;
+      LPWSTR preferred_id = nullptr;
+      if (SUCCEEDED(devices->GetDefaultAudioEndpoint(flow, eConsole, &preferred)) && preferred) preferred->GetId(&preferred_id);
+      IMMDeviceCollection* list = nullptr;
+      UINT count = 0;
+      if (SUCCEEDED(devices->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &list)) && list) list->GetCount(&count);
+      for (UINT i = 0; i < count; ++i) {
+        IMMDevice* device = nullptr;
+        if (FAILED(list->Item(i, &device)) || !device) continue;
+        LPWSTR id = nullptr;
+        device->GetId(&id);
+        IAudioClient* client = nullptr;
+        WAVEFORMATEX* format = nullptr;
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client))) && client &&
+            SUCCEEDED(client->GetMixFormat(&format)) && format) {
+          text += std::string(flow == eRender ? "output" : "input") + (id && preferred_id && !wcscmp(id, preferred_id) ? " (default)" : "") +
+                  ": " + std::to_string(format->nChannels) + " channels, " + std::to_string(format->nSamplesPerSec) + " Hz\n";
+        }
+        CoTaskMemFree(format);
+        if (client) client->Release();
+        CoTaskMemFree(id);
+        device->Release();
+      }
+      if (list) list->Release();
+      CoTaskMemFree(preferred_id);
+      if (preferred) preferred->Release();
+    }
+    devices->Release();
+  }
+  if (SUCCEEDED(com)) CoUninitialize();
+  return text.empty() ? std::string("sound devices could not be listed\n") : text;
+}
+
 }  // namespace
+
+void apply_encoder_rate_caps(obs_data* settings, obs_properties* properties, EncoderFamily family) {
+  if (!settings || !properties || (family != EncoderFamily::Qsv && family != EncoderFamily::Amf)) return;
+  const RateCap rates = capped_rates(family, obs_data_get_string(settings, "rate_control"),
+                                     static_cast<int>(obs_data_get_int(settings, "bitrate")),
+                                     static_cast<int>(obs_data_get_int(settings, "max_bitrate")));
+  if (obs_properties_get(properties, "bitrate")) obs_data_set_int(settings, "bitrate", rates.target);
+  if (obs_properties_get(properties, "max_bitrate")) obs_data_set_int(settings, "max_bitrate", rates.peak);
+}
+
+std::string support_machine_text(const std::string& data_root, const std::string& clips_dir) {
+  std::string text;
+  char cpu[128] = {0};
+  DWORD size = sizeof(cpu);
+  RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString", RRF_RT_REG_SZ,
+               nullptr, cpu, &size);
+  SYSTEM_INFO system{};
+  GetSystemInfo(&system);
+  text += std::string("processor: ") + cpu + ", " + std::to_string(system.dwNumberOfProcessors) + " threads\n";
+  MEMORYSTATUSEX memory{};
+  memory.dwLength = sizeof(memory);
+  if (GlobalMemoryStatusEx(&memory)) {
+    text += "memory: " + std::to_string(memory.ullAvailPhys >> 20) + " MB free of " + std::to_string(memory.ullTotalPhys >> 20) + " MB\n";
+  }
+  const auto free_space = [&text](const char* what, const std::string& path) {
+    ULARGE_INTEGER free{};
+    if (!path.empty() && GetDiskFreeSpaceExA(path.c_str(), &free, nullptr, nullptr)) {
+      text += std::string(what) + ": " + std::to_string(free.QuadPart >> 30) + " GB free\n";
+    } else {
+      text += std::string(what) + ": free space unknown\n";
+    }
+  };
+  free_space("clips drive", clips_dir);
+  free_space("data drive", data_root);
+  DISPLAY_DEVICEA screen{};
+  screen.cb = sizeof(screen);
+  for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &screen, 0); ++i) {
+    DEVMODEA mode{};
+    mode.dmSize = sizeof(mode);
+    if (!(screen.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) || !EnumDisplaySettingsA(screen.DeviceName, ENUM_CURRENT_SETTINGS, &mode)) {
+      continue;
+    }
+    text += std::string("screen ") + screen.DeviceName + ": " + std::to_string(mode.dmPelsWidth) + "x" +
+            std::to_string(mode.dmPelsHeight) + " at " + std::to_string(mode.dmDisplayFrequency) + " Hz" +
+            (screen.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE ? ", primary" : "") + "\n";
+  }
+  return text + sound_device_formats();
+}
 
 void ObsHost::compat_fill(CompatFacts& facts) const {
   facts.obs_version = obs_version();
   facts.windows_build = windows_build();
   facts.hags = hags_state();
   facts.libobs_adapter_reason = video_adapter_reason_;
+  facts.libobs_adapter_luid = gpu_luid_text({video_adapter_luid_low_, video_adapter_luid_high_, video_adapter_luid_known_});
+  facts.encoder_probe_note = libobs_encoder_probe_note();
   for (const GpuAdapterInfo& adapter : gpu_adapters()) {
     CompatAdapter item;
     item.index = adapter.index;
@@ -65,7 +161,7 @@ void ObsHost::compat_fill(CompatFacts& facts) const {
     item.driver = adapter.driver;
     item.dedicated_bytes = adapter.dedicated_bytes;
     item.software = adapter.software;
-    item.used_by_libobs = adapter.index == video_adapter_index_;
+    item.used_by_libobs = same_gpu_luid(adapter.luid, {video_adapter_luid_low_, video_adapter_luid_high_, video_adapter_luid_known_});
     item.outputs = adapter.outputs;
     facts.adapters.push_back(item);
   }
@@ -121,9 +217,11 @@ Json ObsHost::hardware_json() const {
   Json out = Json::object();
   std::string vendor = "other";
   std::string gpu;
+  std::string driver;
   for (const GpuAdapterInfo& adapter : gpu_adapters()) {
-    if (adapter.index != video_adapter_index_) continue;
+    if (!same_gpu_luid(adapter.luid, {video_adapter_luid_low_, video_adapter_luid_high_, video_adapter_luid_known_})) continue;
     gpu = adapter.name;
+    driver = adapter.driver;
     vendor = gpu_vendor_from_id(adapter.vendor_id);
   }
   const EncoderFamily wanted = vendor == "nvidia" ? EncoderFamily::Nvenc : vendor == "amd" ? EncoderFamily::Amf
@@ -159,9 +257,12 @@ Json ObsHost::hardware_json() const {
     if (seen_any[slot]) any.push(Json(names[slot]));
   }
   out.set("gpu", Json(gpu));
+  out.set("libobs_adapter_luid", Json(gpu_luid_text({video_adapter_luid_low_, video_adapter_luid_high_, video_adapter_luid_known_})));
   out.set("vendor", Json(vendor));
   out.set("codecs", card);
   out.set("available_codecs", any);
+  if (h264_too_wide()) out.set("h264_locked", Json(buffrx::kH264WideReason));
+  out.set("driver_notes", driver_notes_json(gpu_driver_policy_notes(vendor, driver)));
   // What the driver did to the preset BuffrX asked for (AMF lowers it at init and says so only in its settings block).
   if (video_encoder_) {
     out.set("running_id", Json(encoder_id_));

@@ -1,6 +1,6 @@
 # Builds the portable BuffrX package from the staged runtime and ui/dist.
 #
-#   powershell -File tools/package.ps1 [-Version 0.6.0] [-OutDir dist]
+#   powershell -File tools/package.ps1
 #
 # The package is not shippable until the smoke test passes *from the staged folder*: a package whose
 # engine cannot start is a broken package, and testing it where it was built proves nothing.
@@ -10,7 +10,7 @@
 # and SHA256SUMS.txt.
 
 param(
-  [string]$Version = '0.6.0',
+  [string]$Version = '0.7.0',
   [string]$OutDir = 'dist'
 )
 
@@ -103,6 +103,8 @@ $devBinaries = @(
   '^buffrx-audio-fixture\.exe$',
   '^buffrx-audio-watch-tests\.exe$',
   '^buffrx-process-audio-tests\.exe$',
+  '^buffrx-hdr-thumbnail-tests\.exe$',
+  '^buffrx-mic-mono-tests\.exe$',
   '^buffrx-present-loop\.exe$',
   '^ring_save_tests\.exe$',
   '^buffrx-ui-.+\.exe$'                  # baseline, p4g and every other ui build beside the product one
@@ -115,6 +117,17 @@ Get-ChildItem -LiteralPath (Join-Path $stageFull 'bin\64bit') -File |
   Remove-Item -Force
 # obs-nvenc-test.exe, obs-qsv-test.exe and obs-amf-test.exe are runtime helpers the encoders launch,
 # not test tools: removing them left the package on x264 only.
+# Filter the staged bin\64bit .exe inventory to the product and OBS runtime helpers; tests and probes
+# added later must not ship just because no stale-name rule knows them. Non-.exe files and hook helpers
+# outside this directory are not touched, and no file in runtime/ is removed.
+$packageExes = @(
+  'buffrx-engine.exe', 'buffrx-launcher.exe', 'buffrx-ui.exe', 'buffrx-share.exe',
+  'obs-nvenc-test.exe', 'obs-qsv-test.exe', 'obs-amf-test.exe', 'obs-ffmpeg-mux.exe',
+  'ffmpeg.exe', 'ffprobe.exe'
+)
+Get-ChildItem -LiteralPath (Join-Path $stageFull 'bin\64bit') -Filter '*.exe' -File |
+  Where-Object { $packageExes -notcontains $_.Name } |
+  Remove-Item -Force
 
 Copy-Item -LiteralPath (Join-Path $root 'ui\dist') -Destination (Join-Path $stageFull 'ui\dist') -Recurse -Force
 
@@ -187,8 +200,12 @@ $sums | Set-Content -LiteralPath (Join-Path $stageFull 'SHA256SUMS.txt') -Encodi
 $dataRoot = Join-Path $stageFull 'data-root'
 New-Item -ItemType Directory -Force $dataRoot | Out-Null
 $previousDataRoot = $env:BUFFRX_DATA_ROOT
-$env:BUFFRX_DATA_ROOT = $dataRoot
+$previousPipe = $env:BUFFRX_PIPE
+$previousRuntimeRoot = $env:BUFFRX_RUNTIME_ROOT
 try {
+  $env:BUFFRX_DATA_ROOT = $dataRoot
+  $env:BUFFRX_PIPE = 'buffrx-package-smoke-' + [guid]::NewGuid().ToString('N')
+  Remove-Item Env:\BUFFRX_RUNTIME_ROOT -ErrorAction SilentlyContinue
   # The engine's own log goes to stderr; only the machine-readable line on stdout matters here, and the
   # output is captured through files so a log line can never be mistaken for a PowerShell error.
   $outFile = Join-Path $stageFull 'smoke.out'
@@ -200,6 +217,8 @@ try {
 } finally {
   # The caller's session must not be left pointing at a directory this script deletes.
   $env:BUFFRX_DATA_ROOT = $previousDataRoot
+  $env:BUFFRX_PIPE = $previousPipe
+  $env:BUFFRX_RUNTIME_ROOT = $previousRuntimeRoot
   Remove-Item -LiteralPath $dataRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($smokeProcess.ExitCode -ne 0 -or $smoke -notmatch 'BUFFRX_PACKAGE_SMOKE_OK') {
@@ -207,7 +226,10 @@ if ($smokeProcess.ExitCode -ne 0 -or $smoke -notmatch 'BUFFRX_PACKAGE_SMOKE_OK')
 }
 # The folder name and manifest say $Version; the engine inside says its own. A release bump that
 # touches one and not the other packages a release nobody can identify, so name the disagreement here.
-if ($smoke -match 'version=(\S+)' -and $Matches[1] -ne $Version) {
+if ($smoke -notmatch 'version=(\S+)') {
+  throw "the package smoke test did not report a version: $smoke"
+}
+if ($Matches[1] -ne $Version) {
   throw "the engine reports version $($Matches[1]) but this package is named $Version"
 }
 

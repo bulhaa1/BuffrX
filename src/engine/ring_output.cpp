@@ -22,12 +22,14 @@
 #include <vector>
 
 #include "../shared/log.h"
+#include "audio_leak.h"
 #include "library.h"
 #include "media.h"
 #include "packet_hash.h"
 #include "ring_disk.h"
 #include "ring_publish.h"
 #include "ring_save.h"
+#include "save_muxer.h"
 #include "ring_spill.h"
 #include "ring_store.h"
 #include "timeline_retention.h"
@@ -114,6 +116,20 @@ struct Ring {
   std::atomic<int64_t> save_ts{0};
   // The length the save was asked for (0: the whole ring). Taken by the muxer's thread so the clip is written once, at length.
   std::atomic<int> save_seconds{0};
+  // How long ago the next asked save was pressed (0: now): the clip ends there.
+  std::atomic<int> save_late_ms{0};
+  // Optional track map for the next asked save, under save_mutex.
+  std::vector<int> save_audio_map;
+  // The backup copy standing in for track 1 (audio_leak.h). `save_*` is what was asked, in system time; the others
+  // are the running save's, on the ring's clock, owned by its muxer thread.
+  int save_spare_track = -1;
+  std::vector<SpareSpan> save_spare_spans;
+  int spare_track = -1;
+  std::vector<SpareSpan> spare_spans;
+  bool splicing = false;
+  int64_t splice_dts = INT64_MIN;
+  // Source track -> output index for the save in progress, or empty for every track as is.
+  std::vector<int> track_out;
   std::atomic<bool> active{false};
   std::atomic<bool> capturing{false};
   std::atomic<bool> stopping{false};
@@ -142,6 +158,11 @@ struct Ring {
   // swap is given up, so that a later ordinary stop tears everything down as it always did.
   std::atomic<bool> keep_store{false};
   std::atomic<int64_t> keep_until_ms{0};  // the flag is good for this long only: a stop nobody restarts must not resume stale footage much later
+  // libobs force-stops an output itself when its encoder fails, so `stopping` does not say who asked: the host says so before each of its own
+  // stops. A stop nobody asked for is a dead encoder, and it leaves the footage (`fault_kept`) until the host has saved it (swap_cancel).
+  std::atomic<bool> stop_asked{false};
+  std::atomic<bool> fault_kept{false};
+  std::atomic<bool> encoder_failed{false};  // the last start failed because the encoders would not initialize
   std::mutex epoch_mutex;
   std::vector<EpochInfo> epochs;  // every epoch since the ring started (a few hundred bytes each)
   uint16_t epoch_id = 0;          // the current one
@@ -170,6 +191,9 @@ struct Ring {
   std::condition_variable spill_cv;
   std::atomic<bool> spill_run{false};
 };
+
+// How long a dead encoder's footage waits for the host to save it. The host lets go of it sooner.
+constexpr int64_t kFaultKeepMs = 60000;
 
 // A swap asked the ring to keep its footage and the moment has not passed.
 bool keeping(const Ring& ring) { return ring.keep_store.load() && static_cast<int64_t>(GetTickCount64()) <= ring.keep_until_ms.load(); }
@@ -448,41 +472,89 @@ void add_audio_params(os_process_args_t* args, const AudioEpoch& audio) {
   os_process_args_add_argf(args, "%d", audio.channels);
 }
 
+EpochInfo mapped_epoch(const EpochInfo& epoch, const std::vector<int>& track_out) {
+  if (track_out.empty()) return epoch;
+  EpochInfo mapped = epoch;
+  int count = 0;
+  for (int out : track_out) count = std::max(count, out + 1);
+  mapped.audio.assign(static_cast<size_t>(count), AudioEpoch{});
+  for (size_t source = 0; source < track_out.size() && source < epoch.audio.size(); ++source) {
+    const int out = track_out[source];
+    if (out >= 0 && out < count) mapped.audio[static_cast<size_t>(out)] = epoch.audio[source];
+  }
+  return mapped;
+}
+
 // The muxer process for one save: its command line is what OBS's own muxer builds (path, which streams, the codec parameters, the
-// muxer settings), and the packets follow on its stdin. The codec parameters are the epoch's own (see EpochInfo).
-os_process_pipe_t* start_muxer(Ring& ring, const std::string& path, const EpochInfo& epoch) {
+// muxer settings), and the packets follow on its stdin. The codec parameters are the epoch's own (see EpochInfo). `packets`
+// is at least how many will follow: the clip's index is given room for that many.
+os_process_pipe_t* start_muxer(Ring& ring, const std::string& path, const EpochInfo& mapped, size_t packets) {
   char* exe = os_get_executable_path_ptr("obs-ffmpeg-mux.exe");
   os_process_args_t* args = os_process_args_create(exe);
   bfree(exe);
   os_process_args_add_arg(args, path.c_str());
-  os_process_args_add_argf(args, "%d", epoch.ok ? 1 : 0);
-  os_process_args_add_argf(args, "%d", static_cast<int>(epoch.audio.size()));
-  if (epoch.ok) add_video_params(args, epoch);
-  if (!epoch.audio.empty()) {
-    os_process_args_add_arg(args, epoch.audio_codec.c_str());
-    for (const AudioEpoch& audio : epoch.audio) add_audio_params(args, audio);
+  os_process_args_add_argf(args, "%d", mapped.ok ? 1 : 0);
+  os_process_args_add_argf(args, "%d", static_cast<int>(mapped.audio.size()));
+  if (mapped.ok) add_video_params(args, mapped);
+  if (!mapped.audio.empty()) {
+    os_process_args_add_arg(args, mapped.audio_codec.c_str());
+    for (const AudioEpoch& audio : mapped.audio) add_audio_params(args, audio);
   }
   os_process_args_add_arg(args, "");  // the stream key: none for a file
   obs_data_t* settings = obs_output_get_settings(ring.output);
+  const char* container = obs_data_get_string(settings, "extension");
   const char* muxer_settings = obs_data_get_string(settings, "muxer_settings");
-  os_process_args_add_arg(args, muxer_settings ? muxer_settings : "");
+  const std::string resolved = save_muxer_settings(container ? container : "", muxer_settings ? muxer_settings : "", packets);
+  os_process_args_add_arg(args, resolved.c_str());
   obs_data_release(settings);
   os_process_pipe_t* pipe = os_process_pipe_create2(args, "w");
   os_process_args_destroy(args);
   return pipe;
 }
 
-bool write_packet(Ring& ring, const PacketFields& packet) {
+bool write_packet_index(Ring& ring, const PacketFields& packet, uint32_t index) {
   PacketInfo info{};
   info.pts = packet.pts;
   info.dts = packet.dts;
   info.size = packet.size;
-  info.index = packet.track;
+  info.index = index;
   info.type = packet.video ? kPacketVideo : kPacketAudio;
   info.keyframe = packet.keyframe;
   if (os_process_pipe_write(ring.pipe, reinterpret_cast<const uint8_t*>(&info), sizeof(info)) != sizeof(info)) return false;
   if (os_process_pipe_write(ring.pipe, packet.data, packet.size) != packet.size) return false;
   return true;
+}
+
+// Every writer of a save calls this before its first packet: which source tracks are written, and whether the
+// backup copy stands in for track 1 over some stretches.
+void set_audio_tracks(Ring& ring, const std::vector<int>& audio_map, const EpochInfo& epoch) {
+  ring.track_out = audio_map.empty() ? std::vector<int>() : audio_track_remap(audio_map, epoch.audio.size());
+  // Both tracks share one output header, so they must decode the same way.
+  ring.splicing = !audio_map.empty() && !ring.spare_spans.empty() && ring.spare_track > 0 &&
+                  static_cast<size_t>(ring.spare_track) < epoch.audio.size() &&
+                  epoch.audio[static_cast<size_t>(ring.spare_track)].extra == epoch.audio.front().extra;
+  ring.splice_dts = INT64_MIN;
+  if (ring.splicing)
+    BX_LOG_NOTE("the backup audio stands in over %zu stretches of this save", ring.spare_spans.size());
+  else if (!ring.spare_spans.empty())
+    BX_LOG_WARN("the backup audio could not stand in: track 1 is written as recorded");
+}
+
+bool write_packet(Ring& ring, const PacketFields& packet) {
+  uint32_t index = packet.track;
+  if (!packet.video && ring.splicing && (packet.track == 0 || packet.track == static_cast<uint32_t>(ring.spare_track))) {
+    // Track 1 comes from one of the two by the moment, and never steps back where they change over.
+    const bool from_spare = packet.track != 0;
+    if (in_spare_spans(ring.spare_spans, packet.ring_us) != from_spare || packet.dts <= ring.splice_dts) return true;
+    ring.splice_dts = packet.dts;
+    return write_packet_index(ring, packet, 0);
+  }
+  if (!packet.video && !ring.track_out.empty()) {
+    const int mapped = packet.track < ring.track_out.size() ? ring.track_out[packet.track] : -1;
+    if (mapped < 0) return true;
+    index = static_cast<uint32_t>(mapped);
+  }
+  return write_packet_index(ring, packet, index);
 }
 
 bool write_headers(Ring& ring, const EpochInfo& epoch) {
@@ -500,7 +572,7 @@ bool write_headers(Ring& ring, const EpochInfo& epoch) {
     audio_header.track = static_cast<uint32_t>(track);
     audio_header.data = audio.extra.data();
     audio_header.size = static_cast<uint32_t>(audio.extra.size());
-    if (!write_packet(ring, audio_header)) return false;
+    if (!write_packet_index(ring, audio_header, audio_header.track)) return false;
   }
   return true;
 }
@@ -589,6 +661,7 @@ std::string publish_staged_output(Ring& ring, const std::string& staged, const S
     if (now - it->second > kClaimHoldMs) it = ring.claimed_paths.erase(it);
     else ++it;
   }
+  int wait_budget_ms = 3100;  // for the whole save, however many names are tried
   const std::string published = ring_publish(
       staged, name.directory, name.stem, name.suffix,
       [](const std::string& directory, const std::string& stem, const std::string& suffix) {
@@ -596,9 +669,11 @@ std::string publish_staged_output(Ring& ring, const std::string& staged, const S
         std::replace(path.begin(), path.end(), '\\', '/');  // libobs splits its paths on '/'
         return path;
       },
-      [](const std::string& from, const std::string& to) {
+      [&wait_budget_ms](const std::string& from, const std::string& to) {
         // MOVEFILE_REPLACE_EXISTING is never given: a file another writer put at the name keeps every byte it has.
-        return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+        return rename_when_free(
+            [&] { return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) ? 0ul : GetLastError(); },
+            [](int ms) { Sleep(static_cast<DWORD>(ms)); }, wait_budget_ms);
       },
       [&ring](const std::string& key) { return ring.claimed_paths.count(key) != 0; });
   if (!published.empty()) ring.claimed_paths[ring_name_key(published)] = now;
@@ -630,7 +705,7 @@ struct PartsOutcome {
   int muxer_exit = 0;       // the exit code of a part's muxer that failed, 0 when every part finished cleanly
   size_t skipped = 0;       // records the clip lacks: chunk files that were gone, an unreadable disk part, parts that could not be joined
   bool unreadable = false;  // the gap came from the ring's disk part
-  bool partial = false;     // the clip is the newest part only: footage before it was left out
+  bool partial = false;     // the clip is one of several parts (a refused join) or leaves footage out
   // Where the footage ended up: the published name; else the staging name (a writer that failed, or no name could be
   // freed); or a packet part left where it was. The verdict never loses sight of a clip that no name could be freed for,
   // and a failed writer's bytes stay at a name the listing drops. Empty when nothing was written.
@@ -641,14 +716,16 @@ struct PartsOutcome {
 // the muxer's own exit code failed; `outcome.wrote` says a process was created and `outcome.muxer_exit` carries its
 // verdict (0 clean).
 bool write_packet_part(Ring& ring, Store::SaveJob& job, const std::vector<uint32_t>& entries, const std::string& path,
-                       PartsOutcome& outcome, const EpochInfo& epoch) {
-  ring.pipe = start_muxer(ring, path, epoch);
+                       PartsOutcome& outcome, const EpochInfo& epoch, const std::vector<int>& audio_map) {
+  set_audio_tracks(ring, audio_map, epoch);
+  const EpochInfo mapped = mapped_epoch(epoch, ring.track_out);
+  ring.pipe = start_muxer(ring, path, mapped, entries.size());
   if (!ring.pipe) {
     BX_LOG_WARN("the ring could not start its muxer process for %s", path.c_str());
     return false;
   }
   outcome.wrote = true;
-  bool ok = write_headers(ring, epoch);
+  bool ok = write_headers(ring, mapped);
   if (ok) {
     const SaveReport report = ring.store.run_part(job, entries, [&](const PacketFields& packet) { return write_packet(ring, packet); });
     outcome.skipped += report.skipped;
@@ -666,37 +743,41 @@ bool write_packet_part(Ring& ring, Store::SaveJob& job, const std::vector<uint32
   return ok;
 }
 
-// The newest packet part becomes the clip when the join is refused. The part is first brought into the destination folder
+// A finished packet part of a refused join becomes its own clip. The part is first brought into the destination folder
 // under this save's staging name (across a volume when it must; the parts live beside the ring's own file), and published
 // from there by a rename that never replaces: a file another writer put at the name keeps its own bytes and the save takes
-// the next name. When no name can be freed the part is not deleted and `path` names where it really is, because the
-// footage exists and the person must be able to reach it.
-bool publish_newest_part(Ring& ring, std::string& source, const SaveName& name, std::string& path) {
+// the next name. A part that cannot be staged or published stays where it is, is named by `path`, and is logged.
+bool publish_join_part(Ring& ring, const std::string& source, const SaveName& name, std::string& path) {
   const std::string staged = stage_part(source, name);
   if (staged.empty()) {
-    BX_LOG_ERROR("the newest part of the ring's clip could not be staged beside the clips; it stays at %s", source.c_str());
+    BX_LOG_ERROR("a part of the ring's clip could not be staged beside the clips; it stays at %s", source.c_str());
     path = source;
     return false;
   }
-  source.clear();  // its bytes are at the staging name now; the old name holds nothing
   return publish_or_keep(ring, staged, name, true, path);  // the part's own writer finished: it is a valid clip
 }
 
 // A save when some of the ring's footage is in Timeline chunk files (ring_parts.h): the packets the ring still has go through the muxer in parts, each
-// starting on a keyframe, and the parts and the chunk files are joined by stream copy. When the join is refused the clip is the newest packet part, said in the
-// count of records left out; parts that are not adjacent are never glued together. Everything is written at `staged`,
-// this save's own name in the destination folder, and published only once the writer is done, so the name the person
-// asked for never holds a half-made clip.
-PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name, const std::string& staged, const EpochInfo& epoch) {
+// starting on a keyframe, and the parts and the chunk files are joined by stream copy. When the join is refused every
+// finished packet part is published as its own clip (chunk files stay the Timeline's), the newest is the verdict, and parts
+// that are not adjacent are never glued together. Everything is written at `staged`, this save's own name in the
+// destination folder, and published only once the writer is done, so the name the person asked for never holds a
+// half-made clip.
+PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name, const std::string& staged, const EpochInfo& epoch,
+                           const std::vector<int>& audio_map) {
   PartsOutcome outcome;
   outcome.path = staged;
   // What was written at the staging name becomes the clip when the writer finished. A writer that failed never publishes:
   // its bytes stay at the staging name for recovery, and the verdict's path names them. A name that could not be freed
   // is a failed save, whatever the writer did: the file never reached the name the person chose.
   bool settled = false;  // the staging file was decided: published, kept for a failed writer, or a refused name
+  bool refused = false;  // the join was refused: every finished part was settled on its own (never deleted with bytes)
   const auto settle = [&](bool writer_ok) {
     settled = true;
     if (!publish_or_keep(ring, staged, name, writer_ok, outcome.path)) outcome.failed = true;
+  };
+  const auto publish_part = [&](const std::string& source, std::string& where) {
+    return publish_join_part(ring, source, name, where);
   };
   // Every Timeline session this save may read a chunk file from is guarded for the whole read (timeline_retention.h):
   // retention skips it and an explicit erase is refused, until this save is finished with the files - however long a
@@ -729,7 +810,7 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
   for (uint32_t i = 0; i < all.size(); ++i) all[i] = i;
   if (!plan.valid) {
     BX_LOG_WARN("the ring's chunk records do not fit its chunk files; saving what the ring holds");
-    const bool wrote = write_packet_part(ring, job, all, staged, outcome, epoch);
+    const bool wrote = write_packet_part(ring, job, all, staged, outcome, epoch, audio_map);
     outcome.partial = outcome.skipped > 0 || outcome.unreadable;
     settle(wrote);
     return outcome;
@@ -746,7 +827,7 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
     return outcome;
   }
   if (plan.parts.size() == 1 && !plan.parts[0].file) {
-    const bool wrote = write_packet_part(ring, job, plan.parts[0].entries, staged, outcome, epoch);
+    const bool wrote = write_packet_part(ring, job, plan.parts[0].entries, staged, outcome, epoch, audio_map);
     outcome.partial = outcome.skipped > 0 || outcome.unreadable;
     settle(wrote);
     return outcome;
@@ -768,7 +849,7 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
       continue;
     }
     temps[i] = folder + "/part-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(name.id) + "-" + std::to_string(i) + extension;
-    if (!write_packet_part(ring, job, part.entries, temps[i], outcome, epoch)) outcome.failed = true;
+    if (!write_packet_part(ring, job, part.entries, temps[i], outcome, epoch, audio_map)) outcome.failed = true;
     files.push_back(temps[i]);
   }
   if (!outcome.failed) {
@@ -781,20 +862,42 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
       outcome.wrote = true;
       settle(true);
     } else {
+      refused = true;
       BX_LOG_ERROR("the replay ring could not join its chunk files with its packets (%s)", error.c_str());
-      const int newest = newest_packet_part(plan);
-      if (newest >= 0 && publish_newest_part(ring, temps[static_cast<size_t>(newest)], name, outcome.path)) {
-        outcome.skipped = job.entries.size() - plan.parts[static_cast<size_t>(newest)].entries.size();
-        outcome.partial = true;
-        BX_LOG_ERROR("the clip %s holds only the newest %zu records of the ring", outcome.path.c_str(), plan.parts[static_cast<size_t>(newest)].entries.size());
+      std::vector<SaveJoinPart> join_parts(plan.parts.size());
+      size_t in_temps = 0;
+      for (size_t i = 0; i < plan.parts.size(); ++i) {
+        if (plan.parts[i].file) {
+          join_parts[i].chunk = true;  // a Timeline chunk file belongs to the Timeline: never moved, published or deleted
+          continue;
+        }
+        join_parts[i].path = temps[i];
+        join_parts[i].has_bytes = file_has_bytes(temps[i]);
+        join_parts[i].records = plan.parts[i].entries.size();
+        in_temps += join_parts[i].records;
+      }
+      const JoinSettlement joined = ring_settle_join(join_parts, publish_part, remove_empty_staged);
+      outcome.partial = true;
+      const size_t elsewhere = job.entries.size() > in_temps ? job.entries.size() - in_temps : 0;
+      outcome.skipped = joined.skipped + elsewhere;
+      if (joined.verdict >= 0) {
+        const size_t newest = static_cast<size_t>(joined.verdict);
+        outcome.path = joined.parts[newest].path;
+        if (joined.parts[newest].published) {
+          settled = true;
+        } else {
+          outcome.failed = true;
+          BX_LOG_ERROR("the newest part of the ring's clip could not be published; it stays at %s", outcome.path.c_str());
+        }
       } else {
         outcome.failed = true;
-        if (newest >= 0) {
-          // The one path where a valid clip cannot be published: the part stays where it is (the verdict's path names
-          // it) rather than being deleted. The part may already have been staged into the destination folder, which is
-          // the path the verdict holds.
-          BX_LOG_ERROR("the newest part of the ring's clip could not be published; it stays at %s", outcome.path.c_str());
-          temps[static_cast<size_t>(newest)].clear();  // the verdict's path names it; this cleanup does not touch it
+        outcome.path.clear();
+      }
+      for (size_t i = 0; i < joined.parts.size(); ++i) {
+        if (static_cast<int>(i) == joined.verdict || join_parts[i].chunk) continue;
+        if (joined.parts[i].published) {
+          BX_LOG_ERROR("the replay could not be joined; its earlier footage is the separate clip %s",
+                       joined.parts[i].path.c_str());
         }
       }
     }
@@ -802,13 +905,16 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
   // A save whose writer gave up keeps every part with bytes in it: those bytes are the only copy of that footage until
   // a save is asked again, and a part beside the ring's file (the hidden .buffrx folder, under this save's own name) is
   // recoverable where a deleted file is not. A save that reached its staging file deletes its parts, whose bytes the
-  // staging file now holds, and an empty part is never a clip and is removed.
+  // staging file now holds, and an empty part is never a clip and is removed. A refused join settled every part on its
+  // own: published parts have moved and kept parts stay where they are, so its cleanup deletes nothing here.
   std::string newest_kept;
-  for (const std::string& temp : temps) {
-    if (temp.empty()) continue;
-    if (!outcome.failed || settled) DeleteFileA(temp.c_str());
-    else if (file_has_bytes(temp)) newest_kept = temp;
-    else remove_empty_staged(temp);
+  if (!refused) {
+    for (const std::string& temp : temps) {
+      if (temp.empty()) continue;
+      if (!outcome.failed || settled) DeleteFileA(temp.c_str());
+      else if (file_has_bytes(temp)) newest_kept = temp;
+      else remove_empty_staged(temp);
+    }
   }
   if (outcome.failed && !settled) {
     // No staging file was decided: the staging file holds whatever the writer left there - kept when it has bytes,
@@ -831,11 +937,11 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
 
 // A save whose footage crosses encoder swaps (plan 008): one packet part per epoch, each through the muxer with its own epoch's header and
 // codec parameters, joined by stream copy on the keyframes every part starts with. A part's streams start at zero on their own, so the swap's
-// gap is not in the clip: the join continues where the previous part ended. When the join is refused the clip is the newest part, said in the
-// verdict like every other short clip. `partial_input` marks footage that was already left out before this point (an older epoch, or chunk
-// files, which cannot be planned across a swap).
+// gap is not in the clip: the join continues where the previous part ended. When the join is refused (a color change between epochs) every
+// finished part is published as its own clip and the newest is the verdict, so no epoch's footage is lost. `partial_input` marks footage
+// that was already left out before this point (an older epoch, or chunk files, which cannot be planned across a swap).
 PartsOutcome save_epochs(Ring& ring, Store::SaveJob& job, const SaveName& name, const std::string& staged, const std::vector<EpochPart>& parts,
-                         bool partial_input) {
+                         bool partial_input, const std::vector<int>& audio_map) {
   PartsOutcome outcome;
   outcome.path = staged;
   outcome.partial = partial_input;
@@ -850,7 +956,7 @@ PartsOutcome save_epochs(Ring& ring, Store::SaveJob& job, const SaveName& name, 
     }
   }
   if (parts.size() == 1) {
-    const bool wrote = write_packet_part(ring, job, parts[0].entries, staged, outcome, infos[0]);
+    const bool wrote = write_packet_part(ring, job, parts[0].entries, staged, outcome, infos[0], audio_map);
     outcome.partial = outcome.partial || outcome.skipped > 0 || outcome.unreadable;
     if (!publish_or_keep(ring, staged, name, wrote, outcome.path)) outcome.failed = true;
     return outcome;
@@ -865,9 +971,10 @@ PartsOutcome save_epochs(Ring& ring, Store::SaveJob& job, const SaveName& name, 
   std::vector<std::string> temps(parts.size());
   for (size_t i = 0; i < parts.size() && !outcome.failed; ++i) {
     temps[i] = folder + "/part-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(name.id) + "-e" + std::to_string(parts[i].epoch) + extension;
-    if (!write_packet_part(ring, job, parts[i].entries, temps[i], outcome, infos[i])) outcome.failed = true;
+    if (!write_packet_part(ring, job, parts[i].entries, temps[i], outcome, infos[i], audio_map)) outcome.failed = true;
   }
   bool settled = false;
+  bool refused = false;  // the join was refused: every finished part was settled on its own (never deleted with bytes)
   if (!outcome.failed) {
     std::string error;
     if (media_concat(temps, staged, 0.0, 1e9, error, nullptr, nullptr, true)) {
@@ -875,25 +982,53 @@ PartsOutcome save_epochs(Ring& ring, Store::SaveJob& job, const SaveName& name, 
       settled = true;
       if (!publish_or_keep(ring, staged, name, true, outcome.path)) outcome.failed = true;
     } else {
+      refused = true;
       BX_LOG_ERROR("the replay ring could not join its encoder epochs (%s)", error.c_str());
-      if (publish_newest_part(ring, temps.back(), name, outcome.path)) {
-        settled = true;
-        outcome.skipped = job.entries.size() - parts.back().entries.size();
-        outcome.partial = true;
-        BX_LOG_ERROR("the clip %s holds only the newest %zu records of the ring", outcome.path.c_str(), parts.back().entries.size());
+      std::vector<SaveJoinPart> join_parts(temps.size());
+      size_t in_parts = 0;
+      for (size_t i = 0; i < temps.size(); ++i) {
+        join_parts[i].path = temps[i];
+        join_parts[i].has_bytes = file_has_bytes(temps[i]);
+        join_parts[i].records = parts[i].entries.size();
+        in_parts += join_parts[i].records;
+      }
+      const JoinSettlement joined = ring_settle_join(
+          join_parts, [&](const std::string& source, std::string& where) { return publish_join_part(ring, source, name, where); },
+          remove_empty_staged);
+      outcome.partial = true;
+      outcome.skipped = joined.skipped + (job.entries.size() > in_parts ? job.entries.size() - in_parts : 0);
+      if (joined.verdict >= 0) {
+        const size_t newest = static_cast<size_t>(joined.verdict);
+        outcome.path = joined.parts[newest].path;
+        settled = joined.parts[newest].published;
+        outcome.failed = !joined.parts[newest].published;
+        if (outcome.failed) {
+          BX_LOG_ERROR("the newest part of the ring's clip could not be published; it stays at %s", outcome.path.c_str());
+        }
       } else {
         outcome.failed = true;
-        temps.back().clear();  // the verdict's path names where it stays
+        outcome.path.clear();
+      }
+      for (size_t i = 0; i < joined.parts.size(); ++i) {
+        if (static_cast<int>(i) == joined.verdict) continue;
+        if (joined.parts[i].published) {
+          BX_LOG_ERROR("the replay could not be joined; its earlier footage is the separate clip %s",
+                       joined.parts[i].path.c_str());
+        }
       }
     }
   }
-  // As in save_in_parts: a save that reached its staging file deletes its parts; a failed one keeps those with bytes in them.
+  // As in save_in_parts: a save that reached its staging file deletes its parts; a failed one keeps those with bytes in
+  // them. A refused join settled every part on its own: published parts have moved and kept parts stay where they are, so
+  // its cleanup deletes nothing here.
   std::string newest_kept;
-  for (const std::string& temp : temps) {
-    if (temp.empty()) continue;
-    if (!outcome.failed || settled) DeleteFileA(temp.c_str());
-    else if (file_has_bytes(temp)) newest_kept = temp;
-    else remove_empty_staged(temp);
+  if (!refused) {
+    for (const std::string& temp : temps) {
+      if (temp.empty()) continue;
+      if (!outcome.failed || settled) DeleteFileA(temp.c_str());
+      else if (file_has_bytes(temp)) newest_kept = temp;
+      else remove_empty_staged(temp);
+    }
   }
   if (outcome.failed && !settled) {
     std::string kept_stage;
@@ -928,10 +1063,11 @@ void finish_save(Ring& ring, const SaveOutcome& result) {
   signal_handler_signal(obs_output_get_signal_handler(ring.output), "saved", &data);
 }
 
-void mux_thread_main(Ring* ring, const SaveName& name, int seconds) {
+void mux_thread_main(Ring* ring, const SaveName& name, int seconds, int late_ms, std::vector<int> audio_map) {
   // The view of the ring is taken here, on this thread, so the packet thread is free the moment a save is asked for.
   // Naming the file happens here too: it is a file system question, and the packet thread's only job is the encoders.
-  std::unique_ptr<Store::SaveJob> job = ring->store.begin_save(seconds);
+  ring->track_out.clear();
+  std::unique_ptr<Store::SaveJob> job = ring->store.begin_save(seconds, late_ms);
   const std::string staged = stage_output(name);
   {
     std::lock_guard<std::mutex> lock(ring->path_mutex);
@@ -943,11 +1079,21 @@ void mux_thread_main(Ring* ring, const SaveName& name, int seconds) {
     BX_LOG_ERROR("the ring found no free name for a save in %s: no file was replaced", name.directory.c_str());
     job.reset();
     ring->muxing = false;
+    ring->track_out.clear();
     finish_save(*ring, save_result(name.id, std::string(), false, false, 0, 0, false, false));
     if (!ring->active && !keeping(*ring)) teardown(*ring);  // the ring went down under this save: its memory goes now, and nothing may start another
     return;
   }
   ring->last_skipped = 0;
+  if (!audio_map.empty() && snapshot_has_chunks(job->entries)) {
+    BX_LOG_INFO("a replay save with Timeline chunk files ignores its audio track map");
+    audio_map.clear();
+    ring->spare_spans.clear();
+  }
+  for (SpareSpan& span : ring->spare_spans) {
+    span.start -= job->sys_offset_us;
+    span.end -= job->sys_offset_us;
+  }
   // A snapshot of one epoch is today's save exactly. One that crosses an encoder swap is written a part per epoch (save_epochs); with chunk
   // files in it (the opt-in dedupe) only the newest epoch is, because a chunk plan across a swap is not built: said in the verdict.
   std::vector<EpochPart> eparts = epoch_parts(job->entries);
@@ -958,7 +1104,7 @@ void mux_thread_main(Ring* ring, const SaveName& name, int seconds) {
     epochs_cut_chunks = true;
   }
   if (!eparts.empty()) {
-    PartsOutcome outcome = save_epochs(*ring, *job, name, staged, eparts, epochs_cut_chunks);
+    PartsOutcome outcome = save_epochs(*ring, *job, name, staged, eparts, epochs_cut_chunks, audio_map);
     {
       std::lock_guard<std::mutex> lock(ring->path_mutex);
       ring->path = outcome.path;
@@ -968,6 +1114,7 @@ void mux_thread_main(Ring* ring, const SaveName& name, int seconds) {
                                                  outcome.skipped, outcome.unreadable, outcome.partial);
     job.reset();
     ring->muxing = false;
+    ring->track_out.clear();
     finish_save(*ring, result);
     if (!ring->active && !keeping(*ring)) teardown(*ring);
     return;
@@ -978,12 +1125,13 @@ void mux_thread_main(Ring* ring, const SaveName& name, int seconds) {
     BX_LOG_ERROR("the ring has no record of encoder epoch %u: nothing can be written", static_cast<unsigned>(snapshot_epoch));
     job.reset();
     ring->muxing = false;
+    ring->track_out.clear();
     finish_save(*ring, save_result(name.id, std::string(), false, false, 0, 0, false, false));
     if (!ring->active && !keeping(*ring)) teardown(*ring);
     return;
   }
   if (snapshot_has_chunks(job->entries)) {
-    PartsOutcome outcome = save_in_parts(*ring, *job, name, staged, epoch);
+    PartsOutcome outcome = save_in_parts(*ring, *job, name, staged, epoch, audio_map);
     {
       std::lock_guard<std::mutex> lock(ring->path_mutex);
       // The published name, or the staging name the footage stayed at when no name could be freed.
@@ -994,6 +1142,7 @@ void mux_thread_main(Ring* ring, const SaveName& name, int seconds) {
                                                  outcome.skipped, outcome.unreadable, outcome.partial);
     job.reset();
     ring->muxing = false;
+    ring->track_out.clear();
     finish_save(*ring, result);
     if (!ring->active && !keeping(*ring)) teardown(*ring);  // the ring went down under this save: its memory goes now, and nothing may start another
     return;
@@ -1002,12 +1151,14 @@ void mux_thread_main(Ring* ring, const SaveName& name, int seconds) {
   bool unreadable = false;
   size_t skipped = 0;
   int muxer_exit = 0;
-  ring->pipe = start_muxer(*ring, staged, epoch);
+  set_audio_tracks(*ring, audio_map, epoch);
+  const EpochInfo mapped = mapped_epoch(epoch, ring->track_out);
+  ring->pipe = start_muxer(*ring, staged, mapped, job->entries.size());
   if (!ring->pipe) {
     BX_LOG_WARN("the ring could not start its muxer process for %s", staged.c_str());
     wrote_every_packet = false;
   } else {
-    if (!write_headers(*ring, epoch)) {
+    if (!write_headers(*ring, mapped)) {
       BX_LOG_WARN("the ring could not write the headers of %s", staged.c_str());
       wrote_every_packet = false;
     } else {
@@ -1041,6 +1192,7 @@ void mux_thread_main(Ring* ring, const SaveName& name, int seconds) {
     ring->path = kept;
   }
   ring->muxing = false;
+  ring->track_out.clear();
   finish_save(*ring, save_result(name.id, kept, !kept.empty(), published, muxer_exit, skipped, unreadable, false));
 
   if (!ring->active && !keeping(*ring)) teardown(*ring);  // the ring went down under this save: its memory goes now, and nothing may start another
@@ -1091,7 +1243,16 @@ void start_save(Ring& ring) {
   name.id = ring.save_seq.fetch_add(1) + 1;
   ring.muxing = true;
   const int seconds = ring.save_seconds.exchange(0);
-  ring.mux_thread = std::thread([&ring, name, seconds]() { mux_thread_main(&ring, name, seconds); });
+  const int late_ms = ring.save_late_ms.exchange(0);
+  std::vector<int> audio_map = std::move(ring.save_audio_map);
+  ring.save_audio_map.clear();
+  ring.spare_track = ring.save_spare_track;
+  ring.spare_spans = std::move(ring.save_spare_spans);
+  ring.save_spare_spans.clear();
+  ring.splicing = false;
+  ring.mux_thread = std::thread([&ring, name, seconds, late_ms, audio_map = std::move(audio_map)]() {
+    mux_thread_main(&ring, name, seconds, late_ms, audio_map);
+  });
 }
 
 // Starts the save that was asked for, unless one is still being written (it then waits for the next packet). The
@@ -1107,18 +1268,32 @@ void begin_asked_save(Ring& ring) {
 }
 
 void deactivate(Ring& ring, int code) {
-  if (code) obs_output_signal_stop(ring.output, code);
-  else if (ring.stopping) obs_output_end_data_capture(ring.output);
+  // An audio packet can end the run before libobs's null packet arrives: the stop is still the encoder's death.
+  const bool fault = !ring.stop_asked;
+  if (fault) code = OBS_OUTPUT_ENCODE_ERROR;
   {
     // Under the save's lock: a "save now" from the host's thread either started before this (and is seen below as
     // muxing) or finds the ring inactive and starts nothing.
     std::lock_guard<std::mutex> lock(ring.save_mutex);
+    if (!ring.active) return;  // the host ended this run while a packet was on its way
+    // A death between a swap's ask and its stop is the swap's to finish: the footage is kept for the next encoder already.
+    if (fault && !keeping(ring)) {
+      ring.keep_until_ms = static_cast<int64_t>(GetTickCount64()) + kFaultKeepMs;
+      ring.keep_store = true;
+      ring.fault_kept = true;
+    }
     ring.active = false;
   }
-  ring.stopping = false;
-  // An encoder swap (plan 008) stops the output to give it another encoder and starts it again, and the footage must stay for that. An error
-  // stop is never a swap.
-  if (keeping(ring) && code == 0) return;
+  const bool stopping = ring.stopping.exchange(false);
+  if (code) obs_output_signal_stop(ring.output, code);
+  else if (stopping) obs_output_end_data_capture(ring.output);
+  if (fault) {
+    begin_asked_save(ring);  // an accepted save waits for a packet that will not come
+    return;
+  }
+  // An encoder swap (plan 008) stops the output to give it another encoder and starts it again, and the footage must stay for that, also
+  // when the old encoder dies on its way down.
+  if (keeping(ring)) return;
   ring.keep_store = false;
   // A save in flight is reading the ring, so its end waits for the muxer's thread, which tears the ring down itself when it sees the
   // ring is no longer active; otherwise memory goes back at once.
@@ -1139,6 +1314,12 @@ void save_proc(void* data, calldata_t*) {
     return;
   }
   ring->save_seconds = 0;
+  ring->save_late_ms = 0;
+  {
+    std::lock_guard<std::mutex> lock(ring->save_mutex);
+    ring->save_audio_map.clear();
+    ring->save_spare_spans.clear();
+  }
   ring->save_ts = static_cast<int64_t>(os_gettime_ns() / 1000ull);
 }
 
@@ -1156,7 +1337,31 @@ void save_seconds_proc(void* data, calldata_t* call) {
   long long seconds = 0, now = 0;
   calldata_get_int(call, "seconds", &seconds);
   calldata_get_int(call, "now", &now);
+  long long late_ms = 0;
+  calldata_get_int(call, "late_ms", &late_ms);
+  ring->save_late_ms = static_cast<int>(std::clamp<long long>(late_ms, 0, 60000));
+  std::vector<int> audio_map;
+  const char* map_text = nullptr;
+  if (calldata_get_string(call, "audio_map", &map_text) && map_text && *map_text) {
+    if (!parse_audio_map(map_text, audio_map)) {
+      BX_LOG_WARN("the replay save's audio track map is not a list of track indices; every track is written");
+      audio_map.clear();
+    }
+  }
+  std::vector<SpareSpan> spare_spans;
+  int spare_track = -1;
+  const char* span_text = nullptr;
+  if (calldata_get_string(call, "spare_spans", &span_text) && span_text && *span_text &&
+      !parse_spare_spans(span_text, spare_track, spare_spans)) {
+    BX_LOG_WARN("the replay save's backup stretches are not readable; track 1 is written as recorded");
+  }
   ring->save_seconds = static_cast<int>(std::clamp<long long>(seconds, 0, 3600));
+  {
+    std::lock_guard<std::mutex> lock(ring->save_mutex);
+    ring->save_audio_map = std::move(audio_map);
+    ring->save_spare_track = spare_track;
+    ring->save_spare_spans = std::move(spare_spans);
+  }
   ring->save_ts = static_cast<int64_t>(os_gettime_ns() / 1000ull);
   if (now) begin_asked_save(*ring);
 }
@@ -1212,6 +1417,7 @@ void info_proc(void* data, calldata_t* call) {
     std::lock_guard<std::mutex> lock(ring->epoch_mutex);
     calldata_set_int(call, "epoch", ring->epoch_id);
   }
+  calldata_set_bool(call, "save_waiting", ring->save_ts != 0 && !ring->muxing);
   calldata_set_int(call, "swaps", ring->epoch_swaps.load());
   calldata_set_int(call, "swap_gap_us", ring->last_swap_gap_us.load());
   calldata_set_int(call, "swap_shift_us", ring->last_swap_shift_us.load());
@@ -1261,7 +1467,20 @@ void swap_prepare_proc(void* data, calldata_t* call) {
 void swap_cancel_proc(void* data, calldata_t*) {
   auto* ring = static_cast<Ring*>(data);
   ring->keep_store = false;
+  ring->fault_kept = false;
   if (!ring->active && !ring->muxing) teardown(*ring);
+}
+
+// The host is about to stop the output: the stop that follows is not a fault.
+void stop_asked_proc(void* data, calldata_t*) { static_cast<Ring*>(data)->stop_asked = true; }
+
+// Ends the run now, as the encoder's death: an encoder that is stuck delivers no packet to end it on.
+void end_now_proc(void* data, calldata_t*) { deactivate(*static_cast<Ring*>(data), OBS_OUTPUT_ENCODE_ERROR); }
+
+void run_state_proc(void* data, calldata_t* call) {
+  auto* ring = static_cast<Ring*>(data);
+  calldata_set_bool(call, "fault_kept", ring->fault_kept);
+  calldata_set_bool(call, "encoder_failed", ring->encoder_failed);
 }
 
 // Why the disk part is unavailable, once it is (empty otherwise).
@@ -1276,7 +1495,7 @@ void* ring_create(obs_data_t*, obs_output_t* output) {
   ring->output = output;
   proc_handler_t* procs = obs_output_get_proc_handler(output);
   proc_handler_add(procs, "void save()", save_proc, ring);
-  proc_handler_add(procs, "void save_seconds(int seconds, int now)", save_seconds_proc, ring);
+  proc_handler_add(procs, "void save_seconds(int seconds, int now, int late_ms)", save_seconds_proc, ring);
   proc_handler_add(procs, "void get_last_replay(out string path)", last_replay_proc, ring);
   proc_handler_add(procs,
                    "void save_result(out int id, out bool finished, out bool ok, out bool partial, out int skipped, "
@@ -1286,11 +1505,14 @@ void* ring_create(obs_data_t*, obs_output_t* output) {
                    "void ring_info(out int bytes, out int packets, out int span_ms, out int total_bytes, out int ram_bytes, out int disk_bytes, "
                    "out int spilled_bytes, out int state, out int stalled, out int backstop, out int skipped, "
                    "out int chunk_bytes, out int deduped_bytes, out int chunks_linked, out int chunks_waiting, out int epoch, out int swaps, "
-                   "out int swap_gap_us, out int swap_shift_us)",
+                   "out int swap_gap_us, out int swap_shift_us, out bool save_waiting)",
                    info_proc, ring);
   proc_handler_add(procs, "void spill_problem(out string text)", problem_proc, ring);
   proc_handler_add(procs, "void swap_prepare(out bool ok)", swap_prepare_proc, ring);
   proc_handler_add(procs, "void swap_cancel()", swap_cancel_proc, ring);
+  proc_handler_add(procs, "void stop_asked()", stop_asked_proc, ring);
+  proc_handler_add(procs, "void end_now()", end_now_proc, ring);
+  proc_handler_add(procs, "void run_state(out bool fault_kept, out bool encoder_failed)", run_state_proc, ring);
   proc_handler_add(procs, "void link_chunk(ptr probe, out int id)", link_chunk_proc, ring);
   proc_handler_add(procs, "void chunk_usable(int id, int usable)", chunk_usable_proc, ring);
   proc_handler_add(procs, "void chunk_states(ptr states)", chunk_states_proc, ring);
@@ -1307,9 +1529,17 @@ void ring_destroy(void* data) {
 
 bool ring_start(void* data) {
   auto* ring = static_cast<Ring*>(data);
+  ring->encoder_failed = false;
   if (!obs_output_can_begin_data_capture(ring->output, 0)) return false;
-  if (!obs_output_initialize_encoders(ring->output, 0)) return false;
-  if (keeping(*ring)) {
+  if (!obs_output_initialize_encoders(ring->output, 0)) {
+    ring->encoder_failed = true;
+    return false;
+  }
+  ring->stop_asked = false;
+  // A forced stop that reached a ring already down leaves these set, and the first packet of this run would end it.
+  ring->stopping = false;
+  ring->stop_ts = 0;
+  if (keeping(*ring) && !ring->fault_kept) {
     // The restart of an encoder swap: the footage, the disk part and its thread carry on, and what follows is a new epoch. A failure above
     // leaves the flag set so the host can start the old encoder again; the host clears it when it gives the swap up.
     {
@@ -1333,6 +1563,7 @@ bool ring_start(void* data) {
     return true;
   }
   ring->keep_store = false;  // an ask that ran out of time is not a swap: this is a fresh buffer
+  ring->fault_kept = false;
   join_mux(*ring);  // a save from before a restart
   teardown(*ring);
   {
@@ -1378,7 +1609,17 @@ bool ring_start(void* data) {
 
 void ring_stop(void* data, uint64_t ts) {
   auto* ring = static_cast<Ring*>(data);
-  if (ring->capturing || ts == 0) {
+  if (ts == 0) {
+    // A forced stop ends now: it is what is left when no packet comes any more, and libobs sends one to every output of an encoder that died.
+    // A ring that never ran has no run to end, but libobs waits for its answer before it lets the output go.
+    ring->stopping = true;
+    ring->stop_ts = 0;
+    ring->capturing = false;
+    if (ring->active) deactivate(*ring, 0);
+    else if (!obs_output_active(ring->output)) obs_output_end_data_capture(ring->output);
+    return;
+  }
+  if (ring->capturing) {
     // A swap's stop does not wait for a picture made after the ask: an encoder that is behind (the case a swap is for) hands over pictures that
     // are seconds old, and waiting for a new one kept the output up past the swap's patience. The next packet ends it.
     ring->stop_ts = keeping(*ring) ? 0 : static_cast<int64_t>(ts) / 1000;

@@ -19,14 +19,21 @@ DIGEST = hashlib.sha256(ASSET).hexdigest()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    asset_requests = 0
+    broken = False
+
     def do_GET(self):
         if self.path == "/release":
             url = f"http://127.0.0.1:{self.server.server_port}/asset"
-            body = json.dumps({"tag_name": "0.6.0", "body": "test", "assets": [{
+            body = json.dumps({"tag_name": "99.0.0", "body": "test", "assets": [{
                 "name": "BuffrX-Setup.exe", "browser_download_url": url, "digest": "sha256:" + DIGEST
             }]}).encode()
         else:
+            Handler.asset_requests += 1
             body = ASSET
+            if Handler.broken:
+                self.send_error(503)
+                return
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -89,7 +96,7 @@ def main():
                         if process.poll() is not None or time.monotonic() >= deadline:
                             raise RuntimeError("test engine did not open its pipe")
                         time.sleep(0.1)
-                assert reply["ok"] and reply["data"]["latest"] == "0.6.0", reply
+                assert reply["ok"] and reply["data"]["latest"] == "99.0.0", reply
 
                 def wait_ready():
                     limit = time.monotonic() + 15
@@ -120,6 +127,13 @@ def main():
                 else:
                     raise AssertionError("the failed install never reported back")
 
+                # A valid download already exists. Retrying an install must carry its attempt count forward.
+                assert ask(pipe, "update.check", {"force": True})["ok"]
+                wait_ready()
+                pending = root / "update" / "pending.json"
+                assert json.loads(pending.read_text())["install_attempts"] == 1
+                assert Handler.asset_requests == 1
+
                 setup.write_bytes(b"corrupted")
                 refused = ask(pipe, "update.install")
                 assert not refused["ok"] and not setup.exists(), refused
@@ -127,6 +141,23 @@ def main():
                 wait_ready()
                 assert setup.read_bytes() == ASSET
                 print("update auto: download and damaged-file recovery passed")
+
+                # A failed try waits two minutes. A forced check must end that wait, with one download at a time.
+                setup.write_bytes(b"corrupted")
+                assert not ask(pipe, "update.install")["ok"]
+                Handler.broken = True
+                before = Handler.asset_requests
+                assert ask(pipe, "update.check", {"force": True})["ok"]
+                limit = time.monotonic() + 10
+                while Handler.asset_requests == before and time.monotonic() < limit:
+                    time.sleep(0.1)
+                time.sleep(2)
+                assert Handler.asset_requests == before + 1, "the failed try was repeated without a wait"
+                Handler.broken = False
+                assert ask(pipe, "update.check", {"force": True})["ok"]
+                wait_ready()
+                assert Handler.asset_requests == before + 2 and setup.read_bytes() == ASSET
+                print("update auto: a forced check wakes the waiting retry")
             finally:
                 process.terminate()
                 process.wait(timeout=15)

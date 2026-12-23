@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 
 namespace bx {
 namespace {
@@ -212,7 +213,8 @@ void write_edit(uint8_t* entry, int version, int64_t duration, int64_t media_tim
 
 // The head folds into the edit list the track already has. A sound track primed by the encoder moves
 // by 1024 samples, and replacing that entry would move the sound against the picture by as much.
-void compose_elst(Box& elst, int64_t head_ticks, int64_t move_ticks, int64_t kept) {
+void compose_elst(Box& elst, int64_t head_ticks, int64_t move_ticks, int64_t kept,
+                  uint32_t movie_scale, uint32_t media_scale) {
   const int version = elst.payload.empty() ? 0 : elst.payload[0];
   const size_t width = edit_width(version);
   const uint32_t count = elst.payload.size() >= 8 ? read32(elst.payload.data() + 4) : 0;
@@ -221,20 +223,27 @@ void compose_elst(Box& elst, int64_t head_ticks, int64_t move_ticks, int64_t kep
     return;
   }
   uint8_t* base = elst.payload.data() + 8;
-  for (uint32_t i = 0; i < count; ++i) {
+  uint32_t written = 0;
+  for (uint32_t i = 0; i < count && kept > 0; ++i) {
     uint8_t* entry = base + i * width;
     const int64_t media_time = edit_media_time(entry, version);
-    if (media_time == -1) continue;  // an empty edit stays empty and keeps its place
-    const int64_t span = edit_duration(entry, version) - move_ticks;
-    write_edit(entry, version, span > 0 ? span : 0, media_time + head_ticks);
-    return;
+    const int64_t duration = edit_duration(entry, version);
+    if (duration <= 0) continue;
+    if (move_ticks >= duration) {
+      move_ticks -= duration;
+      continue;
+    }
+    const int64_t span = duration - move_ticks < kept ? duration - move_ticks : kept;
+    const int64_t offset = std::llround(double(move_ticks) * media_scale / movie_scale);
+    uint8_t* dest = base + written++ * width;
+    std::memmove(dest, entry, width);
+    // Within the selected range an empty edit stays empty and keeps its place.
+    write_edit(dest, version, span, media_time == -1 ? -1 : media_time + offset);
+    kept -= span;
+    move_ticks = 0;
   }
-  // Every edit is empty, so nothing presents the media: the head arrives as a new first entry.
-  std::vector<uint8_t> entry(width, 0);
-  write_edit(entry.data(), version, kept, head_ticks);
-  entry[version == 1 ? 17 : 9] = 1;  // media rate 1.0, fraction 0
-  elst.payload.insert(elst.payload.begin() + 8, entry.begin(), entry.end());
-  write32(elst.payload.data() + 4, count + 1);
+  write32(elst.payload.data() + 4, written);
+  elst.payload.resize(8 + written * width);
 }
 
 // A box header and where its payload ends, read from the file with seeks: a clip can be gigabytes
@@ -296,8 +305,8 @@ MoovBox mp4_find_moov(const std::string& path) {
   return result;
 }
 
-std::vector<uint8_t> mp4_trim_moov(const std::vector<uint8_t>& moov, double head_seconds) {
-  if (!(head_seconds > 0.001)) return moov;  // nothing to hide: the header is already right
+std::vector<uint8_t> mp4_trim_moov(const std::vector<uint8_t>& moov, double head_seconds, double limit_seconds) {
+  if (!(head_seconds > 0.001 || limit_seconds > 0)) return moov;  // nothing to hide: the header is already right
   if (moov.size() < 8) return {};
 
   Box root;
@@ -309,7 +318,14 @@ std::vector<uint8_t> mp4_trim_moov(const std::vector<uint8_t>& moov, double head
   Clock movie;
   if (!mvhd || !read_clock(*mvhd, movie)) return {};
   const int64_t move_ticks = std::llround(head_seconds * movie.timescale);
-  if (move_ticks <= 0) return moov;
+  if (move_ticks <= 0 && limit_seconds <= 0) return moov;
+  // Keep trailing decode references in the file but hide them from presentation.
+  const int64_t limit = std::llround(limit_seconds * movie.timescale);
+  const auto remaining = [&](int64_t duration) -> int64_t {
+    if (duration <= move_ticks) return 0;
+    const int64_t span = duration - move_ticks;
+    return limit > 0 && span > limit ? limit : span;
+  };
 
   bool trimmed = false;
   for (Box& track : root.children) {
@@ -329,7 +345,7 @@ std::vector<uint8_t> mp4_trim_moov(const std::vector<uint8_t>& moov, double head
     // The media keeps its head -- that is what the copy paid for -- and the edit list starts the
     // picture past it, so the cut is sample-exact to the nearest tick.
     const int64_t head_ticks = std::llround(head_seconds * media.timescale);
-    const int64_t kept = track_duration - move_ticks > 0 ? track_duration - move_ticks : 0;
+    const int64_t kept = remaining(track_duration);
     write_track_duration(*tkhd, kept);
 
     const size_t tkhd_at = child_index(track, tkhd);
@@ -347,7 +363,7 @@ std::vector<uint8_t> mp4_trim_moov(const std::vector<uint8_t>& moov, double head
     }
     Box* elst = child(*edts, kElst);
     if (elst) {
-      compose_elst(*elst, head_ticks, move_ticks, kept);
+      compose_elst(*elst, head_ticks, move_ticks, kept, movie.timescale, media.timescale);
     } else {
       edts->children.push_back(make_elst(kept, head_ticks));
     }
@@ -355,15 +371,15 @@ std::vector<uint8_t> mp4_trim_moov(const std::vector<uint8_t>& moov, double head
   }
   if (!trimmed) return {};  // no picture and no sound: not a header this module can trim
 
-  write_movie_duration(*mvhd, movie.duration - move_ticks > 0 ? movie.duration - move_ticks : 0);
+  write_movie_duration(*mvhd, remaining(movie.duration));
 
   std::vector<uint8_t> out;
   if (!write(root, out)) return {};
   return out;
 }
 
-bool mp4_head_trim(const std::string& path, double head_seconds, std::string& error) {
-  if (!(head_seconds > 0.001)) return true;  // the copy already starts where the cut is
+bool mp4_head_trim(const std::string& path, double head_seconds, std::string& error, double limit_seconds) {
+  if (!(head_seconds > 0.001 || limit_seconds > 0)) return true;  // the copy already starts where the cut is
 
   const MoovBox index = mp4_find_moov(path);
   if (!index.found) {
@@ -388,7 +404,7 @@ bool mp4_head_trim(const std::string& path, double head_seconds, std::string& er
     return false;
   }
 
-  const std::vector<uint8_t> trimmed = mp4_trim_moov(moov, head_seconds);
+  const std::vector<uint8_t> trimmed = mp4_trim_moov(moov, head_seconds, limit_seconds);
   if (trimmed.empty()) {
     std::fclose(file);
     error = "the file has no index to trim";

@@ -6,7 +6,7 @@ import type { Part } from './segments'
 export function timelineFolderSession(path: string): string {
   const parts = path.split(/[\\/]+/).filter(Boolean)
   const n = parts.length
-  return n >= 3 && parts[n - 3].toLowerCase() === 'sessions' && parts[n - 1].toLowerCase() === 'media'
+  return n >= 3 && ['sessions', 'timeline'].includes(parts[n - 3].toLowerCase()) && parts[n - 1].toLowerCase() === 'media'
     ? parts[n - 2] : ''
 }
 

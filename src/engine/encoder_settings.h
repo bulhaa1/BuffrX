@@ -14,6 +14,9 @@
 #include "../shared/json.h"
 #include "config.h"
 
+struct obs_data;
+struct obs_properties;
+
 namespace bx {
 
 enum class EncoderFamily { Nvenc, Amf, Qsv, X264, Other };
@@ -71,6 +74,17 @@ std::vector<EncoderSetting> configured_encoder_settings(EncoderFamily family, co
 
 // The value a key holds, or Null when the list does not carry it.
 Json encoder_setting_value(const std::vector<EncoderSetting>& settings, const std::string& name);
+
+// OBS's encoder bit-rate limits: QSV casts rates to 16 bits and computes 1.3x the target for CBR; AMF's own property
+// stops at 100000 kbps. Zero or negative means unset and stays as it is; a capped target never exceeds a set peak.
+struct RateCap {
+  int target = 0;
+  int peak = 0;
+};
+RateCap capped_rates(EncoderFamily family, const std::string& rate_control, int target_kbps, int peak_kbps);
+
+// Applies capped_rates to an obs_data settings object (libobs side; defined in obs_host_compat.cpp).
+void apply_encoder_rate_caps(obs_data* settings, obs_properties* properties, EncoderFamily family);
 
 // The encoder_options a row edit saves (the Advanced page's snapshot). Every stored option stays as it is, a null or an
 // unknown name included. A row in `keys` that is not stored yet takes its value from `requested` (the engine's `base`:

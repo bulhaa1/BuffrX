@@ -22,6 +22,35 @@ bool process_path_is(const std::string& path, const std::string& exe);
 bool game_process_excluded(const std::string& exe);
 // The same check plus the user's own exclusion list (from config.game_exclusions).
 bool game_process_excluded(const std::string& exe, const std::vector<std::string>& extra);
+// Exact executable names can opt into Games only. Built-in and user exclusions still apply.
+bool game_process_included(const std::string& exe, const std::vector<std::string>& included,
+                           const std::vector<std::string>& excluded);
+bool game_windowed_eligible(const std::string& exe, const std::vector<std::string>& included,
+                            const std::vector<std::string>& excluded);
+bool game_can_auto_remember(const std::string& exe, const std::vector<std::string>& included,
+                           const std::vector<std::string>& excluded, const std::vector<std::string>& ignored);
+// The suppression list after an explicit Remember/re-add of `exe`: Forget's entry is dropped, others stay.
+std::vector<std::string> game_auto_remember_cleared(const std::vector<std::string>& ignored,
+                                                    const std::string& exe);
+// The per-game "never inject" list: same names and same normalisation as the game exclusions, but the game is still a
+// game — it is captured through its window and the `game_capture` source is never created for it.
+// `builtin_hook_off` are the preselected anti-cheat games. One marked `blocked` is off until the person allows it
+// (`allowed`); every other one is hooked until the person blocks it (`names`).
+struct HookOffGame {
+  const char* title;
+  std::vector<const char*> exes;  // normalised names, every variant the game ships
+  bool blocked = false;
+};
+const std::vector<HookOffGame>& builtin_hook_off();
+bool game_hook_off(const std::string& exe, const std::vector<std::string>& names,
+                   const std::vector<std::string>& allowed = {});
+// The preselected game an executable belongs to, or null.
+const HookOffGame* hook_builtin_game(const std::string& exe);
+// Whether a preselected game is without the hook right now, and the two lists after the person blocks or allows it.
+bool hook_game_blocked(const HookOffGame& game, const std::vector<std::string>& names,
+                       const std::vector<std::string>& allowed);
+void hook_game_set(const HookOffGame& game, bool block, std::vector<std::string>& names, std::vector<std::string>& allowed);
+
 // Name a fullscreen foreground game for a screenshot, independently of the selected capture source.
 std::string screenshot_game_title(const std::string& exe, const std::string& title, bool fullscreen,
                                   const std::vector<std::string>& extra);
@@ -43,14 +72,14 @@ const std::vector<std::string>& builtin_exclusions();
 
 // Focus-based game capture, decided on time rather than on poll counts. The caller samples the foreground
 // every tick (250 ms) and hands it in with the tick clock: `exe`/`title` are the foreground window's process
-// and title, `fullscreen` the caller's verdict, `excluded` the user's own extra exclusions, `active_alive`
+// and title, `eligible_window` the caller's game-window verdict, `excluded` the user's own extra exclusions, `active_alive`
 // whether the game being captured still has a window.
-//   - A fullscreen game that has held the foreground for kGameEnterSettleMs enters. It used to take two polls
+//   - An eligible game that has held the foreground for kGameEnterSettleMs enters. It used to take two polls
 //     five seconds apart - five to ten seconds before the buffer was on the game - and a splash screen or a
 //     launcher that flickers fullscreen still does not count: any sample that is not that game resets the clock.
 //   - Once capturing, an alt-tab to something that is not a game keeps the game (Rewind's rule: the hook keeps
 //     delivering it, and a clip of the moment before the alt-tab should still be the game).
-//   - A different fullscreen game takes over directly - one `enter`, no trip back to the display - after the
+//   - A different eligible game takes over directly - one `enter`, no trip back to the display - after the
 //     longer kGameHandoverSettleMs, because leaving a live game for another window is not done on a glance.
 //   - The game exiting leaves on the very next sample.
 constexpr uint32_t kGameEnterSettleMs = 500;
@@ -68,6 +97,6 @@ struct GameCaptureState {
 enum class GameCaptureDecision { none, enter, leave };
 
 GameCaptureDecision game_capture_observe(GameCaptureState& state, uint32_t now_ms, const std::string& exe,
-                                         const std::string& title, bool fullscreen, bool excluded, bool active_alive);
+                                         const std::string& title, bool eligible_window, bool excluded, bool active_alive);
 
 }  // namespace bx

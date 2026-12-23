@@ -1,6 +1,7 @@
 // The editor: its own window and process. Files arrive from a folder drop, the native picker, the library on its
 // left, the panel, a clip preview or the launch. A video joins the sequence, edited in order and joined by one
 // export; a picture opens in the screenshot editor. The sequence stays where it was while a screenshot is open.
+// Nothing is kept: closing discards the edit, after asking when there is something to lose.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Titlebar } from '../components/chrome'
@@ -9,9 +10,10 @@ import { engine } from '../lib/api'
 import { onEngine, onShell, shell, transport } from '../lib/bridge'
 import { timelineEditorChunks, timelineFolderSession } from '../lib/editor_timeline'
 import { fileName } from '../lib/format'
-import { editedCount, inheritLook, newClip, type SequenceClip } from '../lib/sequence'
+import { inheritLook, newClip, type SequenceClip } from '../lib/sequence'
 import { refreshConfig, toast, useApp } from '../lib/store'
 import { dropSession, leaseSession, releaseLeases, renewLeases, setConnection, syncSession, type LeaseBook, type LeasePorts } from '../lib/timeline_leases'
+import { useSequence } from '../lib/useSequence'
 import { close } from '../lib/window'
 import { IMAGE, VIDEO, loadDetails } from './editor-parts'
 import { LibraryRail } from './editor-panels'
@@ -28,31 +30,38 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
     return () => { live = false }
   }, [])
   const config = useApp((s) => s.config)
-  const [clips, setClips] = useState<SequenceClip[]>([])
+  const sequence = useSequence()
+  const { clips, commit, forget } = sequence
+  const clipsRef = useRef(clips)
+  clipsRef.current = clips
+  const [sequenceDirty, setSequenceDirty] = useState(false)
+  const [shotDirty, setShotDirty] = useState(false)
+  const shotDirtyRef = useRef(false)
+  shotDirtyRef.current = shotDirty
+  /** What waits for the answer to "leave this screenshot?". */
+  const [leaving, setLeaving] = useState<(() => void) | null>(null)
   /** Files being read: a spinner on their row in the library until they are clips. */
   const [loading, setLoading] = useState<string[]>([])
   const [timelineLoading, setTimelineLoading] = useState('')
   const [timelineProblem, setTimelineProblem] = useState('')
   const [focusClip, setFocusClip] = useState<{ id: string; serial: number } | null>(null)
   const [shot, setShot] = useState<string | null>(null)
-  const [shotDirty, setShotDirty] = useState(false)
+  /** The titlebar's slot: the open editor puts its name and main actions there. */
+  const [header, setHeader] = useState<HTMLElement | null>(null)
   const [exporting, setExporting] = useState(false)
   const [hover, setHover] = useState(false)
   /** A library row is being dragged: every drop area shows what it will take. */
   const [dragging, setDragging] = useState(false)
   const [closing, setClosing] = useState(false)
-  /** What to do once the person agrees to leave a screenshot that has unsaved changes. */
-  const [pending, setPending] = useState<(() => void) | null>(null)
   const allowClose = useRef(false)
   const needsCloseConfirmation = useRef(false)
-  // Every video path this window has taken: one clip appears once, and a removed one can come back.
-  const known = useRef(new Set<string>())
+  // Video paths being read: a file is added once, and a removed one can come back.
+  const pending = useRef(new Set<string>())
+  const batch = useRef(0)
   // Read by `add`, which must stay the same function for the window's listeners: a re-subscribe per
   // clip would add a clip again on every change.
   const shotRef = useRef<string | null>(null)
-  const dirtyRef = useRef(false)
   shotRef.current = shot
-  dirtyRef.current = shotDirty
   // A drop reaches this page twice, from the page's own listener and from the shell's event: the repeat is ignored.
   const recent = useRef({ key: '', at: 0 })
   const leases = useRef<LeaseBook>({
@@ -98,21 +107,16 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
     if (!config) void refreshConfig()
   }, [config])
 
-  /** Runs `action` now, or once the person has agreed to leave a screenshot that has unsaved changes. */
-  const leaving = useCallback((action: () => void) => {
-    // Two drops in one gesture: both wait behind the same question instead of the second replacing the first.
-    if (shotRef.current && dirtyRef.current) setPending((earlier) => () => { earlier?.(); action() })
-    else action()
-  }, [])
-
   const loadVideos = useCallback(async (videos: string[]) => {
-    for (const path of videos) known.current.add(path.toLowerCase())
+    for (const path of videos) pending.current.add(path.toLowerCase())
+    // The files of one drop are one step of undo.
+    const step = { added: true, key: `add-${++batch.current}` }
     setLoading((list) => [...list, ...videos])
     for (const path of videos) {
       try {
         const details = await loadDetails(path)
         if (!details.ok) throw new Error(details.error ?? 'This file could not be read')
-        setClips((list) => [...list, inheritLook(newClip({
+        const clip = newClip({
           path,
           name: fileName(path),
           duration: details.duration,
@@ -120,17 +124,21 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
           height: details.height,
           fps: details.fps,
           bytes: details.bytes,
+          videoKbps: details.videoKbps,
           modified: details.modified,
+          videoColor: details.videoColor,
           audio: details.audio,
-        }), list[0])])
+        })
+        // A file new to the editor takes the first clip's look.
+        commit((list) => (list.some((entry) => entry.path.toLowerCase() === clip.id) ? list : [...list, inheritLook(clip, list[0])]), step)
       } catch (error) {
-        known.current.delete(path.toLowerCase())
         toast('error', 'Not opened', `${fileName(path)}: ${error instanceof Error ? error.message : String(error)}`)
       } finally {
+        pending.current.delete(path.toLowerCase())
         setLoading((list) => list.filter((entry) => entry !== path))
       }
     }
-  }, [])
+  }, [commit])
 
   const loadTimeline = useCallback(async (id: string) => {
     if (sessionLoading.current.has(id) || stopping.current) return
@@ -152,17 +160,17 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
       sessionSources.current.set(id, path)
       const key = path.toLowerCase()
       let entry: SequenceClip | undefined
-      if (!known.current.has(key)) {
+      if (!clipsRef.current.some((clip) => clip.path.toLowerCase() === key)) {
         const details = await loadDetails(path)
         if (stopped()) return
         if (!details.ok || details.duration <= 0) throw new Error(details.error ?? 'The Timeline footage could not be read')
         entry = { ...newClip({ path, name: id, duration: details.duration, width: details.width,
-          height: details.height, fps: details.fps, bytes: details.bytes, modified: details.modified, audio: details.audio }), timelineSession: id }
-        known.current.add(key)
+          height: details.height, fps: details.fps, bytes: details.bytes, videoKbps: details.videoKbps, modified: details.modified,
+          videoColor: details.videoColor, audio: details.audio }), timelineSession: id }
       }
       loadedSessions.current.add(id)
       leases.current.files.set(id, plan.chunks.map((chunk) => chunk.file.toLowerCase()))
-      if (entry) setClips((list) => [...list, inheritLook(entry!, list[0])])
+      if (entry) commit((list) => [...list, inheritLook(entry!, list[0])], { added: true })
       setFocusClip((old) => ({ id: key, serial: (old?.serial ?? 0) + 1 }))
       if (plan.hasGap || plan.changed) toast('info', 'Timeline footage opened',
         plan.hasGap ? 'The session has gaps. Recorded parts are placed next to each other.' : 'Capture settings changed during this session. Its parts are kept in order.')
@@ -179,26 +187,42 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
       sessionLoading.current.delete(id)
       if (!stopping.current) setTimelineLoading(sessionLoading.current.size ? 'Preparing Timeline footage…' : '')
     }
-  }, [ports])
+  }, [commit, ports])
 
-  const forgetClip = useCallback((id: string) => {
-    const key = id.toLowerCase()
-    const removed = clips.find((entry) => entry.id === key)
-    known.current.delete(key)
-    setClips((list) => list.filter((entry) => entry.id !== key))
-    const session = removed?.timelineSession
-    if (!session) return
-    // A removed Timeline clip no longer needs its lease: leaving it pinned keeps the session's
-    // footage on disk past the retention window until the editor closes. Its failure goes with it,
-    // or the warning and the blocked save outlive the footage they are about.
-    if (clips.some((entry) => entry.id !== key && entry.timelineSession === session)) return
-    dropSession(leases.current, session)
-    loadedSessions.current.delete(session)
-    sessionSources.current.delete(session)
-    if (!leases.current.failures.size) setTimelineProblem('')
-    // Queued behind a pin that is still in flight: the engine ends up holding nothing for this session.
-    void syncSession(leases.current, session, ports).catch(() => undefined)
-  }, [clips, ports])
+  /** Every piece of a file leaves the sequence (its file is not touched). */
+  const forgetClip = useCallback((file: string) => {
+    const key = file.toLowerCase()
+    commit((list) => (list.some((entry) => entry.path.toLowerCase() === key) ? list.filter((entry) => entry.path.toLowerCase() !== key) : list))
+  }, [commit])
+
+  // A Timeline session with no clip left no longer needs its lease: leaving it pinned keeps the session's
+  // footage on disk past the retention window until the editor closes. Its failure goes with it, or the warning
+  // and the blocked save outlive the footage they are about. The steps go too: none may bring unpinned footage back.
+  useEffect(() => {
+    for (const session of [...loadedSessions.current]) {
+      if (clips.some((entry) => entry.timelineSession === session)) continue
+      dropSession(leases.current, session)
+      loadedSessions.current.delete(session)
+      // Its merged copy goes with it: a session opened again is merged again.
+      const merged = sessionSources.current.get(session)
+      sessionSources.current.delete(session)
+      if (merged) void shell('timeline_forget', { path: merged }).catch(() => undefined)
+      if (!leases.current.failures.size) setTimelineProblem('')
+      forget()
+      // Queued behind a pin that is still in flight: the engine ends up holding nothing for this session.
+      void syncSession(leases.current, session, ports).catch(() => undefined)
+    }
+  }, [clips, forget, ports])
+
+  /** Leaving a screenshot with marks that were not saved asks first. */
+  const leaveShot = useCallback((then: () => void) => {
+    if (!shotDirtyRef.current) return then()
+    setLeaving(() => () => {
+      shotDirtyRef.current = false
+      setShotDirty(false)
+      then()
+    })
+  }, [])
 
   const add = useCallback(async (paths: string[]) => {
     const key = paths.join('|').toLowerCase()
@@ -207,26 +231,33 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
     recent.current = { key, at: now }
     const sessions = paths.map(timelineFolderSession).filter(Boolean)
     if (sessions.length) {
-      leaving(() => { setShot(null); setShotDirty(false); for (const id of sessions) void loadTimeline(id) })
+      leaveShot(() => {
+        setShot(null)
+        for (const id of sessions) void loadTimeline(id)
+      })
       paths = paths.filter((path) => !timelineFolderSession(path))
       if (!paths.length) return
     }
     const fresh = paths.filter((path) => VIDEO.test(path) || IMAGE.test(path))
     if (fresh.length < paths.length) toast('info', 'Some files were skipped', 'The editor opens MP4, MKV, MOV, WebM, PNG and JPEG.')
     const images = fresh.filter((path) => IMAGE.test(path))
-    const videos = fresh.filter((path) => VIDEO.test(path) && !known.current.has(path.toLowerCase()))
+    const taken = (path: string) => pending.current.has(path.toLowerCase()) || clipsRef.current.some((clip) => clip.path.toLowerCase() === path.toLowerCase())
+    const videos = fresh.filter((path) => VIDEO.test(path) && !taken(path))
     if (!videos.length) {
       // Pictures only: the first opens in the screenshot editor, beside the sequence.
       if (!images.length) return
       if (images.length > 1) toast('info', 'One picture at a time', 'The screenshot editor opens the first one.')
       const path = images[0]
-      if (path.toLowerCase() !== shotRef.current?.toLowerCase()) leaving(() => { setShotDirty(false); setShot(path) })
+      if (path !== shotRef.current) leaveShot(() => setShot(path))
       return
     }
     // A sequence is video; a picture dropped with videos is left out rather than half-opened.
     if (images.length) toast('info', 'Pictures were skipped', 'A sequence is videos only. Open a picture on its own.')
-    leaving(() => { setShot(null); setShotDirty(false); void loadVideos(videos) })
-  }, [leaving, loadTimeline, loadVideos])
+    leaveShot(() => {
+      setShot(null)
+      void loadVideos(videos)
+    })
+  }, [leaveShot, loadTimeline, loadVideos])
 
   // Files from the launch (or the preview this window was), from the engine (editor.open while this
   // window is open, a clip previewed from the panel included), and drops.
@@ -262,6 +293,12 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
     }
   }, [add]) // eslint-disable-line react-hooks/exhaustive-deps -- initialFiles is read once, at mount
 
+  // Edits used to be kept between windows; what an earlier version stored is dropped.
+  useEffect(() => {
+    localStorage.removeItem('buffrx.editor.drafts')
+    localStorage.removeItem('buffrx.editor.presets')
+  }, [])
+
   const choose = async () => {
     try {
       const paths = await shell<string[]>('pick_clips')
@@ -271,8 +308,8 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
     }
   }
 
-  const edited = editedCount(clips)
-  needsCloseConfirmation.current = !!edited || shotDirty || exporting
+  // Nothing is kept, so closing asks whenever work would be lost: an edit not saved, or an export in flight.
+  needsCloseConfirmation.current = sequenceDirty || shotDirty || exporting
   const closeEditor = useCallback(() => {
     if (stopping.current) return
     allowClose.current = true
@@ -302,27 +339,26 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
     )
     return () => { disposed = true; off?.() }
   }, [closeEditor])
-  const leaveShot = () => {
-    setShot(null)
-    setShotDirty(false)
-  }
-  const closeWindow = () => {
+  // Also where a share ends: the other editor may still hold work that was not saved.
+  const closeWindow = useCallback(() => {
     // Exporting counts too: closing kills the export and deletes its partial file.
     if (needsCloseConfirmation.current) setClosing(true)
     else closeEditor()
-  }
+  }, [closeEditor])
 
   return (
     <div className={`flex h-full flex-col bg-canvas${window.__BUFFRX_EMBEDDED && embeddedReady ? ' editor-arrive' : ''}`}>
-      <Titlebar title="Editor" maximise={false} onClose={closeWindow} />
+      <Titlebar title="Editor" maximise={!!window.__BUFFRX_EMBEDDED} onClose={closeWindow}>
+        <div ref={setHeader} className="editor-actions-bar" />
+      </Titlebar>
       <div className="editor-body min-h-0 flex-1 px-2 pb-2 pt-2">
         <LibraryRail
-          taken={new Set(clips.map((entry) => entry.id))}
+          taken={new Set(clips.map((entry) => entry.path.toLowerCase()))}
           loading={loading}
           warning={timelineProblem || timelineLoading || null}
           openShot={shot}
           onAdd={(paths) => void add(paths)}
-          onReturn={() => leaving(leaveShot)}
+          onReturn={() => leaveShot(() => setShot(null))}
           onRemove={forgetClip}
           onBrowse={() => void choose()}
           onDragChange={setDragging}
@@ -331,52 +367,54 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
           {/* The sequence stays mounted under a screenshot: an export in flight reports to it. */}
           <div className={shot ? 'hidden' : 'min-h-0 flex-1'}>
             <SequenceEditor
-              clips={clips}
-              setClips={setClips}
+              sequence={sequence}
               hover={hover}
               dragging={dragging}
               suspended={shot !== null}
               clipsDir={config?.clipsDir ?? ''}
+              screenshotsDir={config?.screenshotsDir ?? ''}
+              header={header}
+              libraryRoots={[config?.clipsDir ?? '', config?.screenshotsDir ?? '', config?.recordingsDir ?? '']}
               focusClip={focusClip}
               sourceProblem={timelineProblem || timelineLoading}
               onBrowse={() => void choose()}
-              onForget={forgetClip}
               onExportingChange={setExporting}
-              onShared={closeEditor}
+              onDirtyChange={setSequenceDirty}
+              onShared={closeWindow}
             />
           </div>
           {shot && (
-            <ImageEditor key={shot} path={shot} clipsDir={config?.clipsDir ?? ''} hover={hover || dragging} clips={clips.length} onDirtyChange={setShotDirty}
-              onBack={() => leaving(leaveShot)} onShared={closeEditor} />
+            <ImageEditor key={shot} path={shot} clipsDir={config?.clipsDir ?? ''} libraryRoots={[config?.clipsDir ?? '', config?.screenshotsDir ?? '', config?.recordingsDir ?? '']} header={header} hover={hover || dragging} clips={clips.length}
+              onBack={() => leaveShot(() => setShot(null))} onDirtyChange={setShotDirty} onShared={closeWindow} />
           )}
         </div>
       </div>
       <DialogBox
-        isOpen={closing || pending !== null}
-        onClose={() => { setClosing(false); setPending(null) }}
-        title={closing ? 'Close the editor?' : 'Leave this screenshot?'}
+        isOpen={closing}
+        onClose={() => setClosing(false)}
+        title="Close the editor?"
         actions={
           <>
-            <Button variant="ghost" onPress={() => { setClosing(false); setPending(null) }}>Keep editing</Button>
-            <Button variant="danger" onPress={() => {
-              const run = pending
-              const wasClosing = closing
-              setClosing(false)
-              setPending(null)
-              if (wasClosing) closeEditor()
-              else {
-                setShotDirty(false)
-                run?.()
-              }
-            }}>{exporting ? (edited || shotDirty ? 'Close anyway' : 'Stop export and close') : 'Discard changes'}</Button>
+            <Button variant="ghost" onPress={() => setClosing(false)}>Keep editing</Button>
+            <Button variant="danger" onPress={() => { setClosing(false); closeEditor() }}>{exporting ? 'Stop export and close' : 'Discard changes'}</Button>
           </>
         }
       >
-        {closing && !shotDirty && edited > 0 && (
-          <> {edited === 1 ? 'One clip has an edit in progress.' : `${edited} clips have edits in progress.`} Your original files stay as they are.</>
-        )}
-        {shotDirty && <> This screenshot has changes that have not been saved. Your original files stay as they are.</>}
+        {(sequenceDirty || shotDirty) && <> Changes that were not saved are lost. Your original files stay as they are.</>}
         {exporting && <> An export is still running; closing stops it and removes its partial file.</>}
+      </DialogBox>
+      <DialogBox
+        isOpen={leaving !== null}
+        onClose={() => setLeaving(null)}
+        title="Leave this screenshot?"
+        actions={
+          <>
+            <Button variant="ghost" onPress={() => setLeaving(null)}>Keep editing</Button>
+            <Button variant="danger" onPress={() => { const go = leaving; setLeaving(null); go?.() }}>Discard changes</Button>
+          </>
+        }
+      >
+        Its changes were not saved.
       </DialogBox>
     </div>
   )

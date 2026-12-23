@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "audio_layout.h"
+#include "media_color.h"
 #include "media_math.h"
 
 namespace bx {
@@ -33,6 +34,7 @@ struct MediaDetails {
   double sample_aspect_ratio = 1.0;  // the stream's SAR; 4:3 here is a 16:9 picture at 1440x1080
   double fps = 0.0;
   std::string video_codec;
+  VideoColorInfo video_color;  // stream-reported color tags; not independent bitstream verification
   int video_kbps = 0;     // the video stream's own rate, else the container's less audio; 0 unknown
   int64_t bytes = 0;
   int64_t modified = 0;   // last write time, seconds since 1970: what a cached track copy is keyed by

@@ -4,9 +4,9 @@ import clsx from 'clsx'
 import { useEffect, useState } from 'react'
 import { Icon } from './icons'
 import type { MediaItem } from '../lib/api'
-import { thumbnailUrl, mediaUrl } from '../lib/bridge'
+import { call, thumbnailUrl, mediaUrl } from '../lib/bridge'
 
-export function Thumb({ item, className }: { item: MediaItem; className?: string }) {
+export function Thumb({ item, className }: { item: Pick<MediaItem, 'kind' | 'file' | 'thumbnail' | 'hdr'>; className?: string }) {
   const [failed, setFailed] = useState(false)
   // F10: the picture fades in over the surface when it loads, instead of popping in (the motion tokens in index.css).
   const [loaded, setLoaded] = useState(false)
@@ -38,7 +38,51 @@ export function Thumb({ item, className }: { item: MediaItem; className?: string
           <Icon name={item.kind === 'clip' ? 'film' : 'image'} size={26} />
         </div>
       )}
+      {item.hdr && (
+        <span
+          className="pointer-events-none absolute left-1 top-1 z-10 border border-accent bg-canvas px-1 text-[10px] font-bold leading-[14px] text-ink"
+          title="HDR video"
+        >
+          HDR
+        </span>
+      )}
     </div>
   )
 }
 
+const named = new Map<string, string>()
+
+/** The engine's thumbnail of a clip known only by its path, as a URL; '' until it is made. The engine reads HEVC,
+ *  which the page cannot, and a second <video> would tone-map HDR on the whole page. */
+export function useClipThumbnail(file: string): string {
+  // The last name is shown while it is asked again, so a block that moves on the timeline does not blink.
+  const [name, setName] = useState(() => named.get(file) ?? '')
+  useEffect(() => {
+    let timer = 0
+    let active = true
+    setName(named.get(file) ?? '')
+    // The media lock being busy is the one failure worth another try; a file outside the library stays blank.
+    const ask = (tries: number) => void call<{ thumbnail: string }>('clips.thumbnail', { file }).then(
+      (reply) => {
+        const found = reply.thumbnail?.split(/[\\/]/).pop() ?? ''
+        if (found) named.set(file, found)
+        if (active) setName(found)
+      },
+      (reason) => { if (active && tries > 1 && /busy/i.test(String(reason))) timer = window.setTimeout(() => ask(tries - 1), 1500) },
+    )
+    ask(4)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [file])
+  return name ? thumbnailUrl(name) : ''
+}
+
+/** The same picture as an element, for places that show one still. */
+export function ClipThumb({ file, hdr, className }: { file: string; hdr?: boolean; className?: string }) {
+  const url = useClipThumbnail(file)
+  return (
+    <div className={clsx('relative overflow-hidden bg-canvas', className)}>
+      {url && <img src={url} alt="" draggable={false} className="h-full w-full object-cover" />}
+      {hdr && <span className="pointer-events-none absolute left-1 top-1 z-10 border border-accent bg-canvas px-1 text-[10px] font-bold leading-[14px] text-ink" title="HDR video">HDR</span>}
+    </div>
+  )
+}

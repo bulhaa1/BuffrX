@@ -47,6 +47,12 @@ struct MonitorInfo {
     flags: u32,
 }
 
+/// Test only (BUFFRX_TIMELINE_STRIP=1): the page keeps its full size but sits behind everything with a thin strip at the right
+/// edge and never takes the foreground, so a test can drive it while somebody works at the PC.
+pub fn test_strip() -> bool {
+    std::env::var_os("BUFFRX_TIMELINE_STRIP").is_some()
+}
+
 /// Takes the window whose handle this is and makes it the Timeline preview: no frame, no taskbar
 /// entry, always on top, interactive, above the game it was opened over, and invisible to capture.
 ///
@@ -100,7 +106,9 @@ pub fn apply_preview_window(hwnd: isize) {
         // Placed and topmost but NOT shown: a window shown before its page has painted flashes whatever the browser has at that
         // moment (a pale bar at the top for a few frames). The page calls `timeline_ready` once it can paint its first frame, and
         // `reveal` shows it then; a page that never answers is shown after 3 s, so a broken page is never an invisible process.
-        SetWindowPos(hwnd, HWND_TOPMOST, bounds.x, bounds.y, bounds.width, bounds.height, SWP_NOACTIVATE);
+        const HWND_BOTTOM: isize = 1;
+        let (after, x) = if test_strip() { (HWND_BOTTOM, bounds.x + bounds.width - 24) } else { (HWND_TOPMOST, bounds.x) };
+        SetWindowPos(hwnd, after, x, bounds.y, bounds.width, bounds.height, SWP_NOACTIVATE);
         // Layered at alpha 0: the window can be shown the moment the page runs (so the page has frames to paint with) without a pixel
         // of it reaching the screen. It is faded in by fade_in when the page's arrival starts. Everything a half-ready window
         // draws (a pale Windows title bar from the window's own surface, caught in a frame capture) is behind that alpha.
@@ -145,6 +153,9 @@ pub fn reveal(hwnd: isize) {
         }
         const SW_SHOWNOACTIVATE: i32 = 4;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if test_strip() {
+            return;
+        }
 
         // Off the message loop, because the first tries are refused: Windows keeps the foreground for a
         // fullscreen game, then hands it to the desktop (or a console) when the game leaves, and a window of
@@ -396,10 +407,10 @@ unsafe fn work_rect() -> Rect {
     Rect { x: 0, y: 0, width: GetSystemMetrics(0), height: GetSystemMetrics(1) }
 }
 
-/// One bounded line into ui.log: the numbers only, never a session id or a path.
+/// One bounded line into timeline.log: the numbers only, never a session id or a path.
 #[cfg(windows)]
 fn log(message: &str) {
-    crate::pipe::write_log(&crate::data_root(), message);
+    crate::pipe::write_timeline_log(&crate::data_root(), message);
 }
 
 #[cfg(windows)]

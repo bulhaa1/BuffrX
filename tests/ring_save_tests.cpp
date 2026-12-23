@@ -22,6 +22,7 @@
 #include "../src/engine/ring_parts.h"
 #include "../src/engine/ring_publish.h"
 #include "../src/engine/ring_save.h"
+#include "../src/engine/save_muxer.h"
 
 namespace {
 
@@ -161,9 +162,25 @@ std::string other_volume_scratch(const std::string& scratch) {
 
 }  // namespace
 
+// Fast start (save_muxer.h): a saved MP4/MOV clip reserves room for its index at the start, so a shared clip plays before it
+// downloads. Never `+faststart`, which reads the file back while the muxer is still writing it and cut the clip's end off. The
+// person's own settings win; other containers and no container are left alone. This is only the ring's save path - Timeline
+// segments and manual recordings never pass through here.
+int test_save_muxer_settings() {
+  const int before = g_ring_save_failures;
+  expect(bx::save_muxer_settings("mp4", "", 0) == "moov_size=65536", "an mp4 replay reserves room for its index");
+  expect(bx::save_muxer_settings("mov", "", 1000) == "moov_size=113536", "the room grows with the packets of the clip");
+  expect(bx::save_muxer_settings("mp4", "movflags=frag_keyframe+empty_moov", 10) == "movflags=frag_keyframe+empty_moov",
+         "the person's own muxer settings win over fast start");
+  expect(bx::save_muxer_settings("mkv", "", 10).empty(), "a non-MP4 container keeps the muxer's own defaults");
+  expect(bx::save_muxer_settings("", "", 10).empty(), "no container keeps the muxer's own defaults");
+  return g_ring_save_failures - before;
+}
+
 // Returns how many checks failed, so the test harness can add it to its own count.
 int test_ring_save_names() {
   const int before = g_ring_save_failures;
+  test_save_muxer_settings();
   // The configured name is kept: the first save of a second writes exactly it, and only a collision adds a counter.
   expect(bx::save_attempt_stem("2026-11-11 10-00-00", 0) == "2026-11-11 10-00-00", "the first attempt is the configured name");
   expect(bx::save_attempt_stem("2026-11-11 10-00-00", 1) == "2026-11-11 10-00-00 (1)", "the second attempt keeps the name and adds (1)");
@@ -581,6 +598,8 @@ int test_ring_save_result() {
   return g_ring_save_failures - before;
 }
 
+int test_ring_save_refused_join();
+
 // A save in parts reads whether an output was produced, not whether a muxer process ran: every part can be a Timeline
 // chunk file, and the join then writes the clip with no process at all.
 int test_ring_save_parts() {
@@ -695,6 +714,139 @@ int test_ring_save_parts() {
              "the packet part begins on the video keyframe after the gone chunk");
     }
   }
+  // The refused-join rules (ring_publish.h's ring_settle_join), counted in this function's failures so buffrx-tests runs them.
+  test_ring_save_refused_join();
+  return g_ring_save_failures - before;
+}
+
+// A refused join (ring_publish.h's ring_settle_join): every finished part becomes its own clip, in chronological order;
+// the newest part is the verdict; a part that cannot be published is kept where it is and never deleted; an empty part is
+// removed without being published; a Timeline chunk file is never touched.
+int test_ring_save_refused_join() {
+  const int before = g_ring_save_failures;
+  // Three parts with bytes, all publish: three clips, newest is the verdict, nothing removed, nothing skipped.
+  {
+    const std::vector<bx::SaveJoinPart> parts = {
+        {.path = "part-0.mp4", .has_bytes = true, .records = 2},
+        {.path = "part-1.mp4", .has_bytes = true, .records = 3},
+        {.path = "part-2.mp4", .has_bytes = true, .records = 2},
+    };
+    std::vector<std::string> published;
+    std::vector<std::string> removed;
+    const bx::JoinSettlement settled = bx::ring_settle_join(
+        parts,
+        [&](const std::string& source, std::string& path) {
+          published.push_back(source);
+          path = "clip-" + source;
+          return true;
+        },
+        [&](const std::string& path) { removed.push_back(path); });
+    expect(published.size() == 3 && published[0] == "part-0.mp4" && published[1] == "part-1.mp4" &&
+               published[2] == "part-2.mp4",
+           "a refused join publishes every part with bytes, oldest first");
+    expect(settled.parts[0].published && settled.parts[1].published && settled.parts[2].published,
+           "every part of a refused join becomes its own clip");
+    expect(settled.parts[0].path == "clip-part-0.mp4" && settled.parts[2].path == "clip-part-2.mp4",
+           "each part reports the name it was published under");
+    expect(settled.verdict == 2, "the newest part is the verdict of a refused join");
+    expect(removed.empty() && !settled.parts[0].removed && !settled.parts[1].removed && !settled.parts[2].removed,
+           "a refused join removes no part with bytes");
+    expect(settled.skipped == 0, "a refused join where every part published skips no records");
+  }
+  // The middle part's publish fails: it is kept where it is, never removed; the others publish and the save is not failed.
+  {
+    const std::vector<bx::SaveJoinPart> parts = {
+        {.path = "part-0.mp4", .has_bytes = true, .records = 2},
+        {.path = "part-1.mp4", .has_bytes = true, .records = 3},
+        {.path = "part-2.mp4", .has_bytes = true, .records = 2},
+    };
+    std::vector<std::string> removed;
+    const bx::JoinSettlement settled = bx::ring_settle_join(
+        parts,
+        [](const std::string& source, std::string& path) {
+          if (source == "part-1.mp4") return false;  // no name could be freed: the bytes stay where they are
+          path = "clip-" + source;
+          return true;
+        },
+        [&](const std::string& path) { removed.push_back(path); });
+    const bool failed = settled.verdict < 0 || !settled.parts[static_cast<size_t>(settled.verdict)].published;
+    expect(settled.parts[0].published && !settled.parts[1].published && settled.parts[2].published,
+           "a failed older part leaves the other parts published");
+    expect(settled.parts[1].kept && !settled.parts[1].removed && settled.parts[1].path == "part-1.mp4",
+           "a part whose publish failed stays where it is and is never removed");
+    expect(settled.verdict == 2 && !failed,
+           "the newest part still publishes when an older part fails, so the save is not failed");
+    expect(removed.empty() && settled.skipped == 0, "a kept part's records are not counted as skipped");
+  }
+  // The newest part's publish fails: the save fails and the newest part is kept where the publisher left it.
+  {
+    const std::vector<bx::SaveJoinPart> parts = {
+        {.path = "part-0.mp4", .has_bytes = true, .records = 2},
+        {.path = "part-1.mp4", .has_bytes = true, .records = 3},
+    };
+    const bx::JoinSettlement settled = bx::ring_settle_join(
+        parts,
+        [](const std::string& source, std::string& path) {
+          if (source == "part-1.mp4") {
+            path = "kept-newest.mp4";
+            return false;
+          }
+          path = "clip-" + source;
+          return true;
+        },
+        [](const std::string&) {});
+    const bool failed = settled.verdict < 0 || !settled.parts[static_cast<size_t>(settled.verdict)].published;
+    expect(settled.verdict == 1, "the newest part is the verdict when its publish fails");
+    expect(failed && settled.parts[1].kept && settled.parts[1].path == "kept-newest.mp4",
+           "the save fails when the newest part cannot be published, and keeps the newest part");
+    expect(settled.parts[0].published, "the older part still publishes when the newest fails");
+  }
+  // An empty part: removed and never published; the verdict is the newest part with bytes.
+  {
+    const std::vector<bx::SaveJoinPart> parts = {
+        {.path = "part-0.mp4", .has_bytes = true, .records = 2},
+        {.path = "part-1.mp4", .has_bytes = false, .records = 0},
+    };
+    std::vector<std::string> published;
+    std::vector<std::string> removed;
+    const bx::JoinSettlement settled = bx::ring_settle_join(
+        parts,
+        [&](const std::string& source, std::string& path) {
+          published.push_back(source);
+          path = "clip-" + source;
+          return true;
+        },
+        [&](const std::string& path) { removed.push_back(path); });
+    expect(removed.size() == 1 && removed[0] == "part-1.mp4" && settled.parts[1].removed,
+           "an empty part is removed from a refused join");
+    expect(!settled.parts[1].published && !settled.parts[1].kept && settled.parts[1].path.empty(),
+           "an empty part is never published");
+    expect(published.size() == 1 && published[0] == "part-0.mp4", "only parts with bytes are published");
+    expect(settled.verdict == 0, "the verdict is the newest part with bytes");
+  }
+  // A Timeline chunk file in the part list is never published, kept, removed or the verdict.
+  {
+    const std::vector<bx::SaveJoinPart> parts = {
+        {.path = "part-0.mp4", .has_bytes = true, .records = 2},
+        {.path = "chunk-1.mp4", .chunk = true, .has_bytes = true, .records = 4},
+    };
+    std::vector<std::string> published;
+    std::vector<std::string> removed;
+    const bx::JoinSettlement settled = bx::ring_settle_join(
+        parts,
+        [&](const std::string& source, std::string& path) {
+          published.push_back(source);
+          path = "clip-" + source;
+          return true;
+        },
+        [&](const std::string& path) { removed.push_back(path); });
+    expect(published.size() == 1 && published[0] == "part-0.mp4", "a Timeline chunk file is never published");
+    expect(removed.empty(), "a Timeline chunk file is never removed");
+    expect(!settled.parts[1].published && !settled.parts[1].kept && !settled.parts[1].removed && settled.parts[1].path.empty(),
+           "a Timeline chunk file is left to the Timeline");
+    expect(settled.verdict == 0, "a Timeline chunk file is never the verdict");
+    expect(settled.skipped == 4, "records left in a Timeline chunk file are counted as skipped");
+  }
   return g_ring_save_failures - before;
 }
 
@@ -702,9 +854,16 @@ int test_ring_save_parts() {
 int main() {
   std::printf("ring save\n");
   int failures = test_ring_save_names();
-  failures += test_ring_save_claims();
-  failures += test_ring_save_result();
-  failures += test_ring_save_parts();
+  std::printf("  names: %d failures\n", failures);
+  const int claims = test_ring_save_claims();
+  failures += claims;
+  std::printf("  claims (publish + settlement): %d failures\n", claims);
+  const int result = test_ring_save_result();
+  failures += result;
+  std::printf("  result: %d failures\n", result);
+  const int parts = test_ring_save_parts();  // includes the refused-join checks
+  failures += parts;
+  std::printf("  parts (incl. refused join): %d failures\n", parts);
   std::printf("%s\n", failures == 0 ? "ring save: every check passed" : "ring save: FAILURES");
   return failures == 0 ? 0 : 1;
 }

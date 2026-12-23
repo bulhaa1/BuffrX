@@ -65,7 +65,8 @@ inline bool timeline_pin_covers(const TimelinePin& pin, int64_t chunk_start_ms, 
 
 // Whether a sweep is due: once a minute, measured on the wall clock. Not wrap-safe arithmetic, because
 // the wall clock does not wrap on this scale; a first sweep (last_ms 0) is always due.
-inline bool timeline_prune_due(int64_t last_ms, int64_t now_ms) { return now_ms - last_ms >= 60000; }
+// A clock that was set back is due too, or the sweeps would stop until it caught up.
+inline bool timeline_prune_due(int64_t last_ms, int64_t now_ms) { return now_ms - last_ms >= 60000 || now_ms < last_ms; }
 
 // An explicit session stays explicit. Otherwise the active writer wins, including before its first
 // chunk is published; while a writer is starting, an older session must not impersonate the current one.
@@ -113,6 +114,12 @@ inline std::vector<size_t> timeline_expired_chunks(const std::vector<SessionChun
 // subtraction is also what keeps the tick clock's wrap from turning a short session into a negative one.
 inline int64_t timeline_session_ms(uint32_t tick_ms, uint32_t started_ms) {
   return static_cast<int64_t>(static_cast<uint32_t>(tick_ms - started_ms));
+}
+
+// The open session's own time, on the clock its chunks are stamped with: its wall start plus the ticks since. Aged by the
+// wall clock instead, a correction longer than the kept length expired everything the session had just written.
+inline int64_t timeline_session_now_ms(int64_t started_at, uint32_t started_ms, uint32_t now_ms) {
+  return started_at * 1000 + timeline_session_ms(now_ms, started_ms);
 }
 
 // The chunks a reader may actually open, as indexes into `entry.chunks`: published - the writer has let go -

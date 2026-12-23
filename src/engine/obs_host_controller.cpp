@@ -45,7 +45,8 @@ std::string ObsHost::controller_memory_key() const {
   const int width = running.output_width > 0 ? running.output_width : canvas_width_;
   const int height = running.output_height > 0 ? running.output_height : canvas_height_;
   return "ctl|" + gpu_identity_ + "|" +
-         capacity_key(running.codec, encoder_id_, width, height, running.capture_fps, running.video_preset) + (performance_active() ? "|perf" : "");
+         capacity_key(running.codec, encoder_id_, width, height, running.capture_fps, running.video_preset) +
+         (hdr_lane_active(running) ? "|hdr" : "") + (performance_active() ? "|perf" : "");
 }
 
 // The levels this encoder has, relative to the settings it runs at level 0: an effort step that changes nothing for it is skipped.
@@ -75,7 +76,7 @@ void ObsHost::controller_prepare() {
   controller_build_levels();
   controller_key_ = controller_memory_key();
   int start = 0;
-  if (!governor_disabled_) start = capacity_read_step(capacity_path_, controller_key_);
+  if (!governor_disabled_ && !speed_check_mode_) start = capacity_read_step(capacity_path_, controller_key_);
   start = std::clamp(start, 0, std::max(0, static_cast<int>(controller_levels_.size()) - 1));
   buffrx::controller_start(controller_, controller_levels_.size(), start, GetTickCount(), kControllerStartGraceMs);
   controller_remembered_ = start;
@@ -116,7 +117,8 @@ void ObsHost::controller_tick(uint32_t now_ms) {
   controller_was_active_ = active;
   if (!active || !video_encoder_) return;
   // A source that is still arriving (a capture swap, a game hook that has not delivered, a display change) costs pictures that are not the encoder's.
-  if (retiring_item_ || !capture_item_ready() || deep_idle_) buffrx::controller_grace(controller_, now_ms, kControllerStartGraceMs);
+  // F2: a standing window that delivers while the game has no frame is a source that is arriving, so the grace is the source's readiness.
+  if (retiring_item_ || !capture_source_ready() || deep_idle_) buffrx::controller_grace(controller_, now_ms, kControllerStartGraceMs);
   // The action worker has not made the last one yet. One that never arrives (the queue was full) is forgotten after a while, so the controller
   // is not left waiting for ever.
   if (controller_pending_move_ >= 0) {
@@ -258,6 +260,7 @@ ObsHost::ControllerStatus ObsHost::controller_status() const {
   if (controller_.level > 0 && controller_.level < static_cast<int>(controller_levels_.size())) {
     status.label = buffrx::level_label(controller_levels_[static_cast<size_t>(controller_.level)], controller_fps_);
   }
+  status.fallback = ladder_rung_now();
   status.enabled = !governor_disabled_ && controller_levels_.size() > 1;
   return status;
 }

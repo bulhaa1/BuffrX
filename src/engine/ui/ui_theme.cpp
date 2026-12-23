@@ -186,15 +186,19 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
   fonts.display = add(heavy, 22.0f);
   fonts.numbers = add(heavy, 40.0f);
   fonts.big = add(heavy, 32.0f);
+  // Long descriptions read better in a common face in normal case (decided with the owner, 2026-12-23).
+  const std::string verdana = system + "verdana.ttf";
+  fonts.reading = add(file_exists(verdana) ? verdana : medium, 15.0f);
   return fonts.body && fonts.strong && fonts.small && fonts.tiny && fonts.label && fonts.title && fonts.display && fonts.numbers &&
-         fonts.big;
+         fonts.big && fonts.reading;
 }
 
-void capitalise_glyphs(ImFontAtlas* atlas) {
-  // The whole interface is set in capitals: each lower-case character draws its capital's glyph, so no call site
+void capitalise_glyphs(ImFontAtlas* atlas, const ImFont* keep_case) {
+  // The interface is set in capitals, all but `keep_case`: each lower-case character draws its capital's glyph, so no call site
   // changes and a measured width is the drawn width. Since ImGui 1.92 the remap is a lookup applied as glyphs load, so it
   // needs no built atlas.
   for (ImFont* font : atlas->Fonts) {
+    if (font == keep_case) continue;
     for (unsigned c = 'a'; c <= 0x45F; ++c) {
       const unsigned upper = upper_codepoint(c);
       if (upper != c) font->AddRemapChar(static_cast<ImWchar>(c), static_cast<ImWchar>(upper));

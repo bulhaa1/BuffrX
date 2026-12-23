@@ -39,3 +39,22 @@ export function exportFileName(value: string): ExportName {
   if (typed.length > 200) return { name: '', error: 'That name is too long. Use 200 characters or fewer.' }
   return { name: named, error: '' }
 }
+
+/**
+ * The folder a saved copy goes in: beside the file it was made from, so a game's clips, recordings and edits stay together.
+ * The Timeline's footage is temporary and its own, so a copy of it goes to the clips folder instead.
+ */
+export function copyFolder(sourcePath: string, clipsDir: string, roots: string[] = [clipsDir]): string {
+  const folder = sourcePath.split(/[\\/]/).slice(0, -1).join('\\')
+  const key = (path: string) => path.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+  // A file dropped on the editor from anywhere else (Downloads) is not in the library, and exports only go into the library's
+  // folders: its copy goes to the clips folder.
+  const inLibrary = roots.some((root) => !!root && (key(folder) === key(root) || key(folder).startsWith(`${key(root)}\\`)))
+  const inTimeline = /[\\/](timeline|sessions)[\\/][^\\/]+([\\/]media)?$/i.test(folder)
+  return !folder || inTimeline || !inLibrary ? clipsDir : folder
+}
+
+/** What an edit of `stem` is called: "<stem> (edit)", which the library reads back as an edit of that clip. */
+export function editName(stem: string): string {
+  return `${stem} (edit)`
+}

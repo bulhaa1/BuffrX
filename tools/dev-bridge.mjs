@@ -8,12 +8,12 @@
 // Run:  node tools/dev-bridge.mjs            (http://127.0.0.1:8787/ — add ?view=preview)
 //       node tools/dev-bridge.mjs --port=9000
 import { createServer } from 'node:http'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createReadStream, existsSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { connect } from 'node:net'
-import { dirname, extname, join, normalize, resolve } from 'node:path'
+import { basename, dirname, extname, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const PIPE = `\\\\.\\pipe\\${process.env.BUFFRX_PIPE || 'buffrx'}`
@@ -151,6 +151,13 @@ async function shellInvoke(command, args) {
     }
     return null
   }
+  if (command === 'timeline_forget') {
+    const file = resolve(String(args?.path ?? ''))
+    if (dirname(file) !== resolve(DATA_ROOT, 'editor-cache') || !/^timeline-dev-\d+-\d+\.mp4$/.test(basename(file))) return false
+    await rm(file, { force: true })
+    await rm(`${file}.buffrx-audio.json`, { force: true })
+    return true
+  }
   if (command === 'timeline_merge') {
     await ensureRoots()
     const files = Array.isArray(args?.files) ? args.files.map(String) : []
@@ -243,8 +250,24 @@ async function shellInvoke(command, args) {
     await ensureRoots()
     if (!isAllowed(args?.path) || !/\.(png|jpe?g)$/i.test(args.path)) throw new Error('images can only be written inside the BuffrX folders')
     await mkdir(dirname(resolve(args.path)), { recursive: true })
-    await writeFile(resolve(args.path), Buffer.from(String(args?.bytesBase64 ?? ''), 'base64'))
-    return null
+    const path = resolve(args.path)
+    const bytes = Buffer.from(String(args?.bytesBase64 ?? ''), 'base64')
+    // As the editor shell: "Replace" overwrites, a copy takes the first free name and returns it.
+    if (args?.replace) {
+      await writeFile(path, bytes)
+      return path
+    }
+    const [base, ext] = [path.slice(0, path.lastIndexOf('.')), path.slice(path.lastIndexOf('.'))]
+    for (let n = 1; n < 10000; n++) {
+      const candidate = n === 1 ? path : `${base}-${n}${ext}`
+      try {
+        await writeFile(candidate, bytes, { flag: 'wx' })
+        return candidate
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+      }
+    }
+    throw new Error('no free name')
   }
   throw new Error(`the dev bridge does not implement "${command}"`)
 }

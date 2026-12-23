@@ -39,6 +39,7 @@ class FakeBuffer extends EventTarget {
       return
     }
     if (type === 'ftyp' || type === 'moov') this.inits++
+    if (media?.buffer === this && media.readyState === 'ended') media.readyState = 'open'
     if (type === 'moof') {
       this.appended++
       this.end += 0.5
@@ -50,19 +51,112 @@ class FakeBuffer extends EventTarget {
 let media
 class FakeMedia extends EventTarget {
   static isTypeSupported() { return true }
-  constructor() { super(); media = this; this.buffer = new FakeBuffer() }
+  constructor() { super(); media = this; this.buffer = new FakeBuffer(); this.readyState = 'open'; this.ended = 0 }
+  endOfStream() { this.readyState = 'ended'; this.ended++ }
   addSourceBuffer() { return this.buffer }
 }
 class FakeVideo extends EventTarget {
   paused = true
   currentTime = 0
   duration = Infinity
-  set src(_value) { queueMicrotask(() => media.dispatchEvent(new Event('sourceopen'))) }
+  currentSrc = ''
+  readyState = 0
+  videoWidth = 1920
+  videoHeight = 1080
+  set src(value) {
+    this.currentSrc = value
+    this.readyState = 4
+    queueMicrotask(() => media.dispatchEvent(new Event('sourceopen')))
+  }
   play() { this.paused = false; return Promise.resolve() }
   pause() { this.paused = true }
   removeAttribute() {}
-  load() {}
+  load() { this.currentSrc = ''; this.readyState = 0 }
 }
+
+test('audio-only replay reports a codec failure and ignores old events during a replacement seek', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  let source = 0
+  globalThis.fetch = async () => new Response(bytes(init, fragment(0)))
+  URL.createObjectURL = () => `blob:test-${++source}`
+  URL.revokeObjectURL = () => {}
+  const states = []
+  const video = new FakeVideo()
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video, { onState: (state, detail) => states.push({ state, detail }) })
+  const markLoaded = () => video.dispatchEvent(new Event('loadeddata'))
+  const session = { id: 's', title: 's', availableStartMs: 0, availableEndMs: 2500, chunks: [
+    { file: 'first', startMs: 0, endMs: 500, published: true, epoch: 0 },
+    { file: 'second', startMs: 2000, endMs: 2500, published: true, epoch: 0 },
+  ] }
+  try {
+    await player.load(session, 0)
+    const stale = video.currentSrc
+    video.videoWidth = video.videoHeight = 0
+    await video.play()
+    markLoaded()
+    assert.equal(states.at(-1).state, 'codec')
+    assert.match(states.at(-1).detail, /can still be saved/)
+    assert.equal(video.paused, true)
+    assert.equal(player.seekPreview(0), false)
+    markLoaded()
+    assert.equal(states.filter(({ state }) => state === 'codec').length, 1)
+
+    await player.seek(2000)
+    const current = video.currentSrc
+    video.currentSrc = stale
+    markLoaded()
+    assert.equal(states.at(-1).state, 'buffering', 'a previous source cannot fail this seek')
+    video.currentSrc = current
+    video.readyState = 0
+    markLoaded()
+    assert.equal(states.at(-1).state, 'buffering', 'a reset element has no loaded frame to classify')
+    video.readyState = 4
+    video.videoWidth = 1920
+    video.videoHeight = 1080
+    markLoaded()
+    assert.equal(states.at(-1).state, 'ready')
+  } finally {
+    player.close()
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('audio-only live footage reports a codec failure instead of playing', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const file = bytes(init, fragment(0), fragment(500), fragment(1000), fragment(1500), fragment(2000))
+  globalThis.fetch = async () => new Response(file)
+  URL.createObjectURL = () => 'blob:test'
+  URL.revokeObjectURL = () => {}
+  const states = []
+  const video = new FakeVideo()
+  video.videoWidth = video.videoHeight = 0
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video, { onState: (state) => states.push(state) })
+  try {
+    player.updateSession({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 0, chunks: [] })
+    await player.startLive()
+    await player.live('first', 0, file.length)
+    assert.deepEqual(states, ['buffering', 'codec'])
+    assert.equal(video.paused, true)
+    assert.equal(player.isLive(), false)
+  } finally {
+    player.close()
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
 
 test('Live follows the edge: normal speed near it, faster behind it, a jump when far behind', async () => {
   globalThis.window ??= {}
@@ -114,11 +208,11 @@ test('Live appends each fragment once, follows chunk rotation, and restarts afte
     file = bytes(file, fragment(1000), fragment(1500), fragment(2000))
     files.set('first', file)
     await player.live('first', 0, file.length)
-    assert.equal(video.currentTime, 1, 'initial playback starts behind the buffered edge')
+    assert.equal(video.currentTime, 0, 'initial playback starts further behind the edge than one fragment')
     assert.equal(video.paused, false, 'playback starts once buffered')
     await player.live('first', 0, file.length)
     assert.equal(media.buffer.appended, 5)
-    assert.equal(video.currentTime, 1, 'new fragments never seek the playhead')
+    assert.equal(video.currentTime, 0, 'new fragments never seek the playhead')
     assert.equal(player.liveBytes.length, init.length, 'only the init is held once every fragment is appended')
     file = bytes(init, fragment(0))
     files.set('second', file)
@@ -135,7 +229,7 @@ test('Live appends each fragment once, follows chunk rotation, and restarts afte
     await player.live('second', 2500, file.length)
     assert.equal(media.buffer.appended, 7, 'returning to Live keeps the buffered stream')
     assert.equal(video.paused, false, 'returning to Live resumes immediately from buffered footage')
-    assert.equal(video.currentTime, 2, 'returning to Live jumps to the latest buffered edge')
+    assert.equal(video.currentTime, 0.5, 'returning to Live jumps to the latest buffered edge')
     player.stopLive()
     video.pause()
     await player.startLive()
@@ -623,7 +717,7 @@ test('a rejected append is reported once, timeupdate does not retry it, and a gr
     // A growth append does try the file again: it may have become readable since.
     const askedBefore = asked.length
     await player.append([first, next])
-    assert.equal(asked.length, askedBefore + 1, 'a growth append retries the failed chunk')
+    assert.equal(asked.length, askedBefore + 2, 'a growth append retries the failed chunk, and a failed read is tried twice')
     assert.equal(failed().length, 1, 'the retry in the same episode is not reported again')
     // The tick asks four times a second; it must not ask again while the failure stands.
     const before = asked.length
@@ -713,6 +807,8 @@ test('an append the media buffer refuses resolves and is reported once', async (
   const next = { file: 'next', startMs: 500, endMs: 1000, published: true, epoch: 0 }
   try {
     await player.load({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 500, chunks: [first] }, 0)
+    // The one rebuild out of a dead buffer is already spent: this is what a second refusal does.
+    player.recoveredAt = performance.now()
     media.buffer.refuse = true
     await player.append([first, next])
     await new Promise((resolve) => setImmediate(resolve))
@@ -758,6 +854,789 @@ test('a chunk written on new encoder headers gets its own init segment, and a ne
     assert.equal(media.buffer.inits, 3, 'the first chunk, then each chunk whose headers changed, and no repeat for an identical one')
     assert.deepEqual(media.buffer.changed, ['video/mp4; codecs="avc1.4D001F, mp4a.40.2"'], 'a new codec switches the buffer before its init')
     assert.ok(!states.includes('error') && !states.includes('codec'))
+    player.close()
+  } finally {
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+const until = async (condition, tries = 100) => {
+  for (let i = 0; i < tries && !condition(); i++) await tick()
+  assert.ok(condition(), 'the expected player step happened')
+}
+
+test('a rejected codec makes SDR preview copies one finalized chunk at a time', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const oldSupported = FakeMedia.isTypeSupported
+  let allowed = false
+  FakeMedia.isTypeSupported = () => allowed
+  const requested = []
+  globalThis.fetch = async (address) => {
+    requested.push(decodeURIComponent(new URL(address).pathname))
+    return new Response(bytes(init, fragment(0)))
+  }
+  let blobs = 0
+  URL.createObjectURL = () => `blob:preview-${++blobs}`
+  URL.revokeObjectURL = () => {}
+  const states = []
+  const fallbackStates = []
+  const calls = []
+  const video = new FakeVideo()
+  const chunks = [
+    { file: 'first-hdr', startMs: 0, endMs: 5000, published: true, epoch: 0 },
+    { file: 'second-hdr', startMs: 5000, endMs: 10000, published: true, epoch: 0 },
+  ]
+  const session = { id: 's', title: 's', availableStartMs: 0, availableEndMs: 10000, chunks }
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video, {
+    onState: (state, detail) => states.push([state, detail]),
+    onFallback: (status) => fallbackStates.push(status),
+    fallback: async (chunk, signal, onProgress) => {
+      calls.push({ file: chunk.file, signal })
+      assert.equal(signal.aborted, false)
+      onProgress?.(0.5)
+      allowed = true
+      return `C:\\cache\\proxy-${chunk.file}.mp4`
+    },
+  })
+  try {
+    await player.load(session, 0)
+    assert.equal(calls.length, 1, 'opening a fallback window converts only the current chunk')
+    assert.ok(requested.at(-1).includes('proxy-first-hdr'), 'the proxy file feeds the player')
+    assert.equal(requested.filter((path) => path === '/first-hdr').length, 1,
+      'the rejected source is fetched once to identify its codec, never appended after conversion')
+    assert.equal(player.loaded().endMs, 5000)
+    assert.ok(fallbackStates.some((status) => status.active && status.converting))
+    video.videoWidth = 1920
+    video.videoHeight = 1080
+    video.dispatchEvent(new Event('loadeddata'))
+    assert.equal(states.at(-1)[0], 'ready')
+    assert.equal(fallbackStates.at(-1).active, true)
+    assert.equal(fallbackStates.at(-1).converting, false)
+    assert.ok(!states.some(([state]) => state === 'codec' || state === 'error'))
+
+    await player.append(chunks)
+    assert.equal(calls.length, 2, 'one append converts at most the next chunk')
+    assert.ok(requested.at(-1).includes('proxy-second-hdr'))
+    assert.equal(player.loaded().endMs, 10000)
+    assert.ok(!states.some(([state]) => state === 'codec' || state === 'error'))
+  } finally {
+    player.close()
+    FakeMedia.isTypeSupported = oldSupported
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('a codec that loads audio only falls back to an SDR preview copy', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const oldSupported = FakeMedia.isTypeSupported
+  FakeMedia.isTypeSupported = () => true
+  const requested = []
+  globalThis.fetch = async (address) => {
+    requested.push(decodeURIComponent(new URL(address).pathname))
+    return new Response(bytes(init, fragment(0)))
+  }
+  let blobs = 0
+  URL.createObjectURL = () => `blob:audio-${++blobs}`
+  URL.revokeObjectURL = () => {}
+  const states = []
+  const fallbackStates = []
+  let fallbackCalls = 0
+  const video = new FakeVideo()
+  const session = {
+    id: 's',
+    title: 's',
+    availableStartMs: 0,
+    availableEndMs: 5000,
+    chunks: [{ file: 'picture', startMs: 0, endMs: 5000, published: true, epoch: 0 }],
+  }
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video, {
+    onState: (state, detail) => states.push([state, detail]),
+    onFallback: (status) => fallbackStates.push(status),
+    fallback: async (chunk, signal, onProgress) => {
+      fallbackCalls++
+      assert.equal(signal.aborted, false)
+      onProgress?.(0.25)
+      return `C:\\cache\\proxy-${chunk.file}.mp4`
+    },
+  })
+  try {
+    await player.load(session, 0)
+    await video.play()
+    assert.equal(fallbackCalls, 0, 'native support is tried first')
+    video.videoWidth = 0
+    video.videoHeight = 0
+    video.dispatchEvent(new Event('loadeddata'))
+    await until(() => fallbackCalls === 1 && fallbackStates.at(-1)?.converting === false)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.ok(requested.at(-1).includes('proxy-picture'), 'the fallback file replaced the audio-only source')
+    video.videoWidth = 1920
+    video.videoHeight = 1080
+    video.dispatchEvent(new Event('loadeddata'))
+    assert.equal(states.at(-1)[0], 'ready')
+    assert.equal(fallbackStates.at(-1).active, true)
+    assert.equal(video.paused, false, 'a playing audio-only source resumes as the SDR picture')
+    assert.ok(!states.some(([state]) => state === 'codec' || state === 'error'))
+  } finally {
+    player.close()
+    FakeMedia.isTypeSupported = oldSupported
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('a failed SDR preview copy reports an error and close cancels pending work', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const oldSupported = FakeMedia.isTypeSupported
+  FakeMedia.isTypeSupported = () => false
+  globalThis.fetch = async () => new Response(bytes(init, fragment(0)))
+  URL.createObjectURL = () => 'blob:preview'
+  URL.revokeObjectURL = () => {}
+  const states = []
+  const fallbackStates = []
+  const signals = []
+  const video = new FakeVideo()
+  const session = {
+    id: 's',
+    title: 's',
+    availableStartMs: 0,
+    availableEndMs: 5000,
+    chunks: [{ file: 'broken', startMs: 0, endMs: 5000, published: true, epoch: 0 }],
+  }
+  const { TimelinePlayer } = await import('./player.ts')
+  let rejectNext = true
+  let allow = false
+  const player = new TimelinePlayer(video, {
+    onState: (state, detail) => states.push([state, detail]),
+    onFallback: (status) => fallbackStates.push(status),
+    fallback: (chunk, signal) => {
+      signals.push(signal)
+      if (rejectNext) return Promise.reject(new Error('encoder unavailable'))
+      allow = true
+      return new Promise((resolve) => {
+        void resolve
+        void chunk
+      })
+    },
+  })
+  try {
+    await player.load(session, 0)
+    assert.equal(states.at(-1)[0], 'error')
+    assert.match(states.at(-1)[1], /preview copy could not be made.*encoder unavailable/)
+    assert.equal(fallbackStates.at(-1).active, false)
+
+    // A second attempt is cancelled by close while conversion is pending.
+    rejectNext = false
+    const pending = player.load(session, 0)
+    await until(() => signals.length >= 2)
+    const last = signals.at(-1)
+    assert.equal(last.aborted, false)
+    player.close()
+    assert.equal(last.aborted, true, 'closing the preview cancels its pending SDR conversion')
+    await Promise.race([pending.then(() => 'done'), new Promise((resolve) => setTimeout(() => resolve('blocked'), 100))]).then(
+      (result) => assert.equal(result, 'done', 'closing does not wait for an abandoned conversion'),
+    )
+    assert.ok(!states.slice(-1).some(([state, detail]) => state === 'error' && /cancelled/.test(detail ?? '')))
+    assert.equal(allow, true)
+  } finally {
+    player.close()
+    FakeMedia.isTypeSupported = oldSupported
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('a seek aborts an older SDR conversion and ignores its late result', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const oldSupported = FakeMedia.isTypeSupported
+  let allow = false
+  FakeMedia.isTypeSupported = () => allow
+  const requested = []
+  globalThis.fetch = async (address) => {
+    requested.push(decodeURIComponent(new URL(address).pathname))
+    return new Response(bytes(init, fragment(0)))
+  }
+  URL.createObjectURL = () => 'blob:preview'
+  URL.revokeObjectURL = () => {}
+  const signals = []
+  let releaseOld
+  const old = new Promise((resolve) => { releaseOld = resolve })
+  const video = new FakeVideo()
+  const session = {
+    id: 's',
+    title: 's',
+    availableStartMs: 0,
+    availableEndMs: 11000,
+    chunks: [
+      { file: 'first', startMs: 0, endMs: 5000, published: true, epoch: 0 },
+      { file: 'second', startMs: 6000, endMs: 11000, published: true, epoch: 0 },
+    ],
+  }
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video, {
+    fallback: (chunk, signal) => {
+      signals.push({ chunk: chunk.file, signal })
+      if (signals.length === 1) return old
+      allow = true
+      return Promise.resolve(`C:\\cache\\proxy-${chunk.file}.mp4`)
+    },
+  })
+  try {
+    const loading = player.load(session, 0)
+    await until(() => signals.length === 1)
+    const seeking = player.seek(6000)
+    assert.equal(signals[0].signal.aborted, true, 'the replaced seek aborted the first conversion')
+    releaseOld('C:\\cache\\proxy-first.mp4')
+    await Promise.all([loading, seeking])
+    assert.equal(signals.length, 2)
+    assert.equal(signals[1].signal.aborted, false)
+    assert.ok(requested.at(-1).includes('proxy-second'), 'the new seek loads its own SDR chunk')
+    assert.ok(!requested.some((path) => path.includes('proxy-first')), 'a late replaced conversion is never fetched')
+  } finally {
+    player.close()
+    FakeMedia.isTypeSupported = oldSupported
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('Live opens a long chunk near its edge, not at its start', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const times = Array.from({ length: 40 }, (_, i) => i * 500)
+  globalThis.fetch = async () => new Response(bytes(init, ...times.map(fragment)))
+  URL.createObjectURL = () => 'blob:edge'
+  URL.revokeObjectURL = () => {}
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(new FakeVideo(), {})
+  try {
+    player.updateSession({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 0, chunks: [] })
+    await player.startLive()
+    await player.live('open', 0, 1)
+    assert.equal(media.buffer.appended, 6, 'only the last three seconds of a 20 s chunk are decoded')
+  } finally {
+    player.close()
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('Live follows a growing copy when the browser refuses the chunk itself', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const oldSupported = FakeMedia.isTypeSupported
+  // The chunk itself is refused; what is read after that is the copy.
+  let copying = false
+  FakeMedia.isTypeSupported = () => copying
+  const ended = bytes(box('mfra', full('mfro', 0, u32(24))))
+  const files = {
+    '/one': bytes(init, fragment(0)),
+    '/two': bytes(init, fragment(0)),
+    '/live-one': bytes(init, fragment(0), fragment(500), fragment(1000), fragment(1500)),
+    '/live-two': bytes(init, fragment(0)),
+  }
+  const requested = []
+  globalThis.fetch = async (address) => {
+    const url = new URL(address)
+    const path = decodeURIComponent(url.pathname)
+    const from = Number(url.searchParams.get('piece') ?? 0)
+    requested.push(path)
+    const file = files[path]
+    if (from >= file.length) return new Response(null, { status: 416 })
+    return new Response(file.slice(from), { status: 206, headers: { 'Content-Range': `bytes ${from}-${file.length - 1}/${file.length}` } })
+  }
+  URL.createObjectURL = () => 'blob:copy'
+  URL.revokeObjectURL = () => {}
+  const states = []
+  const asked = []
+  const statuses = []
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(new FakeVideo(), {
+    onState: (state) => states.push(state),
+    onFallback: (status) => statuses.push(status),
+    liveCopy: async (file) => { copying = true; asked.push(file); return `live-${file}` },
+  })
+  try {
+    player.updateSession({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 0, chunks: [] })
+    await player.startLive()
+    await player.live('one', 0, 10)
+    assert.equal(requested.filter((path) => path === '/one').length, 1, 'the refused chunk is read once')
+    assert.deepEqual(asked, ['one'])
+    assert.ok(player.isLive())
+    assert.equal(states.at(-1), 'ready')
+    assert.ok(!states.includes('codec'))
+    const status = statuses.at(-1)
+    assert.ok(status.active && !status.converting && !status.sdr, 'an 8-bit clip is never called an SDR preview')
+
+    await player.live('one', 0, 10)
+    assert.equal(asked.length, 2, 'every poll keeps the copy going')
+
+    // The chunk rotates while the copy of the old one still has a fragment to come.
+    const next = player.live('two', 2000, 10)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    files['/live-one'] = bytes(files['/live-one'], fragment(2000), ended)
+    await next
+    assert.equal(media.buffer.appended, 6, 'the last fragment of the old chunk is not lost at the seam')
+    assert.deepEqual(asked, ['one', 'one', 'two'])
+    assert.equal(requested.at(-1), '/live-two')
+    assert.ok(!requested.includes('/two'), 'the next chunk goes straight to a copy')
+  } finally {
+    player.close()
+    FakeMedia.isTypeSupported = oldSupported
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('Live reports the codec when no copy of the chunk can be made', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldSupported = FakeMedia.isTypeSupported
+  FakeMedia.isTypeSupported = () => false
+  globalThis.fetch = async () => new Response(bytes(init, fragment(0)))
+  const states = []
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(new FakeVideo(), {
+    onState: (state) => states.push(state),
+    liveCopy: async () => { throw new Error('no encoder') },
+  })
+  try {
+    player.updateSession({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 0, chunks: [] })
+    await player.startLive()
+    await player.live('one', 0, 10)
+    assert.equal(states.at(-1), 'codec')
+  } finally {
+    player.close()
+    FakeMedia.isTypeSupported = oldSupported
+    globalThis.fetch = oldFetch
+  }
+})
+
+test('Live says it is ready when its first fragment was too short to start on', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  let file = bytes(init, fragment(0))
+  globalThis.fetch = async (_url, options) => {
+    const from = Number(/bytes=(\d+)/.exec(options?.headers?.Range ?? '')?.[1] ?? new URL(_url).searchParams.get('piece') ?? 0)
+    if (from >= file.length) return new Response(null, { status: 416 })
+    return new Response(file.subarray(from), { status: 206, headers: { 'Content-Range': `bytes ${from}-${file.length - 1}/${file.length}` } })
+  }
+  URL.createObjectURL = () => 'blob:short'
+  URL.revokeObjectURL = () => {}
+  const { TimelinePlayer } = await import('./player.ts')
+  const video = new FakeVideo()
+  const states = []
+  const player = new TimelinePlayer(video, { onState: (state) => states.push(state) })
+  try {
+    player.updateSession({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 0, chunks: [] })
+    await player.startLive()
+    await player.live('open', 0, file.length)
+    // The browser draws the first frame, and says so once, before there is enough to play.
+    video.dispatchEvent(new Event('loadeddata'))
+    assert.deepEqual(states, ['buffering'])
+    // Moving to the edge drops the element back to "metadata only" until the seek lands.
+    video.readyState = 1
+    file = bytes(file, fragment(500), fragment(1000), fragment(1500))
+    await player.live('open', 0, file.length)
+    assert.deepEqual(states, ['buffering'])
+    video.readyState = 4
+    video.dispatchEvent(new Event('seeked'))
+    assert.deepEqual(states, ['buffering', 'ready'], 'the label would otherwise stay on REPLAY while Live plays')
+  } finally {
+    player.close()
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('Live opened just after a new chunk began starts on the end of the chunk before it', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const run = (count) => bytes(init, ...Array.from({ length: count }, (_, i) => fragment(i * 500)))
+  const files = { done: run(20), open: run(1), before: run(20) }
+  const asked = []
+  globalThis.fetch = async (address) => {
+    const url = new URL(address)
+    const name = decodeURIComponent(url.pathname.slice(1))
+    asked.push(name)
+    const data = files[name]
+    const from = Number(url.searchParams.get('piece') ?? 0)
+    if (from >= data.length) return new Response(null, { status: 416 })
+    return new Response(data.subarray(from), { status: 206, headers: { 'Content-Range': `bytes ${from}-${data.length - 1}/${data.length}` } })
+  }
+  URL.createObjectURL = () => 'blob:young'
+  URL.revokeObjectURL = () => {}
+  const { TimelinePlayer } = await import('./player.ts')
+  const chunk = (file, startMs, endMs) => ({ file, startMs, endMs, published: true, bytes: 1 })
+  const video = new FakeVideo()
+  const player = new TimelinePlayer(video, {})
+  try {
+    player.updateSession({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 20000, chunks: [chunk('before', 0, 10000), chunk('done', 10000, 20000)] })
+    await player.startLive()
+    await player.live('open', 20000, files.open.length)
+    assert.equal(video.paused, false, 'Live plays at once instead of waiting for the new chunk to fill')
+    assert.equal(media.buffer.appended, 7, 'the last three seconds of the closed chunk, then the open one')
+    assert.ok(!asked.includes('before'))
+    files.open = run(3)
+    await player.live('open', 20000, files.open.length)
+    assert.equal(media.buffer.appended, 9, 'the open chunk goes on growing in the same stream')
+    // With enough in the open chunk, or a gap before it, nothing else is read.
+    for (const [startMs, count] of [[20000, 6], [60000, 1]]) {
+      player.stopLive()
+      await player.seek(5000)
+      asked.length = 0
+      files.open = run(count)
+      await player.startLive()
+      await player.live('open', startMs, files.open.length)
+      assert.deepEqual([...new Set(asked)], ['open'])
+    }
+  } finally {
+    player.close()
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('a slow AV1 decoder is asked for a viewing copy with the video size', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const oldSupported = FakeMedia.isTypeSupported
+  FakeMedia.isTypeSupported = () => true
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const queried = []
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: {
+      mediaCapabilities: {
+        decodingInfo: async (config) => {
+          queried.push(config)
+          return { supported: true, smooth: true, powerEfficient: false }
+        },
+      },
+    },
+  })
+  const entryBody = new Uint8Array(78)
+  const entryView = new DataView(entryBody.buffer)
+  entryView.setUint16(24, 2560, false)
+  entryView.setUint16(26, 1440, false)
+  const av1Entry = box('av01', entryBody, box('av1C', Uint8Array.of(0x81, 0x08, 0x00)))
+  const av1Init = bytes(
+    box('ftyp', str('isom')),
+    box('moov', box('trak', tkhd, box('mdia', mdhd, hdlr, box('minf', box('stbl', full('stsd', 0, u32(1), av1Entry)))))),
+  )
+  globalThis.fetch = async () => new Response(bytes(av1Init, fragment(0)))
+  URL.createObjectURL = () => 'blob:av1'
+  URL.revokeObjectURL = () => {}
+  const states = []
+  let fallbackCalls = 0
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(new FakeVideo(), {
+    onState: (state) => states.push(state),
+    fallback: async (chunk) => {
+      fallbackCalls += 1
+      return `C:\\cache\\proxy-${chunk.file}.mp4`
+    },
+  })
+  const session = {
+    id: 's',
+    title: 's',
+    availableStartMs: 0,
+    availableEndMs: 5000,
+    chunks: [{ file: 'av1', startMs: 0, endMs: 5000, published: true, epoch: 0 }],
+  }
+  try {
+    await player.load(session, 0)
+    assert.equal(fallbackCalls, 1)
+    assert.equal(queried.length, 1)
+    assert.equal(queried[0].video.width, 2560)
+    assert.equal(queried[0].video.height, 1440)
+    assert.equal(queried[0].video.contentType, 'video/mp4; codecs="av01.0.08M.08"')
+    assert.ok(!states.some((state) => state === 'codec' || state === 'error'))
+  } finally {
+    player.close()
+    FakeMedia.isTypeSupported = oldSupported
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator)
+    else delete globalThis.navigator
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('an H.264 decoder marked slow still plays natively because the copy target matches', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const oldSupported = FakeMedia.isTypeSupported
+  FakeMedia.isTypeSupported = () => true
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const queried = []
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: {
+      mediaCapabilities: {
+        decodingInfo: async (config) => {
+          queried.push(config)
+          return { supported: true, smooth: true, powerEfficient: false }
+        },
+      },
+    },
+  })
+  globalThis.fetch = async () => new Response(bytes(init, fragment(0)))
+  URL.createObjectURL = () => 'blob:h264'
+  URL.revokeObjectURL = () => {}
+  const states = []
+  let fallbackCalls = 0
+  const video = new FakeVideo()
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video, {
+    onState: (state) => states.push(state),
+    fallback: async (chunk) => {
+      fallbackCalls += 1
+      return `C:\\cache\\proxy-${chunk.file}.mp4`
+    },
+  })
+  const session = {
+    id: 's',
+    title: 's',
+    availableStartMs: 0,
+    availableEndMs: 500,
+    chunks: [{ file: 'first', startMs: 0, endMs: 500, published: true, epoch: 0 }],
+  }
+  try {
+    await player.load(session, 0)
+    await video.play()
+    video.dispatchEvent(new Event('loadeddata'))
+    assert.equal(fallbackCalls, 0)
+    assert.equal(states.at(-1), 'ready')
+    assert.ok(!states.some((state) => state === 'codec' || state === 'error'))
+  } finally {
+    player.close()
+    FakeMedia.isTypeSupported = oldSupported
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator)
+    else delete globalThis.navigator
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+// The index times a chunk a few milliseconds longer than its media: a seek to the right end asks past the last picture.
+test('a seek just past the last picture lands on it, without a rebuild', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  let source = 0
+  globalThis.fetch = async () => new Response(bytes(init, fragment(0)))
+  URL.createObjectURL = () => `blob:test-${++source}`
+  URL.revokeObjectURL = () => {}
+  const video = new FakeVideo()
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video)
+  const session = { id: 's', title: 's', availableStartMs: 0, availableEndMs: 505, chunks: [
+    { file: 'first', startMs: 0, endMs: 505, published: true, epoch: 0 },
+  ] }
+  try {
+    await player.load(session, 504)
+    assert.equal(video.currentTime, 0.46, 'opening on the end parks on the last picture')
+    const opened = video.currentSrc
+    video.currentTime = 0.1
+    await player.seek(504)
+    assert.equal(video.currentSrc, opened, 'no rebuild for footage that is already loaded')
+    assert.equal(video.currentTime, 0.46)
+    await player.seek(505)
+    assert.equal(video.currentSrc, opened)
+    assert.equal(video.currentTime, 0.46)
+  } finally {
+    player.close()
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+// A media buffer that refused a segment is dead: no later append can work, so the player opens a new one, once.
+test('a dead media buffer or element is rebuilt once, then reported', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  let source = 0
+  globalThis.fetch = async () => new Response(bytes(init, fragment(0)))
+  URL.createObjectURL = () => `blob:test-${++source}`
+  URL.revokeObjectURL = () => {}
+  const video = new FakeVideo()
+  const states = []
+  const settle = () => new Promise((done) => setTimeout(done, 20))
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video, { onState: (state) => states.push(state) })
+  const chunks = [
+    { file: 'first', startMs: 0, endMs: 500, published: true, epoch: 0 },
+    { file: 'second', startMs: 500, endMs: 1000, published: true, epoch: 0 },
+  ]
+  const session = { id: 's', title: 's', availableStartMs: 0, availableEndMs: 500, chunks: chunks.slice(0, 1) }
+  try {
+    await player.load(session, 0)
+    const first = video.currentSrc
+    media.buffer.refuse = true
+    await player.append(chunks)
+    await settle()
+    assert.notEqual(video.currentSrc, first, 'a refused segment opens a new media source')
+    assert.equal(media.buffer.appended, 2, 'the new one holds both chunks')
+    const second = video.currentSrc
+    video.dispatchEvent(new Event('error'))
+    await settle()
+    assert.equal(video.currentSrc, second, 'it does not rebuild twice in a minute')
+    assert.equal(states.at(-1), 'error')
+  } finally {
+    player.close()
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+// A decoder holds its last frames back until it has what follows, or is told nothing does: a paused seek near the end of
+// what is appended showed no picture (measured in the running page, readyState 1 and seeking for good).
+test('a seek near the end of a run ends the stream; one with footage behind it appends that footage', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  globalThis.fetch = async () => new Response(bytes(init, fragment(0)))
+  URL.createObjectURL = () => 'blob:test'
+  URL.revokeObjectURL = () => {}
+  const settle = () => new Promise((done) => setTimeout(done, 20))
+  const video = new FakeVideo()
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video)
+  const chunk = (file, startMs, endMs) => ({ file, startMs, endMs, published: true, epoch: 0 })
+  try {
+    // Six half-second chunks in one run: the window takes four, so two are left behind it.
+    const run = [0, 1, 2, 3, 4, 5].map((i) => chunk(`c${i}`, i * 500, (i + 1) * 500))
+    await player.load({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 3000, chunks: run }, 0)
+    await settle()
+    assert.equal(media.ended, 0, 'nothing is ended while the picture is far from the tail')
+    await player.seek(1990)
+    await settle()
+    assert.equal(media.buffer.appended, 6, 'the footage behind the tail is appended')
+    await player.seek(2990)
+    await settle()
+    assert.equal(media.ended, 1, 'the end of the run lets the last frames out')
+    // Footage after a hole is another run: this one has ended all the same.
+    await player.load({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 9500, chunks: [chunk('a', 0, 500), chunk('b', 9000, 9500)] }, 499)
+    await settle()
+    assert.equal(media.ended, 1, 'opening on the end of a run ends it')
+  } finally {
+    player.close()
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('stepping back out of Live stays in the footage Live holds, and reloads once that is published', async () => {
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  const file = bytes(init, fragment(0), fragment(500), fragment(1000), fragment(1500), fragment(2000))
+  const asked = []
+  globalThis.fetch = async (address) => {
+    const url = new URL(address)
+    asked.push(decodeURIComponent(url.pathname.slice(1)))
+    const from = Number(url.searchParams.get('piece'))
+    if (from >= file.length) return new Response(null, { status: 416 })
+    return new Response(file.subarray(from), { status: 206, headers: { 'Content-Range': `bytes ${from}-${file.length - 1}/${file.length}` } })
+  }
+  URL.createObjectURL = () => 'blob:test'
+  URL.revokeObjectURL = () => {}
+  try {
+    const { TimelinePlayer } = await import('./player.ts')
+    const video = new FakeVideo()
+    const player = new TimelinePlayer(video)
+    const session = { id: 's', title: 's', availableStartMs: 0, availableEndMs: 0, chunks: [] }
+    await player.load(session, 0)
+    await player.startLive()
+    await player.live('open', 0, file.length)
+    const held = player.loaded().endMs
+    assert.ok(held > 1000, 'Live holds the open chunk')
+    player.stopLive()
+    const before = asked.length
+    await player.seek(held - 1000)
+    assert.equal(asked.length, before, 'nothing is read again')
+    assert.equal(player.isLive(), true, 'the stretch is still held')
+    assert.ok(Math.abs(video.currentTime - (held - 1000) / 1000) < 0.001, `one second back, not ${video.currentTime}`)
+    await player.seek(held - 250)
+    assert.equal(asked.length, before, 'the closest a seek may land to the held end stays held too')
+    assert.equal(player.isLive(), true)
+    await player.seek(held - 1000)
+    // Nothing published yet: growth must not append published pieces into the held stretch.
+    const appended = media.buffer.appended
+    await player.append([{ file: 'open', startMs: 0, endMs: held + 500, published: true, epoch: 0 }, { file: 'after', startMs: held + 500, endMs: held + 1000, published: true, epoch: 0 }])
+    assert.equal(media.buffer.appended, appended)
+    // The open chunk is published: playing to the end of what is held reloads from the published footage.
+    player.updateSession({ ...session, availableEndMs: held + 500, chunks: [{ file: 'open', startMs: 0, endMs: held + 500, published: true, epoch: 0 }] })
+    video.paused = false
+    video.currentTime = held / 1000 - 0.1
+    // At the held end the element is stalled and sends no more time updates: the session news must be enough.
+    player.updateSession({ ...session, availableEndMs: held + 500, chunks: [{ file: 'open', startMs: 0, endMs: held + 500, published: true, epoch: 0 }] })
+    for (let i = 0; i < 20 && player.isLive(); i++) await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(player.isLive(), false, 'the published footage took over')
     player.close()
   } finally {
     globalThis.fetch = oldFetch

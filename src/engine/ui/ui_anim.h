@@ -21,6 +21,10 @@ namespace bx::ui {
 inline ImGuiContext* g_wheel_owner_context = nullptr;
 inline ImVec2 g_wheel_owner_min, g_wheel_owner_max;
 inline uint32_t g_wheel_owner_frame = 0;
+// When the wheel last scrolled a list: a fader or strip the list carries under the pointer must not take the next notch.
+inline ImGuiContext* g_wheel_scrolled_context = nullptr;  // whose clock the time is on
+inline double g_wheel_scrolled_at = -1.0, g_wheel_scrolled_before = -1.0;  // the latest, and the one before this frame
+inline int g_wheel_scrolled_frame = -1;
 
 namespace anim_detail {
 // The motion maps are keyed by the ImGui context that drew the value: its address in the high 32 bits, the item's id
@@ -188,6 +192,7 @@ inline std::unordered_map<ImGuiID, Arrivals>& arrival_scopes() {
 // Safe with nullptr (no entry belongs to it).
 inline void anim_purge_context(ImGuiContext* context) {
   if (!context) return;
+  if (g_wheel_scrolled_context == context) g_wheel_scrolled_context = nullptr;
   if (g_wheel_owner_context == context) {
     g_wheel_owner_context = nullptr;
     g_wheel_owner_frame = 0;
@@ -352,6 +357,26 @@ inline void fade_since(ImDrawList* draw, int first_vertex, float alpha) {
   }
 }
 
+inline void wheel_scrolled() {
+  if (g_wheel_scrolled_context != ImGui::GetCurrentContext()) {
+    g_wheel_scrolled_context = ImGui::GetCurrentContext();
+    g_wheel_scrolled_at = -1.0;
+    g_wheel_scrolled_frame = -1;
+  }
+  if (g_wheel_scrolled_frame != ImGui::GetFrameCount()) {
+    g_wheel_scrolled_before = g_wheel_scrolled_at;
+    g_wheel_scrolled_frame = ImGui::GetFrameCount();
+  }
+  g_wheel_scrolled_at = ImGui::GetTime();
+}
+// Already mid-scroll before this frame: a list scrolls before its widgets draw, and its own notch must not count against them.
+inline bool wheel_scrolling() {
+  if (g_wheel_scrolled_context != ImGui::GetCurrentContext()) return false;
+  const double at = g_wheel_scrolled_frame == ImGui::GetFrameCount() ? g_wheel_scrolled_before : g_wheel_scrolled_at;
+  const double since = ImGui::GetTime() - at;
+  return at >= 0.0 && since >= 0.0 && since < 0.4;
+}
+
 // True when the pointer is over a scrolling list inside this window (the app picker's own list): the wheel
 // belongs to that list, and the window around it must not glide as well - not even when the list has reached
 // its end, because moving the page under the pointer is exactly what a list end must not do.
@@ -366,6 +391,12 @@ inline void wheel_owner_rect(ImVec2 min, ImVec2 max) {
   g_wheel_owner_frame = ImGui::GetFrameCount();
 }
 
+// A list that hands the wheel to the window around it once it reaches an end. Call inside the list.
+inline void wheel_chains() { ImGui::GetStateStorage()->SetBool(ImGui::GetID("##wheel_chains"), true); }
+
+// A box the wheel never scrolls (a pane), so a few pixels of overflow in it must not hold the wheel. Call inside it.
+inline void wheel_passes() { ImGui::GetStateStorage()->SetBool(ImGui::GetID("##wheel_passes"), true); }
+
 inline bool wheel_owned_by_child() {
   const uint32_t frame = ImGui::GetFrameCount();
   if (g_wheel_owner_context == ImGui::GetCurrentContext() && g_wheel_owner_frame != 0 &&
@@ -379,7 +410,12 @@ inline bool wheel_owned_by_child() {
   ImGuiContext& g = *ImGui::GetCurrentContext();
   const ImGuiWindow* self = g.CurrentWindow;
   for (ImGuiWindow* window = g.HoveredWindow; window && window != self; window = window->ParentWindow) {
-    if (window->ScrollMax.y > 0.0f) return true;
+    if (window->ScrollMax.y <= 0.0f || window->StateStorage.GetBool(window->GetID("##wheel_passes"))) continue;
+    if (window->StateStorage.GetBool(window->GetID("##wheel_chains"))) {
+      const float wheel = ImGui::GetIO().MouseWheel;
+      if (wheel < 0.0f ? window->Scroll.y >= window->ScrollMax.y - 0.5f : window->Scroll.y <= 0.5f) continue;
+    }
+    return true;
   }
   return false;
 }
@@ -402,6 +438,7 @@ inline void smooth_scroll(float step, bool wheel = true, float rate = kRateScrol
   if (wheel && io.MouseWheel != 0.0f && !wheel_owned_by_child() &&
       ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
     target = std::clamp(target - io.MouseWheel * step, 0.0f, ImGui::GetScrollMaxY());
+    if (ImGui::GetScrollMaxY() > 0.0f) wheel_scrolled();
     // J1: a precision touchpad reports small deltas (a notch is 1.0): those move the list 1:1, with no glide on top of the finger's own.
     precise = std::fabs(io.MouseWheel) < 0.99f;
   }

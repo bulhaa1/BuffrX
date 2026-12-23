@@ -20,6 +20,7 @@
 #include <cwchar>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -35,6 +36,15 @@ constexpr uint32_t kRepairMs = 30000;
 // The longest the worker sleeps with no events. It only re-checks process handles and prunes; it does
 // not enumerate sessions.
 constexpr DWORD kIdleWaitMs = 1000;
+
+// MinGW's endpointvolume.h carries only a forward declaration of this interface (audio_sessions.cpp).
+struct IAudioMeterInformation : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE GetPeakValue(float* peak) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetMeteringChannelCount(UINT* count) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetChannelsPeakValues(UINT count, float* peaks) = 0;
+  virtual HRESULT STDMETHODCALLTYPE QueryHardwareSupport(DWORD* mask) = 0;
+};
+const GUID kIidAudioMeter = {0xC02216F6, 0x8C67, 0x4B5B, {0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64}};
 
 template <class T>
 void release(T*& pointer) {
@@ -84,8 +94,15 @@ struct Entry {
 struct Pending {
   enum class Kind { Created, State, Disconnected, DeviceChanged } kind = Kind::DeviceChanged;
   std::string key;
+  std::string endpoint_id;
   AudioSessionState state = AudioSessionStateInactive;
   IAudioSessionControl* control = nullptr;  // AddRef'd by the callback until the worker takes it
+};
+
+struct DeviceBinding {
+  IMMDevice* device = nullptr;
+  IAudioSessionManager2* manager = nullptr;
+  SessionNotifications* notify = nullptr;
 };
 
 // The COM objects hold this alive; the watcher holds it too. That is what makes a callback that races
@@ -101,6 +118,8 @@ struct Core : std::enable_shared_from_this<Core> {
   std::map<std::string, Entry> entries;    // guarded by mutex; COM members belong to the worker
   std::atomic<bool> running{false};
   std::atomic<uint64_t> generation{0};
+  std::set<std::string> metered_keys;  // guarded by mutex
+  AudibleTracker audible;              // guarded by mutex
   HANDLE wake = nullptr;
   std::thread worker;
   AudioSessionWatcher::Wake wake_fn;
@@ -112,9 +131,9 @@ struct Core : std::enable_shared_from_this<Core> {
   // Worker only.
   IMMDeviceEnumerator* enumerator = nullptr;
   DeviceNotifications* device_notify = nullptr;
-  SessionNotifications* session_notify = nullptr;
-  std::vector<std::pair<IMMDevice*, IAudioSessionManager2*>> devices;
+  std::vector<DeviceBinding> devices;
   uint64_t next_repair_ms = 0;
+  uint64_t next_meter_ms = 0;
 
   void set_error(std::string text) {
     std::lock_guard<std::mutex> lock(mutex);
@@ -138,11 +157,12 @@ struct Core : std::enable_shared_from_this<Core> {
 
   bool bind_devices();
   void unbind_devices();
-  void register_session(IAudioSessionControl* control);
+  void register_session(IAudioSessionControl* control, const std::string& endpoint_id);
   void apply_state(const std::string& key, AudioSessionState state);
   void apply_disconnected(const std::string& key);
   void prune();
   void drain();
+  bool sample_meters();
   void run();
 };
 
@@ -240,7 +260,8 @@ class DeviceNotifications final : public IMMNotificationClient {
 // control and the worker registers it on its own thread.
 class SessionNotifications final : public IAudioSessionNotification {
  public:
-  explicit SessionNotifications(std::shared_ptr<Core> core) : core_(std::move(core)) {}
+  SessionNotifications(std::shared_ptr<Core> core, std::string endpoint_id)
+      : core_(std::move(core)), endpoint_id_(std::move(endpoint_id)) {}
 
   STDMETHODIMP QueryInterface(REFIID riid, void** object) override {
     if (!object) return E_POINTER;
@@ -264,6 +285,7 @@ class SessionNotifications final : public IAudioSessionNotification {
     session->AddRef();
     Pending item;
     item.kind = Pending::Kind::Created;
+    item.endpoint_id = endpoint_id_;
     item.control = session;
     core_->post(std::move(item));
     return S_OK;
@@ -273,9 +295,10 @@ class SessionNotifications final : public IAudioSessionNotification {
   ~SessionNotifications() = default;
   std::atomic<ULONG> refs_{1};
   std::shared_ptr<Core> core_;
+  std::string endpoint_id_;
 };
 
-void Core::register_session(IAudioSessionControl* control) {
+void Core::register_session(IAudioSessionControl* control, const std::string& endpoint_id) {
   if (!control) return;
   IAudioSessionControl2* control2 = nullptr;
   if (FAILED(control->QueryInterface(__uuidof(IAudioSessionControl2), reinterpret_cast<void**>(&control2))) ||
@@ -319,6 +342,7 @@ void Core::register_session(IAudioSessionControl* control) {
         entry.view.changed_ms = now;
         generation.fetch_add(1);
       }
+      if (entry.view.endpoint_id.empty()) entry.view.endpoint_id = endpoint_id;
       return;
     }
   }
@@ -330,6 +354,7 @@ void Core::register_session(IAudioSessionControl* control) {
   entry.view.system_sounds = system_sounds;
   entry.view.active = active;
   entry.view.changed_ms = now;
+  entry.view.endpoint_id = endpoint_id;
   entry.control = control;
   control->AddRef();
   entry.events = new SessionEvents(shared_from_this(), key);
@@ -442,7 +467,6 @@ bool Core::bind_devices() {
   }
   collection->Release();
 
-  if (!session_notify) session_notify = new SessionNotifications(shared_from_this());
   for (IMMDevice* device : found) {
     IAudioSessionManager2* manager = nullptr;
     if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_INPROC_SERVER, nullptr,
@@ -451,7 +475,16 @@ bool Core::bind_devices() {
       device->Release();
       continue;
     }
-    manager->RegisterSessionNotification(session_notify);
+    std::string endpoint_id;
+    LPWSTR raw_id = nullptr;
+    if (SUCCEEDED(device->GetId(&raw_id)) && raw_id) {
+      endpoint_id = narrow(raw_id);
+      CoTaskMemFree(raw_id);
+    }
+    SessionNotifications* notify = new SessionNotifications(shared_from_this(), endpoint_id);
+    if (FAILED(manager->RegisterSessionNotification(notify))) {
+      release(notify);
+    }
 
     IAudioSessionEnumerator* sessions = nullptr;
     if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) && sessions) {
@@ -460,13 +493,17 @@ bool Core::bind_devices() {
       for (int session = 0; session < session_count; ++session) {
         IAudioSessionControl* control = nullptr;
         if (SUCCEEDED(sessions->GetSession(session, &control)) && control) {
-          register_session(control);
+          register_session(control, endpoint_id);
           control->Release();
         }
       }
       sessions->Release();
     }
-    devices.emplace_back(device, manager);
+    DeviceBinding binding;
+    binding.device = device;
+    binding.manager = manager;
+    binding.notify = notify;
+    devices.push_back(std::move(binding));
   }
   clear_error();
   return true;
@@ -474,16 +511,14 @@ bool Core::bind_devices() {
 
 void Core::unbind_devices() {
   for (auto& binding : devices) {
-    IAudioSessionManager2* manager = binding.second;
-    IMMDevice* device = binding.first;
-    if (manager) {
-      if (session_notify) manager->UnregisterSessionNotification(session_notify);
-      release(manager);
+    if (binding.manager) {
+      if (binding.notify) binding.manager->UnregisterSessionNotification(binding.notify);
+      release(binding.manager);
     }
-    if (device) release(device);
+    if (binding.notify) release(binding.notify);
+    if (binding.device) release(binding.device);
   }
   devices.clear();
-  release(session_notify);
   if (enumerator && device_notify) enumerator->UnregisterEndpointNotificationCallback(device_notify);
   release(device_notify);
   release(enumerator);
@@ -500,7 +535,7 @@ void Core::drain() {
     switch (item.kind) {
       case Pending::Kind::Created:
         if (item.control) {
-          register_session(item.control);
+          register_session(item.control, item.endpoint_id);
           item.control->Release();
           item.control = nullptr;
         }
@@ -523,6 +558,42 @@ void Core::drain() {
     if (item.control) item.control->Release();
   }
   if (touched && wake_fn && running.load()) wake_fn();
+}
+
+bool Core::sample_meters() {
+  const uint64_t now = GetTickCount64();
+  std::lock_guard<std::mutex> lock(mutex);
+  if (metered_keys.empty()) {
+    next_meter_ms = 0;
+    return false;
+  }
+  if (next_meter_ms == 0 || now >= next_meter_ms) {
+    for (const std::string& key : metered_keys) {
+      const auto found = entries.find(key);
+      if (found == entries.end() || !found->second.control) continue;
+      const WatchedSession& view = found->second.view;
+      float peak = 0.0f;
+      IAudioMeterInformation* meter = nullptr;
+      if (SUCCEEDED(found->second.control->QueryInterface(kIidAudioMeter, reinterpret_cast<void**>(&meter))) &&
+          meter) {
+        if (FAILED(meter->GetPeakValue(&peak))) peak = 0.0f;
+        meter->Release();
+      }
+      bool turned_down = false;
+      ISimpleAudioVolume* volume = nullptr;
+      if (SUCCEEDED(found->second.control->QueryInterface(__uuidof(ISimpleAudioVolume), reinterpret_cast<void**>(&volume))) &&
+          volume) {
+        BOOL muted = FALSE;
+        float level = 1.0f;
+        turned_down = (SUCCEEDED(volume->GetMute(&muted)) && muted) ||
+                      (SUCCEEDED(volume->GetMasterVolume(&level)) && level <= 0.0f);
+        volume->Release();
+      }
+      audible.feed(key, view.pid, view.exe, view.system_sounds, peak, now, turned_down);
+    }
+    next_meter_ms = now + kSamplePeriodMs;
+  }
+  return true;
 }
 
 void Core::run() {
@@ -548,7 +619,13 @@ void Core::run() {
       prune();
       next_repair_ms = now + kRepairMs;
     }
+    const bool metering = sample_meters();
     uint64_t wait_ms = kIdleWaitMs;
+    if (metering) {
+      const uint64_t after = GetTickCount64();
+      const uint64_t until = next_meter_ms > after ? next_meter_ms - after : 0;
+      wait_ms = std::min<uint64_t>(wait_ms, until);
+    }
     if (next_repair_ms > now) wait_ms = std::min<uint64_t>(wait_ms, next_repair_ms - now);
     if (wake) WaitForSingleObject(wake, static_cast<DWORD>(wait_ms));
     drain();
@@ -664,6 +741,31 @@ std::vector<WatchedSession> AudioSessionWatcher::sessions(uint64_t now_ms, uint3
     if (watched_session_visible(view.active, view.changed_ms, now_ms, grace_ms)) out.push_back(view);
   }
   return out;
+}
+
+bool AudioSessionWatcher::set_metered(std::vector<std::string> keys) {
+  if (!impl_ || !impl_->core) return false;
+  const std::shared_ptr<Core> core = impl_->core;
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  {
+    std::lock_guard<std::mutex> lock(core->mutex);
+    if (std::equal(keys.begin(), keys.end(), core->metered_keys.begin(), core->metered_keys.end())) return false;
+    std::set<std::string> next(keys.begin(), keys.end());
+    for (const std::string& key : core->metered_keys) {
+      if (next.count(key) == 0) core->audible.forget(key);
+    }
+    core->metered_keys = std::move(next);
+  }
+  if (core->wake) SetEvent(core->wake);
+  return true;
+}
+
+std::vector<AudibleSpan> AudioSessionWatcher::take_audible_spans(uint64_t now_ms) {
+  if (!impl_ || !impl_->core) return {};
+  const std::shared_ptr<Core> core = impl_->core;
+  std::lock_guard<std::mutex> lock(core->mutex);
+  return core->audible.take(now_ms);
 }
 
 uint64_t AudioSessionWatcher::generation() const {

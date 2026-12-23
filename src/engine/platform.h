@@ -13,6 +13,8 @@
 #include <mutex>
 #include <vector>
 
+#include "elevation_policy.h"
+
 namespace bx {
 
 struct HotkeyBinding {
@@ -51,7 +53,7 @@ inline int session_lock_command(unsigned long change) {
 // running, so it is built from this snapshot and never asks the engine (the window thread must not wait for its lock).
 struct TrayMenuState {
   std::string theme = "clutch";      // a themes.h id
-  std::string buffer_state = "off";  // off, starting, on, stopping
+  std::string buffer_state = "off";  // off, starting, on, stopping, waiting (games only holds it for a game)
   bool recording = false;            // a manual recording runs
   double running_seconds = 0;        // how long that recording or clip has run
   int quick_seconds = 20;
@@ -115,6 +117,7 @@ public:
     kMenuToggleBuffer = 11,
     kMenuTimeline = 13,
     kMenuQuitNow = 14,  // Windows is ending the session: quit with no confirmation box
+    kDisplayChanged = 15,
   };
 
 private:
@@ -195,6 +198,9 @@ bool copy_text_to_clipboard(const std::string& text);
 std::string last_copied_text();
 // Puts files on the clipboard as files (CF_HDROP), so they paste into Explorer, Discord or a chat.
 bool copy_files_to_clipboard(const std::vector<std::string>& files);
+// Puts a saved screenshot on the clipboard as both an image (CF_DIB) and a file (CF_HDROP), so one paste
+// lands in Paint, Discord or a chat. Decodes the file with WIC; call off the window thread.
+bool copy_screenshot_to_clipboard(const std::string& path, std::string& error);
 // A secret sealed to this Windows account (DPAPI, with BuffrX's own entropy), as base64 for a JSON
 // file: another account, another machine or a copy of the file cannot open it. "" when sealing fails.
 std::string protect_secret(const std::string& secret);
@@ -209,6 +215,8 @@ bool register_link_scheme(const std::string& engine_exe);
 std::string pick_folder(const std::string& title, const std::string& start);
 // The system picker for one program: only *.exe, "" when cancelled.
 std::string pick_executable(const std::string& title, const std::string& start);
+// The system picker for one sound file: WAV, MP3, OGG, OPUS, FLAC, M4A or AAC, "" when cancelled.
+std::string pick_sound(const std::string& title, const std::string& start);
 
 bool set_launch_on_startup(bool enabled, const std::string& exe_path);
 bool on_battery_power();
@@ -217,12 +225,41 @@ bool on_battery_power();
 // capture needs a few hundred megabytes for its frame pool, and a machine with nothing left does
 // not fail politely: libobs faults inside the graphics device's creation.
 int64_t system_free_memory_mb();
+// Whether process loopback is available: it needs Windows 10 version 2004 (build 19041).
+bool process_loopback_supported();
 
 // Whether this process is running elevated. True when the engine was started with administrator
 // rights, which is what an anti-cheat title and a game an installer launched as admin both need.
 // Reported on status.get so the interface can show the state that is true rather than the setting
 // that will apply at the next launch.
 bool process_is_elevated();
+
+// H6: the elevation of another process, read with query-limited rights and no write access. Never guesses:
+// pid zero, a process that is gone, or one that refuses the handle itself (a protected, anti-cheat game) is `unknown`
+// and leaves the hook alone. Only a process that opens but whose token is denied reads as `access_denied` (elevated).
+TargetElevation process_target_elevation(uint32_t pid);
+
+// R1: the game executable's identity, "<size>:<last-write FILETIME>", read with query-limited rights and no write
+// access. Empty for pid zero, a process that is gone, or any read failure: an unknown stamp never skips the hook.
+std::string process_image_stamp(uint32_t pid);
+
+// R2: a read-only watch on the game's process while the hook is being judged. The only rights asked for are
+// SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION: no memory access, no write, no inject. The handle is closed
+// after the verdict or when the target changes, never held for the whole game.
+class ProcessExitWatch {
+ public:
+  ProcessExitWatch() = default;
+  ProcessExitWatch(const ProcessExitWatch&) = delete;
+  ProcessExitWatch& operator=(const ProcessExitWatch&) = delete;
+  ~ProcessExitWatch() { close(); }
+
+  bool open(uint32_t pid);
+  bool exited(uint32_t& code);
+  void close();
+
+ private:
+  HANDLE handle_ = nullptr;
+};
 
 // Ask Windows to start this executable with its original arguments and an administrator token.
 // Returns ERROR_SUCCESS, ERROR_CANCELLED if the user declined, or another Win32 error.

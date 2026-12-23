@@ -1,33 +1,26 @@
-// The sequence's timeline: the clips end to end as separate blocks, and under them the active clip's
-// own cut lane. The blocks are the order; the lane is the trim, the split and the sound of one clip.
+// The sequence's timeline in two parts. On top, the order: every kept part of every clip as a block, dragged to any
+// place. Under it, the clip under the playhead in its own time: a trim lane with a grip on each end of each kept part,
+// and one lane for each sound track.
 
 import clsx from 'clsx'
-import { Fragment, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import { Icon } from '../components/icons'
-import { mediaUrl } from '../lib/bridge'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
+import { createPortal } from 'react-dom'
+import { useClipThumbnail } from '../components/thumb'
+import { audibleRows, audioLayout, trackName, type AudioTrack } from '../lib/audio'
 import { simpleTitle } from '../lib/clip_label'
 import { duration } from '../lib/format'
+import type { MediaProbe } from '../lib/media_queue'
 import { columnsIn, columnsOf, peakRange, sharedScale } from '../lib/peaks'
-import { heardPeaks, trackName, type AudioTrack } from '../lib/audio'
-import { clipOutputLength, clipStart, reorder, sequenceLength, type SequenceClip } from '../lib/sequence'
-import { ratioAtTime, rulerSteps, snapToKeyframe, timeAtRatio, type TimelineView } from '../lib/timeline_view'
-import { moveAll, moveEdge, movePart, type Part } from '../lib/segments'
-import { CUT_STYLE } from './editor-parts'
+import { moveEdge, movePart, type Part } from '../lib/segments'
+import { blocksOf, clipStart, dropSlot, playsAsRecorded, sequenceLength, type SequenceClip } from '../lib/sequence'
+import { fileName } from '../lib/format'
+import { Slider } from '../components/ui'
+import { clampView, ratioAtTime, rulerSteps, snapToKeyframe, spanOfZoom, timeAtRatio, viewAtSpan, zoomOfSpan, zoomView, type TimelineView } from '../lib/timeline_view'
 
-/** The stretches between kept parts: what the cut throws away, drawn dimmed on every lane. */
-function cutAway(parts: Part[], total: number): Part[] {
-  const gaps: Part[] = []
-  let cursor = 0
-  for (const [from, to] of parts) {
-    if (from - cursor > 0.001) gaps.push([cursor, from])
-    cursor = to
-  }
-  if (total - cursor > 0.001) gaps.push([cursor, total])
-  return gaps
-}
+export const GUTTER = 128
+const GRIP = 18
 
-/** A ruler's marks: a tall line and a label at each step, and small lines dividing the step. Steps come from
- *  the scale, so a long sequence shows few labels and a close zoom shows tenths, never a crowd. */
+/** A ruler's marks: a tall line and a label at each step, and small lines dividing the step. */
 function RulerMarks({ start, span, width }: { start: number; span: number; width: number }) {
   if (width <= 0) return null
   const perSecond = width / Math.max(0.001, span)
@@ -45,17 +38,16 @@ function RulerMarks({ start, span, width }: { start: number; span: number; width
       <div
         className="absolute inset-0"
         style={{
-          backgroundImage: 'linear-gradient(90deg, var(--bx-line-strong) 1px, transparent 1px), linear-gradient(90deg, var(--bx-line) 1px, transparent 1px)',
+          backgroundImage: 'linear-gradient(90deg, var(--bx-line) 1px, transparent 1px), linear-gradient(90deg, var(--bx-line) 1px, transparent 1px)',
           backgroundRepeat: 'repeat-x',
-          backgroundSize: `${label * perSecond}px 100%, ${minor * perSecond}px 6px`,
+          backgroundSize: `${label * perSecond}px 100%, ${minor * perSecond}px 4px`,
           backgroundPosition: `${shift}px 0, ${shift}px 100%`,
         }}
       />
       {marks
-        // A label the ruler would cut in half at its right end is left out.
-        .filter((t) => (t - start) * perSecond < width - 40)
+        .filter((t) => (t - start) * perSecond < width - 36)
         .map((t) => (
-          <span key={t} className="num absolute top-[8px] text-[12px] leading-none text-muted" style={{ left: (t - start) * perSecond + 4 }}>
+          <span key={t} className="num absolute top-[2px] text-[11px] leading-none text-muted" style={{ left: (t - start) * perSecond + 4 }}>
             {name(t)}
           </span>
         ))}
@@ -63,770 +55,626 @@ function RulerMarks({ start, span, width }: { start: number; span: number; width
   )
 }
 
-/** What a drag on the timeline is doing. `base` and `pointer` are where the drag started. */
-type CutDrag =
-  | { mode: 'seek' }
-  | { mode: 'edge'; index: number; edge: 'in' | 'out'; moved: boolean; snapshot?: Part[]; last?: number }
-  | { mode: 'part'; index: number; moved: boolean; base: number; pointer: number; snapshot?: Part[]; last?: number }
-  | { mode: 'bar'; moved: boolean; base: number; pointer: number; snapshot?: Part[]; last?: number }
+/** The colour a track is read by everywhere: its lane, its name and its mixer strip. */
+export function trackColor(track: AudioTrack | undefined): string {
+  switch (track?.role) {
+    case 'microphone': return 'var(--bx-ok)'
+    case 'application': return 'var(--bx-acc)'
+    case 'desktop': return 'var(--bx-warn)'
+    default: return 'var(--bx-fg)'
+  }
+}
 
-/** The active clip's cut: one row a track, then the kept parts with a grip on each edge. */
-export function ClipTimeline({ duration: total, time, parts: partsProp, active, tracks, trackIndexes, gains, muted = [], solo = [], sound = 'ready', view, onView, onSelect, onPartMenu, onEdge, onPart, onBar, onSeek, onDrag, flash, peaks, undecoded, keyframes, onFocusTrack, lockReason = '', expanded, onExpanded }: {
-  duration: number
-  time: number
-  parts: Part[]
-  active: number
-  /** One row a track whose sound is heard: its name in the gutter, its own sound to the right. */
-  tracks: AudioTrack[]
-  /** Each row's ordinal in the file, so a hidden row still keeps its level and its waveform. */
-  trackIndexes: number[]
-  /** Each track's level as it is heard, indexed by the file's own ordinal. */
-  gains: number[]
-  /** Per track, by ordinal: the row is drawn muted, and a solo row carries the accent. */
-  muted?: boolean[]
-  solo?: boolean[]
-  /** Whether the waveform read is still out, done, or failed: the three look different. */
-  sound?: 'loading' | 'ready' | 'failed'
-  /** The part of the clip on screen; the toolbar's zoom and the wheel both write it. */
-  view: TimelineView
-  onView: Dispatch<SetStateAction<TimelineView>>
-  onSelect: (index: number) => void
-  /** A right click on a part (or on one of its grips), at the pointer's place. */
-  onPartMenu: (index: number, x: number, y: number) => void
-  /** `first` is true for the first step of a drag, so the whole drag is one Undo; `live` while the pointer is down. */
-  onEdge: (index: number, edge: 'in' | 'out', t: number, first: boolean, live: boolean) => void
-  /** The part's new start, in source time. */
-  onPart: (index: number, from: number, first: boolean) => void
-  /** The kept range's new start, in source time. */
-  onBar: (from: number, first: boolean) => void
-  onSeek: (t: number) => void
-  /** A cut drag (an edge, a part or the whole kept range) starts or ends: the picture does not chase the handle meanwhile. */
-  onDrag?: (on: boolean) => void
-  /** G7: a split just happened here (source seconds): a line flashes at the cut for 180 ms. `id` makes each split its own flash. */
-  flash?: { at: number; id: number } | null
-  peaks?: number[][]
-  /** File ordinals whose waveform the engine could not decode: their zeros are unreadable, not silent. */
-  undecoded?: number[]
-  /** Video keyframes, in source seconds: ticks on the ruler, and where Alt snaps an edge. */
-  keyframes?: number[]
-  /** Show one track in the mixer, so a lane and its fader are one thing. */
-  onFocusTrack?: (index: number) => void
-  /** Why this file's levels cannot be edited, or '' when they can. A locked mix has no fader to focus,
-   *  so its lane is plain text instead of a button that would do nothing. */
-  lockReason?: string
-  /** The one audio fold, shared with the inspector: closed draws one combined lane, open one lane per source. */
-  expanded: boolean
-  onExpanded: (open: boolean) => void
+/** One block's sound on one lane: a column every 4 px, bottom-anchored. */
+function Wave({ values, from, to, seconds, pixels, gain, scale, color }: {
+  values: number[]
+  from: number
+  to: number
+  seconds: number
+  pixels: number
+  gain: number
+  scale: number
+  color: string
 }) {
-  // The time axis is the ruler's own cell: its left edge is 0 s, so the gutter beside it is not time.
-  const axis = useRef<HTMLDivElement>(null)
+  // One stretched path, its columns in powers of two: a zoom frame rarely rebuilds it, and a close zoom adds no
+  // columns past the peaks the block has.
+  const [first, last] = peakRange(from, to - from, seconds, values.length)
+  const count = Math.max(1, Math.min(last - first, 2 ** Math.ceil(Math.log2(columnsIn(pixels, 4)))))
+  const path = useMemo(() => {
+    return columnsOf(values.slice(first, last), count, scale).map((v, i) => {
+      const height = Math.max(0.04, v) * 92
+      return `M${i * 4} ${100 - height}h3v${height}h-3z`
+    }).join('')
+  }, [values, first, last, count, scale])
+  return (
+    <svg aria-hidden="true" viewBox={`0 0 ${count * 4} 100`} preserveAspectRatio="none" className="absolute inset-0 h-full w-full" style={{ color, transform: `scaleY(${Math.min(2, gain)})`, transformOrigin: 'bottom' }}>
+      <path d={path} fill="currentColor" />
+    </svg>
+  )
+}
+
+/** A block's picture: the clip's one thumbnail, repeated along it. */
+function Frames({ file }: { file: string }) {
+  const url = useClipThumbnail(file)
+  return <div className="pointer-events-none absolute inset-0" style={url ? { backgroundImage: `url("${url}")`, backgroundSize: 'auto 100%', backgroundRepeat: 'repeat-x' } : undefined} />
+}
+
+type Drag =
+  | { mode: 'seek' }
+  | { mode: 'source' }
+  | { mode: 'edge'; of: string; edge: 'in' | 'out'; part: number; x: number; perPixel: number; snapshot: Part[]; to?: number }
+  | { mode: 'slip'; of: string; part: number; x: number; perPixel: number; snapshot: Part[]; to?: number }
+  | { mode: 'move'; block: number; x: number; at: number; moved: boolean; slot: number }
+
+/** The block in the pointer's hand. */
+function Ghost({ file, name, length, hold }: { file: string; name: string; length: number; hold: (element: HTMLDivElement | null) => void }) {
+  const url = useClipThumbnail(file)
+  return createPortal(
+    <div ref={hold} className="editor-ghost">
+      <div className="aspect-video w-full bg-canvas bg-cover bg-center" style={url ? { backgroundImage: `url("${url}")` } : undefined} />
+      <div className="flex items-baseline justify-between gap-2 px-2 py-1">
+        <b className="truncate text-[12px] text-ink">{simpleTitle(name)}</b>
+        <span className="num text-[12px] text-accent">{duration(length)}</span>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+/** An element's width, followed. */
+function useWidth() {
+  const ref = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
   useEffect(() => {
-    const element = axis.current
+    const element = ref.current
     if (!element) return
     setWidth(element.clientWidth)
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
-  // While a cut handle is dragged the lane works on its own copy of the parts: each pointer move rewrites this small state and nothing
-  // else (the editor around it is not rendered at all), and the one real edit is made on release. Writing the editor's state on every
-  // move re-rendered the whole editor per frame, which is what made the trim bar feel heavy.
-  const [dragParts, setDragParts] = useState<Part[] | null>(null)
-  const parts = dragParts ?? partsProp
-  // Sound starts as one combined lane; expanding is a look at the same mix, never a change to it. The
-  // fold belongs to the editor, so the inspector and this lane always show the same state.
-  const drag = useRef<CutDrag | null>(null)
-  const [dragging, setDragging] = useState<string | null>(null)
-  // Alt held while an edge is dragged: the edge lands on the nearest keyframe.
-  const snapping = useRef(false)
-  const at = (clientX: number) => {
+  return [ref, width] as const
+}
+
+/** A playhead over the lanes beside it. */
+function Head({ ratio }: { ratio: number }) {
+  if (ratio < -1e-6 || ratio > 1 + 1e-6) return null
+  return (
+    <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 z-30 -ml-px w-[2px] bg-ink" style={{ left: `calc(${GUTTER}px + (100% - ${GUTTER}px) * ${ratio})` }}>
+      <span className="absolute -left-[4px] top-0 h-[8px] w-[10px] bg-ink" />
+    </div>
+  )
+}
+
+export function Timeline({ clips, active, part, time, sourceTime, view, probes, gainsOf, failedSound, selectedTrack, flash, keyframes, onView, onSeek, onSeekSource, onSelect, onSelectPart, onEdge, onSlip, onMove, onMenu, onDrag, onPeek, onSelectTrack, onTransition, music, onMusic, onPickMusic }: {
+  clips: SequenceClip[]
+  /** The clip under the playhead, and its selected part. */
+  active: number
+  part: number
+  /** Seconds into the sequence. */
+  time: number
+  /** The playhead in the active clip's own seconds, as is `view`: the trim lane and the sound lanes read the whole file. */
+  sourceTime: number
+  view: TimelineView
+  /** What has been read of each file, by path. */
+  probes: ReadonlyMap<string, MediaProbe>
+  /** Each track's level as it is heard, by the file's own ordinal. */
+  gainsOf: (clip: SequenceClip) => number[]
+  /** Files whose sound could not be read. */
+  failedSound: ReadonlySet<string>
+  selectedTrack: number | null
+  flash: { at: number; id: number } | null
+  /** The active clip's keyframes, where Alt snaps an end. */
+  keyframes?: number[]
+  onView: (view: TimelineView) => void
+  onSeek: (t: number) => void
+  onSeekSource: (t: number) => void
+  onSelect: (clip: number, part: number, t: number) => void
+  onSelectPart: (part: number) => void
+  /** The active clip's part, in source time. */
+  onEdge: (part: number, edge: 'in' | 'out', t: number) => void
+  onSlip: (part: number, from: number) => void
+  /** A block, counted along the sequence, moved to another place. */
+  onMove: (from: number, to: number) => void
+  onMenu: (clip: number, part: number, x: number, y: number) => void
+  onDrag: (on: boolean) => void
+  /** Shows a second of the active clip while one of its ends is dragged. */
+  onPeek: (t: number) => void
+  onSelectTrack: (index: number) => void
+  /** Cycles how the sequence arrives at a clip. */
+  onTransition: (clip: number) => void
+  music: { path: string; volume: number } | null
+  onMusic: (music: { path: string; volume: number } | null) => void
+  onPickMusic: () => void
+}) {
+  const [axis, width] = useWidth()
+  const [sourceAxis, sourceWidth] = useWidth()
+
+  // While a grip is dragged the trim lane draws its own copy of the parts, and the one edit is made on release:
+  // nothing else moves under the pointer.
+  const drag = useRef<Drag | null>(null)
+  const [held, setHeld] = useState<{ parts: Part[]; part: number; edge: 'in' | 'out' | null } | null>(null)
+  const [carry, setCarry] = useState<{ from: number; slot: number } | null>(null)
+  const root = useRef<HTMLDivElement>(null)
+  const pointer = useRef({ x: 0, y: 0 })
+  const ghost = useRef<HTMLDivElement | null>(null)
+  const follow = () => {
+    if (ghost.current) ghost.current.style.transform = `translate(${pointer.current.x + 14}px, ${pointer.current.y + 14}px)`
+  }
+
+  const total = Math.max(0.001, sequenceLength(clips))
+  const blocks = blocksOf(clips)
+  // Where each block is drawn. While one is carried the others stand as they would after the drop.
+  const order = blocks.map((_, i) => i)
+  if (carry) order.splice(carry.slot, 0, ...order.splice(carry.from, 1))
+  const starts: number[] = []
+  if (carry) order.reduce((start, i) => { starts[i] = start; return start + blocks[i].length }, 0)
+  const startOf = (i: number) => (carry ? starts[i] : blocks[i].start)
+  const place = (i: number) => ({ left: `${(startOf(i) / total) * 100}%`, width: `${(blocks[i].length / total) * 100}%` })
+  const perSecond = width / total
+  const seconds = (clientX: number) => {
     const rect = axis.current!.getBoundingClientRect()
+    return Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width))) * total
+  }
+  const sourceSeconds = (clientX: number) => {
+    const rect = sourceAxis.current!.getBoundingClientRect()
     return timeAtRatio((clientX - rect.left) / Math.max(1, rect.width), view)
   }
-  const snappedAt = (t: number) => (snapping.current && width > 0 ? snapToKeyframe(t, keyframes ?? [], (6 / width) * view.span) : t)
-  const step = (d: CutDrag, t: number) => {
-    if (d.mode === 'seek') { onSeek(t); return }
-    d.moved = true
-    d.last = t
-    const base = d.snapshot ?? partsProp
-    if (d.mode === 'edge') setDragParts(moveEdge(base, d.index, d.edge, snappedAt(t), total, 0))
-    else if (d.mode === 'part') setDragParts(movePart(base, d.index, d.base + (t - d.pointer) - (base[d.index]?.[0] ?? 0), total))
-    else setDragParts(moveAll(base, d.base + (t - d.pointer) - (base[0]?.[0] ?? 0), total))
-  }
-  // Each pointer move is applied as it comes (the browser already delivers one per frame): no frame of waiting on top of the lane's own render.
-  const schedule = (t: number) => {
-    const d = drag.current
-    if (d) step(d, t)
-  }
-  const begin = (event: React.PointerEvent, next: CutDrag) => {
+
+  const clip = clips[active]
+  const length = clip?.duration ?? 0
+  const parts = held?.parts ?? clip?.parts ?? []
+  const pct = (t: number) => `${ratioAtTime(t, view) * 100}%`
+  const span = (from: number, to: number) => ({ left: pct(from), width: `${((to - from) / view.span) * 100}%` })
+  // What the clip's cut throws away: the stretches between the kept parts.
+  const cut = parts.map(([from], i): Part => [i ? parts[i - 1][1] : 0, from]).concat([[parts[parts.length - 1]?.[1] ?? 0, length]]).filter(([from, to]) => to - from > 0.001)
+
+  const rows = clip ? audibleRows(clip.audio, audioLayout(clip.audio), playsAsRecorded(clip)) : []
+  const rowKey = rows.map((row) => row.index).join(',')
+  // Every lane is read against one loudness, so a quiet microphone is not drawn as tall as a loud game.
+  const scale = useMemo(
+    () => sharedScale(clips.flatMap((entry) => rowKey.split(',').map((index) => probes.get(entry.path)?.peaks?.[Number(index)]).filter((lane): lane is number[] => !!lane))),
+    [clips, probes, rowKey],
+  )
+
+  // The pointer is held by the whole timeline: a block scrolled out of view unmounts, the timeline does not.
+  const capture = (event: React.PointerEvent, next: Drag) => {
     event.stopPropagation()
-    ;(event.target as HTMLElement).setPointerCapture(event.pointerId)
-    drag.current = next.mode === 'seek' ? next : { ...next, snapshot: partsProp }
-    if (next.mode !== 'seek') onDrag?.(true)
+    root.current!.setPointerCapture(event.pointerId)
+    drag.current = next
+    pointer.current = { x: event.clientX, y: event.clientY }
   }
-  // A focused handle takes the arrows (a second, ten with Shift), Home and End, so a cut can be made
-  // without a pointer. Each press is its own Undo step, as one click of a drag would be.
-  const nudge = (event: React.KeyboardEvent, current: number, apply: (t: number) => void) => {
+  const aim = () => {
+    const d = drag.current
+    if (d?.mode !== 'move' || !d.moved) return
+    const to = dropSlot(blocks.map((block) => block.length), d.block, seconds(pointer.current.x))
+    if (to === d.slot && carry) return
+    d.slot = to
+    setCarry({ from: d.block, slot: to })
+  }
+  // Lets go of the drag in hand without making its edit.
+  const abandon = () => {
+    const d = drag.current
+    drag.current = null
+    setHeld(null)
+    setCarry(null)
+    if ((d?.mode === 'edge' || d?.mode === 'slip') && d.to !== undefined) onDrag(false)
+  }
+  const abandonRef = useRef(abandon)
+  abandonRef.current = abandon
+  // Escape puts a carried block or a dragged end back.
+  const inHand = carry !== null || held !== null
+  useEffect(() => {
+    if (!inHand) return
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      abandonRef.current()
+    }
+    window.addEventListener('keydown', cancel, true)
+    return () => window.removeEventListener('keydown', cancel, true)
+  }, [inHand])
+  const edgeValue = (d: Extract<Drag, { mode: 'edge' }>, clientX: number, snap: boolean) => {
+    const [from, to] = d.snapshot[d.part]
+    const t = (d.edge === 'in' ? from : to) + (clientX - d.x) * d.perPixel
+    return snap && keyframes && sourceWidth > 0 ? snapToKeyframe(t, keyframes, 6 * d.perPixel) : t
+  }
+  const onPointerMove = (event: React.PointerEvent) => {
+    const d = drag.current
+    if (!d) return
+    if (d.mode === 'seek') return onSeek(seconds(event.clientX))
+    if (d.mode === 'source') return onSeekSource(sourceSeconds(event.clientX))
+    if (d.mode === 'move') {
+      pointer.current = { x: event.clientX, y: event.clientY }
+      if (!d.moved && Math.abs(event.clientX - d.x) < 6) return
+      d.moved = true
+      follow()
+      return aim()
+    }
+    // The preview moved on to another clip since the press: these parts are not that clip's.
+    if (d.of !== clip?.id) return abandon()
+    if (d.to === undefined) {
+      if (Math.abs(event.clientX - d.x) < 2) return
+      onDrag(true)
+    }
+    if (d.mode === 'edge') {
+      d.to = edgeValue(d, event.clientX, event.altKey)
+      const next = moveEdge(d.snapshot, d.part, d.edge, d.to, length)
+      setHeld({ parts: next, part: d.part, edge: d.edge })
+      onPeek(next[d.part][d.edge === 'in' ? 0 : 1])
+    } else {
+      d.to = d.snapshot[d.part][0] + (event.clientX - d.x) * d.perPixel
+      const next = movePart(d.snapshot, d.part, d.to - d.snapshot[d.part][0], length)
+      setHeld({ parts: next, part: d.part, edge: null })
+      onPeek(next[d.part][0])
+    }
+  }
+  const onPointerUp = () => {
+    const d = drag.current
+    drag.current = null
+    if (!d) return
+    setHeld(null)
+    setCarry(null)
+    if (d.mode === 'edge' || d.mode === 'slip') {
+      if (d.to === undefined) return
+      onDrag(false)
+      if (d.of !== clip?.id) return
+      if (d.mode === 'edge') onEdge(d.part, d.edge, d.to)
+      else onSlip(d.part, d.to)
+    } else if (d.mode === 'move') {
+      // A press that never moved is a click: it selects the block and puts the playhead there.
+      const block = blocks[d.block]
+      if (!d.moved) onSelect(block.clip, block.part, d.at)
+      else if (d.slot !== d.block) onMove(d.block, d.slot)
+    }
+  }
+
+  // A focused grip takes the arrows (a second, ten with Shift), so a trim can be made without a pointer.
+  const nudge = (event: React.KeyboardEvent, index: number, edge: 'in' | 'out', current: number) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return
     const step = event.shiftKey ? 10 : 1
-    let target: number | null = null
-    if (event.key === 'ArrowLeft') target = current - step
-    else if (event.key === 'ArrowRight') target = current + step
-    else if (event.key === 'Home') target = 0
-    else if (event.key === 'End') target = total
+    const target = event.key === 'ArrowLeft' ? current - step : event.key === 'ArrowRight' ? current + step : null
     if (target === null) return
     event.preventDefault()
     event.stopPropagation()
-    apply(Math.max(0, Math.min(total, target)))
+    onSelectPart(index)
+    onEdge(index, edge, target)
   }
-  const onMove = (event: React.PointerEvent) => {
-    if (!drag.current) return
-    snapping.current = event.altKey
-    schedule(at(event.clientX))
-  }
-  const onUp = (event: React.PointerEvent) => {
-    snapping.current = event.altKey
-    const d = drag.current
-    drag.current = null
-    setDragging(null)
-    if (!d) return
-    if (d.mode !== 'seek') onDrag?.(false)
-    const t = d.mode === 'seek' ? at(event.clientX) : d.last ?? at(event.clientX)
-    if (d.mode === 'seek') { onSeek(t); return }
-    if (!d.moved) { setDragParts(null); return }
-    // Released: the one real edit, one Undo step, and the shortest-part clamp comes back so the cut never keeps a sliver. The copy the
-    // lane drew from is dropped in the same batch.
-    if (d.mode === 'edge') onEdge(d.index, d.edge, snappedAt(t), true, false)
-    else if (d.mode === 'part') onPart(d.index, d.base + (t - d.pointer), true)
-    else onBar(d.base + (t - d.pointer), true)
-    setDragParts(null)
-  }
-  const pct = (t: number) => `${ratioAtTime(t, view) * 100}%`
-  const last = parts.length - 1
-  const keptFrom = parts[0]?.[0] ?? 0
-  const keptTo = parts[last]?.[1] ?? 0
-  const activeFrom = parts[active]?.[0] ?? 0
-  const activeTo = parts[active]?.[1] ?? total
-  const count = columnsIn(width)
-  // Every lane drawn together is read against one loudness, so a quiet microphone is not drawn as
-  // tall as a loud desktop. The scale covers the whole file, so a zoom does not renormalise it.
-  const lanes = trackIndexes.join(',')
-  const gainsKey = gains.join(',')
-  const scale = useMemo(
-    () => sharedScale(trackIndexes
-      .filter((index) => !undecoded?.includes(index))
-      .map((index) => peaks?.[index])
-      .filter((lane): lane is number[] => !!lane)),
-    [lanes, peaks, undecoded], // eslint-disable-line react-hooks/exhaustive-deps -- the lanes key names the ordinals read
-  )
-  // The one lane drawn while folded: every heard row's cached peaks, weighted by the gain it is heard
-  // at. The rows already exclude a derived mix, so the mix and its stems are never counted twice.
-  const combined = useMemo(
-    () => heardPeaks(peaks ?? [], gains, trackIndexes),
-    [peaks, gainsKey, lanes], // eslint-disable-line react-hooks/exhaustive-deps -- the keys name the ordinals and levels read
-  )
-  const combinedScale = useMemo(() => sharedScale(combined ? [combined] : []), [combined])
-  const combinedUndecoded = trackIndexes.some((index) => undecoded?.includes(index))
-  const separate = expanded && tracks.length > 1
-  return (
-    <div className="relative select-none" onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}>
-      <div
-        className="grid cursor-pointer border border-line bg-canvas"
-        style={{ gridTemplateColumns: `${GUTTER}px 1fr` }}
-        onPointerDown={(event) => {
-          begin(event, { mode: 'seek' })
-          onSeek(at(event.clientX))
-        }}
-        onDoubleClick={() => onView({ start: 0, span: total })}
-      >
-        {/* The ruler: the scale, and the kept stretch as a handle that slides the whole cut. */}
-        <div className="flex h-[28px] cursor-default items-center border-r border-line px-2" onPointerDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
-          <span className="label leading-none" title="The clip's own time, before its cuts and speed">clip time</span>
-        </div>
-        <div ref={axis} className="relative h-[28px] overflow-hidden">
-          {parts.length > 0 && (
-            <div
-              role="slider"
-              tabIndex={0}
-              aria-label="Kept range, all parts together"
-              aria-valuemin={0}
-              aria-valuemax={total}
-              aria-valuenow={keptFrom}
-              aria-valuetext={`${keptFrom.toFixed(2)} s`}
-              className={clsx('absolute inset-y-0 cursor-grab bg-raised', dragging === 'bar' && 'bg-line')}
-              style={{ left: pct(keptFrom), width: `calc(${pct(keptTo)} - ${pct(keptFrom)})` }}
-              title="Drag to slide the whole cut"
-              onKeyDown={(event) => nudge(event, keptFrom, (t) => onBar(t, true))}
-              onPointerDown={(event) => {
-                begin(event, { mode: 'bar', moved: false, base: keptFrom, pointer: at(event.clientX) })
-                setDragging('bar')
-              }}
-            />
-          )}
-          <RulerMarks start={view.start} span={view.span} width={width} />
-          {(keyframes ?? [])
-            .filter((t) => t >= view.start && t <= view.start + view.span)
-            .map((t) => (
-              <div key={`key-${t}`} className="pointer-events-none absolute top-0 h-[6px] w-px bg-accent/70" style={{ left: pct(t) }} />
-            ))}
-        </div>
 
-        {/* Sound starts folded: one waveform of everything heard, with Expand beside its name. Expanding
-          *  draws one lane a heard track, each kept at its file ordinal so the mixer and the lane agree.
-          *  Alternate rows sit on the pane surface, so two adjacent sources do not read as one tall lane. */}
-        {tracks.length > 0 && (separate ? (
-          <>
-            <div
-              className="col-span-2 flex h-[26px] cursor-default items-center gap-2 border-t border-line bg-surface px-2"
-              onPointerDown={(event) => event.stopPropagation()}
-              onWheel={(event) => event.stopPropagation()}
-            >
-              <span className="label leading-none" title="One lane for each track you hear">audio · {tracks.length} sources</span>
-              <button
-                type="button"
-                aria-expanded={true}
-                aria-label="Collapse audio into one combined waveform"
-                title={`Hide audio sources (${tracks.length})`}
-                className="btn btn-ghost !h-6 !w-6 shrink-0 !px-0"
-                onClick={() => onExpanded(false)}
-              >
-                <Icon name="compact" size={13} />
-              </button>
-            </div>
-            {tracks.map((track, row) => {
-              const index = trackIndexes[row] ?? row
-              const name = trackName(track, index)
-              const isMuted = !!muted[index]
-              const isSolo = !!solo[index]
-              // The banding follows the row on screen, never the file's ordinal: hiding the mix must not
-              // re-colour the lanes the person is looking at.
-              const band = row % 2 === 1 && !isSolo ? 'bg-surface' : ''
-              return (
-                <Fragment key={track.index}>
-                  <div
-                    data-lane={index + 1}
-                    className={clsx(
-                      'flex h-[40px] cursor-default items-center gap-1 border-r border-t border-line px-2',
-                      band,
-                      isSolo && 'bg-accent-soft',
-                    )}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onWheel={(event) => event.stopPropagation()}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onFocusTrack?.(index)}
-                      className="flex min-w-0 flex-1 items-center text-left"
-                      aria-label={`${name}. Show it in the mixer`}
-                      title={`${name} · show in the mixer`}
-                    >
-                      <span className={clsx('label truncate leading-none', isMuted && 'text-warn', isSolo && 'text-accent')} title={name}>
-                        {name}
-                      </span>
-                    </button>
-                    {isMuted && <span className="shrink-0 text-warn" title="Muted in the preview and the saved file"><Icon name="speakerOff" size={13} /></span>}
-                    {isSolo && (
-                      <span className="shrink-0 text-accent" title="Heard alone in the preview only">
-                        <Icon name="eye" size={13} />
-                      </span>
-                    )}
-                  </div>
-                  <div className={clsx('relative h-[40px] overflow-hidden border-t border-line', band, isSolo && 'bg-accent-soft')}>
-                    <Sound
-                      values={peaks?.[index]}
-                      decoded={!undecoded?.includes(index)}
-                      count={count}
-                      gain={gains[index] ?? 1}
-                      scale={scale}
-                      sound={sound}
-                      from={Math.max(0, activeFrom - view.start)}
-                      to={Math.min(view.span, activeTo - view.start)}
-                      total={view.span}
-                      start={view.start}
-                      span={view.span}
-                      fileSeconds={total}
-                    />
-                  </div>
-                </Fragment>
-              )
-            })}
-          </>
-        ) : (() => {
-          const single = tracks.length === 1
-          const index = trackIndexes[0] ?? 0
-          // Every heard track under one waveform is the output a person hears, never a guessed mix.
-          const name = single ? trackName(tracks[0], index) : 'Combined'
-          const isMuted = single && !!muted[index]
-          const isSolo = single && !!solo[index]
-          return (
-            <>
-              <div
-                data-lane={single ? index + 1 : undefined}
-                className={clsx(
-                  'flex h-[40px] cursor-default items-center gap-1 border-r border-t border-line px-2',
-                  isSolo && 'bg-accent-soft',
-                )}
-                onPointerDown={(event) => event.stopPropagation()}
-                onWheel={(event) => event.stopPropagation()}
-              >
-                {single && !lockReason ? (
-                  <button
-                    type="button"
-                    onClick={() => onFocusTrack?.(index)}
-                    className="flex min-w-0 flex-1 items-center text-left"
-                    aria-label={`${name}. Show it in the mixer`}
-                    title={`${name} · show in the mixer`}
-                  >
-                    <span className={clsx('label truncate leading-none', isMuted && 'text-warn', isSolo && 'text-accent')} title={name}>
-                      {name}
-                    </span>
-                  </button>
-                ) : (
-                  <span
-                    className="label min-w-0 flex-1 truncate leading-none"
-                    title={single ? `${name} · ${lockReason}` : 'Every track you hear, drawn as one waveform. Expand for each track.'}
-                  >
-                    {name}
-                  </span>
-                )}
-                {isMuted && <span className="shrink-0 text-warn" title="Muted in the preview and the saved file"><Icon name="speakerOff" size={13} /></span>}
-                {isSolo && (
-                  <span className="shrink-0 text-accent" title="Heard alone in the preview only">
-                    <Icon name="eye" size={13} />
-                  </span>
-                )}
-                {!single && (
-                  <button
-                    type="button"
-                    aria-expanded={false}
-                    aria-label="Expand audio into one lane per track"
-                    title={`Show audio sources (${tracks.length})`}
-                    className="btn btn-ghost !h-6 !w-6 shrink-0 !px-0"
-                    onClick={() => onExpanded(true)}
-                  >
-                    <Icon name="expand" size={13} />
-                  </button>
-                )}
-              </div>
-              <div className={clsx('relative h-[40px] overflow-hidden border-t border-line', isSolo && 'bg-accent-soft')}>
-                <Sound
-                  values={single ? peaks?.[index] : combined}
-                  decoded={single ? !undecoded?.includes(index) : !combinedUndecoded}
-                  count={count}
-                  gain={single ? gains[index] ?? 1 : 1}
-                  scale={single ? scale : combinedScale}
-                  sound={sound}
-                  from={Math.max(0, activeFrom - view.start)}
-                  to={Math.min(view.span, activeTo - view.start)}
-                  total={view.span}
-                  start={view.start}
-                  span={view.span}
-                  fileSeconds={total}
-                />
-              </div>
-            </>
-          )
-        })())}
-
-        {/* The cut: what is kept as blocks, what is dropped left as a flat tint in its place. */}
-        <div className="flex h-[40px] cursor-default items-center border-r border-t border-line px-2" onPointerDown={(event) => event.stopPropagation()}>
-          <span className="label leading-none" title="Drag the ends to trim, split to cut a part out">trim</span>
-        </div>
-        <div className="relative h-[40px] overflow-hidden border-t border-line">
-          {cutAway(parts, total).map(([from, to], index) => (
-            <div key={`cut-${index}`} className="pointer-events-none absolute inset-0" style={{ left: pct(from), width: `calc(${pct(to)} - ${pct(from)})`, ...CUT_STYLE }} />
-          ))}
-          {parts.map(([from, to], index) => (
-            <div
-              key={`part-${index}`}
-              className={clsx(
-                'absolute inset-y-0 cursor-grab',
-                // The selected part is a brighter block and the accent sits on its two edges, where the cut
-                // is, rather than framing the whole span: a full orange rectangle is more accent than the
-                // row can carry and it swamped the grips it was meant to point at.
-                index === active ? 'border-x-2 border-accent bg-line' : 'border border-line-strong bg-raised hover:bg-line',
-              )}
-              style={{ left: pct(from), width: `calc(${pct(to)} - ${pct(from)})` }}
-              onContextMenu={(event) => {
-                event.preventDefault()
-                onSelect(index)
-                onPartMenu(index, event.clientX, event.clientY)
-              }}
-              onPointerDown={(event) => {
-                // Only the left button drags; a right click must not start a seek on the row beneath.
-                if (event.button !== 0) return event.stopPropagation()
-                onSelect(index)
-                begin(event, { mode: 'part', index, moved: false, base: from, pointer: at(event.clientX) })
-                setDragging(`part-${index}`)
-                onSeek(at(event.clientX))
-              }}
-            />
-          ))}
-          {parts.map(([from, to], index) =>
-            (['in', 'out'] as const).map((edge) => (
-              <div
-                key={`${edge}-${index}`}
-                role="slider"
-                tabIndex={0}
-                aria-label={`${edge === 'in' ? 'Start' : 'End'} of part ${index + 1}`}
-                aria-valuemin={0}
-                aria-valuemax={total}
-                aria-valuenow={edge === 'in' ? from : to}
-                aria-valuetext={`${(edge === 'in' ? from : to).toFixed(2)} s`}
-                className={clsx(
-                  'absolute inset-y-0 w-[12px] cursor-ew-resize',
-                  dragging === `edge-${index}-${edge}` ? 'bg-ink' : index === active ? 'bg-accent' : 'bg-line-strong hover:bg-accent',
-                )}
-                // Each handle sits on its own side of the edge, so where a split left two parts touching,
-                // the end of one and the start of the next can both be taken hold of.
-                style={{ left: edge === 'in' ? pct(from) : `calc(${pct(to)} - 12px)` }}
-                onKeyDown={(event) => nudge(event, edge === 'in' ? from : to, (t) => {
-                  onSelect(index)
-                  onEdge(index, edge, t, true, false)
-                })}
-                onContextMenu={(event) => {
-                  event.preventDefault()
-                  onSelect(index)
-                  onPartMenu(index, event.clientX, event.clientY)
-                }}
-                onPointerDown={(event) => {
-                  if (event.button !== 0) return event.stopPropagation()
-                  onSelect(index)
-                  begin(event, { mode: 'edge', index, edge, moved: false })
-                  setDragging(`edge-${index}-${edge}`)
-                }}
-              />
-            )),
-          )}
-        </div>
-      </div>
-      {/* The playhead crosses every row at once - the ruler, each track, the cut - as the cursor of a ledger.
-       * No head: the column is already the brightest mark, and a square head covered the first ruler label. */}
-      {/* G8: the playhead moves by transform (the measured width of the axis), not by left: it follows the picture without layout. */}
-      <div className="pointer-events-none absolute bottom-0 left-0 top-0 w-[2px] bg-ink will-change-transform" style={{ transform: `translate3d(${GUTTER + width * ratioAtTime(time, view)}px, 0, 0)` }} />
-      {/* G7: the cut flashes where a split was made. */}
-      {flash && flash.at >= view.start && flash.at <= view.start + view.span && (
-        <div key={flash.id} aria-hidden="true" className="bx-split-flash pointer-events-none absolute bottom-0 left-0 top-0 w-[2px] bg-accent" style={{ transform: `translate3d(${GUTTER + width * ratioAtTime(flash.at, view)}px, 0, 0)` }} />
-      )}
+  const row = (label: ReactNode, lane: ReactNode, className: string) => (
+    <div className={clsx('flex shrink-0 gap-2', className)}>
+      <div className="shrink-0 bg-canvas" style={{ width: GUTTER - 8 }}>{label}</div>
+      <div className="relative min-w-0 flex-1 overflow-hidden bg-canvas">{lane}</div>
     </div>
   )
-}
+  const name = (text: string) => <div className="flex h-full items-center border-l-2 border-ink pl-2 text-[12px] font-bold text-ink">{text}</div>
+  const ruler = (label: string, ref: Ref<HTMLDivElement>, mode: 'seek' | 'source', marks: ReactNode) => (
+    <div className="flex h-5 shrink-0 gap-2">
+      <div className="flex shrink-0 items-center pl-2 text-[11px] text-muted" style={{ width: GUTTER - 8 }}>{label}</div>
+      <div
+        ref={ref}
+        className="relative min-w-0 flex-1 cursor-ew-resize overflow-hidden"
+        onPointerDown={(event) => {
+          if (event.button !== 0) return
+          capture(event, { mode })
+          if (mode === 'seek') onSeek(seconds(event.clientX))
+          else onSeekSource(sourceSeconds(event.clientX))
+        }}
+      >
+        {marks}
+      </div>
+    </div>
+  )
+  const lifted = carry ? blocks[carry.from] : null
 
-/** The sequence's own axis: its ruler, and the clips end to end under it as one lane (V1), each block as wide
- *  as its own output, so the order and the lengths are both the picture. A block is dragged to another slot;
- *  the playhead is the sequence's own second. The clip's cut lane below has its own ruler: source time. */
-export function SequenceLanes({ clips, active, time, onSelect, onMenu, onSeek, onReorder }: {
-  clips: SequenceClip[]
-  active: number
-  /** Seconds into the sequence. */
-  time: number
-  onSelect: (index: number) => void
-  /** A right click on a clip's block, at the pointer's place. */
-  onMenu: (index: number, x: number, y: number) => void
-  onSeek: (t: number) => void
-  onReorder: (from: number, to: number) => void
-}) {
-  const total = Math.max(0.001, sequenceLength(clips))
-  const row = useRef<HTMLDivElement>(null)
-  const [width, setWidth] = useState(0)
-  const drag = useRef<{ from: number; to: number; x: number; moved: boolean } | null>(null)
-  const [carrying, setCarrying] = useState<number | null>(null)
-  // While a clip is carried: the slot it would land in, and how far the pointer has pulled it from where it was picked up.
-  const [slot, setSlot] = useState(0)
-  const [pull, setPull] = useState(0)
-  // G5: the block that was dropped settles (a small scale pulse, fast token). G4: a clip that left the sequence dissolves where it was for
-  // 90 ms; the others close the gap at once (no layout animation).
-  const [settled, setSettled] = useState<string | null>(null)
-  const [ghosts, setGhosts] = useState<{ id: string; left: number; width: number }[]>([])
-  const previous = useRef<{ id: string; left: number; width: number }[]>([])
-  useEffect(() => {
-    const whole = Math.max(0.001, sequenceLength(clips))
-    let at = 0
-    const now = clips.map((clip) => {
-      const length = clipOutputLength(clip)
-      const entry = { id: clip.id, left: (at / whole) * 100, width: (length / whole) * 100 }
-      at += length
-      return entry
-    })
-    const ids = new Set(now.map((entry) => entry.id))
-    const gone = previous.current.filter((entry) => !ids.has(entry.id))
-    previous.current = now
-    if (gone.length === 0) return
-    setGhosts(gone)
-    const timer = window.setTimeout(() => setGhosts([]), 90)
-    return () => window.clearTimeout(timer)
-  }, [clips])
-  useEffect(() => {
-    const element = row.current
-    if (!element) return
-    setWidth(element.clientWidth)
-    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-  const slotAt = (clientX: number) => {
-    const rect = row.current!.getBoundingClientRect()
-    let x = 0
-    for (let i = 0; i < clips.length; i++) {
-      const w = (clipOutputLength(clips[i]) / total) * rect.width
-      if (clientX < rect.left + x + w / 2) return i
-      x += w
-    }
-    return clips.length - 1
-  }
-  const settleTimer = useRef(0)
-  const up = () => {
-    const d = drag.current
-    drag.current = null
-    setCarrying(null)
-    setPull(0)
-    if (d?.moved && d.from !== d.to) {
-      const dropped = clips[d.from]?.id ?? null
-      onReorder(d.from, d.to)
-      setSettled(dropped)
-      window.clearTimeout(settleTimer.current)
-      settleTimer.current = window.setTimeout(() => setSettled(null), 140)
-    }
-  }
-  const upRef = useRef(up)
-  upRef.current = up
-  const slotAtRef = useRef(slotAt)
-  slotAtRef.current = slotAt
-  useEffect(() => {
-    const move = (event: PointerEvent) => {
-      const d = drag.current
-      if (!d) return
-      if (!d.moved && Math.abs(event.clientX - d.x) < 5) return
-      d.moved = true
-      d.to = slotAtRef.current(event.clientX)
-      setSlot(d.to)
-      setPull(event.clientX - d.x)
-      setCarrying(d.from)
-    }
-    const finish = () => upRef.current()
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', finish)
-    window.addEventListener('pointercancel', finish)
-    return () => {
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', finish)
-      window.removeEventListener('pointercancel', finish)
-      window.clearTimeout(settleTimer.current)
-    }
-  }, [])
-  // Where every block sits, in the order a drop would make while one is carried (else the sequence's own).
-  const order = carrying !== null ? reorder(clips, carrying, slot) : clips
-  const lefts = new Map<string, number>()
-  const natural = new Map<string, number>()
-  let cursor = 0
-  for (const clip of order) {
-    lefts.set(clip.id, (cursor / total) * 100)
-    cursor += clipOutputLength(clip)
-  }
-  cursor = 0
-  for (const clip of clips) {
-    natural.set(clip.id, (cursor / total) * 100)
-    cursor += clipOutputLength(clip)
-  }
-  const ratio = Math.min(1, Math.max(0, time / total))
-  const seekAt = (clientX: number) => {
-    const rect = row.current!.getBoundingClientRect()
-    onSeek(Math.min(total, Math.max(0, ((clientX - rect.left) / Math.max(1, rect.width)) * total)))
-  }
   return (
-    <div className="relative select-none border border-line bg-canvas">
-      <div className="grid" style={{ gridTemplateColumns: `${GUTTER}px 1fr` }}>
-        <div className="flex h-[28px] items-center border-r border-line px-2">
-          <span className="label leading-none">time</span>
-        </div>
-        <div
-          className="relative h-[28px] cursor-pointer overflow-hidden"
-          onPointerDown={(event) => {
-            event.currentTarget.setPointerCapture(event.pointerId)
-            seekAt(event.clientX)
-          }}
-          onPointerMove={(event) => event.buttons === 1 && seekAt(event.clientX)}
-        >
-          <RulerMarks start={0} span={total} width={width} />
-        </div>
-        <div className="flex h-[64px] items-center border-r border-t border-line px-2">
-          <span className="label leading-none" title="The clips of the sequence, in play order">clips</span>
-        </div>
-        <div ref={row} className={clsx('relative h-[64px] overflow-hidden border-t border-line', carrying !== null && 'cursor-grabbing')}>
-          {ghosts.map((ghost) => (
-            <div key={`ghost-${ghost.id}`} aria-hidden="true" className="bx-ghost-out pointer-events-none absolute inset-y-0 z-10 bg-raised" style={{ left: `${ghost.left}%`, width: `${ghost.width}%` }} />
-          ))}
-          {/* Carrying a clip: the others slide aside to show the order it would make, and a dashed slot marks where it lands. */}
-          {carrying !== null && clips[carrying] && (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-[3px] z-0 border-2 border-dashed border-accent bg-accent/10"
-              style={{ left: `${lefts.get(clips[carrying].id) ?? 0}%`, width: `${(clipOutputLength(clips[carrying]) / total) * 100}%`, transition: 'left var(--bx-dur-fast) var(--bx-ease-out)' }}
-            />
-          )}
-          {clips.map((clip, index) => {
-            const length = clipOutputLength(clip)
-            const pixels = (length / total) * width
-            const naturalPx = ((natural.get(clip.id) ?? 0) / 100) * width
-            const slotShift = ((lefts.get(clip.id) ?? 0) / 100) * width - naturalPx
-            return (
-              <button
-                type="button"
-                aria-label={`Sequence clip ${index + 1}: ${clip.name}`}
-                key={clip.id}
-                title={`${clip.name} · ${duration(length)} · Alt+Left/Right moves it`}
-                onKeyDown={(event) => {
-                  if (!event.altKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
-                  event.preventDefault()
-                  event.stopPropagation()
-                  const to = index + (event.key === 'ArrowLeft' ? -1 : 1)
-                  if (to >= 0 && to < clips.length) onReorder(index, to)
-                }}
-                onContextMenu={(event) => {
-                  event.preventDefault()
-                  onSelect(index)
-                  onSeek(clipStart(clips, index))
-                  onMenu(index, event.clientX, event.clientY)
-                }}
+    <div
+      ref={root}
+      className={clsx('flex min-h-0 flex-1 select-none flex-col gap-1', carry && 'is-carrying')}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={abandon}
+    >
+      {/* The order: every kept part end to end. A block is dragged to any place. */}
+      <div className="relative flex shrink-0 flex-col gap-1">
+        {ruler('', axis, 'seek', <RulerMarks start={0} span={total} width={width} />)}
+        {row(
+          name('Sequence'),
+          <>
+            {blocks.map((block, i) => {
+              const entry = clips[block.clip]
+              const here = block.clip === active
+              const chosen = here && block.part === part
+              const pixels = block.length * perSecond
+              if (carry?.from === i) return <div key={`${entry.id}-${block.part}`} aria-hidden="true" className="editor-block editor-gap" style={place(i)}>Drop here</div>
+              return (
+                <div
+                  key={`${entry.id}-${block.part}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Clip ${block.clip + 1}${entry.parts.length > 1 ? `, part ${block.part + 1}` : ''}: ${entry.name}`}
+                  title={carry ? undefined : `${entry.name} · ${duration(block.length)} · drag to move`}
+                  className="editor-block cursor-grab px-[2px]"
+                  style={place(i)}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0) return
+                    event.preventDefault()
+                    capture(event, { mode: 'move', block: i, x: event.clientX, at: seconds(event.clientX), moved: false, slot: i })
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'Enter') return
+                    onSelect(block.clip, block.part, block.start)
+                  }}
+                  onContextMenu={(event) => {
+                    event.preventDefault()
+                    onSelect(block.clip, block.part, seconds(event.clientX))
+                    onMenu(block.clip, block.part, event.clientX, event.clientY)
+                  }}
+                >
+                  <div className={clsx('editor-card', here && 'is-here', chosen && 'is-chosen')}>
+                    <div className="editor-card-head">
+                      {pixels >= 20 && <b>{block.clip + 1}</b>}
+                      {pixels >= 90 && <span className="truncate">{simpleTitle(entry.name)}</span>}
+                      {pixels >= 150 && <span className="num ml-auto">{duration(block.length)}{entry.speed !== 1 && ` · ${entry.speed}×`}</span>}
+                    </div>
+                    <div className="relative min-h-0 flex-1"><Frames file={entry.path} /></div>
+                  </div>
+                </div>
+              )
+            })}
+            {!carry && clips.slice(1).map((entry, i) => {
+              const t = clipStart(clips, i + 1)
+              if (perSecond * sequenceLength([clips[i]]) < 70) return null
+              return (
+                <button
+                  key={`seam-${entry.id}`}
+                  type="button"
+                  aria-label={`Transition into clip ${i + 2}: ${entry.transition}. Change it`}
+                  title="Transition: cut, fade through black, or flash"
+                  className={clsx('absolute bottom-1 z-20 h-[16px] -translate-x-1/2 border border-line-strong px-1 text-[10px] font-bold uppercase', entry.transition === 'cut' ? 'bg-canvas text-muted hover:text-ink' : 'bg-accent text-on-accent')}
+                  style={{ left: `${(t / total) * 100}%` }}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => onTransition(i + 1)}
+                >
+                  {entry.transition}
+                </button>
+              )
+            })}
+          </>,
+          'h-14',
+        )}
+        {flash && <div key={flash.id} aria-hidden="true" className="bx-split-flash pointer-events-none absolute inset-y-0 w-[2px] bg-accent" style={{ left: `calc(${GUTTER}px + (100% - ${GUTTER}px) * ${flash.at / total})` }} />}
+        {!carry && <Head ratio={time / total} />}
+      </div>
+
+      {/* The clip under the playhead, whole: what is kept is bright, what is cut stays in its place, dimmed. */}
+      <div className="relative mt-1 flex min-h-0 flex-col gap-1" onDoubleClick={() => onView({ start: 0, span: length })}>
+        {ruler('Clip time', sourceAxis, 'source', (
+          <>
+            <RulerMarks start={view.start} span={view.span} width={sourceWidth} />
+            {(keyframes ?? []).filter((t) => t >= view.start && t <= view.start + view.span && view.span < 30).map((t) => (
+              <span key={t} className="pointer-events-none absolute bottom-0 h-[4px] w-px bg-accent" style={{ left: pct(t) }} />
+            ))}
+          </>
+        ))}
+        {row(
+          name('Trim'),
+          <div
+            className="absolute inset-0 cursor-pointer"
+            onPointerDown={(event) => {
+              if (event.button !== 0) return
+              capture(event, { mode: 'source' })
+              onSeekSource(sourceSeconds(event.clientX))
+            }}
+          >
+            <div className="pointer-events-none absolute inset-y-0" style={span(0, length)}>{clip && <Frames file={clip.path} />}</div>
+            {cut.map(([from, to]) => <div key={from} className="editor-cut pointer-events-none absolute inset-y-0" style={span(from, to)} />)}
+            {parts.map(([from, to], index) => {
+              const room = from - (index ? parts[index - 1][1] : 0) > 0.001 || (index + 1 < parts.length ? parts[index + 1][0] : length) - to > 0.001
+              return <div
+                key={index}
+                className={clsx('editor-kept absolute inset-y-0', room ? 'cursor-grab' : 'cursor-pointer', index === part && 'is-chosen')}
+                style={span(from, to)}
+                title={room ? 'Drag to slide this part through the clip' : undefined}
                 onPointerDown={(event) => {
                   if (event.button !== 0) return
                   event.preventDefault()
-                  onSelect(index)
-                  onSeek(clipStart(clips, index))
-                  drag.current = { from: index, to: index, x: event.clientX, moved: false }
+                  onSelectPart(index)
+                  onSeekSource(sourceSeconds(event.clientX))
+                  capture(event, room ? { mode: 'slip', of: clip!.id, part: index, x: event.clientX, perPixel: view.span / Math.max(1, sourceWidth), snapshot: clip!.parts } : { mode: 'source' })
                 }}
-                className={clsx(
-                  // G3: a clip that joins the lane scales in (only a newly mounted clip runs it); G6: the highlight moves on the fast token.
-                  'bx-pop-in absolute inset-y-0 flex min-w-0 items-center gap-2 overflow-hidden border-r border-line text-left',
-                  carrying === index ? 'z-20 cursor-grabbing border border-accent bg-line shadow-[0_6px_16px_rgb(0_0_0/0.5)]' : 'cursor-grab',
-                  carrying !== index && (index === active ? 'bg-line shadow-[inset_0_0_0_2px_var(--bx-accent)]' : 'bg-raised hover:bg-line'),
-                  settled === clip.id && 'bx-settle',
-                  pixels >= 72 ? 'px-2' : 'px-0',
-                )}
-                style={{
-                  left: `${lefts.get(clip.id) ?? 0}%`,
-                  width: `${(length / total) * 100}%`,
-                  // The carried block follows the pointer (kept inside the lane) with no easing; the rest ease into their slots.
-                  // The block's left edge already sits in its drop slot, so the pointer delta is taken back by that shift.
-                  transform: carrying === index ? `translateX(${Math.min(Math.max(pull, -naturalPx), width - naturalPx - pixels) - slotShift}px)` : undefined,
-                  transition: carrying === index ? 'none' : 'left var(--bx-dur-fast) var(--bx-ease-out), transform var(--bx-dur-fast) var(--bx-ease-out), background-color var(--bx-dur-fast), box-shadow var(--bx-dur-fast)',
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  onSelectPart(index)
+                  onMenu(active, index, event.clientX, event.clientY)
                 }}
-              >
-                {pixels >= 140 && (
-                  <video
-                    src={`${mediaUrl(clip.path)}#t=0.1`}
-                    preload="metadata"
-                    muted
-                    tabIndex={-1}
-                    className="pointer-events-none h-[46px] w-[82px] shrink-0 border border-line bg-canvas object-cover"
+              />
+            })}
+            {parts.map(([from, to], index) =>
+              (['in', 'out'] as const).map((edge) => {
+                const at = edge === 'in' ? from : to
+                // Never more than half the part, so a short part's two grips stay apart.
+                const grip = `max(4px, min(${GRIP}px, ${((to - from) / view.span) * 50}%))`
+                return (
+                  <div
+                    key={`${edge}-${index}`}
+                    role="slider"
+                    tabIndex={0}
+                    aria-label={`${edge === 'in' ? 'Start' : 'End'} of part ${index + 1}`}
+                    aria-valuemin={0}
+                    aria-valuemax={length}
+                    aria-valuenow={at}
+                    aria-valuetext={`${at.toFixed(2)} s`}
+                    className={clsx('editor-grip absolute inset-y-0 z-10 cursor-ew-resize', index === part && 'is-chosen')}
+                    style={{ width: grip, left: edge === 'in' ? pct(at) : `calc(${pct(at)} - ${grip})` }}
+                    onKeyDown={(event) => nudge(event, index, edge, at)}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0) return
+                      event.preventDefault()
+                      onSelectPart(index)
+                      capture(event, { mode: 'edge', of: clip!.id, edge, part: index, x: event.clientX, perPixel: view.span / Math.max(1, sourceWidth), snapshot: clip!.parts })
+                    }}
                   />
-                )}
-                {pixels >= 72 && (
-                  <span className="min-w-0">
-                    <span className="block truncate text-[14px] font-bold leading-tight">{simpleTitle(clip.name)}</span>
-                    <span className="num mt-0.5 block truncate text-[12px] leading-tight text-muted">
-                      {duration(length)}
-                      {clip.speed !== 1 && ` · ${clip.speed}x`}
-                      {clip.parts.length > 1 && ' · cut'}
-                    </span>
-                  </span>
-                )}
-              </button>
+                )
+              }),
+            )}
+            {held?.edge && (
+              <span className="num pointer-events-none absolute top-1 z-20 -translate-x-1/2 bg-ink px-1 text-[11px] font-bold text-canvas" style={{ left: `clamp(24px, ${pct(held.parts[held.part][held.edge === 'in' ? 0 : 1])}, calc(100% - 24px))` }}>
+                {held.parts[held.part][held.edge === 'in' ? 0 : 1].toFixed(2)}
+              </span>
+            )}
+          </div>,
+          'h-[72px] shrink-0',
+        )}
+
+        <div className="flex min-h-0 flex-col gap-1 overflow-y-auto">
+          {rows.map((entry) => {
+            const index = entry.index
+            const label = trackName(entry.track, index)
+            const color = trackColor(entry.track)
+            const gain = clip ? gainsOf(clip)[index] ?? 1 : 1
+            const muted = !!clip?.muted[index]
+            const probe = clip ? probes.get(clip.path) : undefined
+            const values = probe?.peaks?.[index]
+            const unreadable = !!clip && (probe?.undecoded?.includes(index) || failedSound.has(clip.path))
+            return (
+              <div key={index} className="flex h-11 min-h-[20px] gap-2">
+                <div data-lane={index + 1} className="flex shrink-0 items-center gap-1 border-l-2 bg-canvas pl-2 pr-1.5" style={{ width: GUTTER - 8, borderColor: color }}>
+                  <button type="button" aria-label={`${label}. Show it in the mixer`} className="flex min-w-0 flex-1 text-left" onClick={() => onSelectTrack(index)}>
+                    <span title={label} className={clsx('truncate text-[12px] font-bold', muted ? 'text-warn' : selectedTrack === index ? 'text-accent' : 'text-ink')}>{label}</span>
+                  </button>
+                  <span className={clsx('num shrink-0 text-[11px]', muted ? 'text-warn' : 'text-muted')}>{muted ? 'off' : Math.round((clip?.volumes[index] ?? 1) * 100)}</span>
+                </div>
+                <div
+                  className="editor-lane relative min-w-0 flex-1 cursor-pointer overflow-hidden bg-canvas"
+                  onPointerDown={(event) => {
+                    if (event.button !== 0) return
+                    capture(event, { mode: 'source' })
+                    onSeekSource(sourceSeconds(event.clientX))
+                  }}
+                >
+                  {values && !unreadable && clip
+                    ? <Wave values={values} from={view.start} to={view.start + view.span} seconds={length} pixels={sourceWidth} gain={gain} scale={scale} color={gain === 0 ? 'var(--bx-muted)' : color} />
+                    : <span className={clsx('absolute left-1 top-1/2 -translate-y-1/2 whitespace-nowrap text-[11px]', unreadable ? 'text-warn' : 'text-faint')}>{unreadable ? 'Sound could not be read' : clip && index < clip.audio.length ? 'Reading sound' : 'No sound'}</span>}
+                  {cut.map(([from, to]) => <div key={from} className="editor-cut pointer-events-none absolute inset-y-0" style={span(from, to)} />)}
+                  {gain === 0 && <span className="sr-only">Muted</span>}
+                </div>
+              </div>
             )
           })}
         </div>
+        <Head ratio={ratioAtTime(sourceTime, view)} />
       </div>
-      {/* The sequence's playhead crosses its ruler and lane, as the clip's does its rows. */}
-      <div className="pointer-events-none absolute bottom-0 top-0 w-[2px] bg-ink" style={{ left: `calc(${GUTTER}px + (100% - ${GUTTER}px) * ${ratio})` }} />
+
+      <div className="flex h-7 shrink-0 gap-2">
+        <div className="flex shrink-0 items-center border-l-2 border-muted bg-canvas pl-2 text-[12px] font-bold text-ink" style={{ width: GUTTER - 8 }}>Music</div>
+        <div className="flex min-w-0 flex-1 items-center gap-2 bg-canvas px-2">
+          {music ? (
+            <>
+              <span className="min-w-0 flex-1 truncate text-[12px] text-ink" title={music.path}>{fileName(music.path)}</span>
+              <Slider label="Music level" value={Math.round(music.volume * 100)} min={0} max={100} step={5} onCommit={(value) => onMusic({ ...music, volume: value / 100 })} className="w-[120px]" />
+              <span className="num w-8 text-right text-[11px] text-muted">{Math.round(music.volume * 100)}</span>
+              <button type="button" className="editor-tool !h-6" aria-label="Remove the music" onClick={() => onMusic(null)}>Remove</button>
+            </>
+          ) : (
+            <button type="button" className="editor-tool !h-6" title="One song under the whole video" onClick={onPickMusic}>+ Add a music file</button>
+          )}
+        </div>
+      </div>
+
+      {lifted && <Ghost file={clips[lifted.clip].path} name={clips[lifted.clip].name} length={lifted.length} hold={(element) => { ghost.current = element; follow() }} />}
     </div>
   )
 }
 
-/** The gutter is the same on every row, so every 0 s lines up: the level, then time. It is wide
- *  enough for a source name and its mute mark, with the expand control beside a folded lane. */
-export const GUTTER = 148
-/** A lit column and the gap beside it. */
-const PITCH = 3
+/** What the editor's wheel, keys and follow need of the zoom. */
+export interface ZoomHandle {
+  /** Eases toward a narrower (below 1) or wider span around `anchor`. */
+  wheel: (factor: number, anchor: number) => void
+  step: (direction: 1 | -1) => void
+  fit: () => void
+  span: () => number
+}
 
-/** One track's sound, drawn the way the product draws sound: a column every 3 px, bottom-anchored and square.
- *  The level scales it from the bottom, so a muted track is a flat line and 200 % is clipped by the row: the
- *  picture and the mix move together, at the same value. */
-function Sound({ values, decoded = true, count, gain, scale, sound = 'ready', from, to, total, start = 0, span, fileSeconds }: {
-  values?: number[]
-  /** False when the engine could not decode this lane: its zeros are not silence. */
-  decoded?: boolean
-  count: number
-  gain: number
-  /** The loudness every lane on screen is read against. */
-  scale?: number
-  /** The waveform read itself: still out, done, or failed. */
-  sound?: 'loading' | 'ready' | 'failed'
-  from: number
-  to: number
-  total: number
-  /** The visible window's start and length in the clip's seconds, so a zoom shows its own sound. */
-  start?: number
-  span?: number
-  /** The whole file's length: the peaks are spread over it, not over the visible window. */
-  fileSeconds?: number
+/** The toolbar and the timeline with the clip zoom they share. It is held here so a zoom frame draws only these. */
+export function ZoomedTimeline({ handle, tools, ...timeline }: Omit<Parameters<typeof Timeline>[0], 'view' | 'onView'> & {
+  handle: Ref<ZoomHandle>
+  /** The toolbar's buttons, left of the zoom. */
+  tools: ReactNode
 }) {
-  const visible = useMemo(() => {
-    if (!values) return []
-    const [first, last] = peakRange(start, span ?? total, fileSeconds ?? total, values.length)
-    return values.slice(first, last)
-  }, [values, start, span, total, fileSeconds])
-  const columns = useMemo(() => columnsOf(visible, count, scale), [visible, count, scale])
-  const silent = values !== undefined && visible.every((value) => value === 0)
-  const quiet = !silent && columns.every((value) => value < 0.002)
-  // Reading, failure and a silent track are three different things, and a flat row alone would read
-  // as all three. The label is the one thing the picture cannot say. A lane the engine could not decode
-  // says so on its own row: its zeros must never be drawn as a silent track.
-  const status = !decoded ? 'SOUND COULD NOT BE READ'
-    : sound === 'failed' ? 'SOUND COULD NOT BE READ'
-      : sound === 'loading' && values === undefined ? 'READING SOUND'
-        : values === undefined ? 'NO SOUND'
-          : silent ? 'SILENT' : quiet ? 'QUIET' : ''
-  // The columns are built once per width, part and level-independent: a drag of the level only rewrites the
-  // svg's transform below, so it stays smooth however many columns the lane holds.
-  const layer = useMemo(
-    () =>
-      columns.map((v, i) => {
-        // 92 rather than 100 leaves a pixel of headroom, so a loud clip does not touch the row's border and
-        // read as clipped. A level above 100 % still runs into it, which is the point of the level.
-        // The kept part carries the sound at full strength and a cut-away span is left quiet, so the columns
-        // agree with the cut instead of contradicting it. The playhead stays the brightest mark on the row,
-        // which is why the sound is a step below the ink rather than white.
-        return <rect key={i} x={i * PITCH} y={100 - v * 92} width={PITCH - 1} height={v * 92} fill="currentColor" />
-      }),
-    [columns, count],
-  )
-  // What the cut drops is dimmed by two covers over the columns instead of a per-column opacity: a trim drag moves from and to every
-  // frame, and rebuilding a few hundred rects for it was most of the cost of a frame of the drag.
-  const wide = count * PITCH - 1
-  const left = Math.max(0, Math.min(1, from / total)) * wide
-  const right = Math.max(0, Math.min(1, to / total)) * wide
+  const clip = timeline.clips[timeline.active]
+  const total = Math.max(0.001, clip?.duration ?? 0)
+  const at = timeline.sourceTime
+  const of = `${clip?.id}|${total}`
+  const [state, setView] = useState<TimelineView & { of?: string }>({ start: 0, span: total, of })
+  // Another clip under the playhead, or its file rewritten, starts whole.
+  const view = state.of === of ? state : { start: 0, span: total }
+  const set = (next: TimelineView) => setView({ ...next, of })
+  // A zoomed lane follows the playhead: scrubbing or playing past its edge pans it along.
+  useEffect(() => {
+    if (view.span >= total - 1e-6 || (at >= view.start - 1e-6 && at <= view.start + view.span + 1e-6)) return
+    set(clampView({ start: at < view.start ? at - view.span * 0.1 : at - view.span * 0.9, span: view.span }, total))
+  }, [at, total]) // eslint-disable-line react-hooks/exhaustive-deps -- follows the playhead, not the view's own moves
+
+  // J7: the wheel's zoom steps are a goal the view eases toward (fast token, a frame-rate exponential), so a burst of notches reads as one
+  // smooth zoom instead of jumps. Reduced motion jumps.
+  const viewRef = useRef<TimelineView>(view)
+  viewRef.current = view
+  const setRef = useRef(set)
+  setRef.current = set
+  const goal = useRef<TimelineView | null>(null)
+  const frame = useRef(0)
+  const glide = (factor: number, anchor: number) => {
+    goal.current = zoomView(goal.current ?? viewRef.current, total, anchor, factor)
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      set(goal.current)
+      goal.current = null
+      return
+    }
+    if (frame.current) return
+    let last = performance.now()
+    const step = (now: number) => {
+      const target = goal.current
+      if (!target) { frame.current = 0; return }
+      const k = 1 - Math.exp(-((now - last) / 1000) * 32)
+      last = now
+      const live = viewRef.current
+      const done = Math.abs(target.span - live.span) < target.span * 0.004 && Math.abs(target.start - live.start) < target.span * 0.004
+      viewRef.current = done ? target : { start: live.start + (target.start - live.start) * k, span: live.span + (target.span - live.span) * k }
+      setRef.current(viewRef.current)
+      if (done) { goal.current = null; frame.current = 0; return }
+      frame.current = requestAnimationFrame(step)
+    }
+    frame.current = requestAnimationFrame(step)
+  }
+  useEffect(() => { goal.current = null }, [of])
+  useEffect(() => () => {
+    if (frame.current) cancelAnimationFrame(frame.current)
+    frame.current = 0
+  }, [])
+
+  // The toolbar's zoom reads and writes the view, around the playhead when it is on screen.
+  const zoom = zoomOfSpan(view.span, total)
+  const setZoom = (level: number) => {
+    const anchor = at >= view.start && at <= view.start + view.span ? at : view.start + view.span / 2
+    set(viewAtSpan(view, total, anchor, spanOfZoom(level, total)))
+  }
+  useImperativeHandle(handle, () => ({
+    wheel: glide,
+    step: (direction) => setZoom(Math.min(1, Math.max(0, zoom + direction * 0.15))),
+    fit: () => set({ start: 0, span: total }),
+    span: () => viewRef.current.span,
+  }))
+
   return (
     <>
-      <svg
-        viewBox={`0 0 ${count * PITCH - 1} 100`}
-        preserveAspectRatio="none"
-        className="absolute inset-0 h-full w-full text-muted"
-        style={{ transform: `scaleY(${gain})`, transformOrigin: 'bottom' }}
-        aria-hidden="true"
-      >
-        {layer}
-        <rect x={0} y={0} width={left} height={100} fill="var(--bx-canvas)" opacity={0.55} />
-        <rect x={right} y={0} width={Math.max(0, wide - right)} height={100} fill="var(--bx-canvas)" opacity={0.55} />
-      </svg>
-      {status && (
-        <span className={clsx(
-          'pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[12px] font-bold leading-none',
-          !decoded || sound === 'failed' ? 'text-warn' : 'text-faint',
-        )}>
-          {status}
-        </span>
-      )}
+      <div className="editor-toolbar flex h-8 shrink-0 items-center gap-1.5">
+        {tools}
+        <span className="ml-3 mr-2 text-[11px] text-muted">Zoom</span>
+        <Slider label="Clip zoom" value={Math.round(zoom * 100)} min={0} max={100} step={1} onChange={(value) => setZoom(value / 100)} onCommit={(value) => setZoom(value / 100)} className="w-[140px]" />
+      </div>
+      <Timeline {...timeline} view={view} onView={set} />
     </>
   )
 }

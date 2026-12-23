@@ -107,8 +107,10 @@ if ($Target -notin @('buffrx-ui', 'buffrx-share')) {
 # Build the Tauri shell (Rust). It replaces the old C++ WebView2 host; the binary keeps the
 # same name so the package layout and the launcher keep working.
 if (-not $Target -or $Target -in @('buffrx-ui', 'buffrx-share')) {
-$cargoHome = Join-Path $root 'work\cargo'
-$rustupHome = Join-Path $root 'work\rustup'
+# The release gate builds a clean copy of the commit and lends it this checkout's Rust.
+$rustRoot = if ($env:BUFFRX_RUST_ROOT) { $env:BUFFRX_RUST_ROOT } else { Join-Path $root 'work' }
+$cargoHome = Join-Path $rustRoot 'cargo'
+$rustupHome = Join-Path $rustRoot 'rustup'
 $mingwBin = $paths.llvm_bin
 $env:RUSTUP_HOME = $rustupHome
 $env:CARGO_HOME = $cargoHome
@@ -205,16 +207,14 @@ foreach ($helper in @('obs-nvenc-test.exe', 'obs-qsv-test.exe', 'obs-amf-test.ex
   }
 }
 
-# Stage the executables into the packaged layout (bin/64bit beside obs.dll) so local runs and the
+# Stage the product executables into the packaged layout (bin/64bit beside obs.dll) so local runs and the
 # smoke tests exercise the same directory structure users get. Measurement and test tools stay in build/.
-$devTools = @('buffrx-present-loop.exe', 'buffrx-tests.exe', 'buffrx-display-tests.exe', 'buffrx-canvas-tests.exe', 'buffrx-fuzz.exe',
-  'buffrx-ui-present-tests.exe', 'buffrx-audio-fixture.exe', 'buffrx-audio-watch-tests.exe', 'buffrx-process-audio-tests.exe',
-  'buffrx-admin-probe.exe', 'ring_save_tests.exe')
+$productExes = @('buffrx-engine.exe', 'buffrx-launcher.exe', 'buffrx-ui.exe', 'buffrx-share.exe')
 if (-not $NoStage) {
   $stage = Join-Path $root 'runtime\bin\64bit'
   New-Item -ItemType Directory -Force $stage | Out-Null
   foreach ($exe in Get-ChildItem -LiteralPath (Join-Path $root 'build') -Filter '*.exe' -ErrorAction SilentlyContinue |
-             Where-Object { $devTools -notcontains $_.Name -and (-not $Target -or $_.BaseName -eq $Target) }) {
+             Where-Object { $productExes -contains $_.Name -and (-not $Target -or $_.BaseName -eq $Target) }) {
     Copy-Item -LiteralPath $exe.FullName -Destination $stage -Force
   }
   Write-Host "executables staged to runtime\bin\64bit"

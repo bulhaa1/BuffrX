@@ -1,7 +1,7 @@
 @import '../motion.css';
-/* The Timeline preview's look: the same themes as everything else (themes.css), one face, square corners
-   and one accent fill. Steam's arrangement on BuffrX's own surface: one panel across the top holds the
-   session, the bar, the clip and the transport, and the picture sits under it on the glass card. */
+/* The Timeline's look ("Cinema", picked by the owner 2026-12-22): the picture fills the screen, the name bar lies on a
+   scrim at the top, and the clock, the transport, the Clip button, a filmstrip with its sound and the tools lie on a
+   scrim at the bottom. No boxes. Same themes as everything else, one face, square corners, one accent. */
 @import '../themes.css';
 @font-face {
   font-family: 'JetBrains Mono';
@@ -15,6 +15,12 @@
   font-weight: 700;
   font-display: swap;
 }
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('../fonts/jetbrains-mono-extrabold.woff2') format('woff2');
+  font-weight: 800;
+  font-display: swap;
+}
 
 :root {
   --video-bg: #000;
@@ -22,17 +28,19 @@
   --line-strong: color-mix(in srgb, var(--bx-line) 62%, var(--bx-muted));
   --accent-soft: color-mix(in srgb, var(--bx-acc) 16%, transparent);
   --accent-line: color-mix(in srgb, var(--bx-acc) 58%, transparent);
-  --tick-major: color-mix(in srgb, var(--bx-fg) 30%, transparent);
   --tick-minor: color-mix(in srgb, var(--bx-fg) 18%, transparent);
   --veil: color-mix(in srgb, var(--bx-ground) 66%, transparent);
-  /* The one glass surface in the product, asked for by the owner: a high-opacity halo around the preview
-     card. Its colour is the theme's own accent, so the glow changes with the theme the panel wears; only the
-     screen's black stays fixed. It is the only blur and the only translucent colour in the interface;
-     everything else keeps DESIGN.md's flat rules. */
-  --glass-ink: rgb(0 0 0 / 0.74);
-  --glass-tint: color-mix(in srgb, var(--bx-acc) 16%, rgb(0 0 0 / 0.66));
-  --glass-line: color-mix(in srgb, var(--bx-acc) 45%, transparent);
-  --glass-halo: color-mix(in srgb, var(--bx-acc) 28%, transparent);
+  /* The soft glass of every control that lies on the picture. */
+  --glass: color-mix(in srgb, var(--bx-fg) 8%, transparent);
+  --glass-edge: color-mix(in srgb, var(--bx-fg) 12%, transparent);
+  --scrim: var(--bx-ground);
+  /* Sizes follow the window: the drawn values are at 2560 wide. */
+  --pad: clamp(12px, 1.5vw, 38px);
+  --head-pad: clamp(8px, 0.85vw, 22px);
+  --ghost-h: clamp(30px, 1.5vw, 38px);
+  --head: calc(2 * var(--head-pad) + var(--ghost-h));
+  --cta-h: clamp(36px, 2vw, 52px);
+  --track: clamp(52px, 7.2vh, 104px);
 }
 
 * {
@@ -52,7 +60,6 @@
      shapes. The scale grows the layer under the filter so no transparent halo shows at the edges. */
   filter: blur(10px);
   transform: scale(1.04);
-  /* The screen under the window dims and blurs in as the page opens, instead of switching on. */
   /* The window is opaque from its first pixel: the shell fades the whole window in (timeline_fade), so there is nothing here to
      fade and no see-through area for the window's own surface to show in (a pale Windows title bar showed through it for the
      first frames of every open). */
@@ -81,27 +88,19 @@ body {
   overflow: hidden;
 }
 
+html { background: var(--bx-ground); }
+
 body {
-  display: grid;
-  /* The panel on top, the picture under it. */
-  grid-template-rows: auto minmax(0, 1fr);
-  grid-template-columns: minmax(0, 1fr);
-  /* The window is see-through and #backdrop paints a blurred, dimmed copy of the screen behind it, the way Steam's
-     overlay does. Its own ground colour shows until the first copy arrives, or where there is none. */
   background: var(--bx-ground);
   color: var(--bx-fg);
   font-family: 'JetBrains Mono', ui-monospace, monospace;
-  font-size: 13px;
-  font-weight: 500;
+  font-size: clamp(12px, 0.55vw, 14px);
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
   text-transform: uppercase;
   letter-spacing: 0.02em;
   user-select: none;
   -webkit-font-smoothing: antialiased;
-}
-
-.pane {
-  background: color-mix(in srgb, var(--bx-tile) 82%, transparent);
 }
 
 button {
@@ -118,6 +117,7 @@ button {
   align-items: center;
   gap: 6px;
   cursor: pointer;
+  white-space: nowrap;
   transition: border-color var(--bx-dur-fast), color var(--bx-dur-fast), background-color var(--bx-dur-fast);
 }
 
@@ -126,26 +126,22 @@ button:hover {
   color: var(--bx-acc);
 }
 
-button:disabled {
-  color: var(--bx-muted);
-  border-color: var(--bx-line);
-  cursor: default;
-}
-
+button:disabled,
 button:disabled:hover {
   color: var(--bx-muted);
   border-color: var(--bx-line);
+  cursor: default;
 }
 
 button.primary {
   background: var(--bx-acc);
   border-color: var(--bx-acc);
   color: var(--bx-on);
-  font-weight: 700;
+  font-weight: 800;
 }
 
 button.primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--bx-acc) 84%, var(--bx-fg));
+  background-color: color-mix(in srgb, var(--bx-acc) 84%, var(--bx-fg));
   color: var(--bx-on);
 }
 
@@ -153,6 +149,7 @@ button.primary:disabled {
   background: transparent;
   border-color: var(--bx-line);
   color: var(--bx-muted);
+  box-shadow: none;
 }
 
 button:focus-visible,
@@ -164,8 +161,9 @@ input:focus-visible,
 }
 
 svg {
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
+  flex: none;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.6;
@@ -177,61 +175,63 @@ svg {
   stroke: none;
 }
 
-/* ---- the panel: name bar, bar, clip track, transport ---- */
+/* ---- the layer over the picture: name bar at the top, the deck at the bottom, a scrim under each ---- */
 #timeline-panel {
-  position: relative;
+  position: fixed;
+  inset: 0;
   z-index: 10;
-  /* Frosted: the blurred screen under the panel is blurred again and lightly tinted, so the controls read as one
-     sheet of glass over it. The tint stays under 80% or the frosting disappears into a flat bar. */
-  background: color-mix(in srgb, var(--bx-tile) 68%, transparent);
-  border-bottom: 1px solid color-mix(in srgb, var(--bx-fg) 14%, transparent);
-  box-shadow: 0 10px 28px -12px rgb(0 0 0 / 0.55);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
 }
-/* The frosting is a live blur: it is on at rest and off while the panel moves (a blur under a moving layer is repainted every frame,
-   which is what made the arrival stutter). main.ts adds .settled when the arrival ends; the screen behind is already blurred, so
-   nothing visible changes at the switch. */
-#timeline-panel.settled,
-#timeline-panel:not(.arriving) {
-  -webkit-backdrop-filter: blur(22px) saturate(1.25);
-  backdrop-filter: blur(22px) saturate(1.25);
+
+#timeline-panel::before,
+#timeline-panel::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: -1;
+  transition: opacity var(--bx-dur-base) ease;
 }
+#timeline-panel::before {
+  top: 0;
+  height: clamp(100px, 14vh, 200px);
+  background: linear-gradient(color-mix(in srgb, var(--scrim) 87%, transparent), transparent);
+}
+#timeline-panel::after {
+  bottom: 0;
+  height: clamp(300px, 46vh, 640px);
+  background: linear-gradient(transparent, color-mix(in srgb, var(--scrim) 72%, transparent) 42%, color-mix(in srgb, var(--scrim) 95%, transparent));
+}
+
+#top,
+#deck { pointer-events: auto; }
 
 /* Until the arrival starts the panel and the picture are clear, so nothing shows at rest for the beat the first copy of the screen is waited for. */
 body:not(.arrival-started) #timeline-panel,
 body:not(.arrival-started) #stage {
   opacity: 0;
 }
-html { background: var(--bx-ground); }
 
-/* One soft curve for the three layers (dim, panel, picture), longer than the 220 ms token on purpose: this is the one big arrival
-   (asked for: fluid, not quick). The panel drops 22 px from fully clear, the picture rises a beat later. Opacity and transform only. */
-#timeline-panel.arriving {
-  animation: panel-arrive 420ms cubic-bezier(0.22, 0.9, 0.3, 1) backwards;
-  will-change: transform, opacity;
-}
-
-@keyframes panel-arrive {
-  from { opacity: 0; transform: translateY(-22px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-/* The picture follows the panel: it rises a little and settles, a beat after the panel starts. Only transform and
-   opacity move, so the page stays on the compositor. */
+/* One soft curve for the layers, longer than the 220 ms token on purpose: this is the one big arrival (asked for: fluid,
+   not quick). Opacity and transform only. */
+#top,
+#deck { transition: opacity var(--bx-dur-base) ease; }
+#timeline-panel.arriving #top { animation: top-arrive 420ms cubic-bezier(0.22, 0.9, 0.3, 1) backwards; }
+#timeline-panel.arriving #deck { animation: deck-arrive 420ms 60ms cubic-bezier(0.22, 0.9, 0.3, 1) backwards; }
+@keyframes top-arrive { from { opacity: 0; transform: translateY(-22px); } }
+@keyframes deck-arrive { from { opacity: 0; transform: translateY(22px); } }
 body.arriving #stage { animation: stage-arrive 480ms 90ms cubic-bezier(0.22, 0.9, 0.3, 1) backwards; }
+@keyframes stage-arrive { from { opacity: 0; transform: scale(0.985); } }
 
-@keyframes stage-arrive {
-  from { opacity: 0; transform: translateY(16px) scale(0.985); }
-  to { opacity: 1; transform: none; }
-}
-
-/* One gutter for the whole panel: the name bar, the ruler and bar, the transport and the clip strip all start and end
-   16 px in, so their edges line up down the panel. Groups in the bar are 16 px apart, what is inside a group 8. */
+/* ---- the name bar ---- */
 #top {
-  height: 44px;
   display: flex;
   align-items: center;
   gap: 16px;
-  padding: 0 16px;
+  padding: var(--head-pad) var(--pad);
 }
 
 #title {
@@ -239,835 +239,495 @@ body.arriving #stage { animation: stage-arrive 480ms 90ms cubic-bezier(0.22, 0.9
   align-items: center;
   gap: 12px;
   min-width: 0;
+  height: var(--ghost-h);
   margin-right: auto;
+  padding: 0 14px;
+  background: var(--glass);
+  border: 1px solid var(--glass-edge);
 }
 
-#tools {
-  display: flex;
+#brand { color: var(--bx-acc); font-weight: 800; font-size: 1.3em; letter-spacing: -0.12em; }
+#timeline-title { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+#timeline-title small { padding: 1px 5px; border: 1px solid var(--glass-edge); color: var(--bx-muted); font-size: 0.72em; }
+#span { padding-left: 12px; border-left: 1px solid var(--glass-edge); line-height: 1.6; }
+#span:empty { display: none; }
+
+#hdr {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--bx-acc);
+  font-size: 0.7em;
+  letter-spacing: 0.08em;
 }
 
-#tools-rule {
-  width: 1px;
-  height: 18px;
-  background: var(--bx-line);
-}
-
-#viewclips[aria-pressed='true'] {
-  border-color: var(--bx-acc);
-  color: var(--bx-acc);
-  background: var(--accent-soft);
-}
-
-#name {
-  color: var(--bx-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-#timeline-title { color: var(--bx-fg); font-size: 14px; }
-
-/* What the writer is doing, as a chip: a square in its colour and a word. Every chip in the bar is 22 px tall. */
+/* What the writer is doing: solid red while it writes, the warning colour while it waits. */
 #state {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 22px;
-  padding: 0 9px;
-  border: 1px solid var(--bx-line);
-  color: var(--bx-fg);
-  font-size: 11px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--glass-edge);
+  font-size: 0.7em;
   letter-spacing: 0.08em;
   white-space: nowrap;
 }
-#state[hidden] { display: none; }
-
-#state::before {
-  content: '';
-  flex: none;
-  width: 6px;
-  height: 6px;
-  background: var(--bx-muted);
-}
-
-/* The square is the writer's: red while it writes, the warning colour while it waits. */
-#state[data-state='writing'] { border-color: color-mix(in srgb, var(--bx-danger) 55%, transparent); }
+#state::before { content: ''; flex: none; width: 8px; height: 8px; background: var(--bx-muted); }
 #state[data-state='writing']::before { background: var(--bx-danger); }
-#state[data-state^='paused'] { border-color: color-mix(in srgb, var(--bx-warn) 50%, transparent); }
 #state[data-state^='paused']::before { background: var(--bx-warn); }
 
-/* How much it keeps: quiet, beside the state. The full sentence is its tooltip. */
 #span {
   color: var(--bx-muted);
-  font-size: 11px;
-  letter-spacing: 0.08em;
+  font-size: 0.85em;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#tools { display: flex; align-items: center; gap: 10px; }
+#tools button {
+  height: var(--ghost-h);
+  padding: 0 clamp(12px, 0.86vw, 22px);
+  background: var(--glass);
+  border-color: var(--glass-edge);
+}
+#tools button:hover { border-color: var(--bx-acc); }
+#tools #close { border-color: var(--bx-acc); color: var(--bx-acc); }
+#viewclips[aria-pressed='true'] { border-color: var(--bx-acc); color: var(--bx-acc); }
+
+/* ---- the deck: clock | transport | clip, the track, the tools ---- */
+#deck {
+  padding: 0 var(--pad) calc(var(--pad) / 2);
+}
+
+#controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(12px, 1.2vw, 30px);
+}
+
+#stamp { display: flex; align-items: center; gap: clamp(14px, 1.4vw, 36px); min-width: 0; }
+#stamp strong {
+  display: block;
+  font-size: clamp(32px, 2.4vw, 62px);
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.04em;
+  word-spacing: -0.35em;
   white-space: nowrap;
 }
+#stamp small { margin-left: 0.5em; color: var(--bx-muted); font-size: clamp(12px, 0.55vw, 14px); letter-spacing: 0; }
+#stamp-sub { display: flex; align-items: center; gap: 10px; margin-top: 6px; min-height: 20px; color: var(--bx-muted); font-weight: 500; }
+#time { white-space: nowrap; }
+/* Bare text over the footage: a halo of the theme's ground keeps it readable where the scrim is thin, above all on a
+   light theme over a dark scene. */
+#stamp-clock, #stamp-half, #time, #clip-range, #span { text-shadow: 0 0 12px var(--bx-ground), 0 0 4px var(--bx-ground); }
+#clip-range { display: block; margin-top: 8px; min-height: 26px; line-height: 26px; color: var(--bx-muted); font-weight: 500; white-space: nowrap; }
+body.clipping #stamp-live { display: none; }
 
-#current-clock {
-  color: var(--bx-muted);
-  white-space: nowrap;
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-}
-
-/* The one way out of the whole Timeline: set apart from the tools by a rule, and the only button here with an accent edge. */
-#close {
-  padding: 0 12px;
-  white-space: nowrap;
-  font-weight: 700;
-  border-color: var(--accent-line);
-}
-
-#hidevideo[aria-pressed='true'] {
-  border-color: var(--bx-acc);
-  color: var(--bx-acc);
-}
-
-#speed {
-  min-width: 44px;
+/* A quiet button beside the clock, clear of the transport. Its dot is red in every theme (a fixed colour, not the
+   accent): a hollow ring behind the writer, filled with a red edge while following it. */
+#live {
+  --live-red: #e5342d;
+  order: 1; /* after the clock or the clip's length, whichever the stamp shows */
+  flex: none;
+  height: clamp(30px, 1.5vw, 38px);
   justify-content: center;
+  gap: 8px;
+  padding: 0 14px;
+  color: var(--bx-muted);
+  background: var(--glass);
+  border: 1px solid var(--glass-edge);
+  font-size: 0.85em;
 }
+#live:hover { color: var(--bx-fg); border-color: color-mix(in srgb, var(--live-red) 70%, transparent); }
+#live::before { content: ''; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--live-red); }
+#live[aria-pressed='true'] { color: var(--bx-fg); border-color: color-mix(in srgb, var(--live-red) 45%, transparent); }
+#live[aria-pressed='true']::before { background: var(--live-red); }
 
-#speed:not([data-rate='1']) {
-  color: var(--bx-acc);
-  border-color: var(--bx-acc);
+#transport { display: flex; align-items: center; justify-content: center; gap: clamp(8px, 0.7vw, 18px); }
+#back10,
+#fwd10 { height: var(--cta-h); gap: 4px; border: 0; background: transparent; }
+#back10 small,
+#fwd10 small { font-size: 0.75em; }
+#transport svg { width: 20px; height: 20px; }
+#play {
+  width: clamp(52px, 2.8vw, 72px);
+  height: clamp(38px, 2.1vw, 54px);
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: var(--bx-fg);
+  color: var(--bx-ground);
+  box-shadow: 0 0 44px color-mix(in srgb, var(--bx-fg) 25%, transparent);
 }
+#play:hover { background: var(--bx-acc); color: var(--bx-on); }
+#play svg { width: 24px; height: 24px; }
 
-/* ---- footage: ruler, bar, clip track, overview ---- */
+#right { display: flex; justify-content: flex-end; align-items: center; gap: 12px; min-width: 0; }
+
+#quick {
+  display: flex;
+  align-items: center;
+  height: var(--cta-h);
+  background: var(--glass);
+  border: 1px solid var(--glass-edge);
+}
+#quick span { padding: 0 clamp(8px, 0.6vw, 16px); color: var(--bx-muted); font-size: 0.75em; }
+#quick button {
+  height: 100%;
+  padding: 0 clamp(10px, 0.86vw, 22px);
+  border-width: 0 0 0 1px;
+  border-color: var(--glass-edge);
+  background: transparent;
+}
+#quick button:hover { background: var(--glass); }
+body.clipping #quick { display: none; }
+
+/* The one loud control: the accent with a hazard edge and its own light. */
+.cta {
+  height: var(--cta-h);
+  font-size: clamp(14px, 0.66vw, 17px);
+}
+#clip,
+#savemenu {
+  box-shadow: 0 10px 44px color-mix(in srgb, var(--bx-acc) 40%, transparent);
+}
+#clip {
+  gap: 14px;
+  padding: 0 clamp(24px, 1.7vw, 44px) 0 clamp(18px, 1.3vw, 34px);
+  background: repeating-linear-gradient(115deg, transparent 0 9px, rgb(20 10 4 / 0.14) 9px 16px) right / 40% 100% no-repeat, var(--bx-acc);
+}
+#clip:hover:not(:disabled) { background-color: color-mix(in srgb, var(--bx-acc) 84%, var(--bx-fg)); }
+#clip:disabled { background: transparent; }
+
+#clipbar { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+#clipbar > button {
+  height: var(--cta-h);
+  padding: 0 clamp(12px, 1vw, 26px);
+  background: var(--glass);
+  border-color: var(--glass-edge);
+}
+#clipbar > button:hover { border-color: var(--bx-acc); }
+#previewclip[aria-pressed='true'],
+#previewclip[aria-pressed='true']:hover { color: var(--bx-on); background: var(--bx-acc); border-color: var(--bx-acc); }
+
+/* Save and its menu are one control: the arrow is the second half of the button. */
+#savegroup { position: relative; display: flex; }
+#saveclip { padding: 0 clamp(18px, 1.3vw, 34px); }
+#savemenu {
+  width: clamp(40px, 2.2vw, 56px);
+  padding: 0;
+  justify-content: center;
+  border-left: 1px solid color-mix(in srgb, var(--bx-on) 40%, transparent);
+  background: repeating-linear-gradient(115deg, transparent 0 9px, rgb(20 10 4 / 0.14) 9px 16px), var(--bx-acc);
+}
+#savemenu:hover:not(:disabled) { background-color: color-mix(in srgb, var(--bx-acc) 84%, var(--bx-fg)); }
+#savemenu:disabled { background: transparent; }
+
+#menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  display: grid;
+  min-width: 280px;
+  padding: 6px;
+  background: var(--bx-raised);
+  border: 1px solid var(--line-strong);
+  z-index: 30;
+  font-size: 13px;
+}
+.menuhead { padding: 6px 8px 4px; color: var(--bx-acc); font-size: 11px; }
+#menu button { justify-content: space-between; gap: 16px; height: 30px; border: 0; background: transparent; }
+#menu button:hover,
+#menu button:focus-visible { background: var(--bx-tile); color: var(--bx-acc); }
+kbd { font: inherit; font-size: 11px; font-weight: 500; color: var(--bx-muted); }
+
+/* ---- the track: markers, filmstrip with its sound, times, the whole session ---- */
 #range {
   position: relative;
   display: grid;
-  grid-template-rows: 16px 14px 30px 22px auto;
-  gap: 4px;
-  padding: 4px 16px 8px;
-  border-top: 1px solid var(--bx-line);
+  grid-template-rows: 46px var(--track) 18px auto;
+  row-gap: 6px;
+  padding-top: 6px;
 }
-
-/* What the library is showing: one line under the name bar while the bar and the transport are folded away. */
-#library-context {
-  display: flex; align-items: center; gap: 12px; padding: 0 16px; max-height: 0; overflow: hidden; opacity: 0;
-  color: var(--bx-fg); pointer-events: none;
-  transition: opacity var(--bx-dur-base) ease;
-}
-#library-context span { color: var(--bx-muted); font-size: 12px; }
-#library-context strong { letter-spacing: 0.08em; }
-body.library-mode #library-context { max-height: 40px; padding: 0 16px 12px; opacity: 1; pointer-events: auto; }
+#markertrack { grid-row: 1; position: relative; }
+#bar { grid-row: 2; }
+#rulers { grid-row: 3; }
+#overview { grid-row: 4; }
 
 #rulers {
   position: relative;
   color: var(--bx-muted);
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  line-height: 1;
+  font-size: clamp(11px, 0.55vw, 14px);
+  font-weight: 500;
+  line-height: 18px;
   white-space: nowrap;
 }
-
-/* The small ticks between the labelled ones: short, hanging from the bar's edge, so a stretch reads at a glance. */
-#ruler-ticks {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-.rt {
-  position: absolute;
-  bottom: 0;
-  height: 5px;
-  border-left: 1px solid var(--tick-minor);
-}
-
-#markertrack { position: relative; }
-
+#ruler-ticks { position: absolute; inset: 0; pointer-events: none; }
+.rt { position: absolute; top: 0; height: 5px; border-left: 1px solid var(--tick-minor); }
 #ruler,
-#markers {
-  position: absolute;
-  inset: 0;
-}
-
-#markers {
-  pointer-events: none;
-}
-
+#markers { position: absolute; inset: 0; }
+#markers { pointer-events: none; }
 /* A round time beside a short tick, so a long session reads in minutes and a zoomed one in seconds. */
-.rl {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  padding-left: 5px;
-  border-left: 1px solid var(--tick-major);
-}
+.rl { position: absolute; top: 0; bottom: 0; padding-left: 5px; border-left: 1px solid var(--tick-minor); }
 /* Hanging off the right edge: the tick is on the side the text ends on, so it still names the moment it stands at. */
-.rl.end {
-  padding-left: 0;
-  padding-right: 5px;
-  border-left: 0;
-  border-right: 1px solid var(--tick-major);
-}
+.rl.end { padding-left: 0; padding-right: 5px; border-left: 0; border-right: 1px solid var(--tick-minor); }
 .rl[data-now='true'] { color: var(--bx-fg); font-weight: 700; }
 
-/* A settings change: a clip cannot run across it, so the line runs down through the bar and the clip track. */
+/* A settings change: a clip cannot run across it, so the line runs down through the track. */
 .tick {
   position: absolute;
-  top: 0;
-  bottom: -46px;
+  bottom: calc(-6px - var(--track));
+  height: var(--track);
   width: 0;
   border-left: 1px dashed var(--bx-warn);
-  opacity: 0.7;
   pointer-events: auto;
 }
 
-#strip {
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  cursor: pointer;
-  touch-action: none;
-}
-
-#bar {
-  position: relative;
-  height: 30px;
-  background: color-mix(in srgb, var(--bx-ground) 70%, var(--bx-line));
-  box-shadow: inset 0 0 0 1px var(--bx-line);
-  cursor: pointer;
-}
-
-/* The quiet profile carries the sound; a few distinct loud regions use the accent. */
-#loud-viewport {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  z-index: 2;
-  pointer-events: none;
-}
-
-#loud {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  color: var(--bx-fg);
-  transform-origin: left top;
-}
-
-/* The clip band lies on the bar itself: its handles take the pointer, and the bare bar still seeks. */
-#cut {
-  position: absolute;
-  inset: 0;
-  z-index: 5;
-  pointer-events: none;
-}
-
-
-#cells,
-#ovcells {
-  position: absolute;
-  inset: 0;
-}
-
-/* The stretches with nothing recorded, drawn by the page between the cells and the sound profile. */
-#gaps,
-#ovgaps {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 1;
-}
-
-/* A quiet band for footage leaves the sound profile and its accents legible. */
-.cell {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  background: color-mix(in srgb, var(--bx-muted) 24%, transparent);
-}
-
-.unavailable { position: absolute; top: 0; bottom: 0; display: grid; place-items: center; overflow: hidden; white-space: nowrap; color: var(--bx-muted); font-size: 10px; background: repeating-linear-gradient(135deg, var(--bx-ground) 0 3px, var(--bx-line) 3px 4px); }
-
-#ovcells .cell {
-  background: color-mix(in srgb, var(--bx-muted) 24%, transparent);
-}
-
-.gap {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  background: repeating-linear-gradient(
-    45deg,
-    color-mix(in srgb, var(--bx-muted) 45%, transparent) 0 2px,
-    transparent 2px 6px
-  );
-  pointer-events: none;
-}
-
-/* Centred in its gap band: the bar has room for it, the 10 px overview does not. */
-.gap-label {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  font-size: 10px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--bx-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-#ovgaps .gap-label {
-  display: none;
-}
-
-#fill {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  background: color-mix(in srgb, var(--bx-fg) 10%, transparent);
-  pointer-events: none;
-}
-
-#bar-selection {
-  display: none;
-  position: absolute;
-  inset-block: 0;
-  background: color-mix(in srgb, var(--bx-acc) 22%, transparent);
-  border-inline: 2px solid var(--bx-acc);
-  box-sizing: border-box;
-  pointer-events: none;
-  z-index: 2;
-}
-
-/* One needle, and it ends 3 px below the bar, short of the overview: the overview under it is a window onto the whole session with its own
-   edge, not a second place the playhead can be, so nothing is drawn through it or inside it. */
-#head {
-  position: absolute;
-  top: -6px;
-  bottom: -3px;
-  width: 2px;
-  margin-left: -1px;
-  background: var(--bx-fg);
-  pointer-events: none;
-  z-index: 8;
-}
-
-#head::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: -5px;
-  border-inline: 6px solid transparent;
-  border-top: 7px solid var(--bx-fg);
-}
-
-#sel {
-  display: none;
-  transform-origin: 50% 100%;
-  animation: spring-grow var(--bx-dur-slow) var(--spring) both;
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  background: color-mix(in srgb, var(--bx-acc) 45%, var(--bx-ground));
-  box-shadow: inset 0 0 0 2px var(--bx-acc);
-  pointer-events: auto;
-  cursor: grab;
-  z-index: 4;
-}
-
-.edge {
-  display: none;
-  transition: transform var(--bx-dur-slow) var(--spring);
-  animation: spring-grow var(--bx-dur-slow) var(--spring) both;
-  position: absolute;
-  top: -6px;
-  bottom: -6px;
-  width: 16px;
-  margin-left: -8px;
-  background: var(--bx-acc);
-  cursor: ew-resize;
-  z-index: 6;
-  pointer-events: auto;
-}
-
-.edge:hover,
-.edge:active { transform: scaleX(1.25); }
-
-/* A grip mark so the handle reads as something to grab, not a range border. */
-.edge::after {
-  content: '';
-  position: absolute;
-  inset: 7px 5px;
-  border-left: 1px solid var(--bx-on);
-  border-right: 1px solid var(--bx-on);
-  opacity: 0.55;
-}
-
-/* A marker is a pin over the bar that names what happened there and jumps the playhead when pressed. */
+/* A marker is a named flag over the track: pressing it jumps the playhead there. */
 .mk {
+  --marker-color: var(--bx-fg);
   position: absolute;
-  top: -3px;
-  width: 23px;
-  height: 20px;
-  margin-left: -11.5px;
+  bottom: -6px;
+  width: 2px;
+  height: 24px;
+  margin-left: -1px;
   padding: 0;
   border: 0;
-  background: transparent;
-  cursor: pointer;
+  background: var(--marker-color);
   pointer-events: auto;
   z-index: 8;
 }
-
+.mk:hover { background: var(--marker-color); }
 .mk::before {
-  content: '';
+  content: attr(data-label);
   position: absolute;
-  top: 3px;
-  left: 6px;
-  width: 11px;
-  height: 14px;
-  background: var(--marker-color, var(--bx-fg));
-  clip-path: polygon(0 0, 100% 0, 100% 62%, 50% 100%, 0 62%);
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 9px;
+  border: 1px solid var(--marker-color);
+  background: color-mix(in srgb, var(--bx-ground) 85%, transparent);
+  color: var(--marker-color);
+  font-size: clamp(11px, 0.5vw, 13px);
+  white-space: nowrap;
 }
-
-.mk { transition: transform var(--bx-dur-slow) var(--spring); transform-origin: 50% 100%; }
-
+/* Flags that would lie on each other keep only their square until pointed at. */
+.mk.bare::before { content: ''; width: 12px; height: 12px; padding: 0; background: var(--marker-color); }
+.mk.bare:hover::before,
+.mk.bare:focus-visible::before,
+.mk.bare[aria-pressed='true']::before { content: attr(data-label); width: auto; height: auto; padding: 2px 9px; background: var(--bx-ground); }
+.mk.edge-start::before { left: 0; transform: none; }
+.mk.edge-end::before { left: auto; right: 0; transform: none; }
+/* A written tag lies over the squares of the pins beside it. */
+.mk:not(.bare) { z-index: 9; }
+.mk:not(.bare)::before { background: var(--bx-ground); }
 .mk:hover,
 .mk:focus-visible,
-.mk[aria-pressed='true'] {
-  transform: scale(1.3);
-}
-
+.mk[aria-pressed='true'] { z-index: 10; }
+.mk[aria-pressed='true']::before { background: var(--marker-color); color: var(--bx-ground); }
 .mk.clip { --marker-color: var(--bx-acc); }
-.mk.screenshot { --marker-color: var(--bx-fg); }
+.mk.screenshot { --marker-color: var(--bx-muted); }
 .mk.game { --marker-color: var(--bx-ok); }
 .mk.marker { --marker-color: var(--bx-warn); }
 .mk.recording { --marker-color: var(--bx-danger); }
 .mk.profile,
 .mk.gap { --marker-color: var(--bx-muted); }
-.mk:hover { background: transparent; }
 
-/* The whole session under a zoomed bar, with the stretch on screen as a window to drag. */
-#overview {
+#bar {
   position: relative;
-  height: 10px;
-  background: color-mix(in srgb, var(--bx-ground) 82%, var(--bx-line));
-  box-shadow: inset 0 0 0 1px var(--bx-line);
+  background: var(--glass);
+  outline: 1px solid color-mix(in srgb, var(--bx-acc) 70%, var(--bx-fg));
+  box-shadow: 0 0 22px color-mix(in srgb, var(--bx-acc) 45%, transparent), 0 0 6px color-mix(in srgb, var(--bx-acc) 55%, transparent);
+  cursor: pointer;
+}
+
+#cells,
+#ovcells { position: absolute; inset: 0; }
+.cell { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--bx-muted) 24%, transparent); }
+
+/* One still per stretch of the track (main.ts, paintFilm). */
+#film { position: absolute; inset: 0; overflow: hidden; z-index: 1; pointer-events: none; }
+#film > span { position: absolute; top: 0; bottom: 0; }
+#film img { display: block; width: 100%; height: 100%; object-fit: cover; }
+
+/* The stretches with nothing recorded, above the filmstrip. */
+#gaps,
+#ovgaps { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+.unavailable { position: absolute; top: 0; bottom: 0; display: grid; place-items: center; overflow: hidden; white-space: nowrap; color: var(--bx-muted); font-size: 11px; background: repeating-linear-gradient(135deg, var(--bx-ground) 0 3px, var(--bx-line) 3px 4px); }
+.gap {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--bx-muted) 45%, transparent) 0 2px, transparent 2px 6px) var(--bx-ground);
+  pointer-events: none;
+}
+.gap-label { position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden; white-space: nowrap; font-size: 11px; letter-spacing: 0.08em; color: var(--bx-muted); pointer-events: none; }
+#ovgaps .gap-label { display: none; }
+/* A hole too narrow for its words shows the hatching alone, never half a word. */
+#gaps .gap { container-type: inline-size; }
+@container (max-width: 90px) { .gap-label { display: none; } }
+
+/* The sound rides the lower half of the filmstrip: white, with the loudest moments in the accent. */
+#loud-viewport {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 52%;
+  overflow: hidden;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(transparent, rgb(0 0 0 / 0.8));
+}
+#loud { position: absolute; inset: 0; width: 100%; height: 100%; color: #fff; transform-origin: left top; }
+
+#fill { display: none; }
+
+/* What a clip leaves out is dimmed. */
+#shade { position: absolute; inset: 0; overflow: hidden; z-index: 3; pointer-events: none; }
+#bar-selection { display: none; position: absolute; top: 0; bottom: 0; box-shadow: 0 0 0 100vw rgb(0 0 0 / 0.66); background: color-mix(in srgb, var(--bx-acc) 34%, transparent); }
+
+#strip { position: absolute; inset: 0; z-index: 3; cursor: pointer; touch-action: none; }
+
+/* The clip band lies on the track itself: its handles take the pointer, and the bare track still seeks. */
+#cut { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+#sel {
+  display: none;
+  position: absolute;
+  top: -5px;
+  bottom: -5px;
+  border: 4px solid var(--bx-acc);
+  box-shadow: 0 0 34px color-mix(in srgb, var(--bx-acc) 50%, transparent);
+  pointer-events: auto;
   cursor: grab;
+  z-index: 4;
+  animation: spring-grow var(--bx-dur-slow) var(--spring) both;
 }
-
-#ovview {
+/* The length the clip will save, inside its lower left corner. */
+#sel::after {
+  content: attr(data-length);
   position: absolute;
-  top: -1px;
-  bottom: -1px;
-  border: 1px solid var(--bx-fg);
-  background: color-mix(in srgb, var(--bx-fg) 12%, transparent);
-  pointer-events: none;
-}
-
-/* The moment under the pointer, and once it rests, its picture: it hangs under the tracks, over the video. */
-#trimread {
-  position: absolute;
-  transform: translateX(-50%);
-  padding: 0 6px;
-  font-size: 11px;
-  line-height: 14px;
-  font-weight: 700;
-  white-space: nowrap;
-  color: var(--bx-on);
+  bottom: 2px;
+  left: 12px;
+  padding: 1px 12px;
   background: var(--bx-acc);
+  color: var(--bx-on);
+  font-weight: 800;
   pointer-events: none;
-  z-index: 7;
 }
+.edge {
+  display: none;
+  position: absolute;
+  top: -5px;
+  bottom: -5px;
+  width: 18px;
+  margin-left: -9px;
+  background: var(--bx-acc);
+  cursor: ew-resize;
+  z-index: 6;
+  pointer-events: auto;
+  transition: transform var(--bx-dur-slow) var(--spring);
+}
+.edge:hover,
+.edge:active { transform: scaleX(1.25); }
+.edge::after { content: ''; position: absolute; inset: 30% 7px; background: var(--bx-on); }
+
+#head {
+  position: absolute;
+  top: -14px;
+  bottom: -8px;
+  width: 3px;
+  margin-left: -1px;
+  background: var(--bx-fg);
+  box-shadow: 0 0 18px var(--bx-fg);
+  pointer-events: none;
+  z-index: 8;
+}
+#head::before {
+  content: attr(data-label);
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(var(--shift, -50%));
+  padding: 1px 10px;
+  background: var(--bx-fg);
+  color: var(--bx-ground);
+  font-size: clamp(11px, 0.55vw, 14px);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity var(--bx-dur-fast);
+}
+#bar:hover #head::before,
+#bar:focus-visible #head::before { opacity: 1; }
+
+/* The whole session under a zoomed track, with the stretch on screen as a window to drag. */
+#overview { position: relative; height: 10px; background: var(--glass); cursor: grab; }
+#ovview { position: absolute; top: -1px; bottom: -1px; border: 1px solid var(--bx-fg); background: color-mix(in srgb, var(--bx-fg) 12%, transparent); pointer-events: none; }
+
+/* The moment under the pointer, and once it rests, its picture: it stands over the track. */
 #bubble {
   position: absolute;
-  top: 66px;
+  bottom: calc(100% - 52px);
   left: 0;
   transform: translateX(-50%);
   display: grid;
   justify-items: center;
-  font-size: 11px;
+  font-size: 12px;
   pointer-events: none;
   z-index: 20;
 }
-
 /* Appears with a small spring; `translate` composes with the transform the script sets while it follows the pointer. */
 #bubble:not([hidden]) { animation: spring-up var(--bx-dur-slow) var(--spring) both; }
-
-/* The hover is the picture and nothing else: no frame, no caption, only a shadow to lift it off the footage. */
-#bubbleimg {
-  display: block;
-  width: 192px;
-  aspect-ratio: 16 / 9;
-  object-fit: cover;
-  background: var(--video-bg);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.55);
-}
-
+#bubbleimg { display: block; width: clamp(192px, 12vw, 300px); aspect-ratio: 16 / 9; object-fit: cover; background: var(--video-bg); box-shadow: 0 8px 24px rgb(0 0 0 / 0.55); }
 /* Words only when there is no picture: no footage at that moment, or none to show. */
-#bubbletime {
-  padding: 6px 10px;
-  color: var(--bx-fg);
-  background: var(--bx-ground);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.55);
-}
+#bubbletime { padding: 6px 10px; background: var(--bx-ground); box-shadow: 0 8px 24px rgb(0 0 0 / 0.55); }
 #bubbletime:empty { display: none; }
 
-/* The play mark on a paused picture: the same small outlined square as the saved clip's (library.css), accent glyph, quiet
-   until the pointer is on it. */
-#stage-play {
-  position: absolute;
-  left: 50%; top: 50%; transform: translate(-50%, -50%);
-  width: 56px; height: 56px; padding: 0; z-index: 12; justify-content: center;
-  background: color-mix(in srgb, var(--bx-ground) 55%, transparent); color: var(--bx-acc);
-  border: 1px solid var(--accent-line);
-  transition: background-color var(--bx-dur-fast), border-color var(--bx-dur-fast);
-}
-#stage-play:hover { background: color-mix(in srgb, var(--bx-acc) 18%, var(--bx-ground)); border-color: var(--bx-acc); }
-#stage-play svg { width: 22px; height: 22px; fill: currentColor; }
-#here, #time { display: none; }
-#rewind-age {
-  position: absolute; top: 12px; left: 12px; z-index: 12;
-  padding: 6px 10px; background: var(--bx-tile); color: var(--bx-fg);
-}
-/* The library lies on the Timeline's own stage (library.css, loaded with it), so a saved clip plays exactly where the
-   session plays and leaving it is a step back, never a window in front of a window. While it is open the bar and the
-   transport step aside (they fade, and keep their room, so nothing jumps when the Timeline comes back). */
-/* The video cannot be hidden while the library is open: the button stays where it is, dimmed, so the group does not change shape. */
-body.library-mode #hidevideo { opacity: 0.4; pointer-events: none; }
-#range { max-height: 220px; }
-#controls { max-height: 90px; }
-/* The rows no longer animate their height: max-height, padding and border-width are layout, repainted every frame under the panel's
-   live blur, which is what made the library open at a low frame rate. They change at once and the stage glides into its new place
-   instead (a transform, main.ts: glideStage); only opacity transitions here. */
-#range, #controls, #clip-guide { transition: opacity var(--bx-dur-base) ease; }
-body.library-mode #range, body.library-mode #controls, body.library-mode #clip-guide {
-  max-height: 0; padding-top: 0; padding-bottom: 0; border-width: 0; overflow: hidden;
-  opacity: 0; visibility: hidden; pointer-events: none;
-  transition: opacity var(--bx-dur-fast) ease;
-}
-body.library-selected #stage.empty #frame, body.library-selected #stage:has(#fail.on) #frame { display: grid; }
-body.library-mode #stage-play, body.library-mode #rewind-age, body.library-mode .chip, body.library-selected #empty, body.library-selected #fail { display: none !important; }
+/* ---- the tools row ---- */
+#left { display: flex; align-items: center; gap: 4px; margin-top: 8px; min-width: 0; }
+#left button { min-width: clamp(32px, 1.6vw, 40px); height: clamp(32px, 1.6vw, 40px); justify-content: center; border: 0; background: transparent; }
+#left button:hover { background: var(--glass); }
+#left #removemark { padding: 0 14px; }
+#speed:not([data-rate='1']) { color: var(--bx-acc); }
+#mute[aria-pressed='true'] { color: var(--bx-muted); }
+#zoom-rule { width: 1px; height: 26px; margin: 0 10px; background: var(--glass-edge); }
+#zoom { display: flex; align-items: center; }
 
-#timeline-share-host { position: fixed; inset: 0; z-index: 100; }
-.timeline-share-backdrop { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; background: rgb(0 0 0 / 0.65); }
-.timeline-share { width: min(440px, 100%); max-height: calc(100vh - 32px); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 14px; background: var(--bx-tile); border: 1px solid var(--line-strong); color: var(--bx-fg); }
-/* I7: the share panel rises 12 px and fades in on the base token when it opens (it mounts on each open). */
-@keyframes timeline-share-rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
-.timeline-share { animation: timeline-share-rise 140ms cubic-bezier(0.215, 0.61, 0.355, 1) backwards; }
-@media (prefers-reduced-motion: reduce) { .timeline-share { animation: none; } }
-.timeline-share header, .timeline-share footer, .timeline-share-tabs { display: flex; align-items: center; gap: 8px; }
-.timeline-share header { justify-content: space-between; }
-.timeline-share footer { justify-content: flex-end; }
-.timeline-share-tabs button[aria-pressed="true"] { border-color: var(--bx-acc); color: var(--bx-acc); }
-.timeline-share-picture { width: 100%; height: min(200px, 25vh); background: #000; }
-.timeline-share-picture video, .timeline-share-picture img { width: 100%; height: 100%; object-fit: contain; }
-.timeline-share-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.timeline-share-meta, .timeline-share-content p, .timeline-share-notice { color: var(--bx-muted); font-size: 12px; }
-.timeline-share-content { display: flex; flex-direction: column; gap: 8px; }
-.timeline-share-content label { display: flex; align-items: center; gap: 8px; }
-.timeline-share-content label select { margin-left: auto; }
-.timeline-share-content p, .timeline-share-error, .timeline-share-notice { margin: 0; }
-.timeline-share-error { color: var(--bx-danger); }
-.timeline-share input:not([type="checkbox"]), .timeline-share select { min-width: 0; padding: 6px; color: var(--bx-fg); background: var(--bx-ground); border: 1px solid var(--line-strong); font: inherit; }
-
-/* ---- the transport ---- */
-#controls {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
-  padding: 0 16px 10px;
-}
-
-/* The clip strip under the transport: what is selected (its length first), then the three steps to keep it. */
-#clip-guide {
-  padding: 0 16px 10px;
-  color: var(--bx-muted);
-  font-size: 12px;
-}
-#clip-guide[hidden] { display: none; }
-
-#clip-card {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 24px;
-  padding: 8px 12px;
-  border: 1px solid var(--accent-line);
-  background: var(--accent-soft);
-}
-
-#clip-summary { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-#clip-label { font-size: 11px; letter-spacing: 0.08em; color: var(--bx-muted); }
-#clip-length { font-size: 16px; line-height: 1; color: var(--bx-fg); }
-#clip-range { color: var(--bx-muted); white-space: nowrap; }
-
-#clip-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin: 0; padding: 0; list-style: none; }
-#clip-steps li { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
-#clip-steps b {
-  display: inline-grid;
-  place-items: center;
-  width: 16px;
-  height: 16px;
-  border: 1px solid var(--bx-line);
-  color: var(--bx-fg);
-  font-size: 10px;
-  font-weight: 700;
-}
-
-#left,
-#right,
-#transport,
-#zoom,
-#clipbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-#right {
-  justify-content: flex-end;
-}
-
-#zoom {
-  gap: 0;
-  margin-right: 4px;
-}
-
-#zoom button + button {
-  margin-left: -1px;
-}
-
-#controls button {
-  height: 30px;
-  font-size: 13px;
-  letter-spacing: 0.02em;
-  white-space: nowrap;
-  flex: none;
-}
-
-/* A clip's controls are wider than half the row: the sides take what they need and the transport keeps the middle. */
-#transport { justify-self: center; }
-
-.corner {
-  justify-content: center;
-}
-
-#controls .corner {
-  width: 30px;
-  padding: 0;
-  font-size: 15px;
-}
-
-#controls #play {
-  width: 36px;
-  height: 36px;
-}
-
-.corner svg {
-  width: 18px;
-  height: 18px;
-}
-
-#time {
-  min-width: 15ch;
-  margin-left: 6px;
-  color: var(--bx-fg);
-  font-size: 13px;
-  white-space: nowrap;
-}
-
-#here {
-  color: var(--bx-fg);
-  font-size: 13px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-
-#previewclip[aria-pressed='true'] {
-  color: var(--bx-on);
-  background: var(--bx-acc);
-  border-color: var(--bx-acc);
-}
-
-#volume {
-  appearance: none;
-  width: 76px;
-  height: 20px;
-  padding: 0;
-  background: transparent;
-  cursor: pointer;
-}
+#volume { appearance: none; width: 130px; height: 20px; margin: 0 10px; padding: 0; background: transparent; cursor: pointer; }
 #volume::-webkit-slider-runnable-track {
-  height: 4px;
-  background: linear-gradient(to right, var(--bx-acc) 0 var(--volume-percent, 100%), var(--bx-raised) var(--volume-percent, 100%) 100%);
+  height: 5px;
+  background: linear-gradient(to right, var(--bx-acc) 0 var(--volume-percent, 100%), var(--glass-edge) var(--volume-percent, 100%) 100%);
 }
-#volume::-webkit-slider-thumb {
-  appearance: none;
-  width: 8px;
-  height: 14px;
-  margin-top: -5px;
-  border: 0;
-  border-radius: 0;
-  background: var(--bx-acc);
-}
-#volume:focus-visible {
-  outline: 2px solid var(--bx-acc);
-  outline-offset: 2px;
-}
+#volume::-webkit-slider-thumb { appearance: none; width: 8px; height: 15px; margin-top: -5px; border: 0; border-radius: 0; background: var(--bx-acc); }
+#volume:focus-visible { outline: 2px solid var(--bx-acc); outline-offset: 2px; }
 
-#addmark svg {
-  width: 15px;
-  height: 15px;
-}
-
-/* Live is red in every theme (a fixed colour, not the accent): solid with a filled dot while it follows the writer,
-   an outline with a hollow dot when the picture is behind. The hover rule must not take its label away. */
-#live {
-  --live-red: #e5342d;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--live-red);
-  border-color: var(--live-red);
-}
-
-#live::before {
-  content: '';
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  border: 1.5px solid currentColor;
-  box-sizing: border-box;
-}
-
-#live[aria-pressed='true'],
-#live[aria-pressed='true']:hover {
-  background: var(--live-red);
-  border-color: var(--live-red);
-  color: #fff;
-}
-
-#live[aria-pressed='true']::before {
-  background: currentColor;
-}
-
-#mute[aria-pressed='true'] {
-  color: var(--bx-muted);
-}
-
-/* Save and its menu are one control: the arrow is the second half of the button. */
-#savegroup {
-  position: relative;
-  display: flex;
-}
-
-#savemenu {
-  width: 26px;
-  padding: 0;
-  justify-content: center;
-  border-left: 1px solid color-mix(in srgb, var(--bx-on) 40%, transparent);
-}
-
-#menu {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  display: grid;
-  min-width: 270px;
-  padding: 6px;
-  background: var(--bx-raised);
-  border: 1px solid var(--line-strong);
-  z-index: 30;
-}
-
-.menuhead {
-  padding: 6px 8px 4px;
-  color: var(--bx-acc);
-  font-size: 11px;
-  font-weight: 700;
-}
-
-#menu button {
-  justify-content: space-between;
-  gap: 16px;
-  border: 0;
-  background: transparent;
-  color: var(--bx-fg);
-}
-
-#menu button:hover,
-#menu button:focus-visible {
-  background: var(--bx-tile);
-  color: var(--bx-acc);
-}
-
-kbd {
-  font: inherit;
-  font-size: 11px;
-  color: var(--bx-muted);
-}
-
-/* ---- the picture ---- */
-#stage.pane {
-  background: transparent;
-}
-
+/* ---- the picture: the whole window ---- */
 #stage {
-  min-height: 0;
-  position: relative;
+  position: fixed;
+  inset: 0;
   overflow: hidden;
   container-type: size;
-  background: transparent;
 }
 
-/* Hide video: the window is the panel alone and the game shows under it. */
-body.novideo {
-  grid-template-rows: auto 0;
-}
-
-body.novideo #stage {
-  display: none;
-}
-
-/* The preview card: the picture on the glass, with the product's one halo spilling past its edge. */
 #frame {
   position: absolute;
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
-  /* The card takes the recording's own shape (--ar, set from the video's size), as large as 78% by 86% of the room
-     allows, so the picture meets its border on every side: a 21:9 or 4:3 recording no longer sits in bars inside a
-     16:9 box. */
-  --fit-w: 78cqw;
-  --fit-h: 86cqh;
-  width: min(var(--fit-w), calc(var(--fit-h) * var(--ar, 1.7778)));
+  /* The recording's own shape (--ar, set from the video's size), as large as the window allows. */
+  width: min(100cqw, calc(100cqh * var(--ar, 1.7778)));
   aspect-ratio: var(--ar, 1.7778);
   display: grid;
   grid-template-rows: minmax(0, 1fr);
 }
 
-#frame::before {
-  content: '';
-  position: absolute;
-  inset: -44px;
-  background: var(--glass-halo);
-  filter: blur(36px);
-  pointer-events: none;
-  z-index: -1;
-}
-
-#screen {
-  position: relative;
-  min-height: 0;
-  overflow: hidden;
-  background: var(--glass-ink);
-  box-shadow: inset 0 0 0 1px var(--glass-line);
-}
+#screen { position: relative; min-height: 0; overflow: hidden; background: var(--video-bg); }
 
 #v {
   position: absolute;
@@ -1079,25 +739,25 @@ body.novideo #stage {
   transition: opacity var(--bx-dur-base) ease-out;
 }
 
-#stage.empty #v {
-  opacity: 0;
-}
+#stage.empty #v { opacity: 0; }
 
 /* The frame already on screen, kept sharp while the video element is blank during a seek or a rebuild;
    and a still from the thumbnail cache standing in while a far moment's window arrives. */
 #hold,
-#still {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  pointer-events: none;
-}
+#still { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+#stage.empty #hold { display: none; }
 
-#stage.empty #hold {
-  display: none;
+/* The play mark on a paused picture, quiet until the pointer is on it. */
+#stage-play {
+  position: absolute;
+  left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 72px; height: 72px; padding: 0; z-index: 12; justify-content: center;
+  background: color-mix(in srgb, var(--bx-ground) 55%, transparent); color: var(--bx-acc);
+  border: 1px solid var(--accent-line);
 }
+#stage-play:hover { background: color-mix(in srgb, var(--bx-acc) 18%, var(--bx-ground)); border-color: var(--bx-acc); }
+#stage-play svg { width: 28px; height: 28px; fill: currentColor; }
+#rewind-age { position: absolute; top: var(--head); left: var(--pad); z-index: 12; padding: 6px 10px; background: var(--bx-tile); }
 
 #empty {
   position: absolute;
@@ -1109,19 +769,8 @@ body.novideo #stage {
   text-align: center;
   z-index: 9;
 }
-
-#emptyline {
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-}
-
-#emptysub {
-  color: var(--bx-muted);
-  font-size: 12px;
-  max-width: 46ch;
-  line-height: 1.6;
-}
+#emptyline { font-size: 22px; letter-spacing: 0.06em; }
+#emptysub { color: var(--bx-muted); font-size: 12px; font-weight: 500; max-width: 46ch; line-height: 1.6; }
 
 #fail {
   position: absolute;
@@ -1136,26 +785,18 @@ body.novideo #stage {
   background: var(--veil);
   z-index: 9;
 }
-
-#fail.on {
-  display: grid;
-}
-
-#stage:has(#fail.on) #empty {
-  display: none;
-}
-
-/* Nothing to show means no card: the message stands on the theme ground alone. */
+#fail.on { display: grid; }
+#stage:has(#fail.on) #empty { display: none; }
+/* Nothing to show means no picture: the message stands on the theme ground alone. */
 #stage.empty #frame,
-#stage:has(#fail.on) #frame {
-  display: none;
-}
+#stage:has(#fail.on) #frame { display: none; }
 
-/* The saved-clip card on the picture's lower edge, with what can be done with the clip next. */
+/* The saved-clip card under the name bar, with what can be done with the clip next. */
 #card {
-  position: absolute;
-  left: 12px;
-  bottom: 12px;
+  position: fixed;
+  left: 50%;
+  top: calc(var(--head) + 40px);
+  transform: translateX(-50%);
   display: none;
   align-items: center;
   gap: 8px;
@@ -1165,96 +806,59 @@ body.novideo #stage {
   font-size: 12px;
   z-index: 6;
 }
-
-#card.on {
-  display: flex;
-}
-
-#cardname {
-  text-transform: none;
-  max-width: 42ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  margin-right: 4px;
-}
+#card.on { display: flex; }
+#cardname { text-transform: none; max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 4px; }
 
 /* ---- the one status line over the picture ---- */
 .chip {
   position: absolute;
-  top: 16px;
+  top: var(--head);
   left: 50%;
   transform: translateX(-50%);
-  height: 26px;
+  height: 28px;
   display: none;
   align-items: center;
-  padding: 0 10px;
+  padding: 0 12px;
   font-size: 12px;
-  color: var(--bx-fg);
   background: var(--bx-raised);
   border: 1px solid var(--line-strong);
-  border-radius: 4px;
   white-space: nowrap;
   pointer-events: none;
   z-index: 12;
 }
+.chip.on { display: inline-flex; }
+/* LIVE and REPLAY are said by the clock at the bottom; only the copy being drawn in SDR is said over the picture. */
+.chip.on.playback:not(.sdr) { display: none; }
+.chip.problem { color: var(--bx-danger); border-color: color-mix(in srgb, var(--bx-danger) 55%, transparent); }
+.chip.new-session { color: var(--bx-on); background: var(--bx-acc); border-color: var(--bx-acc); }
+.chip.ended { color: var(--bx-muted); border-color: var(--bx-line); }
+.chip.preview { color: var(--bx-acc); border-color: color-mix(in srgb, var(--bx-acc) 55%, transparent); }
 
-.chip.on {
-  display: inline-flex;
-}
+/* ---- the library: the deck steps aside and the stage becomes the page under the name bar ---- */
+body.library-mode #timeline-panel { bottom: auto; }
+body.library-mode #timeline-panel::before,
+body.library-mode #timeline-panel::after { opacity: 0; }
+body.library-mode #deck { display: none; }
+body.library-fading #deck { opacity: 0; pointer-events: none; }
+/* The library's backdrop runs under the name bar too; only its contents start below it. */
+body.library-mode .tl-lib { padding-top: calc(var(--head) + clamp(4px, 0.5vw, 14px)); }
+body.library-mode #stage-play,
+body.library-mode #rewind-age,
+body.library-mode .chip { display: none; }
 
-.chip.problem {
-  color: var(--bx-danger);
-  border-color: color-mix(in srgb, var(--bx-danger) 55%, transparent);
+@media (max-width: 1500px) {
+  #quick span { display: none; }
 }
-
-/* The state chips, one tone each: a session that is not the one on screen and a session that has ended. */
-.chip.new-session {
-  color: var(--bx-on);
-  background: var(--bx-acc);
-  border-color: var(--bx-acc);
-}
-
-.chip.ended {
-  color: var(--bx-muted);
-  background: var(--bx-raised);
-  border-color: var(--bx-line);
-}
-
-/* A narrow window gives up the clock first, then the keep chip, then wraps the name bar: the gutter and the gaps stay the
-   same on every row, so nothing sits off the line the bar below it keeps. */
-@media (max-width: 980px) {
-  #current-clock { display: none; }
-}
-@media (max-width: 860px) {
+@media (max-width: 1200px) {
   #span { display: none; }
-}
-
-@media (max-width: 1100px) {
-  #volume {
-    display: none;
-  }
-  #frame {
-    --fit-w: 90cqw;
-    --fit-h: 90cqh;
-  }
-  /* A clip's controls do not fit beside the rest: they take a row of their own, on the same left edge as the row above. The
-     marker group keeps the left, the transport the right, and nothing is centred on a line it shares with nothing. */
-  body.clipping #controls { grid-template-columns: minmax(0, 1fr) auto; row-gap: 10px; }
-  body.clipping #left { grid-column: 1; grid-row: 1; }
-  body.clipping #transport { grid-column: 2; grid-row: 1; justify-self: end; }
-  body.clipping #right { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; flex-wrap: wrap; }
-}
-
-@media (max-width: 760px) {
-  #top { height: auto; min-height: 44px; flex-wrap: wrap; gap: 8px 12px; padding: 8px 12px; }
-  #title { width: 100%; flex-wrap: wrap; }
-  #range, #controls, #clip-guide, body.library-mode #library-context { padding-inline: 12px; }
-  #controls { display: flex; flex-wrap: wrap; justify-content: space-between; }
-  #left { display: flex; }
-  #right { width: 100%; margin-left: 0; justify-content: flex-start; }
+  /* The clip's controls do not fit beside the clock and the transport: they take a row of their own. */
+  #controls { grid-template-columns: minmax(0, 1fr) auto; row-gap: 10px; }
+  #right { grid-column: 1 / -1; }
   #clipbar { flex-wrap: wrap; }
-  #time { min-width: 0; }
+}
+@media (max-width: 760px) {
+  #top { flex-wrap: wrap; }
+  #volume { display: none; }
 }
 
 /* One spring, sampled: it overshoots a little and settles. Used for things that appear or are grabbed. */
@@ -1262,32 +866,38 @@ body.novideo #stage {
 @keyframes spring-up { from { opacity: 0; translate: 0 8px; } }
 @keyframes spring-grow { from { opacity: 0; scale: 1 0.35; } }
 
-@media (prefers-reduced-motion: reduce) {
-  #bubble:not([hidden]), #sel, .edge { animation: none; }
-  .mk, .edge { transition: none; }
-  #timeline-panel.arriving { animation: none; }
-  body.arriving #stage { animation: none; }
-  #backdrop { transition: none; }
-  #v,
-  button {
-    transition: none;
-  }
-  #range, #controls, #clip-guide, #library-context, #stage-play { transition: none; }
-  body.library-mode #library-context { animation: none; }
-}
-
 /* I8: the play / pause icon pops in when it changes. I6: the Save control reads Saved with a small pop. */
 @keyframes tl-icon-swap { from { opacity: 0; transform: scale(0.88); } to { opacity: 1; transform: none; } }
 #play svg.swap { animation: tl-icon-swap var(--bx-dur-fast) cubic-bezier(0.22, 0.9, 0.3, 1) backwards; }
 @keyframes tl-saved-pop { 0% { transform: scale(0.96); } 55% { transform: scale(1.05); } 100% { transform: scale(1); } }
 #saveclip[data-state='saved'] { animation: tl-saved-pop 280ms cubic-bezier(0.22, 0.9, 0.3, 1); }
+
 @media (prefers-reduced-motion: reduce) {
-  #play svg.swap, #saveclip[data-state='saved'] { animation: none; }
+  #bubble:not([hidden]), #sel, #play svg.swap, #saveclip[data-state='saved'],
+  #timeline-panel.arriving #top, #timeline-panel.arriving #deck, body.arriving #stage { animation: none; }
+  .edge, #v, button, #top, #deck, #timeline-panel::before, #timeline-panel::after { transition: none; }
 }
 
-/* View clips opens in two beats: the rows fade out first (layout unchanged), then fold away at once while the stage glides. */
-body.library-fading #range, body.library-fading #controls, body.library-fading #clip-guide {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 140ms ease;
+/* ---- the light themes (themes.css: lobby, sandstorm, sorbet) ---- */
+/* A light ground over footage needs more of itself than a dark one: thicker scrims, solid controls and darker quiet
+   text, or everything that is not the accent turns grey on grey. */
+:root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) body {
+  --bx-muted: color-mix(in srgb, var(--bx-fg) 82%, var(--bx-ground));
+  --glass: color-mix(in srgb, var(--bx-tile) 88%, transparent);
+  --glass-edge: color-mix(in srgb, var(--bx-fg) 30%, transparent);
 }
+:root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) #timeline-panel::before {
+  background: linear-gradient(color-mix(in srgb, var(--scrim) 52%, transparent), color-mix(in srgb, var(--scrim) 38%, transparent) 26%, color-mix(in srgb, var(--scrim) 22%, transparent) 50%, color-mix(in srgb, var(--scrim) 10%, transparent) 72%, color-mix(in srgb, var(--scrim) 3%, transparent) 88%, transparent);
+}
+:root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) #timeline-panel::after {
+  background: linear-gradient(transparent, color-mix(in srgb, var(--scrim) 3%, transparent) 12%, color-mix(in srgb, var(--scrim) 10%, transparent) 24%, color-mix(in srgb, var(--scrim) 22%, transparent) 36%, color-mix(in srgb, var(--scrim) 40%, transparent) 48%, color-mix(in srgb, var(--scrim) 58%, transparent) 60%, color-mix(in srgb, var(--scrim) 73%, transparent) 74%, color-mix(in srgb, var(--scrim) 82%, transparent));
+}
+/* The playhead crosses the filmstrip, which is dark whatever the theme. */
+:root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) #head {
+  background: #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.6), 0 0 14px #fff;
+}
+/* With the scrim this thin, the clock's small print on a light theme is full ink. */
+:root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) :is(#stamp small, #time, #clip-range) { color: var(--bx-fg); font-weight: 700; }
+/* The skip buttons have no face of their own; over the soft light ramp they borrow the other controls'. */
+:root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) :is(#back10, #fwd10) { background: var(--glass); }

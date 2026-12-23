@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -16,21 +17,36 @@
 #include <vector>
 
 #include "audio_routing.h"
+#include "audio_leak.h"
+#include "audio_mixer.h"
+#include "audio_meter.h"
+#include "audio_watch.h"
 #include "capture_enum.h"
+#include "capture_recovery.h"
 #include "compat_report.h"
 #include "command_policy.h"
 #include "config.h"
+#include "speed_check.h"
 #include "display_target.h"
+#include "display_recovery.h"
 #include "driver_fault.h"
+#include "encoder_failover.h"
 #include "encoder_ladder.h"
 #include "hook_memory.h"
+#include "hook_crash.h"
+#include "hook_files.h"
+#include "game_hook.h"
+#include "game_watch.h"
 #include "encoder_controller.h"
 #include "encoder_settings.h"
 #include "encoder_watch.h"
+#include "hdr_policy.h"
 #include "idle_policy.h"
 #include "memory_policy.h"
 #include "performance.h"
+#include "platform.h"
 #include "recording_watch.h"
+#include "screenshot.h"
 #include "session_store.h"
 #include "timeline_chunks.h"
 #include "timeline_pins.h"
@@ -47,7 +63,26 @@ struct obs_data;
 struct obs_volmeter;
 struct calldata;
 
+#include "audio_stall.h"
+
 namespace bx {
+
+struct DisplayWakeState {
+  uint32_t woke_at = 0;
+  bool pending = false;
+  void on(uint32_t now) { woke_at = now; pending = true; }
+  bool take_recheck(uint32_t now) {
+    if (!pending || now - woke_at < 4000) return false;
+    pending = false;
+    return true;
+  }
+};
+
+struct DisplayDeviceRestartRequest {
+  std::string target;
+  DisplayRecoveryChain chain;
+  bool follow_display = false;
+};
 
 // DisplayInfo lives in display_target.h with the rules that choose one.
 
@@ -60,17 +95,21 @@ struct AudioDeviceInfo {
   bool is_default = false;
 };
 
-struct EngineStats {
+struct OutputStats {
   bool buffer_active = false;
   std::string buffer_state = "off";  // off | starting | on | stopping (buffer_watch.h)
   bool recording = false;
   bool recording_pending = false;  // a record click is waiting for the capture source's first frame
-  bool capture_ready = false;
+  double recording_seconds = 0.0;
   double capture_fps = 0.0;
+  uint64_t dropped_frames = 0;
+};
+
+struct EngineStats : OutputStats {
+  bool capture_ready = false;
   double encoder_fps = 0.0;
   uint64_t total_frames = 0;
   uint64_t total_bytes = 0;  // everything the replay output has taken since it started (video and audio)
-  uint64_t dropped_frames = 0;
   // libobs's own view of the video thread and the encoder — what OBS's stats panel reports. The
   // output's counters say dropped=0 while the video thread is missing deadlines, so both are kept.
   uint64_t video_frames = 0;    // frames the video thread rendered
@@ -81,7 +120,6 @@ struct EngineStats {
   uint64_t saved_clips = 0;
   double ring_seconds = 0.0;       // the length asked for, which the ring always keeps
   double ring_filled = 0.0;        // seconds of footage it holds now (0..ring_seconds)
-  double recording_seconds = 0.0;  // how long the recording in progress has run
   double bitrate_kbps = 0.0;       // the peak rate the encoder may reach
   // What the replay ring holds right now, read from the ring itself (ring_output.cpp): its bytes, the footage they span and the
   // average rate. `ring_measured` is false until the ring has been filling for a few seconds.
@@ -116,6 +154,8 @@ struct EngineStats {
   float level_mic = 0.0;           // RMS level on a -42..0 dBFS scale, 0..1
   bool audio_meters_active = false;
   std::string capture_mode;
+  std::string capture_method = "display";  // hook | window | display — the source actually built (protocol item 8)
+  std::string fallback_reason;             // why the hook is not in use, "" when it is
   std::string capture_target;  // the name a person reads; for a display fallback, the screen actually captured
   // The display actually captured (its GDI device name), the one the config asked for, and whether the chosen
   // screen is gone so the primary stands in. A stale saved index is never reported as the target.
@@ -128,6 +168,35 @@ struct EngineStats {
   std::string encoder_id;
   std::string last_error;
   uint64_t restarts = 0;
+};
+
+// What the video device and encoder actually built for dynamic range, for the protocol and UI to
+// report later. It is filled from obs_get_video_info and obs_encoder_get_settings after success,
+// never from the requested setting alone. Read under the engine lock.
+struct HdrOutputState {
+  std::string requested_mode = "sdr";  // config.dynamic_range: sdr | auto | hdr
+  std::string effective_mode = "sdr";  // "hdr" only when the actual canvas and encoder are verified
+  std::string policy_state = "allowed";  // allowed | deferred | refused (hdr_policy.h)
+  std::string reason;                  // why deferred/refused, or empty
+  bool pending = false;                // Auto waits for source classification and stays SDR for now
+  std::string source = "unknown";      // Auto's reading of the captured screen: unknown | sdr | hdr (Windows HDR on that monitor)
+  bool native_hdr = false;             // verified P010/PQ video and qualified HEVC Main10/AV1 encoder contract
+  bool hdr_video_verified = false;      // obs_get_video_info matched P010/Rec.2100 PQ/partial at the planned size/rate
+  bool hdr_encoder_verified = false;    // real encoder property list matched and settings hold the required profile
+  bool display_supported = true;        // some connected display can do HDR (Windows advanced colour supported)
+  std::string requested_codec;
+  std::string actual_codec;
+  std::string encoder_id;
+  std::string encoder_profile;
+  std::string pixel_format = "unknown";
+  std::string colorspace = "unknown";
+  std::string range = "unknown";
+  int canvas_width = 0;
+  int canvas_height = 0;
+  int output_width = 0;
+  int output_height = 0;
+  int fps_num = 0;
+  int fps_den = 0;
 };
 
 // A manual buffer stop ends the Timeline session; the internal pauses (a sleep, the lock, a rebuild, a
@@ -148,6 +217,16 @@ inline TimelineEndAction timeline_end_action(bool session_open, bool segment_ope
   if (segment_open) return TimelineEndAction::stop_writer;
   return TimelineEndAction::close_now;
 }
+
+struct CaptureRecoveryStatus {
+  uint64_t generation = 0, target_revision = 0;
+  int requested_method = -1, attempted_method = -1;
+  std::string source_id, window_target;
+  int retries = 0;
+  bool pending = false, exhausted = false, current_ready = false;
+  bool cursor_enabled = true;
+  std::string message;
+};
 
 class ObsHost {
 public:
@@ -173,6 +252,9 @@ public:
                   std::string& error);
   void shutdown();
   bool initialized() const { return initialized_; }
+  void enable_init_test_injection() { init_test_injection_ = true; }
+  void enable_speed_check_mode() { speed_check_mode_ = true; }
+  bool run_speed_check(bx::SpeedCheckOutcome& outcome, std::string& error);
   // The last video start was refused because the machine's memory is nearly full (memory_policy.h); `error` then holds the words for the person.
   bool memory_full() const { return memory_full_; }
   // The length the clip just filed was asked for: the panel tells a quick clip from a buffer save by it.
@@ -189,6 +271,12 @@ public:
   // the one manual-stop path; with nothing open a second call is harmless.
   void end_timeline();
   int save_clip(int seconds, std::string& error);  // returns 0 on success, else a Win32-ish code
+  // Waits, `limit_ms` at most, for every accepted save to leave the ring. Caller holds the engine lock.
+  void drain_saves(uint32_t limit_ms);
+  // Caller holds the engine lock for the host fields.
+  bool save_busy() const {
+    return save_in_flight_ || replay_saved_.load() || !save_queue_.empty() || save_worker_.outstanding() > 0;
+  }
   bool start_recording(std::string& error);
   // The recording body, wrapped by start_recording so an exception is named rather than fatal. `timeline`
   // is the Timeline writer's start: its own session, fragmented MP4, and never encoders of its own.
@@ -209,6 +297,11 @@ public:
   TimelineState timeline_state() const { return timeline_state_.load(); }
   // The buffer is asked to run: what Timeline writes beside.
   bool buffer_wanted() const { return buffer_intent_.load(); }
+  // The game that names the folder of a save from a display capture (see folder_subject_). Engine lock held.
+  void set_folder_subject(const std::string& title) { folder_subject_ = title; }
+  const std::string& folder_subject() const { return folder_subject_; }
+  // Asked to run and not yet delivering: the status says "starting" (buffer_state_name). Engine lock held.
+  bool buffer_starting() const { return buffer_intent_.load() && !buffer_active_ && !buffer_stopping_; }
   // A Timeline session is open, including a pause between segments.
   bool timeline_writer_active() const { return timeline_writer_.load(); }
   // Ends an open Timeline session now, paused or writing. A segment still writing is stopped here and the
@@ -244,14 +337,23 @@ public:
   // The tick asks for one start; main.cpp takes it and queues the action worker. A start queued from
   // the tick itself would create the encoder on the thread that draws the panel.
   bool take_recording_start_due();
-  void stop_recording();  bool take_screenshot(const std::string& format, std::string& path_out, std::string& error,
-                                              const std::string& game_title = {});
+  void stop_recording();
+  // The screenshot's capture phase, engine lock held: picks the delivering source, reserves the
+  // output path and copies the frame into owned memory. Encoding and filing the pixels is the
+  // caller's next step, outside the lock (`write_captured_screenshot`); `screenshot_saved` then
+  // fires the saved callback, again briefly under the lock, once the file is complete.
+  bool capture_screenshot(const std::string& format, const std::string& game_title, CapturedScreenshot& shot,
+                          std::string& error);
+  void screenshot_saved(const std::string& path);
 
   void tick();  // every 250 ms: stats, output signals, watchdog, save queue
+  bool mic_recovery_due();
+  void recover_mic();
   // A closed chunk is indexed only once its file is final (file_final.h): the output has let go of it,
   // but the muxer's own handle can outlive the stop by a moment, and an index entry for a file that is
   // still being written is a chunk a cut or a playback would fail on. Called from the tick. A file still
-  // held past kPendingPublishTimeoutMs is logged and left out of the index; it is never deleted.
+  // held past kPendingPublishTimeoutMs is logged once and kept for a later tick; it is never deleted or
+  // left out of the index.
   void pending_chunk_publish(uint32_t now);
 
   // The dynamic encoder controller (plan 008, encoder_controller.h). The tick reads the counters and, when a rule says so, raises this flag;
@@ -268,6 +370,7 @@ public:
     int canvas_fps = 0;  // the rate the canvas ticks at
     int fps = 0;         // the rate the encoder keeps
     std::string label;   // "effort -2", "120 -> 60 fps"; empty at level 0
+    int fallback = 0;    // the encoder ladder's rung (encoder_ladder.h): 0 = the encoder that was asked for
   };
   ControllerStatus controller_status() const;
   int governor_step() const { return governor_step_; }
@@ -286,7 +389,64 @@ public:
   bool apply_ladder_step(std::string& error);
   void clear_encoder_ladder();
 
+  OutputStats output_stats() const;
   EngineStats stats() const;
+
+  // Round 1 hook plan: the verified files and the reason a game is not hooked. Read under the engine lock.
+  const buffrx::HookFilesResult& hook_files() const { return hook_files_; }
+  buffrx::HookFileProblem hook_files_verdict() const { return hook_files_.overall; }
+  // F2: a hook given up to the standing window is a hook miss too (the card and the notice read this).
+  bool game_hook_fallback() const { return game_fallback_ || hook_standby_; }
+  const std::string& hook_block_reason() const { return hook_block_reason_; }
+  void set_hook_block_reason(const std::string& reason) { hook_block_reason_ = reason; }
+  // H2: the explicit hook state, built from the values the capture source was built with. Read under the engine lock.
+  buffrx::HookState hook_state() const;
+  // F2: the standing window and the hook standby, as the protocol names them (stats.backdrop, stats.hook_standby).
+  const char* backdrop_status() const;
+  const char* hook_standby_status() const;
+  // R2: a game that crashed under the hook is never injected again, unless an exclusive game has no window fallback.
+  bool hook_crash_policy(const std::string& exe) const;
+  // Part B's undo and list: clear one crash block (saving the file), or name the games still blocked.
+  bool clear_hook_crash(const std::string& exe);
+  std::vector<std::string> hook_crashed_games() const;
+  std::vector<std::string> hook_skipped_games() const;
+  // A runtime fact from Windows' presentation state, set by the poll/launch path and used for the fallback decision.
+  // It is never read from a UI flag, so a pinned or remembered game cannot lose its exclusive status.
+  void set_runtime_exclusive(bool exclusive) { runtime_exclusive_ = exclusive; }
+  bool runtime_exclusive() const { return runtime_exclusive_; }
+  // H6: the live process id of the target, set by the poll/launch path. Zero when only a stored id is known:
+  // the elevation probe then reports unknown and the hook decision does not block on a guess.
+  // A new target forgets what was read about the old one (target_elevation, target_stamp).
+  void set_target_pid(uint32_t pid) {
+    target_pid_ = pid;
+    forget_target_reads();
+  }
+  uint32_t target_pid() const { return target_pid_; }
+  // OBS parity: the anti-cheat hint for the current target (the same file-name hint the card uses). A hinted game is never
+  // opened by us for its elevation, its build stamp or its crash watch. Set by the poll/launch path right after set_target_pid.
+  void set_target_anticheat(bool hint) {
+    target_anticheat_ = hint;
+    forget_target_reads();
+  }
+  // The target's elevation and build stamp. Each is read at most once per target (set_target_pid and set_target_anticheat start
+  // a new one), and every answer is kept, unknown and empty included, so a refused process is not opened again on every capture.
+  // Neither reads the process for a game with an anti-cheat hint.
+  bx::TargetElevation target_elevation();
+  std::string target_stamp();
+  // Did the last source configuration actually build a source? A denied or failed capture must not say "Capturing".
+  bool capture_source_created() const { return capture_source_created_; }
+  CaptureRecoveryStatus capture_recovery_status() const;
+  void mark_capture_topology_dirty() { capture_topology_dirty_ = true; }
+  bool take_capture_topology_dirty();
+  void refresh_capture_topology();
+  CaptureRecoveryTicket take_capture_recovery_due();
+  void capture_recovery_queue_refused(CaptureRecoveryTicket ticket);
+  bool recover_capture_source(CaptureRecoveryTicket ticket, std::string& error);
+  bool can_try_game_window_capture() const;
+  bool try_game_window_capture(std::string& error);
+  void set_capture_session_locked(bool value) { capture_session_locked_.store(value); }
+  void set_capture_sleeping(bool value) { capture_sleeping_.store(value); }
+  bool recovery_paused() const { return capture_session_locked_.load() || capture_sleeping_.load(); }
 
   // One selected audio slot as it really is (audio_routing.h): whether its source exists (allocated) and
   // whether Windows has it hooked to a running program (connected), which is what the page reports instead
@@ -304,6 +464,10 @@ public:
   };
   std::vector<AudioSlotHealth> audio_slot_health() const;
 
+  // One entry per configured mixer source: {id, level_db, state, warning, track}. `track` is the
+  // actual isolated track (2..6) or 0 when mix-only. Read under the engine lock.
+  Json mixer_source_states() const;
+
   // Automatic audio (audio_auto.h): the host owns the four fixed buses (tracks 3..5 and Other audio on
   // track 6). A session snapshot is applied live; an arrival or departure never rebuilds an encoder, never
   // clears the ring and never cuts a manual recording. Called under the engine lock from the tick, and
@@ -318,8 +482,16 @@ public:
     int sources = 0;        // allocated process captures, Other audio members included
     std::vector<AutoAudioLane> lanes;
     std::vector<AutoAudioUncaptured> uncaptured;
+    bool group = false;
+    std::vector<AutoAudioApp> removed;
+    std::string spare_state = "off";
+    std::string spare_error;
   };
   AutoAudioView auto_audio_view() const;
+  std::vector<std::string> metered_session_keys() const;
+  void note_audible_spans(const std::vector<AudibleSpan>& spans);
+  bool spare_ready() const;
+  const LeakJournal& leak_journal() const { return leak_journal_; }
   // The routing a recording that started at `start_ms` and ends at `end_ms` writes, with each lane's title
   // summarising who occupied it. `whole_output` uses the manual recording's own summary, which survives
   // the rolling journal's pruning. The bus ids never change.
@@ -348,6 +520,14 @@ public:
   // Builds the running settings' pipeline again (the same full rebuild a Performance mode change makes live).
   // Caller holds the engine lock; it takes seconds, so never from the window thread.
   bool recover_after_sleep(std::string& error);
+  bool device_reset_recovery_due();
+  bool capture_device_needs_restart();
+  void defer_capture_device_restart() { device_reset_recovery_.handled_report_ms = 0; }
+  // An encoder failure or frozen counter asks the action worker to inspect the D3D11 device once:
+  // a driver can remove it without leaving a device-loss line in libobs's log.
+  bool take_device_probe_due();
+  void device_probe_queue_refused() { device_probe_queued_ = false; }
+  void probe_capture_device();
   // Capture follows focus while the Timeline records: a captured game that is not in front hands the picture to the display.
   // A layer, like Performance mode: it lives in memory over the user's config (which is never rewritten or saved for it),
   // and every build of the capture source honours it. `reconfigure` swaps the source now (under the ring, as a detection
@@ -357,6 +537,18 @@ public:
   // card, or a screen attached since the device was made): the source alone cannot reach it, so main.cpp takes
   // the flag and queues the action worker, because moving the device is a video reset.
   bool take_display_replan_due() { return display_replan_due_.exchange(false); }
+  void rearm_display_replan() { display_replan_due_ = true; }
+  // The tick raises this when Auto's captured screen changed HDR state and no blocker holds it: main.cpp
+  // takes it and queues the action worker, because switching range is a video reset.
+  bool take_hdr_auto_replan_due() { return hdr_auto_replan_due_.exchange(false); }
+  void rearm_hdr_auto_replan() { hdr_auto_replan_due_ = true; }
+  // Rebuilds the pipeline from the current config so Auto runs the captured screen's range (a video reset).
+  // Refuses and rearms rather than waiting while a rebuild holds the gate.
+  bool rebuild_for_auto_hdr(std::string& error);
+  bool take_display_device_restart(DisplayDeviceRestartRequest& request);
+  void set_display_recovery_chain(const bx::DisplayRecoveryChain& chain);
+  void retry_display_device();
+  void note_display_restart_failure(const std::string& error);
   // Builds the video again so the selected display's card owns the device, keeping every other setting. Refuses
   // nothing and changes nothing while the engine sleeps: its next wake plans the canvas and the card from config_.
   // False when the reset landed on a card that cannot duplicate the display (a fallback adapter), because the
@@ -372,9 +564,7 @@ public:
   bx::PerformancePlan performance_plan_now() const { return bx::performance_plan(); }
   // A manual recording runs or is about to: a game-caused change of the mode waits for it to end. Timeline's own segment is
   // not one (manual_recording_flag): with Timeline writing, a game on the list never switched the mode on.
-  bool recording_busy() const {
-    return manual_active_ || buffrx::manual_recording_flag(recording_ != nullptr, recording_active_, recording_pending_, timeline_writer_.load());
-  }
+  bool recording_busy() const { return manual_recording_active() || recording_pending_; }
 
   // Only the fallback manual writer occupies Timeline's output; the shared-encoder writer does not.
   bool recording_blocks_timeline() const {
@@ -430,6 +620,12 @@ public:
   std::vector<WindowInfo> windows();
   std::vector<WindowInfo> game_windows();
   std::vector<AudioDeviceInfo> audio_devices(bool inputs);
+  // The endpoint id Windows has as the default output or input right now ("" when it cannot say).
+  std::string default_audio_device_id(bool input) const;
+  // Drops cached input and output device lists and their timestamps, so the next list re-enumerates.
+  void invalidate_audio_device_cache();
+  HdrOutputState hdr_output_state() const;
+  bool hdr_output_active() const { return hdr_native_active_; }
 
   // Diagnostics shown in the UI's About/diagnostics panel.
   std::string obs_version() const;
@@ -465,10 +661,19 @@ private:
   // capture a few hundred ms; removing the old source first left the ring on nothing for that long, which was
   // the stutter when a game was detected.
   bool configure_capture(const Config& config, std::string& error, bool window_fallback = false, bool layered = false);
-  // The tick's check: a game capture with no frame after kGameHookGraceMs falls back to WGC. The hook
-  // injects when the capture starts, so a game it can reach has a frame in well under a second; six
-  // seconds of waiting was the whole of a slow "buffer on" on a machine whose hook never takes.
+  // The tick's check: a game capture with no frame for kHookFallbackMs falls back to the game's window (WGC), once a swap
+  // is allowed (game_hook.h). libobs keeps its own retry inside the source; this never rebuilds the source to retry. A
+  // normal attach takes about 2.6 s, so a game still loading after the fallback time is captured through its window.
   void check_game_fallback();
+  // F2: the standing window is a window_capture under the game source, built with it and removed with it (never by the tick). The
+  // tick (update_backdrop) only shows and hides what exists.
+  bool create_backdrop(const Config& config);
+  void destroy_backdrop();
+  bool backdrop_delivering() const;
+  void update_backdrop();
+  // R2: one cheap process query per tick while the watch is armed; judge at the sixty-second boundary, then let go.
+  void check_hook_crash();
+  void reset_hook_crash_watch();
   // The replaced capture source, kept under the new one until the new one delivers (or kRetireMaxMs passes).
   void settle_retiring_capture();
   void drop_retiring_capture();
@@ -489,7 +694,10 @@ private:
   CanvasPlan plan_canvas_for(const Config& config);
   // `user` with the layers over it that decide what is really built: Performance mode's plan. (The codec fallback is
   // effective_config's.) The target size is the capture target's, from plan_canvas_for.
-  Config layered(const Config& user) const;
+  Config layered(const Config& user, bool ignore_hdr_layer = false) const;
+  bool hdr_fallback_to_sdr(bool ignore_startup_fallback = false) const {
+    return (hdr_startup_sdr_layer_ && !ignore_startup_fallback) || hdr_auto_screen_ == HdrAutoScreen::sdr;
+  }
   bool performance_game_ = false;
   bool force_video_rebuild_ = false;
   int target_width_ = 0;
@@ -507,10 +715,86 @@ private:
   static constexpr uint32_t kIdleReleaseGraceMs = 15000;
   uint32_t idle_since_ms_ = 0;
   bool game_fallback_ = false;
+  bool runtime_exclusive_ = false;
+  uint32_t target_pid_ = 0;
+  // OBS parity: the anti-cheat hint of the current target, and the process reads kept for it (see target_elevation).
+  bool target_anticheat_ = false;
+  bool target_elevation_read_ = false;
+  bx::TargetElevation target_elevation_ = bx::TargetElevation::unknown;
+  bool target_stamp_read_ = false;
+  std::string target_stamp_;
+  void forget_target_reads() {
+    target_elevation_read_ = false;
+    target_stamp_read_ = false;
+    target_stamp_.clear();
+  }
+  // Explicit HDR preflight (hdr_encoder.h): the requested codec has a registered encoder whose real
+  // property list offers the required Main10/Main profile. Never creates an encoder or changes output.
+  bool hdr_output_preflight(const Config& config, std::string& error) const;
+  // Auto dynamic range: reads Windows HDR state of the captured monitor at most every 2 s while mode is
+  // auto; hdr_lane_active says this build uses the verified HDR video/encoder lane.
+  void refresh_hdr_auto_screen(const Config& config, uint32_t now_ms);
+  std::string capture_monitor_device_for(const Config& config) const;
+  bool hdr_lane_active(const Config& config) const;
+  void sync_hdr_layer_state();
+  bool enter_hdr_sdr_layer(const Config& source, const std::string& reason, std::string& error);
+  // The window-fallback restore inside one capture: not a new capture for hook memory.
+  bool hook_rearming_ = false;
+  bool capture_source_created_ = false;
+  buffrx::HookFilesResult hook_files_;
+  // H10: read once from BUFFRX_TEST_HOOK at initialize, and only when BUFFRX_DATA_ROOT is set.
+  buffrx::HookTestMode hook_test_mode_ = buffrx::HookTestMode::none;
+  bool hook_evidence_logged_ = false;
+  std::string capture_method_ = "display";
+  std::string retiring_method_ = "display";
+  std::string fallback_reason_;
+  std::string hook_block_reason_;
+  buffrx::HookBlock hook_block_ = buffrx::HookBlock::none;
+  std::string capture_source_id_;
+  CaptureRecoveryStatus capture_recovery_status_;
+  CaptureRecovery capture_recovery_;
+  std::atomic<bool> capture_topology_dirty_{false};
+  std::string capture_topology_;
+  uint64_t capture_topology_revision_ = 0;
+  CaptureRecoveryTicket capture_recovery_ticket_{};
+  bool capture_recovery_due_ = false, monitor_wgc_ = false, window_wgc_ = false;
+  bool capture_recovery_noticed_ = false, capture_simulated_noticed_ = false;
+  int capture_unready_test_ = 0;
+  std::atomic<bool> capture_session_locked_{false}, capture_sleeping_{false};
+  CaptureRecoveryFacts capture_recovery_facts() const;
+  void initialize_capture_recovery();
+  void observe_capture_recovery();
+  std::string capture_target_key_;
+  int capture_display_method_override_ = 0;
   uint32_t capture_created_ms_ = 0;
-  static constexpr uint32_t kGameHookGraceMs = 1500;
+  // The start of the current attach: the fallback clock. libobs restarts its attach on an in-place update, so the clock does too.
+  uint32_t hook_attempt_started_ms_ = 0;
+  bool hook_attempt_away_ = false;  // the game was behind another window during this wait: no miss is recorded
+  // F2: the standing window under the game source (null when there is none), its visibility clock, the hook standby (its reason is
+  // fallback_reason_; hook_block_ stays none, so hook_state reads the standby), and the H10 drop test's latch.
+  struct obs_scene_item* backdrop_item_ = nullptr;
+  buffrx::BackdropState backdrop_state_;
+  bool backdrop_shown_ = false;
+  bool hook_standby_ = false;
+  std::string window_fallback_game_;  // Retain the fallback across rebuilds and Timeline's temporary display follow.
+  uint32_t hook_test_drop_seconds_ = 0;
+  uint32_t drop_ready_since_ms_ = 0;
+  bool drop_fired_ = false;
+  // The title of the game_capture built last, for the in-place rule (can_update_capture_in_place). Not a retry state.
+  std::string hook_retry_target_;
+  // R2: armed at the first frame of the hook, judged once within kHookCrashWindowMs, then released. The exe stamp is
+  // read while the game is still alive (it cannot be read after the crash); the notice is shown once per game per run.
+  buffrx::HookWatch hook_watch_;
+  bx::ProcessExitWatch hook_process_;
+  std::string hook_watch_stamp_;
+  std::vector<std::string> hook_crash_told_;
   // The GDI device name the live display source resolved to, and when it was last compared with the settings.
   std::string capture_display_device_;
+  // The desk the stitched all-displays capture was built for (multi_monitor_layout.h: layout_signature); empty when the
+  // capture is a single display. A different desk now means the scene is built again.
+  std::string stitched_signature_;
+  bool stitched_skipped_ = false;     // a screen could not be captured and was left out: it is tried again later
+  uint32_t stitched_built_ms_ = 0;    // when the stitched scene was last built
   uint32_t display_check_at_ = 0;
   // The DXGI outputs the video device could duplicate when it was built: its own adapter's list, fixed at
   // that moment (display_target.h). Refreshed at every video reset. `known` is false when the enumeration
@@ -518,6 +802,8 @@ private:
   std::vector<std::string> device_outputs_;
   bool device_outputs_known_ = false;
   std::atomic<bool> display_replan_due_{false};
+  DisplayDeviceRestartRequest display_restart_request_;
+  bx::DisplayRecoveryChain display_recovery_chain_;
   // A display the device could not be rebuilt for is not retried every two seconds: that would reset the
   // video, and stop a recording, over and over. After a few refusals it stops asking until the desk changes.
   std::string display_replan_failed_for_;
@@ -548,9 +834,22 @@ private:
   std::string display_warned_name_;
   static constexpr uint32_t kDisplayCheckMs = 2000;
   bool configure_audio(const Config& config);
-  // Process-loopback captures for the application slots (audio_routing.h). `configure_audio` reconciles
-  // these with the plan; the tick only re-creates one whose source could not be made at all, and reads the
-  // hook state so the page reports allocated and connected truthfully.
+  struct MixerDeviceChannel;
+  // Independent WASAPI input/output channels for mixer entries beyond the first projected input and
+  // output (config.h audio_sources), on canvas channels 3..14. `configure_mixer_audio` reconciles them
+  // with the plan and the device bindings; the tick retries failed or missing ones and watches input
+  // packet delivery for recovery. `release_mixer_audio` releases every one on sleep/shutdown.
+  void configure_mixer_audio(const Config& config, const AudioRoutingPlan& plan);
+  std::vector<MixerDeviceBinding> mixer_device_bindings_for(const Config& config,
+                                                            const AudioRoutingPlan& plan);
+  bool mixer_binding_failure() const;
+  uint32_t mixer_refresh_delay_ms(bool failing) const;
+  void release_mixer_audio();
+  void release_mixer_device_channel(MixerDeviceChannel& channel);
+  void release_mixer_mic_gate();
+  void apply_gate_filter(obs_source* target, obs_source*& gate, const char* name, bool wanted, double open_db,
+                         double close_db, double& applied_open, double& applied_close, bool& applied_valid);
+  bool any_meter_attached() const;
   struct AppAudioChannel;
   void configure_app_audio(const AudioRoutingPlan& plan);
   void poll_audio_health();
@@ -585,11 +884,25 @@ private:
   obs_output* create_chunk_output(const std::string& path, obs_encoder* video, const std::vector<obs_encoder*>& audio,
                                   void (*on_stop)(void*, calldata*), bool timeline, std::string& error);
   bool start_shared_manual_recording(std::string& error);
+  bool manual_recording_active() const {
+    return manual_active_ ||
+           buffrx::manual_recording_flag(recording_ != nullptr, recording_active_, false, timeline_writer_.load());
+  }
   // A manual recording cannot take the output slot while a Timeline writer or another recording holds
   // it: the start waits for the tick instead. True when it deferred, and `error` is cleared.
   bool defer_recording_start(std::string& error);
   void stop_primary_recording();
   void process_manual_recording();
+  // A finished manual recording remuxed after its stop: its path, the routing it recorded with, and the
+  // spare decision over the recording's whole span (audio_layout.h). The worker releases the held path.
+  struct RecordingRemux {
+    std::string path;
+    AudioRoutingPlan plan;
+    SpareDecision decision;
+    bool blocked = false;  // a removed or muted program was heard while it ran
+    bool silence_only = false;  // no remux: silence the backup copy, then write the labels
+  };
+  void finish_recording_remux(const RecordingRemux& job);
   void release_manual_recording();  // recording_mutex_ held
   // Releasing an output that never took a frame can wait on the encoder for seconds when the encoder is
   // behind, and the caller is the window thread. The release is handed to a thread of its own; the file it
@@ -601,8 +914,12 @@ private:
     // references, so these are let go once it has, never before.
     obs_encoder* video_encoder = nullptr;
     std::vector<obs_encoder*> audio_encoders;
+    bool stuck = false;  // still running when it was handed over: its encoder is inside a driver call
   };
   WorkQueue<ReapJob> reaper_{8};
+  std::atomic<int> stuck_outputs_{0};       // nothing starts while there is one
+  std::atomic<bool> silent_ended_{false};  // end_silent_encoder has told the outputs to end: no packet to wait for
+  void release_output(obs_output* output);
   void reap_output(obs_output* output, const std::string& delete_path, obs_encoder* video_encoder = nullptr,
                    std::vector<obs_encoder*> audio_encoders = {});
   // The first frame an output writes is when its file really begins, and a file whose first frame joined an
@@ -630,7 +947,8 @@ private:
   // written, and close the open session (prune, then on_session_changed).
   void index_open_chunk(uint32_t now);
   // pending_chunk_publish's body, for the shutdown path, which already holds recording_mutex_.
-  void pending_chunk_publish_locked(uint32_t now);
+  void pending_chunk_publish_locked(uint32_t now, bool settle = false);
+  static constexpr uint32_t kSpareSettleMs = 1500;
   void close_session(uint32_t now);
   // end_timeline's worker: one step of a manual stop, from the stop itself and from every tick that follows
   // (a segment has to be stopped and its last chunk indexed before the session can close). Never waits.
@@ -657,7 +975,7 @@ private:
   WorkQueue<PruneJob> prune_worker_{2};
   void run_prune(const PruneJob& job);
   bool create_outputs(std::string& error);
-  void destroy_outputs();
+  void destroy_outputs(bool exiting = false);
   void process_save_queue();
   // The tick's half of a finished save: asks the output what its "saved" signal came to - the ring's
   // `save_result` verdict, or the file `get_last_replay` reports for an output without one - and hands
@@ -694,15 +1012,21 @@ private:
   // The config with the codec the engine is really encoding: H.264 when this machine could not start the one asked for.
   Config effective_config() const;
   // The same layer over any config, without the pipeline's own state: what `user` would run as.
-  Config effective_for(const Config& user) const;
+  Config effective_for(const Config& user, bool ignore_codec_override = false, bool ignore_hdr_layer = false) const;
+  // `user` with the codec and encoder the engine would really run (the codec fallback and the ladder's rung). The stitched
+  // all-displays picture is capped by the encoder that has to take it, so its size is read through this.
+  Config sized_for_target(const Config& user) const;
   // What the pipeline was last built with. A setting only rebuilds when it changes this, so a switch that leaves
   // the effective settings alone (Auto to On while the listed game already runs) does not reset the video.
   Config built_config_;
   bool built_config_valid_ = false;
   std::string codec_override_;
   std::string pending_notice_title_, pending_notice_detail_;
+  buffrx::StartNotice start_notice_;
+  bool start_notice_due(const Config& asked, const std::string& used);  // encoder_ladder.h: StartNotice
   // Some source is delivering frames: the current one, or the one it is replacing.
   bool capture_source_ready() const;
+  bool recording_capture_ready() const;
   // The current capture source alone has a frame (what the hook fallback and the retiring swap ask).
   bool capture_item_ready() const;
   // The source whose frames the ring is getting right now: the current one once it has a frame, else the one
@@ -727,6 +1051,9 @@ private:
   static void on_recording_file_changed(void* data, calldata* call);
 
   bool initialized_ = false;
+  bool init_test_injection_ = false;
+  bool owns_obs_ = false;
+  bool obs_data_path_added_ = false;
   bool memory_full_ = false;
   std::atomic<int> last_clip_seconds_{0};
   std::string capacity_path_;
@@ -753,6 +1080,7 @@ private:
 
   obs_source* capture_ = nullptr;
   struct obs_scene_item* capture_item_ = nullptr;
+  bool capture_create_fail_injected_ = false;
   obs_source* desktop_ = nullptr;
   obs_source* mic_ = nullptr;
   // One per application slot, in plan order; the channel is kAppAudioViewChannelBase + index. Held by
@@ -772,8 +1100,56 @@ private:
     mutable std::mutex health_mutex;
     std::string hooked_exe;
     std::string hooked_title;
+    obs_volmeter* meter = nullptr;
+    std::atomic<float> pending_db{kAudioMeterSilenceDb};
+    std::atomic<float> level_db{kAudioMeterSilenceDb};
   };
   std::vector<std::unique_ptr<AppAudioChannel>> app_channels_;
+  // Extra mixer input/output sources beyond the first projected input and output. Each keeps its own
+  // source, device binding, input packet clock/recovery, gate filter and optional meter.
+  struct MixerDeviceChannel {
+    size_t source_index = 0;
+    std::string key;
+    std::string id;
+    bool input = false;
+    int view_channel = 0;
+    std::string requested_device;
+    std::string bound_device;
+    obs_source* source = nullptr;
+    bool failed = false;
+    bool said_failed = false;
+    std::string error;
+    bool missing = false;
+    std::string warning;
+    obs_source* gate = nullptr;
+    double gate_open_applied = 0.0;
+    double gate_close_applied = 0.0;
+    bool gate_applied_valid = false;
+    obs_volmeter* meter = nullptr;
+    std::atomic<float> pending_db{kAudioMeterSilenceDb};
+    std::atomic<float> level_db{kAudioMeterSilenceDb};
+    std::atomic<uint32_t> packets{0};
+    uint32_t seen_packets = 0;
+    StallClock clock;
+    bool retry = false;
+    uint32_t retry_started_ms = 0;
+    bool reopen = false;
+  };
+  std::vector<std::unique_ptr<MixerDeviceChannel>> mixer_devices_;
+  std::vector<MixerDeviceBinding> mixer_device_bindings_;
+  uint32_t mixer_check_at_ms_ = 0;
+  bool mixer_refresh_pending_ = false;
+  uint32_t mixer_refresh_failures_ = 0;
+  bool mixer_desktop_failed_ = false;
+  bool mixer_mic_failed_ = false;
+  // The first input device's source is microphone (mic_), so its threshold_db gate is kept here beside
+  // the legacy noise-gate filter rather than on an independent MixerDeviceChannel.
+  obs_source* mixer_mic_gate_ = nullptr;
+  double mixer_mic_gate_open_applied_ = 0.0;
+  double mixer_mic_gate_close_applied_ = 0.0;
+  bool mixer_mic_gate_applied_valid_ = false;
+  static constexpr uint32_t kMixerDeviceRetryMs = 5000;
+  static constexpr uint32_t kMixerDeviceRetryMaxMs = 30000;
   // Automatic mode's four buses. Tracks 3..5 hold one program each; track 6 is the remaining programs
   // together. A bus can mix several process trees of one program (two browser profiles) or of many
   // programs, so each tree is its own process capture inside one persistent private scene: one output
@@ -788,8 +1164,17 @@ private:
     std::map<uint32_t, obs_source*> roots;       // root pid -> its process capture
     std::map<uint32_t, uint64_t> root_created;   // root pid -> the creation time it was made for
     std::map<uint32_t, struct obs_scene_item*> root_items;
+    // How often a root's failed capture was made again since it last worked, and when (audio_auto.h).
+    struct RootRetry {
+      int tries = 0;
+      uint64_t last_ms = 0;
+    };
+    std::map<uint32_t, RootRetry> root_retry;
     bool failed = false;
     std::string error;
+    obs_volmeter* meter = nullptr;
+    std::atomic<float> pending_db{kAudioMeterSilenceDb};
+    std::atomic<float> level_db{kAudioMeterSilenceDb};
   };
   struct AutoBusRoot {
     AutoAudioRoot root;
@@ -801,8 +1186,19 @@ private:
   AutoLaneMemory auto_lane_memory_;
   AutoJournal auto_journal_;
   std::vector<AutoAudioSession> auto_sessions_;
+  std::vector<std::string> auto_device_endpoints_;
   std::string auto_game_exe_;   // the game whose picture is being captured, for a freed lane
   uint64_t auto_journal_at_ = 0;
+  obs_source* spare_ = nullptr;
+  int spare_tries_ = 0;
+  uint64_t spare_last_try_ms_ = 0;
+  uint64_t spare_last_ready_ms_ = 0;
+  LeakJournal leak_journal_;
+  SpareMute spare_mute_;
+  uint64_t spare_muted_at_ms_ = 0;    // the last pass that left the copy muted; 0: it was left open
+  StaleHeard stale_heard_;
+  uint32_t spare_left_out_ = 0;       // the root the backup copy leaves out instead of BuffrX; 0: BuffrX
+  uint64_t chime_journaled_ms_ = 0;   // the end of the last engine sound already kept out of the copy
   // The process table is walked only when the sessions that grouping reads have changed (audio_auto.h
   // auto_snapshot_due): a program arriving, leaving or relaunching, or a just-started one not in the
   // table yet. Grace expiry and a fader are answered from the snapshot already held.
@@ -815,8 +1211,12 @@ private:
   void sync_auto_bus(AutoAudioChannel& channel, const std::string& key, const std::string& exe,
                      const std::string& name, const std::vector<AutoBusRoot>& roots, double bus_volume,
                      bool bus_muted, uint32_t mixers);
+  void sync_spare_audio();
+  void release_spare_audio();
   void release_auto_channel(AutoAudioChannel& channel);
   void release_auto_audio();
+  AudibleFacts audible_facts(const AutoAudioSession& session,
+                             const std::map<uint32_t, AutoProcessNode>& nodes) const;
 
   static constexpr uint32_t kAudioAppCheckMs = 5000;   // a source that could not be made is retried this slowly
   static constexpr uint32_t kAudioHealthPollMs = 2000;  // get_hooked is read this often for the page's state
@@ -833,10 +1233,53 @@ private:
   AudioRoutingPlan manual_audio_plan_;
   obs_source* mic_noise_suppress_ = nullptr;
   obs_source* mic_noise_gate_ = nullptr;
+  obs_source* mic_limiter_ = nullptr;
+  double mic_gate_open_applied_ = 0.0;
+  double mic_gate_close_applied_ = 0.0;
+  bool mic_gate_applied_valid_ = false;
   obs_scene* scene_ = nullptr;
   // Canvas size chosen before the first obs_reset_video; the scene fits the source to it.
   int canvas_width_ = 0;
   int canvas_height_ = 0;
+  // Actual video/encoder facts for H3 HDR reporting. These are read back from libobs after success,
+  // never inferred from the requested mode. `hdr_native_active_` needs both halves verified.
+  bool hdr_video_verified_ = false;
+  bool hdr_encoder_verified_ = false;
+  bool hdr_native_active_ = false;
+  bool hdr_pending_ = false;
+  // Startup-only SDR layer when explicit HDR cannot start: config.dynamic_range stays "hdr";
+  // every internal rebuild uses SDR while this is true, until a later explicit apply clears it.
+  bool hdr_startup_sdr_layer_ = false;
+  std::string hdr_startup_sdr_reason_;
+  bool hdr_layer_internal_apply_ = false;
+  std::string hdr_policy_state_ = "allowed";
+  std::string hdr_policy_reason_;
+  // Auto's reading of the captured monitor's HDR state and when it last changed. Read only while mode is
+  // auto (tick and build), never on the window thread's other work.
+  bx::HdrAutoScreen hdr_auto_screen_ = bx::HdrAutoScreen::unknown;
+  uint64_t hdr_auto_screen_since_ms_ = 0;
+  uint64_t hdr_auto_screen_read_ms_ = 0;
+  bool hdr_auto_screen_read_ = false;
+  std::string hdr_auto_device_;
+  // Auto HDR could not start on this screen/config: it stays SDR with this reason until the reading or
+  // settings change, so the tick does not ask to switch again.
+  bool hdr_auto_failed_ = false;
+  std::string hdr_auto_failure_reason_;
+  std::atomic<bool> hdr_auto_replan_due_{false};
+  // Cached display-HDR capability, refreshed at most every 10 s from status queries only.
+  mutable bool hdr_display_supported_ = true;
+  mutable uint32_t hdr_display_checked_ms_ = 0;
+  std::string encoder_profile_;
+  bool actual_video_info_valid_ = false;
+  int actual_video_format_ = -1;
+  int actual_colorspace_ = -1;
+  int actual_range_ = -1;
+  int actual_canvas_width_ = 0;
+  int actual_canvas_height_ = 0;
+  int actual_output_width_ = 0;
+  int actual_output_height_ = 0;
+  int actual_fps_num_ = 0;
+  int actual_fps_den_ = 0;
 
   obs_encoder* video_encoder_ = nullptr;
   // The encoder libobs actually created, not the configured preference: "auto" is not an encoder.
@@ -922,13 +1365,16 @@ private:
   SessionEntry session_;
   std::string current_chunk_;
   uint32_t current_chunk_start_ms_ = 0;
-  // Chunks that are closed but whose files are not final yet, with the session each belongs to and when
-  // it was queued (for the deadline). The tick publishes a chunk after its session may already have
-  // closed, so the record names the session rather than trusting session_. recording_mutex_ guards them.
+  // Chunks that are closed but whose files are not final yet, with the session each belongs to, when
+  // it was queued (for the deadline) and whether its timeout or publish failure was logged. The tick
+  // publishes a chunk after its session may already have closed, so the record names the session
+  // rather than trusting session_. recording_mutex_ guards them.
   struct PendingChunk {
     std::string session_id;
     SessionChunk chunk;
     uint32_t since_ms = 0;
+    bool timeout_logged = false;
+    bool failure_logged = false;
   };
   std::vector<PendingChunk> pending_chunks_;
   static constexpr uint32_t kPendingPublishTimeoutMs = 5000;
@@ -988,6 +1434,7 @@ private:
   std::atomic<int> display_hz_{0};
   uint32_t display_hz_at_ = 0;
   bool governor_disabled_ = false;
+  bool speed_check_mode_ = false;
   int governor_step_ = 0;
   // The controller's state: the level table of the encoder that runs, where it is, and the one move waiting for the action worker.
   buffrx::ControllerState controller_;
@@ -1012,6 +1459,14 @@ private:
   bool encoder_frozen_told_ = false;
   std::atomic<uint32_t> fault_tick_{0};
   std::atomic<bool> encoder_death_pending_{false};
+  buffrx::DeviceResetRecovery device_reset_recovery_;
+  bool capture_device_invalid_ = false;
+  bool save_waits_for_picture() const;
+  void finish_saves_without_device();
+  std::atomic<bool> device_probe_pending_{false};
+  std::atomic<bool> device_probe_queued_{false};
+  bool capture_device_recovering() const;
+  HRESULT capture_device_removed_reason();
   void note_output_stop_code(long long code);
   uint32_t last_fault_ms() const;
   // Video that will not start is retried with a backoff (driver_fault.h), and the person is told once each way.
@@ -1025,8 +1480,11 @@ private:
   std::string ladder_path_;
   std::atomic<bool> ladder_due_{false};
   std::atomic<bool> ladder_pending_{false};  // a second death was seen; the step waits for the driver and for a recording
-  std::string gpu_identity_;  // GPU name and driver version, read once at start
-  int video_adapter_index_ = -1;         // the DXGI adapter libobs was given (configure_video)
+  std::string gpu_identity_;  // GPU name and driver version of the card libobs draws on
+  int video_adapter_index_ = -1;         // actual device's index at the last video reset, or unknown
+  uint32_t video_adapter_luid_low_ = 0;
+  int32_t video_adapter_luid_high_ = 0;
+  bool video_adapter_luid_known_ = false;
   std::string video_adapter_reason_;     // why that one, in words, for the compatibility report
   std::string ladder_key_now() const { return buffrx::ladder_key(gpu_identity_, "", config_.codec, config_.encoder); }
   int ladder_rung_now() const { return !ladder_key_.empty() && ladder_key_ == ladder_key_now() ? ladder_rung_ : 0; }
@@ -1038,6 +1496,57 @@ private:
   std::atomic<bool> encoder_swapping_{false};
   // Only while a swap that failed twice writes the ring out before the rebuild: the ring holds footage though its output is down.
   bool ring_kept_for_salvage_ = false;
+  bool no_picture_logged_ = false;  // the running buffer has a source that delivers nothing (watchdog)
+  uint32_t ring_fault_since_ = 0;    // when a dead encoder's footage was found kept (poll_ring_fault)
+  bool restart_after_fault_ = false;  // the next start by the watchdog is a restart the person is told about
+  bool ring_call(const char* name, const char* flag = nullptr, bool* value = nullptr) const;
+  void stop_replay(bool force);
+  void poll_ring_fault(uint32_t now);
+  // Encoder failover (encoder_failover.h, plan 011 A3).
+  buffrx::StartFailures start_failures_;
+  std::vector<buffrx::RefusedEncoder> refused_encoders_;  // would not start, this session, at this size, rate and range
+  bool refuse_step_ = false;            // the pending step is for an encoder that will not start, not for one that died
+  bool every_encoder_failed_ = false;   // the CPU encoder failed too: retried once a minute, said once
+  bool every_encoder_told_ = false;
+  bool reask_encoders_ = false;         // "try again" was pressed under a recording or a save: the next step asks every encoder again
+  std::string encoder_crash_reason_;    // this card's encoder closed BuffrX twice as it started
+  std::atomic<bool> encoder_spent_{false};  // it died in use: libobs cannot start that object again (renew_video_encoder)
+  std::atomic<uint64_t> encoder_start_number_{0};
+  bool death_waiting_ = false;          // a death seen while the driver was coming back, counted once it has
+  std::string death_id_;
+  uint64_t death_start_ = 0;
+  uint32_t record_retry_ms_ = 0;
+  uint64_t run_frames_ = 0;             // the watchdog's view of the current run
+  buffrx::SilenceWatch silence_watch_, recording_silence_watch_;
+  bool end_silent_encoder(obs_encoder* encoder, buffrx::SilenceWatch& watch, bool rendering, uint32_t now);
+  uint64_t run_rendered_ = 0;
+  uint32_t run_render_ms_ = 0;
+  bool encoder_stuck_told_ = false;
+  // Pictures wider than hardware H.264 takes (plan 011 A4): another codec, or a scale to 4096, as a layer.
+  std::string render_vendor() const;
+  mutable GpuLuid render_vendor_for_{};
+  mutable std::string render_vendor_;
+  std::vector<std::string> hardware_ids(const Config& config, const std::string& codec) const;
+  buffrx::WidePlan wide_plan(const Config& config) const;
+  Config with_wide_plan(Config config) const;
+  bool h264_too_wide() const;  // Settings shows H.264 locked: hardware records, and the picture asked for is wider than it takes
+  std::string wide_told_;     // what the last notice about it said, so it is said once
+  bool wide_notice_ = false;  // the waiting notice is about the width: it explains more than "the encoder changed"
+  buffrx::RefusedEncoder refusal_key(const std::string& id, const Config& config) const;
+  bool renew_video_encoder(std::string& error);
+  void count_encoder_start();
+  void watch_encoder_start(uint32_t now);
+  void read_ladder(const std::string& gpu);
+  void read_encoder_crashes();
+  void note_processor_recording();
+  uint32_t encoder_started_ms_ = 0;     // a hardware encoder started a moment ago (watch_encoder_start)
+  bool processor_checked_ = false;      // this run has looked whether to say that the processor records
+  void note_encoder_start_failed();
+  bool encoder_step_waiting() const { return (ladder_pending_ || ladder_due_) && !manual_recording_active(); }
+ public:
+  // The person asks again (a stop and a start), or the PC woke: every encoder gets another chance.
+  void retry_refused_encoders(bool rebuild = false);
+ private:
   // The next swap's request: effort step in the low 8 bits, frame-rate divisor above them; -1 when none.
   std::atomic<int> encoder_swap_due_{-1};
   // The frame-rate lever (plan 008): the encoder keeps every n-th picture (obs_encoder_set_frame_rate_divisor). 1 is the canvas's own rate.
@@ -1053,6 +1562,7 @@ private:
     // take what was due, times the disk part was given up at the ceiling, and packets the last save left out (an unreadable disk part).
     int64_t ram_bytes = 0, disk_bytes = 0, spilled_bytes = 0, state = 0, stalled = 0, backstop = 0, skipped = 0;
     int64_t chunk_bytes = 0, deduped_bytes = 0, chunks_linked = 0, chunks_waiting = 0, epoch = 0, swaps = 0;
+    bool save_waiting = false;  // a save was asked for and its first packet has not come
   };
   RingInfo ring_info() const;
   uint32_t last_restart_tick_ = 0;
@@ -1072,9 +1582,13 @@ private:
     bool salvage = false;
     std::string salvage_reason;       // "the capture froze", for the log and the record
     int salvage_ring_seconds = 0;     // what the ring held when the fault was seen
+    SpareDecision spare;              // the spare decision for the span this save covers
   };
   // The library folder the current capture files into (see library.h for the layout).
   std::string capture_folder() const;
+  // The game on screen (or seen within the buffer's span) while the picture is a display capture: it names the folder of what is
+  // saved, so every game does not land in one "Desktop" folder. Set by the tick under the engine lock; empty means Desktop.
+  std::string folder_subject_;
   bool follow_display_ = false;  // the follow layer (set_capture_follow)
   std::vector<SaveRequest> save_queue_;
   uint32_t last_save_tick_ = 0;
@@ -1103,6 +1617,8 @@ private:
   // away; it never joins. Two clips deep is the ceiling; past it the clip stays in the clips root,
   // untrimmed and listed, and the person is told — a remux never runs on the tick.
   WorkQueue<PendingSave> save_worker_{2};
+  // A manual recording's spare decision remuxes the finished file off the tick, one at a time.
+  WorkQueue<RecordingRemux> remux_worker_{4};
 
   // Stats sampling.
   uint64_t last_tick_frames_ = 0;
@@ -1119,12 +1635,20 @@ private:
   std::atomic<bool> audio_meters_active_{false};
   std::atomic<float> desktop_level_db_{-100.0f};
   std::atomic<float> mic_level_db_{-100.0f};
+  std::atomic<float> desktop_last_db_{kAudioMeterSilenceDb};
+  std::atomic<float> mic_last_db_{kAudioMeterSilenceDb};
   // Written by the window thread, read by pipe threads: atomics like their raw inputs above.
   std::atomic<float> level_desktop_{0.0f};
   std::atomic<float> level_mic_{0.0f};
   // The device each live source is bound to: a fader move must not recreate it.
   std::string desktop_device_;
   std::string mic_device_;
+  void detach_mic_watch();
+  std::atomic<uint32_t> mic_packets_{0};
+  uint32_t seen_mic_packets_ = 0;
+  StallClock mic_clock_;
+  bool mic_retry_ = false;
+  uint32_t mic_retry_started_ = 0;
 
   // Cached enumeration results: the Win32 walk over every top-level window is not free, and the
   // pickers poll while open, so results are cached and refreshed on demand instead.
@@ -1135,7 +1659,8 @@ private:
     std::vector<AudioDeviceInfo> audio_outputs;
     uint32_t windows_at = 0;
     uint32_t games_at = 0;
-    uint32_t audio_at = 0;
+    uint32_t audio_inputs_at = 0;
+    uint32_t audio_outputs_at = 0;
   } enum_cache_;
   static constexpr uint32_t kEnumCacheTtlMs = 1000;
 };
@@ -1147,5 +1672,9 @@ bool write_screenshot(obs_source* source, const std::string& path, bool jpeg, st
 // The two files of the compatibility report (plan 009) in `data_root`, overwritten. `file` is the JSON's path, `summary` the text.
 bool write_compat_report(const std::string& data_root, const CompatFacts& facts, std::string& file, std::string& summary,
                          std::string& error);
+
+// The bug report's machine section: processor, memory, free space, screens and the format of every sound device (no names,
+// no paths). `clips_dir` is only asked for its free space.
+std::string support_machine_text(const std::string& data_root, const std::string& clips_dir);
 
 }  // namespace bx

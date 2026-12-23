@@ -1,4 +1,6 @@
-﻿#include "link.h"
+﻿// Every BX_LOG_* in this file belongs to the share log (shared/log.h).
+#define BX_LOG_AREA "share"
+#include "link.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -795,7 +797,9 @@ void LinkService::on_event(const Json& event) {
         const std::string poster = event["poster"].as_string();
         if (!poster.empty() && receive.thumbnail.empty()) {
           std::vector<uint8_t> bytes;
-          if (base64url_decode(poster, bytes) && bytes.size() > 128 && bytes.size() <= 40000) {
+          // The sender chose these bytes: only a JPEG is kept, or FFmpeg would pick a reader by their content.
+          if (base64url_decode(poster, bytes) && bytes.size() > 128 && bytes.size() <= 40000 &&
+              received_image_ok("poster.jpg", bytes.data(), bytes.size())) {
             const std::string shot = data_root_ + "\\incoming\\" + receive.id + ".jpg";
             HANDLE handle = CreateFileA(shot.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                         FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -977,7 +981,7 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
   }
   if (failure.empty()) {
     // Keep the sender provenance in the folder, including after a rename or restart.
-    const std::string folder = base + "\\Shared with me";
+    const std::string folder = base + "\\" + kReceivedFolder;
     CreateDirectoryA(base.c_str(), nullptr);
     CreateDirectoryA(folder.c_str(), nullptr);
     const size_t dot = name.find_last_of('.');

@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "../shared/files.h"
@@ -113,7 +114,7 @@ bool encode_image_wic(const uint8_t* bgra, int width, int height, const std::str
   return ok;
 }
 
-bool write_screenshot(obs_source* source, const std::string& path, bool jpeg, std::string& error) {
+bool capture_screenshot_pixels(obs_source* source, CapturedScreenshot& shot, std::string& error) {
   if (!source) {
     error = "no capture source";
     return false;
@@ -173,7 +174,27 @@ bool write_screenshot(obs_source* source, const std::string& path, bool jpeg, st
     error = "the frame could not be read back";
     return false;
   }
-  return encode_image_wic(bgra.data(), static_cast<int>(width), static_cast<int>(height), path, jpeg, error);
+  shot.bgra = std::move(bgra);
+  shot.width = width;
+  shot.height = height;
+  return true;
+}
+
+bool write_captured_screenshot(const CapturedScreenshot& shot, std::string& error) {
+  if (shot.bgra.empty() || shot.width == 0 || shot.height == 0) {
+    error = "no image data";
+    return false;
+  }
+  return encode_image_wic(shot.bgra.data(), static_cast<int>(shot.width), static_cast<int>(shot.height), shot.path,
+                          shot.jpeg, error);
+}
+
+bool write_screenshot(obs_source* source, const std::string& path, bool jpeg, std::string& error) {
+  CapturedScreenshot shot;
+  shot.path = path;
+  shot.jpeg = jpeg;
+  if (!capture_screenshot_pixels(source, shot, error)) return false;
+  return write_captured_screenshot(shot, error);
 }
 
 }  // namespace bx

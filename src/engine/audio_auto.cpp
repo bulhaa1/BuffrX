@@ -7,6 +7,7 @@
 #endif
 
 #include "audio_auto.h"
+#include "audio_router.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -42,17 +43,6 @@ std::string narrow(const wchar_t* text) {
   return out;
 }
 
-// The executables BuffrX itself plays sound through. The sharing helper and the muxer are separate
-// processes that link this product; a clip must never record them.
-bool own_name(const std::string& exe) {
-  const std::string name = lower_ascii(file_name_of(exe));
-  // Every product binary is buffrx-*: the engine, the editor, the sharing helper and this probe's own
-  // renamed copies. The muxer is OBS's own helper, which libobs starts with this engine.
-  return name.rfind("buffrx-", 0) == 0 && name.size() > 7 && name.compare(name.size() - 4, 4, ".exe") == 0
-             ? true
-             : name == "obs-ffmpeg-mux.exe" || name == "ffmpeg-mux.exe";
-}
-
 struct Group {
   std::string key;
   std::string exe;
@@ -60,6 +50,7 @@ struct Group {
   std::vector<AutoAudioRoot> roots;  // every disjoint process tree of this executable
   bool active = false;
   uint64_t changed_ms = 0;
+  bool device_recorded = false;
   AutoAudioPref pref;
 };
 
@@ -83,12 +74,19 @@ bool pid_in_tree(const std::map<uint32_t, AutoProcessNode>& nodes, uint32_t root
   return false;
 }
 
-// The first process below `root` whose sound this capture must not carry: an excluded program, or one of
-// BuffrX's own players. A process-loopback source takes the whole tree below its root and Windows cannot
-// subtract one descendant from it (audio_auto.h), so the root is refused rather than recording it.
-const AutoProcessNode* forbidden_descendant(const std::map<uint32_t, AutoProcessNode>& nodes,
-                                            const std::map<uint32_t, std::vector<uint32_t>>& children,
-                                            const AutoAudioPrefs& prefs, uint32_t root, bool& own) {
+// The first process below `root` whose sound this capture must not carry: a blocked target (BuffrX's own
+// playback, the Windows audio host or a known audio router), or an excluded program. A process-loopback
+// source takes the whole tree below its root and Windows cannot subtract one descendant from it
+// (audio_auto.h), so the root is refused rather than recording it.
+struct BlockedDescendant {
+  const AutoProcessNode* node = nullptr;
+  AudioTargetKind kind = AudioTargetKind::allowed;
+  std::string router;
+};
+
+BlockedDescendant forbidden_descendant(const std::map<uint32_t, AutoProcessNode>& nodes,
+                                       const std::map<uint32_t, std::vector<uint32_t>>& children,
+                                       const AutoAudioPrefs& prefs, uint32_t root) {
   std::vector<uint32_t> stack = children.count(root) != 0 ? children.at(root) : std::vector<uint32_t>();
   std::set<uint32_t> seen;
   while (!stack.empty()) {
@@ -97,24 +95,58 @@ const AutoProcessNode* forbidden_descendant(const std::map<uint32_t, AutoProcess
     if (!seen.insert(pid).second) continue;
     const auto found = nodes.find(pid);
     if (found == nodes.end()) continue;
-    if (auto_own_executable(found->second.exe)) {
-      own = true;
-      return &found->second;
+    const AudioTargetKind kind = audio_target_kind(found->second.exe);
+    if (kind != AudioTargetKind::allowed) {
+      BlockedDescendant out;
+      out.node = &found->second;
+      out.kind = kind;
+      if (kind == AudioTargetKind::virtual_mixer) out.router = audio_router_name(found->second.exe);
+      return out;
     }
     const auto pref = prefs.find(auto_pref_key(found->second.exe));
     if (pref != prefs.end() && pref->second.excluded) {
-      own = false;
-      return &found->second;
+      BlockedDescendant out;
+      out.node = &found->second;
+      return out;
     }
     const auto below = children.find(pid);
     if (below != children.end()) stack.insert(stack.end(), below->second.begin(), below->second.end());
   }
-  return nullptr;
+  return {};
 }
 
 }  // namespace
 
-std::string auto_pref_key(const std::string& exe) { return lower_ascii(file_name_of(exe)); }
+bool auto_pid_in_tree(const std::map<uint32_t, AutoProcessNode>& nodes, uint32_t root, uint32_t pid) {
+  return pid_in_tree(nodes, root, pid);
+}
+
+uint32_t auto_spare_leave_out(const std::vector<AutoProcessNode>& processes, const std::set<std::string>& excluded,
+                              uint32_t self) {
+  if (excluded.empty()) return 0;
+  std::map<uint32_t, AutoProcessNode> nodes;
+  for (const AutoProcessNode& node : processes) nodes[node.pid] = node;
+  uint32_t found = 0;
+  for (const AutoProcessNode& node : processes) {
+    const std::string key = audio_exe_key(node.exe);
+    if (!excluded.count(key)) continue;
+    const auto parent = nodes.find(node.parent_pid);
+    if (parent != nodes.end() && parent->first != node.pid && valid_parent(node, parent->second) &&
+        audio_exe_key(parent->second.exe) == key)
+      continue;  // not the top of its tree
+    if (found) return 0;
+    found = node.pid;
+  }
+  if (!found || pid_in_tree(nodes, found, self)) return 0;
+  // Leaving a tree out leaves out everything under it: a launcher's games must not go with the launcher.
+  const std::string key = audio_exe_key(nodes[found].exe);
+  for (const AutoProcessNode& node : processes) {
+    if (audio_exe_key(node.exe) != key && pid_in_tree(nodes, found, node.pid)) return 0;
+  }
+  return found;
+}
+
+std::string auto_pref_key(const std::string& exe) { return audio_exe_key(exe); }
 
 double auto_volume(double value) {
   if (!std::isfinite(value)) return 1.0;
@@ -129,20 +161,20 @@ std::string auto_display_name(const std::string& exe) {
   return name;
 }
 
-bool auto_own_executable(const std::string& exe) { return own_name(exe); }
+bool auto_own_executable(const std::string& exe) { return audio_own_exe(exe); }
 
 bool auto_own_process(const AutoProcessNode& node, const std::map<uint32_t, AutoProcessNode>& nodes) {
   uint32_t pid = node.pid;
   for (int depth = 0; depth < 64 && pid != 0; ++depth) {
     const auto found = nodes.find(pid);
     if (found == nodes.end()) break;
-    if (own_name(found->second.exe)) return true;
+    if (audio_own_exe(found->second.exe)) return true;
     if (found->second.parent_pid == pid) break;
     const auto parent = nodes.find(found->second.parent_pid);
     if (parent == nodes.end() || !valid_parent(found->second, parent->second)) break;
     pid = found->second.parent_pid;
   }
-  return own_name(node.exe);
+  return audio_own_exe(node.exe);
 }
 
 bool auto_error_is_unsupported(const std::string& error) {
@@ -260,11 +292,31 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
     if (session.system_sounds || session.pid == 0) continue;
     if (!watched_session_visible(session.active, session.changed_ms, inputs.now_ms, inputs.grace_ms)) continue;
     std::string exe = session.exe;
-    const auto own = nodes.find(session.pid);
-    if (exe.empty() && own != nodes.end()) exe = own->second.exe;
+    const auto found_node = nodes.find(session.pid);
+    // The session names the program at creation time. If the PID in the snapshot now runs another
+    // executable, the id was reused: never attach the old session to the new process.
+    if (!session.exe.empty() && found_node != nodes.end() && !found_node->second.exe.empty() &&
+        auto_pref_key(session.exe) != auto_pref_key(found_node->second.exe)) {
+      continue;
+    }
+    if (exe.empty() && found_node != nodes.end()) exe = found_node->second.exe;
+    if (exe.empty()) continue;
+    // A router's own exe is the replay source, not another app to capture. It gets no group, no lane and no
+    // place in Other audio; the page names it so the doubled sound is explained (audio_router.h). The
+    // Windows audio host and BuffrX's own players are skipped without a lane, warning or router report.
+    const AudioTargetKind target = audio_target_kind(exe);
+    if (target == AudioTargetKind::virtual_mixer) {
+      const std::string name = audio_router_name(exe);
+      if (std::find(plan.left_out_routers.begin(), plan.left_out_routers.end(), name) ==
+          plan.left_out_routers.end()) {
+        plan.left_out_routers.push_back(name);
+      }
+      continue;
+    }
+    if (target != AudioTargetKind::allowed) continue;
     const std::string key = auto_pref_key(exe);
     if (key.empty()) continue;
-    AutoProcessNode node = own != nodes.end() ? own->second : AutoProcessNode{session.pid, 0, exe, 0};
+    AutoProcessNode node = found_node != nodes.end() ? found_node->second : AutoProcessNode{session.pid, 0, exe, 0};
     if (auto_own_process(node, nodes)) continue;
 
     // The root is the topmost ancestor with the same executable. Climbing into a different program is
@@ -290,6 +342,11 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
       group.exe = exe;
       group.name = auto_display_name(exe);
       group.changed_ms = session.changed_ms;
+    }
+    if (inputs.group_layout && !session.endpoint_id.empty() &&
+        std::find(inputs.device_endpoints.begin(), inputs.device_endpoints.end(), session.endpoint_id) !=
+            inputs.device_endpoints.end()) {
+      group.device_recorded = true;
     }
     group.active = group.active || session.active;
     group.changed_ms = std::min(group.changed_ms, session.changed_ms);
@@ -318,27 +375,32 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
     group.roots = std::move(kept);
   }
 
+  if (inputs.group_layout) {
+    for (auto& [key, group] : grouped) {
+      (void)key;
+      if (group.device_recorded) group.roots.clear();
+    }
+  }
   std::vector<Group> groups;
   groups.reserve(grouped.size());
   for (auto& [key, group] : grouped) {
     (void)key;
-    if (!group.roots.empty()) groups.push_back(std::move(group));
+    if (!group.roots.empty() || (inputs.group_layout && group.device_recorded)) groups.push_back(std::move(group));
   }
   std::stable_sort(groups.begin(), groups.end(), [](const Group& left, const Group& right) {
     if (left.changed_ms != right.changed_ms) return left.changed_ms < right.changed_ms;
     return left.key < right.key;
   });
 
-  // A tree known to hold an excluded program, or one of BuffrX's own players, is not captured: Windows'
-  // process loopback cannot subtract one descendant. A newly spawned child can be heard until the next
-  // snapshot discovers it; the API cannot enforce this decision atomically.
+  // A tree known to hold a blocked target, an excluded program or one of BuffrX's own players is not
+  // captured: Windows' process loopback cannot subtract one descendant. A newly spawned child can be
+  // heard until the next snapshot discovers it; the API cannot enforce this decision atomically.
   std::set<std::string> blocked;
   for (Group& group : groups) {
     std::vector<AutoAudioRoot> kept;
     for (const AutoAudioRoot& root : group.roots) {
-      bool own = false;
-      const AutoProcessNode* leak = forbidden_descendant(nodes, children, inputs.prefs, root.pid, own);
-      if (!leak) {
+      const BlockedDescendant leak = forbidden_descendant(nodes, children, inputs.prefs, root.pid);
+      if (!leak.node) {
         kept.push_back(root);
         continue;
       }
@@ -347,16 +409,30 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
         entry.exe = group.exe;
         entry.name = group.name;
         entry.state = "blocked";
-        entry.error = own ? "Not captured: BuffrX's own playback runs inside its process tree"
-                          : "Not captured: " + auto_display_name(leak->exe) +
-                                " is excluded and runs inside its process tree";
+        switch (leak.kind) {
+          case AudioTargetKind::own:
+            entry.error = "Not captured: BuffrX's own playback runs inside its process tree";
+            break;
+          case AudioTargetKind::windows_audio_host:
+            entry.error = "Not captured: Windows audio host (audiodg.exe) runs inside this process tree";
+            break;
+          case AudioTargetKind::virtual_mixer:
+            entry.error = "Not captured: " + leak.router + " replays every app's sound inside this process tree";
+            break;
+          case AudioTargetKind::allowed:
+            entry.error = "Not captured: " + auto_display_name(leak.node->exe) +
+                          " is excluded and runs inside its process tree";
+            break;
+        }
         plan.uncaptured.push_back(std::move(entry));
       }
     }
     group.roots = std::move(kept);
   }
   groups.erase(std::remove_if(groups.begin(), groups.end(),
-                              [](const Group& group) { return group.roots.empty(); }),
+                              [&inputs](const Group& group) {
+                                return group.roots.empty() && !(inputs.group_layout && group.device_recorded);
+                              }),
                groups.end());
 
   // Two process captures must never carry the same PCM. A process-loopback source takes the whole tree
@@ -381,9 +457,220 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
     group.roots = std::move(kept);
   }
   groups.erase(std::remove_if(groups.begin(), groups.end(),
-                              [](const Group& group) { return group.roots.empty(); }),
+                              [&inputs](const Group& group) {
+                                return group.roots.empty() && !(inputs.group_layout && group.device_recorded);
+                              }),
                groups.end());
 
+  if (inputs.group_layout) {
+    const auto visible_session = [&inputs](const AutoAudioSession& session) {
+      return watched_session_visible(session.active, session.changed_ms, inputs.now_ms, inputs.grace_ms);
+    };
+    const auto state_for_key = [&inputs, &visible_session, &nodes](const std::string& key) -> std::string {
+      bool visible = false;
+      bool active = false;
+      for (const AutoAudioSession& session : inputs.sessions) {
+        if (!visible_session(session)) continue;
+        std::string exe = session.exe;
+        if (exe.empty()) {
+          const auto found = nodes.find(session.pid);
+          if (found != nodes.end()) exe = found->second.exe;
+        }
+        const bool matches = key == kWindowsSoundsKey
+                                 ? session.system_sounds
+                                 : (!session.system_sounds && session.pid != 0 && auto_pref_key(exe) == key);
+        if (!matches) continue;
+        visible = true;
+        if (session.active) {
+          active = true;
+          break;
+        }
+      }
+      if (active) return "connected";
+      return visible ? "waiting" : "closed";
+    };
+
+    for (const auto& [key, pref] : inputs.prefs) {
+      if (!pref.excluded) continue;
+      AutoAudioApp entry;
+      entry.key = key;
+      entry.exe = key == kWindowsSoundsKey ? std::string() : key;
+      entry.name = key == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(key);
+      entry.state = state_for_key(key);
+      plan.removed.push_back(std::move(entry));
+    }
+    std::sort(plan.removed.begin(), plan.removed.end(),
+              [](const AutoAudioApp& left, const AutoAudioApp& right) { return left.key < right.key; });
+
+    const auto make_lane_app = [&inputs](const Group& group, double volume, bool muted) {
+      AutoAudioApp app;
+      app.key = group.key;
+      app.game = !inputs.game_exe.empty() && group.key == auto_pref_key(inputs.game_exe);
+      app.exe = group.exe;
+      app.name = group.name;
+      app.state = state_of(group.active);
+      app.pid = group.roots.empty() ? 0 : group.roots.front().pid;
+      app.volume = volume;
+      app.muted = muted;
+      app.roots = group.roots;
+      app.capturable = !group.device_recorded;
+      if (group.device_recorded) app.note = "Recorded with its output device";
+      return app;
+    };
+
+    const Group* game_lane = nullptr;
+    const std::string game_key = inputs.game_exe.empty() ? std::string() : auto_pref_key(inputs.game_exe);
+    if (inputs.group_game_track && !game_key.empty()) {
+      for (const Group& group : groups) {
+        if (group.device_recorded) continue;
+        if (group.key == game_key && group.pref.place != "desktop") {
+          game_lane = &group;
+          break;
+        }
+      }
+    }
+    const Group* own_lane = nullptr;
+    for (const Group& group : groups) {
+      if (!inputs.group_app_track) break;
+      if (group.device_recorded) continue;
+      if (&group == game_lane || group.pref.place != "own") continue;
+      if (own_lane == nullptr || group.key < own_lane->key) own_lane = &group;
+    }
+    const AutoAudioPref* closed_own = nullptr;
+    std::string closed_own_key;
+    if (inputs.group_app_track && own_lane == nullptr) {
+      for (const auto& [key, pref] : inputs.prefs) {
+        if (pref.excluded || pref.place != "own") continue;
+        bool has_group = false;
+        for (const Group& group : groups) {
+          if (group.key == key) {
+            has_group = true;
+            break;
+          }
+        }
+        if (!has_group) {
+          closed_own = &pref;
+          closed_own_key = key;
+          break;
+        }
+      }
+    }
+
+    bool sounds_visible = false;
+    bool sounds_active = false;
+    for (const AutoAudioSession& session : inputs.sessions) {
+      if (!session.system_sounds || !visible_session(session)) continue;
+      sounds_visible = true;
+      if (session.active) sounds_active = true;
+    }
+    const auto sounds_it = inputs.prefs.find(kWindowsSoundsKey);
+    const bool sounds_excluded = sounds_it != inputs.prefs.end() && sounds_it->second.excluded;
+    const auto make_sounds_app = [&inputs, &sounds_it]() {
+      AutoAudioApp app;
+      app.key = kWindowsSoundsKey;
+      app.name = "Windows sounds";
+      app.capturable = false;
+      if (sounds_it != inputs.prefs.end()) {
+        app.volume = auto_volume(sounds_it->second.volume);
+        app.muted = sounds_it->second.muted;
+      }
+      return app;
+    };
+
+    AutoAudioLane desktop;
+    desktop.track = 3;
+    desktop.name = "Desktop";
+    desktop.other = true;
+    desktop.volume = auto_volume(inputs.other_volume);
+    desktop.muted = inputs.other_muted;
+    for (const Group& group : groups) {
+      if (!group.device_recorded && (&group == game_lane || &group == own_lane)) continue;
+      AutoAudioApp app = make_lane_app(group, auto_volume(group.pref.volume), group.pref.muted);
+      if (!group.device_recorded && group.pref.place == "own" && inputs.group_app_track)
+        app.note = "Only one app can have its own track";
+      desktop.apps.push_back(std::move(app));
+    }
+    if (sounds_visible && !sounds_excluded) {
+      AutoAudioApp app = make_sounds_app();
+      app.state = sounds_active ? "connected" : "waiting";
+      desktop.apps.push_back(std::move(app));
+    }
+    std::set<std::string> group_keys;
+    for (const Group& group : groups) group_keys.insert(group.key);
+    for (const auto& [key, pref] : inputs.prefs) {
+      if (pref.excluded || (pref.place == "own" ? inputs.group_app_track : !pref.pinned)) continue;
+      if (group_keys.count(key) != 0) continue;
+      AutoAudioApp app;
+      app.key = key;
+      app.exe = key == kWindowsSoundsKey ? std::string() : key;
+      app.name = key == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(key);
+      app.state = "closed";
+      app.volume = auto_volume(pref.volume);
+      app.muted = pref.muted;
+      desktop.apps.push_back(std::move(app));
+    }
+    if (!inputs.desktop_on) {
+      for (AutoAudioApp& app : desktop.apps) {
+        if (app.state == "closed") continue;
+        if (app.key != kWindowsSoundsKey) {
+          const auto pref = inputs.prefs.find(app.key);
+          if (pref != inputs.prefs.end() && pref->second.place == "selected") continue;
+        }
+        app.roots.clear();
+        app.pid = 0;
+        app.capturable = false;
+        app.state = "off";
+        app.note = "Sound is off";
+      }
+    }
+    bool any_connected = false;
+    bool any_roots = false;
+    for (const AutoAudioApp& app : desktop.apps) {
+      any_connected = any_connected || app.state == "connected";
+      any_roots = any_roots || !app.roots.empty();
+    }
+    desktop.state = any_connected ? "connected" : (any_roots ? "waiting" : "closed");
+    plan.lanes.push_back(std::move(desktop));
+
+    const auto add_group_lane = [&plan, &make_lane_app](const Group& group, int track) {
+      AutoAudioLane lane;
+      lane.track = track;
+      lane.exe = group.exe;
+      lane.name = group.name;
+      lane.state = state_of(group.active);
+      lane.pid = group.roots.front().pid;
+      lane.roots = group.roots;
+      lane.volume = auto_volume(group.pref.volume);
+      lane.muted = group.pref.muted;
+      lane.other = false;
+      lane.apps.push_back(make_lane_app(group, lane.volume, lane.muted));
+      plan.lanes.push_back(std::move(lane));
+    };
+    if (game_lane != nullptr) add_group_lane(*game_lane, 4);
+    if (own_lane != nullptr) {
+      add_group_lane(*own_lane, 5);
+    } else if (closed_own != nullptr) {
+      AutoAudioLane lane;
+      lane.track = 5;
+      lane.exe = closed_own_key == kWindowsSoundsKey ? std::string() : closed_own_key;
+      lane.name = closed_own_key == kWindowsSoundsKey ? std::string("Windows sounds")
+                                                       : auto_display_name(closed_own_key);
+      lane.state = "closed";
+      lane.volume = auto_volume(closed_own->volume);
+      lane.muted = closed_own->muted;
+      lane.other = false;
+      AutoAudioApp app;
+      app.key = closed_own_key;
+      app.exe = lane.exe;
+      app.name = lane.name;
+      app.state = "closed";
+      app.volume = lane.volume;
+      app.muted = lane.muted;
+      lane.apps.push_back(std::move(app));
+      plan.lanes.push_back(std::move(lane));
+    }
+    return plan;
+  }
 
   // Forgetting a program that is gone frees its lane for the next arrival. A program still present keeps
   // its lane; nothing already captured is moved because another program started.
@@ -445,6 +732,7 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
     lane.muted = group->pref.muted;
     lane.other = false;
     AutoAudioApp app;
+    app.key = group->key;
     app.exe = group->exe;
     app.name = group->name;
     app.state = lane.state;
@@ -467,6 +755,7 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
     bool any_waiting = false;
     for (const Group* group : other) {
       AutoAudioApp app;
+      app.key = group->key;
       app.exe = group->exe;
       app.name = group->name;
       app.state = state_of(group->active);
@@ -492,6 +781,8 @@ void AutoJournal::observe(const AutoAudioPlan& plan, uint64_t now_ms) {
   std::map<int, std::string> next;
   for (const AutoAudioLane& lane : plan.lanes) {
     if (lane.track < 3 || lane.track > 6) continue;
+    // A track kept for an app that is not running carries no sound: a clip must not name it.
+    if (!lane.other && lane.state == "closed") continue;
     std::string name = lane.name;
     if (lane.other && !lane.apps.empty()) {
       // Other audio's title stays one name; its members are reported by the status, not the sidecar.

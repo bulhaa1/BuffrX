@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "../library_layout.h"
 #include "ui_store.h"
 
 namespace bx::ui {
@@ -124,8 +125,9 @@ inline bool starts_with(const std::string& value, const char* head) { return val
 
 // What saved a clip, from where the engine files it and the name it gives it.
 inline ActionKind clip_action_kind(const UiMedia& item) {
-  if (item.folder == "Edits") return ActionKind::edit;
-  if (item.folder == "Shared with me") return ActionKind::received;
+  // An edit sits beside its clip and is told by its name ("<clip> (edit)"); the Edits folder is how older builds filed them.
+  if (item.folder == "Edits" || is_edit_stem(item.name)) return ActionKind::edit;
+  if (item.folder == "Received" || item.folder == "Shared with me") return ActionKind::received;
   if (item.folder == "Recordings" || starts_with(item.name, "Recording ")) return ActionKind::record_stop;
   if (starts_with(item.name, "BuffrX ")) return ActionKind::timeline_clip;  // timeline.save's own name
   return ActionKind::clip;

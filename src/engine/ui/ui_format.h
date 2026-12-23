@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../../shared/json.h"
+#include "../game_only.h"
 #include "../hotkey_defaults.h"
 
 namespace bx::ui {
@@ -19,8 +20,13 @@ std::string format_duration(double seconds);  // "0:42", "1:02:03"
 std::string format_span(double seconds);      // "45s", "2m", "1m 30s"
 std::string format_ago(int64_t unix_seconds, int64_t now_unix_seconds);  // "5 seconds ago", "1 month ago"
 std::string format_bytes(double bytes);       // "12 kb", "34 mb", "1.25 gb", "12.3 gb"
-// A file time as a person reads it: the time of day today, "Yesterday", else "Oct 12".
-std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds);
+// Whether a status capture_method names a source: it reads "none" or "pending" while nothing delivers.
+bool capture_delivers(const std::string& method);
+// A file time as a person reads it: the time of day today, "Yesterday", else "Oct 12". `with_time` adds the time of day to
+// the older ones, for a row whose title no longer carries the file's stamp.
+std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds, bool with_time = false);
+// A file stem without its stamp, as the editor's library titles it: "Replay 2026-11-03 22-34-28 (1)" is "Replay".
+std::string short_title(const std::string& stem);
 
 std::string short_path(const std::string& path, size_t max_bytes = 46);  // "C:\Users…\Clips"
 std::string file_name(const std::string& path);
@@ -67,6 +73,10 @@ struct StatusLine {
   std::string text;
 };
 StatusLine status_line(const Json& status, bool connected);
+
+// Games only as the quick panel, the title bar and the buffer pane say it: one answer for all three, from the status
+// (`buffer_state`, `game_wait`) and the config (`game_only`, `auto_game_capture`).
+buffrx::GameOnlyShow game_only_state(const Json& status, const Json& config);
 
 // Why a new clip or screenshot name is refused, or "" when it is fine (Windows' rules).
 std::string rename_problem(const std::string& name);

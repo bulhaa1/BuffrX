@@ -1,7 +1,5 @@
-// Which source delivers the picture while the Timeline records. A rule of its own because the answer
-// depends on three things the tick knows and nothing else: whether the Timeline is on, whether the buffer
-// wants frames, and whether a captured game is in front. With the Timeline off, or the buffer off, the
-// user's capture target is never overruled.
+// Which source delivers the picture while the Timeline records. With Timeline off, the buffer off,
+// or Games only on, the user's capture target is never overruled.
 #pragma once
 
 #include <cstdint>
@@ -17,8 +15,8 @@ enum class CaptureTarget {
 // `game_in_front` counts the Timeline preview as in front of the game: the preview is excluded from
 // capture, so recording the desktop while it covers a game would save the one picture nobody wants.
 inline CaptureTarget capture_follow_target(bool timeline_on, bool buffer_on, bool game_captured,
-                                           bool game_in_front) {
-  if (!timeline_on || !buffer_on) return CaptureTarget::leave;
+                                           bool game_in_front, bool games_only = false) {
+  if (!timeline_on || !buffer_on || games_only) return CaptureTarget::leave;
   return game_captured && game_in_front ? CaptureTarget::game : CaptureTarget::display;
 }
 

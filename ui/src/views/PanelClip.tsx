@@ -10,9 +10,14 @@ import { ClipView, type Control } from './Preview'
 export function PanelClip() {
   const [path, setPath] = useState('')
   const [failed, setFailed] = useState(false)
+  const [fullscreen, setFullscreen] = useState(false)
   const control = useRef<Control | null>(null)
-  const report = useCallback((state: 'ready' | 'broken') => {
-    void shell(state === 'ready' ? 'clip_ready' : 'clip_failed').catch(() => undefined)
+  // The file goes with the report: a late one about the clip before must not count against this one.
+  const report = useCallback((state: 'ready' | 'broken', why = '', about = '') => {
+    void shell(state === 'ready' ? 'clip_ready' : 'clip_failed', { path: about, reason: why }).catch(() => undefined)
+  }, [])
+  const toggleFullscreen = useCallback(() => {
+    void shell('preview_fullscreen_toggle').catch(() => undefined)
   }, [])
 
   useEffect(() => {
@@ -29,22 +34,24 @@ export function PanelClip() {
         else {
           // Nothing to play is a failure the panel must hear, or its spinner never ends.
           setFailed(true)
-          report('broken')
+          report('broken', 'no clip was named')
         }
       })
       .catch(() => {
         if (!live) return
         setFailed(true)
-        report('broken')
+        report('broken', 'the panel did not answer')
       })
     const off = onShell('preview-files', (list) => {
       if (!Array.isArray(list) || typeof list[0] !== 'string') return
       setFailed(false)
       setPath(list[0])
     })
+    const offFullscreen = onShell('preview-fullscreen', (on) => setFullscreen(on === true))
     return () => {
       live = false
       off()
+      offFullscreen()
     }
   }, [report])
 
@@ -53,7 +60,15 @@ export function PanelClip() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
+        // The host leaves full screen first when it is on; otherwise Back closes the clip.
         void shell('panel_close').catch(() => undefined)
+        return
+      }
+      // Full screen works even after a transport button took focus; no text field lives on this page.
+      if ((event.key === 'f' || event.key === 'F') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault()
+        control.current?.reveal()
+        toggleFullscreen()
         return
       }
       // A focused control keeps the keys it owns: Space on the play button must not also toggle here.
@@ -67,6 +82,7 @@ export function PanelClip() {
       else if (command.kind === 'seek') control.current?.seekBy(command.deltaMs)
       else if (command.kind === 'seekTo') control.current?.seekTo(command.edge)
       else if (command.kind === 'mute') control.current?.mute()
+      else if (command.kind === 'fullscreen') toggleFullscreen()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -83,8 +99,8 @@ export function PanelClip() {
       actions={null}
       siblings={false}
       control={control}
-      fullscreen={false}
-      onFullscreen={() => undefined}
+      fullscreen={fullscreen}
+      onFullscreen={toggleFullscreen}
       onStep={() => undefined}
       embedded
       persistent

@@ -13,6 +13,7 @@
 
 #include "../../shared/json.h"
 #include "ui_bridge.h"
+#include "ui_library_math.h"
 
 namespace bx::ui {
 
@@ -20,12 +21,15 @@ struct UiMedia {
   std::string file, name, thumbnail, folder;  // thumbnail: a local file path, "" when none
   int64_t size = 0, mtime = 0;
   double duration = 0;
-  bool clip = true;
+  bool clip = true;       // a video (clip or recording), not a screenshot
+  bool recording = false; // one manual recording in the Recordings list
+  bool hdr = false;
 };
 
 // A file a link brought in: it sits in the library's own "Shared with me", and the interface shows it only
 // under Shared. Everything else (preview, delete, rename, share) works on it as on any other save.
-inline bool shared_item(const UiMedia& item) { return item.folder == "Shared with me"; }
+// A folder the one-time tidy has not renamed yet still says "Shared with me".
+inline bool shared_item(const UiMedia& item) { return item.folder == "Received" || item.folder == "Shared with me"; }
 
 // One Timeline session: the footage the engine kept for a stretch of play, not a file the person saved. It is
 // temporary (the retention window deletes it), so a card for one is a card for something that can go away.
@@ -33,6 +37,7 @@ struct UiSession {
   std::string id, title, poster;  // poster: a local file path, "" until the engine has drawn one
   int64_t started_at = 0, duration_ms = 0, bytes = 0;
   bool live = false;  // the writer is on this session now
+  bool hdr = false;   // video_color_is_hdr of the session's recorded picture
 };
 
 struct UiProfile {
@@ -91,6 +96,12 @@ public:
       dirty = true;
     });
   }
+  // A poll: `reply` says whether anything it shows changed. An unchanged answer draws nothing.
+  void bridge_poll(const std::string& command, Json args, std::function<bool(bool ok, const Json& data)> reply) {
+    bridge_.call(command, std::move(args), [this, reply](bool ok, const Json& data, const std::string&) {
+      if (reply(ok, data)) dirty = true;
+    }, true);
+  }
   void toast(UiToast::Kind kind, const std::string& title, const std::string& detail = std::string());
   void dismiss(int id);
 
@@ -100,6 +111,7 @@ public:
   }
   // The chord the pads are holding while a controller binding records (hotkeys.captured).
   std::string pad_capture;
+  int selftest_percent = 0;  // the running GPU self-test, from `diagnostics.progress`
   bool buffer_on() const { return status["buffer_state"].as_string() == "on"; }
 
   bool connected = false;
@@ -110,7 +122,14 @@ public:
   // status, which is built twice a second: it is read when that section is drawn and read again when the user's list changes.
   Json exclusions;
   void ensure_exclusions(const Json& user_list);
-  std::vector<UiMedia> clips, screenshots;
+  std::vector<UiMedia> clips, recordings, screenshots;
+  // Favorite files by path key (library_path_key), saved in ui.json with the layout. A rename follows the file,
+  // a delete forgets it.
+  std::set<std::string> favorites;
+  bool clips_loaded = false, recordings_loaded = false, screenshots_loaded = false;
+  // The clip library's own choices. The sort is kept in ui.json; the search is typed state and is never persisted.
+  LibrarySort library_sort = LibrarySort::newest;
+  std::string library_query;
   std::vector<UiSession> sessions;  // the Timeline's footage, newest first; only read while its tab is open
   bool library_loaded = false;
   bool sessions_loaded = false;
@@ -123,9 +142,8 @@ public:
   Json links;
   void refresh_links();
   std::string copied_link;  // the last link this PC copied itself: never offered back to it
-  // The update version whose "ready" toast was already shown in this run, so a status tick every 500 ms does
+  // The update version whose failure toast was already shown in this run, so a status tick every 500 ms does
   // not repeat it.
-  std::string update_ready_toasted;
   std::string update_failed_toasted;
   std::deque<UiToast> toasts;
   // A card's picture that could not be made is retried on a slow beat, not once per frame: 30 s while
@@ -149,7 +167,7 @@ private:
   // The engine's config as a reply carries it, with the fields this window has written and not yet had answered laid
   // back over it: a reply that left the engine before the last click would otherwise flip the page back for a moment.
   void adopt_config(const Json& data);
-  std::vector<UiMedia> media(const Json& items, bool clip) const;
+  std::vector<UiMedia> media(const Json& items, bool clip, bool recording = false) const;
 
   UiBridge& bridge_;
   int toast_id_ = 0;

@@ -17,6 +17,8 @@
 
 #include "audio_sessions.h"
 
+#include "app_paths.h"
+
 #include <windows.h>
 
 #include <audioclient.h>
@@ -60,6 +62,12 @@ std::string process_name(DWORD pid) {
     if (bytes > 0) {
       name.resize(static_cast<size_t>(bytes));
       WideCharToMultiByte(CP_UTF8, 0, leaf.data(), static_cast<int>(leaf.size()), name.data(), bytes, nullptr, nullptr);
+      const int full_bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+      if (full_bytes > 0) {
+        std::string full(static_cast<size_t>(full_bytes), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), full.data(), full_bytes, nullptr, nullptr);
+        app_path_remember(name, full);
+      }
     }
   }
   CloseHandle(process);

@@ -1,4 +1,4 @@
-﻿#include "ui_parts.h"
+#include "ui_parts.h"
 
 #include <windows.h>
 
@@ -17,11 +17,13 @@
 #include "../update_math.h"
 #include "../update_notes.h"
 #include "../update_policy.h"
+#include "../whats_new.h"
 #include "../../version.h"
 #include "../../shared/log.h"
 #include "audio_speaker.h"
 #include "imgui_internal.h"
 #include "misc/cpp/imgui_stdlib.h"
+#include "ui_audio_math.h"
 
 namespace bx::ui::parts {
 
@@ -51,6 +53,19 @@ bool same_program(const std::string& left, const std::string& right) {
 // their desktop loopback session shows a peak that belongs to the device, not to them.
 bool own_audio_program(const std::string& exe) { return lower_text(exe).rfind("buffrx", 0) == 0; }
 
+void browse_program(UiStore& store, const char* title, std::function<void(const std::string&)> chosen) {
+  Json args = Json::object();
+  args.set("title", Json(title));
+  store.bridge_call("app.pick_file", args, [&store, chosen](bool ok, const Json& data, const std::string& error) {
+    if (!ok) {
+      store.toast(UiToast::error, "The file picker did not open", error);
+      return;
+    }
+    const std::string path = data["path"].as_string();
+    if (!path.empty()) chosen(path);
+  });
+}
+
 std::string program_name(const std::string& exe) {
   std::string name = exe;
   const std::string lower = lower_text(name);
@@ -59,17 +74,7 @@ std::string program_name(const std::string& exe) {
 }
 
 std::vector<Json> audio_program_choices(const Json& windows) {
-  std::vector<Json> choices;
-  std::vector<std::string> seen;
-  for (const Json& window : windows.items()) {
-    const std::string exe = window["exe"].as_string();
-    if (exe.empty() || exe == "unknown" || own_audio_program(exe)) continue;
-    const std::string key = lower_text(exe);
-    if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
-    seen.push_back(key);
-    choices.push_back(window);
-  }
-  return choices;
+  return audio_manual_picker_choices(windows);
 }
 
 // The measured peak of a program's sessions, -1 when no session exposes a meter. AudioSessionStateActive
@@ -109,9 +114,31 @@ void audio_speaker_prune(const std::vector<std::string>& keep) {
 
 // The speaker glyph whose waves move only while it sounds. With Windows' animations off it rests on the
 // full speaker, and no frame is asked for: a still panel costs nothing.
+bool draw_program_icon(ImageCache& images, const std::string& exe, ImVec2 at, float size, float alpha) {
+  const ImTextureID texture = images.icon(exe, 32);
+  if (!texture) return false;
+  ImGui::GetWindowDrawList()->AddImage(texture, at, ImVec2(at.x + size, at.y + size), ImVec2(0, 0), ImVec2(1, 1),
+                                       IM_COL32(255, 255, 255, static_cast<int>(255 * std::clamp(alpha, 0.0f, 1.0f))));
+  return true;
+}
+
 void audio_speaker_icon(const Json& sessions, const std::string& exe, ImVec2 at, float size, uint32_t now_ms,
-                        PanelState& panel) {
+                        PanelState& panel, ImageCache* images) {
   ImDrawList* draw = ImGui::GetWindowDrawList();
+  if (images && !exe.empty()) {
+    // The program's own icon stands in for the speaker: full strength with an accent bar under it while it sounds, dimmed
+    // while it is quiet. No icon (or none known): the speaker glyph below, as before.
+    const AudioSpeakerState icon_state = audio_speaker_state(sessions, exe, now_ms);
+    if (draw_program_icon(*images, exe, at, size, icon_state.sounding ? 1.0f : 0.6f)) {
+      if (icon_state.sounding) {
+        draw->AddRectFilled(ImVec2(at.x, at.y + size + px(1)), ImVec2(at.x + size, at.y + size + px(3)), pal().accent);
+        const ImVec2 clip_min = draw->GetClipRectMin();
+        const ImVec2 clip_max = draw->GetClipRectMax();
+        if (audio_speaker_visible(at.x, at.y, size, clip_min.x, clip_min.y, clip_max.x, clip_max.y)) panel.audio_meter_until = now_ms + kAudioHoldMs;
+      }
+      return;
+    }
+  }
   // A row scrolled out of its list, or under a sheet, still draws (ImGui clips it) but must not ask the panel for
   // the next frame: the waves only move where someone can see them. The meter itself is still sampled, so the
   // reading is right the moment the row comes back.
@@ -184,7 +211,7 @@ void save_clip(ViewEnv& env) {
     // reader looking for a switch that was already on.
     const std::string state = env.store.status["buffer_state"].as_string("off");
     const char* why = env.store.status["game_wait"].as_bool()
-                          ? "Waiting for a game. The buffer starts when one fills the screen."
+                          ? "Waiting for a game. Choose its window in the buffer panel."
                       : state == "starting"    ? "The buffer is still starting: its first frame has not arrived yet."
                       : state == "stopping" ? "The buffer is still stopping. Try again in a moment."
                                             : "The buffer is off. Start it and the last moments are kept.";
@@ -309,16 +336,106 @@ bool bar_button(ViewEnv& env, const char* id, const char* icon, const std::strin
   return pressed;
 }
 
+namespace {
+
+// A short word in a filled block: where an update stands, or a section of the notes.
+void chip(const std::string& word, ImU32 fill, ImU32 ink) {
+  ImFont* font = fonts().label;
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const ImVec2 size(text_width(font, word) + px(16), font->LegacySize + px(8));
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  draw->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), fill);
+  draw->AddText(font, font->LegacySize, ImVec2(at.x + px(8), at.y + px(4)), ink, word.c_str());
+  ImGui::Dummy(size);
+}
+
+bool recording_now(const UiStore& store) {
+  return store.status["recording"].as_bool() || store.status["recording_pending"].as_bool();
+}
+
+// What a restart would cost right now, in one line, and whether it is someone's loss. Empty when nothing.
+std::pair<std::string, bool> restart_cost(const UiStore& store) {
+  if (recording_now(store)) return {"Stop the recording first: a restart would cut the file.", true};
+  for (const Json& receive : store.links["receives"].items()) {
+    const std::string state = receive["state"].as_string();
+    if (state != "failed" && state != "done") return {"A clip is still arriving. Restarting cancels it.", true};
+  }
+  for (const Json& link : store.links["links"].items()) {
+    if (link["watching"].as_int(0) > 0) return {"A friend is still downloading. Restarting interrupts it.", true};
+  }
+  if (store.status["buffering"].as_bool()) return {"Restarting empties the replay buffer.", false};
+  return {std::string(), false};
+}
+
+// The head of an update notice, the same in the badge's popup and the restart sheet: where it stands, the step
+// from this version to that one, and one line.
+void update_summary(const std::string& state, const std::string& from, const std::string& to, const std::string& line,
+                    bool warn, float width) {
+  chip(state, pal().accent, pal().on_accent);
+  ImGui::Dummy(ImVec2(0, px(4)));
+  ImFont* font = fonts().display;
+  text(font, pal().faint, from);
+  ImGui::SameLine(0, px(10));
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  draw_icon(ImGui::GetWindowDrawList(), "arrowRight", ImVec2(at.x, at.y + (font->LegacySize - px(16)) / 2), px(16),
+            pal().accent);
+  ImGui::Dummy(ImVec2(px(16), font->LegacySize));
+  ImGui::SameLine(0, px(10));
+  text(font, pal().ink, to);
+  ImGui::Dummy(ImVec2(0, px(2)));
+  text_wrapped(fonts().body, warn ? pal().warn : pal().muted, line, width);
+}
+
+// The release on offer brought notes of its own: they can be read before it is installed.
+bool has_release_notes(const PanelState& panel, const std::string& version) {
+  return update_version_text(panel.update_latest) == version && !note_rows(panel.update_notes, 1).empty();
+}
+
+// Previewing a release leaves the installed release's notes available in About.
+void preview_release_notes(PanelState& panel, const std::string& version) {
+  panel.notes_preview_version = version;
+  panel.notes_preview_body = panel.update_notes;
+  panel.notes_open = true;
+}
+
+}  // namespace
+
+static int update_percent(const Json& update) {
+  return static_cast<int>(std::clamp<int64_t>(update["percent"].as_int(0), 0, 100));
+}
+
+// The compact badge's download track starts at twelve o'clock and follows the rectangle clockwise.
+static void badge_progress_outline(ImDrawList* draw, ImVec2 min, ImVec2 max, float done, ImU32 color) {
+  const float center = (min.x + max.x) / 2.0f;
+  const ImVec2 corners[] = {{center, min.y}, {max.x, min.y}, {max.x, max.y},
+                            {min.x, max.y}, {min.x, min.y}, {center, min.y}};
+  float left = 2 * (max.x - min.x + max.y - min.y) * done;
+  if (left <= 0.0f) return;
+  draw->PathLineTo(corners[0]);
+  for (int i = 1; i < 6 && left > 0.0f; ++i) {
+    const ImVec2 from = corners[i - 1], to = corners[i];
+    const float dx = to.x - from.x, dy = to.y - from.y;
+    const float length = std::abs(dx) + std::abs(dy);
+    const float t = std::min(1.0f, left / length);
+    draw->PathLineTo(ImVec2(from.x + dx * t, from.y + dy * t));
+    left -= length;
+  }
+  draw->PathStroke(color, px(2));
+}
+
 std::string update_state_text(const ViewEnv& env) {
   const std::string running = env.store.hello.is_null() ? std::string(BUFFRX_VERSION) : env.store.hello["engine"].as_string();
   const Json& update = env.store.status["update"];
   const std::string state = kAutoUpdate ? update["state"].as_string() : std::string();
   const bool downloading = state == "downloading";
+  const bool installing = state == "installing";
   const bool ready = state == "ready";
   const bool failed = state == "failed";
-  if (!(update_should_badge(env.panel.update_latest, running) || downloading || ready || failed)) return {};
+  const bool manual = state == "manual" && update_should_badge(update["version"].as_string(), running);
+  if (!(update_should_badge(env.panel.update_latest, running) || downloading || installing || ready || failed || manual)) return {};
   if (ready) return "UPDATE READY";
-  if (downloading) return "GETTING UPDATE";
+  if (downloading) return "GETTING UPDATE " + std::to_string(update_percent(update)) + "%";
+  if (installing) return "INSTALLING UPDATE";
   if (failed) return "UPDATE FAILED";
   return "UPDATE AVAILABLE";
 }
@@ -328,130 +445,144 @@ bool update_badge(ViewEnv& env, bool compact, bool with_label) {
   const Json& update = env.store.status["update"];
   const std::string state = kAutoUpdate ? update["state"].as_string() : std::string();
   const bool downloading = state == "downloading";
+  const bool installing = state == "installing";
   const bool ready = state == "ready";
   const bool failed = state == "failed";
   const std::string label = update_state_text(env);
   if (label.empty()) return false;
-  const char* tip = ready ? "Update ready: restart to install" : downloading ? "Getting the update" : "A new update is available";
+  const std::string tip = ready ? "Update ready: restart to install"
+                                : downloading || installing || failed ? label : "A new update is available";
   const ImU32 accent = pal().accent;
-  // The titlebar's label sits in the same 28-pixel row as the badge icon, so the two centre together.
-  if (with_label) {
-    const float label_h = px(28);
-    const ImVec2 label_at = ImGui::GetCursorScreenPos();
-    ImGui::Dummy(ImVec2(text_width(fonts().label, label), label_h));
-    ImGui::GetWindowDrawList()->AddText(
-        fonts().label, fonts().label->LegacySize,
-        ImVec2(label_at.x, label_at.y + (label_h - fonts().label->LegacySize) / 2), accent, label.c_str());
-    ImGui::SameLine(0, px(8));
-  }
-  const ImVec2 at = ImGui::GetCursorScreenPos();
+  // In the titlebar the words and the icon are one button, filled once the update only waits for a restart.
   const float side = px(compact ? 22 : 28), tile = px(compact ? 17 : 22), glyph = px(compact ? 12 : 16);
-  const bool pressed = ImGui::InvisibleButton("##update", ImVec2(side, side), ImGuiButtonFlags_EnableNav);
+  const float words = with_label ? text_width(fonts().label, downloading ? "GETTING UPDATE 100%" : label) + px(10) : 0.0f;
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool pressed = ImGui::InvisibleButton("##update", ImVec2(words + side, side), ImGuiButtonFlags_EnableNav);
+  const bool visible = ImGui::IsItemVisible();
   const bool hovered = ImGui::IsItemHovered();
   const float hover = anim_item((hovered || ImGui::IsItemFocused()) ? 1.0f : 0.0f, kRateHover);
   const float sink = px(1) * press_t();
   env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-  tooltip(tip);
+  tooltip(tip.c_str());
   ImDrawList* draw = ImGui::GetWindowDrawList();
-  const ImVec2 min(at.x + (side - tile) / 2, at.y + (side - tile) / 2);
-  const ImVec2 max(min.x + tile, min.y + tile);
-  // An outline, not a filled block: the badge stays quiet in the titlebar and the accent stays readable on
-  // every theme (test_themes holds accent against the ground at 3:1).
-  if (hover > 0.0f) draw->AddRectFilled(min, max, with_alpha(accent, 0.12f * hover));
-  draw->AddRect(min, max, accent, 0, 0, px(1));
-  draw_icon(draw, "update", ImVec2(at.x + (side - glyph) / 2 + sink, at.y + (side - glyph) / 2 + sink),
-            glyph, accent, compact ? 1.5f : 1.75f);
+  const float inset = (side - tile) / 2;
+  const ImVec2 min(at.x + (with_label ? 0.0f : inset), at.y + inset);
+  const ImVec2 max(at.x + words + side - inset, min.y + tile);
+  if (ready) {
+    draw->AddRectFilled(min, max, mix(accent, pal().ink, 0.15f * hover));
+  } else {
+    // An outline, not a filled block: the badge stays quiet in the titlebar until there is something to do.
+    if (hover > 0.0f) draw->AddRectFilled(min, max, with_alpha(accent, 0.12f * hover));
+    draw->AddRect(min, max, downloading && compact ? pal().line_strong : accent, 0, 0, px(1));
+  }
+  ImVec2 fill_end = min;
+  if (downloading) {
+    const float done = static_cast<float>(update_percent(update)) / 100.0f;
+    if (compact) {
+      const float edge = px(1);
+      badge_progress_outline(draw, ImVec2(min.x + edge, min.y + edge), ImVec2(max.x - edge, max.y - edge), done, accent);
+    } else {
+      fill_end = ImVec2(min.x + (max.x - min.x) * done, max.y);
+      if (done > 0.0f) draw->AddRectFilled(min, fill_end, accent);
+    }
+  }
+  float lift = 0.0f;
+  if (anim_enabled() && visible && !downloading && !installing && !failed) {
+    const UpdateBadgeMotion motion = update_badge_motion(GetTickCount64());
+    env.update_badge_redraw_ms = motion.next_ms;
+    lift = px(compact ? 4 : 6) * motion.lift;
+  }
+  const auto draw_content = [&](ImU32 ink) {
+    if (with_label) {
+      draw->AddText(fonts().label, fonts().label->LegacySize,
+                    ImVec2(at.x + px(8), at.y + (side - fonts().label->LegacySize) / 2), ink, label.c_str());
+    }
+    draw_icon(draw, "update", ImVec2(at.x + words + (side - glyph) / 2 + sink, at.y + (side - glyph) / 2 + sink - lift),
+              glyph, ink, compact ? 1.5f : 1.75f);
+  };
+  if (fill_end.x > min.x) {
+    draw->PushClipRect(min, fill_end, true);
+    draw_content(pal().on_accent);
+    draw->PopClipRect();
+    draw->PushClipRect(ImVec2(fill_end.x, min.y), max, true);
+    draw_content(accent);
+    draw->PopClipRect();
+  } else {
+    draw_content(ready ? pal().on_accent : accent);
+  }
   if (pressed) ImGui::OpenPopup("##update_ready");
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(16), px(14)));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(16), px(16)));
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(8), px(6)));
-  ImGui::SetNextWindowSizeConstraints(ImVec2(px(312), 0), ImVec2(px(312), FLT_MAX));
+  ImGui::SetNextWindowSizeConstraints(ImVec2(px(320), 0), ImVec2(px(320), FLT_MAX));
   if (ImGui::BeginPopup("##update_ready")) {
     const float content = ImGui::GetContentRegionAvail().x;
-    const float action_width = unpx(content - px(8) - px(96));
+    const float secondary = 96, primary = unpx(content - px(8)) - secondary;
     const bool focus_ring = ImGui::GetIO().NavVisible;
-    const auto centre = [&](float width) {
-      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (content - width) / 2));
+    const std::string to = update_version_text(
+        ready || downloading || installing || failed || state == "manual" ? update["version"].as_string(env.panel.update_latest)
+                                                                : env.panel.update_latest);
+    const auto later = [&env] {
+      env.panel.update_offered = env.panel.update_latest;
+      env.shell.save_layout();
+      ImGui::CloseCurrentPopup();
     };
-    const std::string to = ready || downloading ? update["version"].as_string(env.panel.update_latest) : env.panel.update_latest;
+    const auto releases = [&env] {
+      Json args = Json::object();
+      args.set("url", Json(kReleasesUrl));
+      env.store.attempt("app.open_url", args, "The page did not open");
+      ImGui::CloseCurrentPopup();
+    };
     if (ready) {
-      centre(text_width(fonts().strong, "UPDATE READY"));
-      text(fonts().strong, pal().accent, "UPDATE READY");
-      ImGui::Dummy(ImVec2(0, px(4)));
-      centre(text_width(fonts().body, "BuffrX " + to + " is ready to install."));
-      text(fonts().body, pal().muted, "BuffrX " + to + " is ready to install.");
+      const auto [cost, serious] = restart_cost(env.store);
+      update_summary("Ready to install", running, to, cost.empty() ? "BuffrX restarts and installs it." : cost, serious,
+                     content);
       ImGui::Dummy(ImVec2(0, px(8)));
-      if (button("Restart to update##restart_now", Variant::primary, "refresh", false, action_width, 30, focus_ring)) {
+      if (button("Restart now##restart_now", Variant::primary, "refresh", recording_now(env.store), primary, 30, focus_ring)) {
         env.shell.install_update();
         ImGui::CloseCurrentPopup();
       }
       ImGui::SameLine(0, px(8));
-      if (button("Later##later", Variant::normal, nullptr, false, 96, 30, focus_ring)) {
-        env.panel.update_offered = env.panel.update_latest;
-        env.panel.update_prompted = to;
+      if (button("Later##later", Variant::normal, nullptr, false, secondary, 30, focus_ring)) {
+        env.panel.update_prompted = update["version"].as_string();
         env.panel.update_restart_open = false;
-        env.shell.save_layout();
-        ImGui::CloseCurrentPopup();
+        later();
       }
     } else if (downloading) {
-      centre(text_width(fonts().strong, "GETTING UPDATE"));
-      text(fonts().strong, pal().accent, "GETTING UPDATE");
+      const int percent = update_percent(update);
+      update_summary("Downloading " + std::to_string(percent) + "%", running, to, "Keep playing. BuffrX says when it is ready.",
+                     false, content);
       ImGui::Dummy(ImVec2(0, px(4)));
-      centre(text_width(fonts().strong, to));
-      text(fonts().strong, pal().ink, to);
-      ImGui::Dummy(ImVec2(0, px(8)));
-      const float fraction = static_cast<float>(update["percent"].as_int(0)) / 100.0f;
       ImGui::PushStyleColor(ImGuiCol_PlotHistogram, pal().accent);
-      ImGui::ProgressBar(fraction, ImVec2(content, px(6)), "");
+      ImGui::ProgressBar(static_cast<float>(percent) / 100.0f, ImVec2(content, px(6)), "");
       ImGui::PopStyleColor();
-      ImGui::Dummy(ImVec2(0, px(8)));
-      centre(px(96));
-      if (button("Later##later", Variant::normal, nullptr, false, 96, 30, focus_ring)) {
-        env.panel.update_offered = env.panel.update_latest;
-        env.shell.save_layout();
-        ImGui::CloseCurrentPopup();
-      }
-    } else if (failed) {
-      centre(text_width(fonts().strong, "UPDATE DID NOT FINISH"));
-      text(fonts().strong, pal().accent, "UPDATE DID NOT FINISH");
       ImGui::Dummy(ImVec2(0, px(4)));
+      if (button("Hide##later", Variant::normal, nullptr, false, unpx(content), 30, focus_ring)) later();
+    } else if (installing) {
+      update_summary("Installing", running, to, "BuffrX will reopen when Setup finishes.", false, content);
+    } else if (failed) {
       const std::string why = update["error"].as_string();
-      text_wrapped(fonts().body, pal().muted, why.empty() ? "Try again in a moment." : why, content);
+      update_summary("Did not finish", running, to, why.empty() ? "Try again in a moment." : why, true, content);
       ImGui::Dummy(ImVec2(0, px(8)));
-      const float retry_width = unpx((content - px(8)) / 2);
-      if (button("Try again##retry", Variant::primary, "refresh", false, retry_width, 30, focus_ring)) {
+      const float half = unpx((content - px(8)) / 2);
+      if (button("Try again##retry", Variant::primary, "refresh", false, half, 30, focus_ring)) {
         env.shell.check_update(true);
         ImGui::CloseCurrentPopup();
       }
       ImGui::SameLine(0, px(8));
-      if (button("Release page##rel", Variant::normal, "external", false, retry_width, 30, focus_ring)) {
-        Json args = Json::object();
-        args.set("url", Json(kReleasesUrl));
-        env.store.attempt("app.open_url", args, "The page did not open");
-        ImGui::CloseCurrentPopup();
-      }
+      if (button("Release page##rel", Variant::normal, "external", false, half, 30, focus_ring)) releases();
     } else {
-      centre(text_width(fonts().strong, "UPDATE AVAILABLE"));
-      text(fonts().strong, pal().accent, "UPDATE AVAILABLE");
-      ImGui::Dummy(ImVec2(0, px(4)));
-      centre(text_width(fonts().strong, running) + px(8) + px(14) + px(8) + text_width(fonts().strong, to));
-      text(fonts().strong, pal().muted, running);
-      ImGui::SameLine(0, px(8));
-      const ImVec2 arrow = ImGui::GetCursorScreenPos();
-      draw_icon(ImGui::GetWindowDrawList(), "arrowRight", ImVec2(arrow.x, arrow.y + px(3)), px(14), pal().accent);
-      ImGui::Dummy(ImVec2(px(14), px(14)));
-      ImGui::SameLine(0, px(8));
-      text(fonts().strong, pal().ink, to);
+      // "manual": this build will not run it (no digest, or three installs that did not take), and says why.
+      const std::string why = state == "manual" ? update["error"].as_string() : std::string();
+      update_summary("New version", running, to, why.empty() ? "Get it from the release page." : why, !why.empty(), content);
       ImGui::Dummy(ImVec2(0, px(8)));
-      if (button("Update##now", Variant::primary, "external", false, action_width, 30, focus_ring)) {
-        Json args = Json::object();
-        args.set("url", Json(kReleasesUrl));
-        env.store.attempt("app.open_url", args, "The page did not open");
-        ImGui::CloseCurrentPopup();
-      }
+      if (button("Release page##now", Variant::primary, "external", false, primary, 30, focus_ring)) releases();
       ImGui::SameLine(0, px(8));
-      if (button("Later##later", Variant::normal, nullptr, false, 96, 30, focus_ring)) {
-        env.panel.update_offered = env.panel.update_latest;
-        env.shell.save_layout();
+      if (button("Later##later", Variant::normal, nullptr, false, secondary, 30, focus_ring)) later();
+    }
+    if (has_release_notes(env.panel, to)) {
+      if (button(("What's new in " + to + "##badge_notes").c_str(), Variant::ghost, "star", false, unpx(content), 30,
+                 focus_ring)) {
+        preview_release_notes(env.panel, to);
         ImGui::CloseCurrentPopup();
       }
     }
@@ -574,6 +705,13 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
     const bool perf = env.store.status["performance"]["active"].as_bool(false);
     const std::string state = !env.store.connected ? "disconnected" : env.store.status["buffer_state"].as_string("off");
     const bool on = state == "on" && capture["width"].as_int() > 0;
+    // Games only says what the buffer waits for instead of "buffer off", which read as a switch that had been left off.
+    const buffrx::GameOnlyShow games = game_only_state(env.store.status, env.store.config);
+    const std::string idle_word = games == buffrx::GameOnlyShow::waiting ? "waiting for a game"
+                                  : games == buffrx::GameOnlyShow::armed ? "games only \xC2\xB7 buffer off"
+                                  : state == "off"                       ? "buffer off"
+                                  : state == "starting"                  ? "starting"
+                                                                         : "connecting";
     ImFont* small = fonts().small;
     const float size = small->LegacySize, pad = px(12), tail = px(18);
     const float y = origin.y + (height - size) / 2;
@@ -595,7 +733,7 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
       with_name = !target.empty() && name_w + pad * 2 + 1 + res_w + (with_rate ? pad * 2 + 1 + fps_w : 0.0f) <= room;
       total = (with_name ? name_w + pad * 2 + 1 : 0.0f) + res_w + (with_rate ? pad * 2 + 1 + fps_w : 0.0f);
     } else {
-      total = text_width(small, state == "off" ? "buffer off" : state == "starting" ? "starting" : "connecting");
+      total = text_width(small, idle_word);
     }
     if (total > 0.0f && total <= room) {
       float left = std::floor(origin.x + (width - total) / 2);
@@ -621,10 +759,9 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
           divider(cursor);
           draw->AddText(small, size, ImVec2(cursor + pad + 1, y), p.muted, rate.c_str());
         }
-      } else if (state == "off") {
-        draw->AddText(small, size, ImVec2(cursor, y), p.muted, "buffer off");
       } else {
-        draw->AddText(small, size, ImVec2(cursor, y), p.muted, state == "starting" ? "starting" : "connecting");
+        // Waiting for a game is a live state, not an off one: it is lit in the accent like the buffer's own switch.
+        draw->AddText(small, size, ImVec2(cursor, y), games == buffrx::GameOnlyShow::waiting ? p.accent : p.muted, idle_word.c_str());
       }
       for (const float edge : {left - tail, left + total + tail})
         draw->AddLine(ImVec2(edge - px(5), origin.y + height - px(10)), ImVec2(edge + px(5), origin.y + px(10)), p.accent, px(2));
@@ -739,13 +876,20 @@ void thumbnail(ViewEnv& env, const UiMedia& item, ImVec2 min, ImVec2 size, float
       if (thumbnail.empty()) return;
       // The share sheet keeps its own copy of the clip (it may not be in the library list at all).
       if (panel.sharing.file == file) panel.sharing.thumbnail = thumbnail;
+      bool updated = false;
       for (UiMedia& clip : store.clips) {
         if (clip.file == file) {
           clip.thumbnail = thumbnail;
-          ++store.library_version;  // the rail's Shared tab keeps a copy: its card takes the picture too
-          break;
+          updated = true;
         }
       }
+      for (UiMedia& clip : store.recordings) {
+        if (clip.file == file) {
+          clip.thumbnail = thumbnail;
+          updated = true;
+        }
+      }
+      if (updated) ++store.library_version;  // the rail's Shared tab keeps a copy: its card takes the picture too
     });
   }
   // An engine thumbnail; a screenshot without one shows the image itself.
@@ -788,14 +932,51 @@ void picture(ViewEnv& env, const std::string& path, const char* icon, ImVec2 min
   }
 }
 
+void hdr_mark(ImDrawList* draw, ImVec2 at) {
+  const char* text = "HDR";
+  const float w = text_width(fonts().small, text) + px(10);
+  const float h = fonts().small->LegacySize + px(6);
+  const ImVec2 max(at.x + w, at.y + h);
+  draw->AddRectFilled(at, max, with_alpha(pal().canvas, 0.92f));
+  draw->AddRect(at, max, with_alpha(pal().accent, 0.9f));
+  draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(at.x + px(5), at.y + px(3)), pal().ink, text);
+}
+
 const UiMedia* find_media(const ViewEnv& env, const std::string& file) {
   for (const UiMedia& item : env.store.clips) {
+    if (item.file == file) return &item;
+  }
+  for (const UiMedia& item : env.store.recordings) {
     if (item.file == file) return &item;
   }
   for (const UiMedia& item : env.store.screenshots) {
     if (item.file == file) return &item;
   }
   return nullptr;
+}
+
+bool toggle_favorite(ViewEnv& env, const UiMedia& item) {
+  const bool on = favorite_toggle(env.store.favorites, item.file);
+  env.store.dirty = true;
+  env.shell.save_layout();
+  return on;
+}
+
+void favorite_button(ViewEnv& env, const char* id, const std::string& file, float size, float glyph) {
+  const bool on = favorite_has(env.store.favorites, file);
+  const float side = px(size);
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  ImGui::PushID(id);
+  const bool pressed = ImGui::InvisibleButton("##fav", ImVec2(side, side), ImGuiButtonFlags_EnableNav);
+  const bool hovered = ImGui::IsItemHovered();
+  ImGui::PopID();
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  const float hover = anim_item(hovered ? 1.0f : 0.0f, kRateHover);
+  if (hover > 0.0f) draw->AddRectFilled(pos, ImVec2(pos.x + side, pos.y + side), with_alpha(pal().raised, hover));
+  const ImU32 color = on ? pal().accent : mix(pal().muted, pal().ink, hover);
+  draw_star(draw, ImVec2(pos.x + side / 2, pos.y + side / 2), px(glyph), color, on);
+  tooltip(on ? "Remove from favorites" : "Add to favorites");
+  if (pressed) toggle_favorite(env, UiMedia{file});
 }
 
 std::vector<LinkView> link_views(const Json& state) {
@@ -857,6 +1038,7 @@ void open_preview(ViewEnv& env, const UiMedia& item, const std::vector<UiMedia>&
   env.panel.preview_index = index;
   env.panel.preview_zoom = false;
   env.panel.preview_from_compact = false;
+  env.panel.preview_fullscreen = false;
   env.panel.preview_open = true;
 }
 
@@ -865,6 +1047,8 @@ void run_media_action(ViewEnv& env, const std::string& action, const UiMedia& it
   args.set("file", Json(item.file));
   if (action == "preview") {
     open_preview(env, item, list);
+  } else if (action == "favorite") {
+    toggle_favorite(env, item);
   } else if (action == "edit") {
     open_editor(env, {item.file});
   } else if (action == "copy") {
@@ -908,18 +1092,25 @@ void media_menu(ViewEnv& env, const char* popup_id, const UiMedia& item, const s
       bool danger;
       bool lead;  // the action a clip is made for: lit at rest, so it reads without a hover
     };
+    const bool favorite = favorite_has(env.store.favorites, item.file);
+    const std::string favorite_label = favorite ? "Remove from favorites" : "Add to favorites";
     const Entry entries[] = {
         {"share", "Share\xE2\x80\xA6", "share", false, true},
+        {"favorite", favorite_label.c_str(), "star", false, false},
         {"edit", item.clip ? "Trim in editor" : "Edit in editor", "scissors", false, false},
-        {"copy", item.clip ? "Copy clip" : "Copy image", "copy", false, false},
+        {"copy", item.clip ? (item.recording ? "Copy recording" : "Copy clip") : "Copy image", "copy", false, false},
         {"reveal", "Show in folder", "folder", false, false},
         {"open", "Open file", "external", false, false},
         {"rename", "Rename", "edit", false, false},
         {"delete", "Delete", "trash", true, false},
     };
+    float menu_width = px(150);
+    for (const Entry& entry : entries) {
+      menu_width = std::max(menu_width, text_width(fonts().body, entry.label) + px(28) + px(12));
+    }
     for (const Entry& entry : entries) {
       const ImVec2 pos = ImGui::GetCursorScreenPos();
-      const float w = px(150), h = px(23);
+      const float w = menu_width, h = px(23);
       if (ImGui::InvisibleButton(entry.id, ImVec2(w, h))) {
         run_media_action(env, entry.id, item, list);
         close_sheet();
@@ -933,9 +1124,14 @@ void media_menu(ViewEnv& env, const char* popup_id, const UiMedia& item, const s
         draw->AddRectFilled(pos, ImVec2(pos.x + px(2), pos.y + h), pal().accent);
         draw->AddLine(ImVec2(pos.x, pos.y + h + px(1)), ImVec2(pos.x + w, pos.y + h + px(1)), pal().line);
       }
+      const bool star = std::string(entry.icon) == "star";
       const ImU32 color = entry.danger ? pal().danger : entry.lead ? pal().accent : pal().ink;
-      const ImU32 glyph = entry.danger ? pal().danger : entry.lead ? pal().accent : pal().muted;
-      draw_icon(draw, entry.icon, ImVec2(pos.x + px(8), pos.y + (h - px(13)) / 2), px(13), glyph);
+      const ImU32 glyph = entry.danger ? pal().danger : entry.lead || (star && favorite) ? pal().accent : pal().muted;
+      if (star) {
+        draw_star(draw, ImVec2(pos.x + px(14), pos.y + h / 2), px(13), glyph, favorite);
+      } else {
+        draw_icon(draw, entry.icon, ImVec2(pos.x + px(8), pos.y + (h - px(13)) / 2), px(13), glyph);
+      }
       draw->AddText(fonts().body, fonts().body->LegacySize, ImVec2(pos.x + px(28), pos.y + (h - fonts().body->LegacySize) / 2), color,
                     entry.label);
     }
@@ -969,9 +1165,13 @@ void session_menu(ViewEnv& env, const char* popup_id, bool armed, const std::fun
         {armed ? "erase" : "arm", armed ? "Erase now - it cannot be undone" : "Erase the footage\xE2\x80\xA6", "trash", true},
         {"folder", "Show in folder", "folder", false},
     };
+    float menu_width = px(armed ? 215 : 150);
+    for (const Entry& entry : entries) {
+      menu_width = std::max(menu_width, text_width(fonts().body, entry.label) + px(28) + px(12));
+    }
     for (const Entry& entry : entries) {
       const ImVec2 pos = ImGui::GetCursorScreenPos();
-      const float w = px(armed ? 215 : 150), h = px(23);
+      const float w = menu_width, h = px(23);
       if (ImGui::InvisibleButton(entry.id, ImVec2(w, h))) {
         run(entry.id);
         // Arming keeps the menu open, so the same row reads "Erase now" on the next frame. Closing on the first
@@ -1503,6 +1703,7 @@ void share_sheet(ViewEnv& env) {
     draw->AddRectFilled(ImVec2(top.x, bottom.y - lh), ImVec2(top.x + lw, bottom.y), with_alpha(pal().canvas, 0.92f));
     draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(top.x + px(6), bottom.y - lh + px(2)), pal().ink, length.c_str());
   }
+  if (panel.sharing.clip && panel.sharing.hdr) hdr_mark(draw, ImVec2(top.x + px(6), top.y + px(6)));
   if (working) {
     // What the engine is doing to it, across the picture's foot.
     const float progress = state == "preparing" ? 0.0f : static_cast<float>(job["progress"].as_double());
@@ -2034,9 +2235,9 @@ void keys_sheet(ViewEnv& env) {
   };
   static const Step library_steps[] = {
       {"Open the panel.",
-       "Use Alt+X or the tray icon. The library is on the right, with CLIPS and SCREENSHOTS tabs."},
+       "Use Alt+X or the tray icon. The library is on the right: CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED."},
       {"Preview a card.",
-       "Click a card or press Enter. Clips open in the preview window; screenshots open in the panel's preview."},
+       "Click a card or press Enter. Clips and recordings open in the preview window; screenshots open here. Click a card's star to keep it in Favorites."},
       {"Manage a card.",
        "E edits, S shares, C copies and F shows the file. F2 renames the selected card and Del deletes it."},
       {"Move around.",
@@ -2061,7 +2262,7 @@ void keys_sheet(ViewEnv& env) {
       {"Post to Discord.",
        "Choose Discord, paste a channel webhook, and tick Shrink for Discord if the file is too large. Post sends it."},
       {"Receive a link.",
-       "Open a buffrx:// link and accept the clip. It is checked, then appears in Shared with me."},
+       "Open a buffrx:// link and accept the clip. It is checked, then appears in Received."},
   };
   static const Step settings_steps[] = {
       {"Open Settings.", "Press , or the gear in the panel. The sections are on the left, and Esc returns to the panel."},
@@ -2094,7 +2295,7 @@ void keys_sheet(ViewEnv& env) {
        "The default clip is the 30 seconds before the playhead. Alt+5 adds a marker while you play; select one and use "
        "Remove marker."},
       {"library", "film", "View and manage saves.",
-       "The library is every clip and screenshot BuffrX saved. Clips and screenshots have their own tab.",
+       "The library is every clip, recording and screenshot BuffrX saved. Clips, recordings, screenshots, Timeline and Shared each have a tab, and favorites filter any of them.",
        library_steps, 4, "The quick panel lists the newest saves and has the same two tabs. Every card's menu has the "
                          "same actions."},
       {"editor", "scissors", "Trim, crop and export.",
@@ -2343,7 +2544,7 @@ void keybinds_sheet(ViewEnv& env) {
     int count;
   };
   static const Bind panel_binds[] = {
-      {"tab", "deck, clips, screenshots"}, {"shift+tab", "the other way"},
+      {"tab", "deck, clips, recordings, screenshots, timeline, shared"}, {"shift+tab", "the other way"},
       {"up / down", "the deck's actions"}, {"enter / space", "press the action"},
       {"1-4", "apply a profile"},          {",", "settings"},
       {"f1 or ?", "this help"},            {"esc", "back, then hide"},
@@ -2391,9 +2592,12 @@ void keybinds_sheet(ViewEnv& env) {
     y += px(18);
   };
   auto nav_row = [&](const Bind& bind, float x, float& y) {
+    const float text_x = x + key_w + px(8);
+    const float wrap_w = std::max(0.0f, col_w - key_w - px(16));
+    const float text_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, wrap_w, bind.what).y;
     draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(x + px(8), y + px(4)), p.accent, bind.key);
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(x + key_w + px(8), y + px(4)), p.muted, bind.what);
-    y += nav_h;
+    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(text_x, y + px(4)), p.muted, bind.what, nullptr, wrap_w);
+    y += std::max(nav_h, text_h + px(8));
     draw->AddLine(ImVec2(x, y), ImVec2(x + col_w, y), with_alpha(p.line, 0.35f), 1.0f);
   };
 
@@ -2471,7 +2675,7 @@ void media_dialogs(ViewEnv& env) {
     }
     end_dialog();
   }
-  if (begin_dialog("##rename", panel.renaming.clip ? "Rename clip" : "Rename screenshot", panel.rename_open)) {
+  if (begin_dialog("##rename", panel.renaming.recording ? "Rename recording" : panel.renaming.clip ? "Rename clip" : "Rename screenshot", panel.rename_open)) {
     const std::string name = file_name(panel.renaming.file);
     const std::string extension = name.substr(file_stem(panel.renaming.file).size());
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
@@ -2504,7 +2708,7 @@ void media_dialogs(ViewEnv& env) {
         args.set("file", Json(panel.renaming.file));
         args.set("name", Json(trimmed));
         env.store.bridge_call(panel.renaming.clip ? "clips.rename" : "screenshots.rename", args,
-                              [&panel = env.panel, &store = env.store](bool ok, const Json& reply, const std::string&) {
+                              [&panel = env.panel, &store = env.store, shell = &env.shell](bool ok, const Json& reply, const std::string&) {
                                 panel.rename_busy = false;
                                 if (!ok) {
                                   panel.rename_problem_text = "That name is taken, or the file is in use";
@@ -2523,7 +2727,10 @@ void media_dialogs(ViewEnv& env) {
                                   }
                                 };
                                 follow(store.clips);
+                                follow(store.recordings);
                                 follow(store.screenshots);
+                                favorite_rename(store.favorites, panel.renaming.file, renamed);
+                                shell->save_layout();
                                 for (std::string& file : panel.preview_files) {
                                   if (file == panel.renaming.file) file = renamed;
                                 }
@@ -2558,7 +2765,11 @@ void media_dialogs(ViewEnv& env) {
         args.set("file", Json(panel.removing.file));
         const std::string file = panel.removing.file;
         env.store.attempt(panel.removing.clip ? "clips.trash" : "screenshots.trash", args, "Not deleted",
-                          [&store = env.store](const Json&) { store.refresh_library(0); });
+                          [&store = env.store, shell = &env.shell, file](const Json&) {
+                            favorite_remove(store.favorites, file);
+                            shell->save_layout();
+                            store.refresh_library(0);
+                          });
         // A deleted screenshot leaves the preview too.
         if (panel.preview_open) {
           auto& files = panel.preview_files;
@@ -2568,8 +2779,10 @@ void media_dialogs(ViewEnv& env) {
             files.erase(at);
             if (removed < panel.preview_index) --panel.preview_index;  // keep the picture being looked at
           }
-          if (files.empty()) panel.preview_open = false;
-          else panel.preview_index = std::clamp(panel.preview_index, 0, static_cast<int>(files.size()) - 1);
+          if (files.empty()) {
+            panel.preview_open = false;
+            panel.preview_fullscreen = false;
+          } else panel.preview_index = std::clamp(panel.preview_index, 0, static_cast<int>(files.size()) - 1);
         }
         panel.remove_open = false;
         close_sheet();
@@ -2579,21 +2792,94 @@ void media_dialogs(ViewEnv& env) {
   }
 }
 
-// The height the notes need at `width`, in design units, so a short changelog does not open a mostly
-// empty sheet and a long one still scrolls inside the cap. A bullet's text sits behind a marker, so it
-// wraps in the room the marker leaves.
-float notes_height(const std::vector<NoteRow>& rows, float width) {
-  ImGui::PushFont(fonts().body);
-  const float spacing = ImGui::GetStyle().ItemSpacing.y;
-  float total = 0;
-  for (const NoteRow& row : rows) {
-    if (row.kind == NoteKind::heading) total += px(12);
-    const float room = row.kind == NoteKind::bullet ? width - px(12) : width;
-    total += ImGui::CalcTextSize(row.text.c_str(), nullptr, false, room).y + spacing;
-    if (row.kind == NoteKind::bullet) total += px(3) + spacing;
+constexpr float kNotesLine = 1.6f;  // line pitch, in font sizes
+constexpr float kNotesRowGap = 11.0f;
+constexpr float kNotesDetailGap = 2.0f;
+constexpr float kNotesTagGap = 18.0f;
+constexpr float kNotesSectionGap = 24.0f;
+constexpr float kNotesSectionPadding = 8.0f;
+constexpr float kNotesHeadingGap = 14.0f;
+constexpr float kNotesIndent = 18.0f;
+
+bool notes_heading_has_body(const std::vector<NoteRow>& rows, size_t index) {
+  return index + 1 < rows.size() && rows[index + 1].kind != NoteKind::heading;
+}
+
+// Wrapped text with air between its lines; returns its height. With `draw` off it only measures.
+float notes_text(ImFont* font, ImU32 color, const std::string& words, ImVec2 at, float width, bool draw) {
+  const float size = font->LegacySize;
+  const char* from = words.c_str();
+  const char* const end = from + words.size();
+  float height = 0.0f;
+  while (from < end) {
+    const char* to = font->CalcWordWrapPosition(size, from, end, width);
+    if (draw) ImGui::GetWindowDrawList()->AddText(font, size, ImVec2(at.x, at.y + height), ImGui::GetColorU32(color), from, to);
+    from = to;
+    while (from < end && *from == ' ') ++from;
+    height += size * kNotesLine;
   }
-  ImGui::PopFont();
-  return unpx(total);
+  return height;
+}
+
+// The sheet's body from `origin`: section headings, then New, Improved and Fixed said once over their items.
+// Returns its height; with `draw` off it only measures, so the sheet's size and its drawing cannot drift apart.
+float notes_body(const std::vector<NoteRow>& rows, ImVec2 origin, float width, bool draw) {
+  ImDrawList* list = draw ? ImGui::GetWindowDrawList() : nullptr;
+  ImFont* strong = fonts().strong;
+  ImFont* reading = fonts().reading;
+  const float indent = px(kNotesIndent);
+  float y = 0.0f;
+  std::string group;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const NoteRow& row = rows[i];
+    if (row.kind == NoteKind::heading) {
+      // A heading with nothing under it (a release body that opens with its own title) is left out.
+      if (!notes_heading_has_body(rows, i)) continue;
+      group.clear();
+      if (y > 0.0f) y += px(kNotesSectionGap) - px(kNotesRowGap);
+      const float height = fonts().title->LegacySize + 2 * px(kNotesSectionPadding);
+      if (draw) {
+        const ImVec2 at(origin.x, origin.y + y);
+        list->AddRectFilled(at, ImVec2(at.x + width, at.y + height), ImGui::GetColorU32(pal().raised));
+        list->AddRectFilled(at, ImVec2(at.x + px(2), at.y + height), ImGui::GetColorU32(pal().accent));
+        list->AddText(fonts().title, fonts().title->LegacySize, ImVec2(at.x + px(12), at.y + px(kNotesSectionPadding)),
+                      ImGui::GetColorU32(pal().ink), row.text.c_str());
+      }
+      y += height + px(kNotesHeadingGap);
+    } else if (row.kind == NoteKind::bullet) {
+      const auto [tag, words] = note_tag(row);
+      if (!tag.empty() && tag != group) {
+        if (!group.empty()) y += px(kNotesTagGap) - px(kNotesRowGap);
+        if (draw) {
+          const ImU32 color = ImGui::GetColorU32(tag == "New" ? pal().accent : pal().muted);
+          const float line = origin.y + y + strong->LegacySize / 2;
+          list->AddText(strong, strong->LegacySize, ImVec2(origin.x, origin.y + y), color, tag.c_str());
+          list->AddLine(ImVec2(origin.x + text_width(strong, tag) + px(10), line), ImVec2(origin.x + width, line),
+                        ImGui::GetColorU32(pal().line), px(1));
+        }
+        y += strong->LegacySize + px(kNotesRowGap);
+      }
+      group = tag;
+      if (draw) {
+        const float middle = origin.y + y + reading->LegacySize / 2;
+        const ImU32 marker = tag.empty() || tag == "New" ? pal().accent : pal().muted;
+        list->AddRectFilled(ImVec2(origin.x + px(2), middle - px(2)), ImVec2(origin.x + px(6), middle + px(2)),
+                            ImGui::GetColorU32(marker));
+      }
+      // Notes written before the tags open some items with a bold lead: it keeps its own line.
+      const auto [lead, rest] = tag.empty() ? note_lead(row) : std::make_pair(std::string(), words);
+      if (!lead.empty()) {
+        y += notes_text(strong, pal().ink, lead, ImVec2(origin.x + indent, origin.y + y), width - indent, draw) +
+             px(kNotesDetailGap);
+      }
+      y += notes_text(reading, lead.empty() ? pal().ink : pal().muted, rest, ImVec2(origin.x + indent, origin.y + y),
+                      width - indent, draw);
+      y += px(kNotesRowGap);
+    } else {
+      y += notes_text(reading, pal().muted, row.text, ImVec2(origin.x, origin.y + y), width, draw) + px(kNotesRowGap);
+    }
+  }
+  return y;
 }
 
 void update_restart_dialog(ViewEnv& env) {
@@ -2612,28 +2898,36 @@ void update_restart_dialog(ViewEnv& env) {
     panel.update_prompted = version;
     panel.update_restart_open = true;
   }
-  if (!begin_dialog("##update_restart", "Update ready", panel.update_restart_open, 400)) return;
+  if (!begin_dialog("##update_restart", "BuffrX update", panel.update_restart_open, 420)) return;
   const float width = ImGui::GetContentRegionAvail().x;
-  text_wrapped(fonts().body, pal().muted, "BuffrX " + version + " is ready to install.", width);
+  const std::string to = update_version_text(version);
+  const auto [cost, serious] = restart_cost(env.store);
+  update_summary("Ready to install", env.store.hello["engine"].as_string(), to,
+                 cost.empty() ? "BuffrX restarts and installs it." : cost, serious, width);
   ImGui::Dummy(ImVec2(0, px(8)));
-  const bool recording = env.store.status["recording"].as_bool();
-  if (recording) {
-    text_wrapped(fonts().body, pal().accent,
-                 "Stop the recording first: the update would close BuffrX in the middle of the file.", width);
-    ImGui::Dummy(ImVec2(0, px(6)));
+  align_right(width);
+  if (has_release_notes(panel, to)) {
+    if (dialog_button("What's new##update_notes", Variant::ghost, nullptr, false, 116)) {
+      panel.update_restart_open = false;
+      preview_release_notes(panel, to);
+    }
+    ImGui::SameLine(0, 0);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(px(8), ImGui::GetContentRegionAvail().x - px(140 + 8 + 80)));
+  } else {
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, width - px(140 + 8 + 80)));
   }
-  align_right(px(150) + px(8) + px(96));
-  if (dialog_button("Restart now##update_restart", Variant::primary, "refresh", recording, 150)) {
+  if (dialog_button("Restart now##update_restart", Variant::primary, "refresh", recording_now(env.store), 140)) {
     panel.update_restart_open = false;
     env.shell.install_update();
   }
   ImGui::SameLine(0, px(8));
-  if (dialog_button("Later##update_later", Variant::normal, nullptr, false, 96) ||
+  if (dialog_button("Later##update_later", Variant::normal, nullptr, false, 80) ||
       ImGui::IsKeyPressed(ImGuiKey_Escape)) {
     panel.update_restart_open = false;
     panel.update_offered = version;
     env.shell.save_layout();
   }
+  ImGui::SetItemDefaultFocus();
   end_dialog();
 }
 
@@ -2643,9 +2937,7 @@ void whats_new(ViewEnv& env) {
   if (running.empty()) return;  // no hello yet: the next frame that has one decides
   if (!panel.notes_checked) {
     panel.notes_checked = true;
-    // A version already announced (the sheet closed in an earlier run) leaves nothing pending. An
-    // installer that wrote it before relaunching keeps version_seen behind, so the sheet still opens.
-    if (panel.pending_version == running && panel.version_seen == running) {
+    if (update_notes_stale(panel.pending_version, running)) {
       panel.pending_version.clear();
       panel.pending_notes.clear();
       env.shell.save_layout();
@@ -2658,78 +2950,69 @@ void whats_new(ViewEnv& env) {
       // A silent install leaves the new version running before the app ever saw it.
       panel.pending_version = running;
       const Version latest = parse_version(panel.update_latest), current = parse_version(running);
-      panel.notes_available = latest.valid && current.valid && compare_versions(latest, current) == 0;
-      panel.pending_notes = panel.notes_available ? panel.update_notes : std::string();
+      const bool have_notes = latest.valid && current.valid && compare_versions(latest, current) == 0;
+      panel.pending_notes = have_notes ? panel.update_notes : std::string();
       env.shell.save_layout();
     }
     panel.notes_open = update_should_open_notes(running, panel.version_seen, panel.pending_version);
   }
   if (!panel.notes_open) return;
 
-  const std::string version = panel.pending_version;
-  const std::vector<NoteRow> rows = note_rows(panel.notes_available ? panel.pending_notes : std::string(), 200);
-  const float height = std::clamp(panel.notes_available ? notes_height(rows, px(380)) + 140.0f : 230.0f, 230.0f, 460.0f);
-  const std::string title = version.empty() ? std::string("What's new") : "What's new in " + version;
-  if (!begin_dialog("##whats_new", title, panel.notes_open, 460, height, 46)) return;
+  const bool preview = !panel.notes_preview_version.empty();
+  const std::string& version = preview ? panel.notes_preview_version : running;
+  // GitHub's notes when an update brought them; otherwise the ones built in, so About can replay them offline.
+  std::vector<NoteRow> rows = note_rows(preview ? panel.notes_preview_body : panel.pending_notes);
+  if (rows.empty()) rows = note_rows(kWhatsNew);
+  // Notes read before the install, with the installer already here: the sheet can restart into it.
+  const Json& update = env.store.status["update"];
+  const bool upcoming = kAutoUpdate && version != running && update["state"].as_string() == "ready" &&
+                        update_version_text(update["version"].as_string()) == version;
+  const float dialog_width = std::min(px(640), ImGui::GetIO().DisplaySize.x - px(24));
+  const float body_width = std::max(1.0f, dialog_width - 2 * px(20) - ImGui::GetStyle().ScrollbarSize);
+  const float notes = fonts().display->LegacySize + px(12) + 2 * ImGui::GetStyle().ItemSpacing.y + notes_body(rows, ImVec2(), body_width, false);
+  const float height = std::clamp(unpx(notes + ImGui::GetStyle().ItemSpacing.y) + 96.0f, 220.0f, 680.0f);
+  if (!begin_dialog("##whats_new", "What's new", panel.notes_open, 640, height, 54)) return;
   if (!panel.notes_open) {  // the sheet is on its exit fade; its owner has stopped drawing it
     close_sheet();
     end_dialog();
     return;
   }
 
-  const ImU32 muted = pal().muted, ink = pal().ink, accent = pal().accent;
   const float width = ImGui::GetContentRegionAvail().x;
-  if (panel.notes_loading) {
-    text(fonts().body, muted, "Loading release notes\xE2\x80\xA6");
-  } else if (!panel.notes_available) {
-    text_wrapped(fonts().body, muted,
-                 "This build's release notes are not on this PC yet. Load them from GitHub, or read them on the "
-                 "release page.",
-                 width);
-  } else if (rows.empty()) {
-    text_wrapped(fonts().body, muted, "This release has no notes.", width);
-  }
-  for (size_t i = 0; i < rows.size(); ++i) {
-    const NoteRow& row = rows[i];
-    if (row.kind == NoteKind::heading && i > 0) ImGui::Dummy(ImVec2(0, px(12)));
-    if (row.kind == NoteKind::bullet) {
-      // A square marker in the accent, and the text hung behind it so a wrapped line stays in its column.
-      const ImVec2 at = ImGui::GetCursorScreenPos();
-      ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(at.x, at.y + px(7)), ImVec2(at.x + px(4), at.y + px(11)), accent);
-      ImGui::Indent(px(12));
-      text_wrapped(!row.bold.empty() ? fonts().strong : fonts().body, ink, row.text, width - px(12));
-      ImGui::Unindent(px(12));
-    } else if (row.kind == NoteKind::heading) {
-      text_wrapped(fonts().strong, accent, row.text, width);
-    } else {
-      text_wrapped(!row.bold.empty() ? fonts().strong : fonts().body, muted, row.text, width);
-    }
-    if (row.kind == NoteKind::bullet) ImGui::Dummy(ImVec2(0, px(3)));
-  }
+  if (ImGui::IsWindowAppearing()) ImGui::SetScrollY(0);  // a replay starts at the top, not where it was left
 
-  align_right(px(120) + px(96) + ImGui::GetStyle().ItemSpacing.x);
-  if (panel.notes_available || panel.notes_loading) {
-    if (dialog_button("Release page##notes", Variant::ghost, "external", false, 120)) {
+  text(fonts().display, pal().ink, "BuffrX " + version);
+  ImGui::Dummy(ImVec2(0, px(12)));
+  ImGui::Dummy(ImVec2(width, notes_body(rows, ImGui::GetCursorScreenPos(), width, true)));
+
+  align_right(px(10000));  // ends the scrolling body and leaves the cursor at the left of the foot
+  const float foot = ImGui::GetContentRegionAvail().x;
+  const ImVec2 rule = ImGui::GetCursorScreenPos();
+  ImGui::GetWindowDrawList()->AddLine(ImVec2(rule.x, rule.y - px(5)), ImVec2(rule.x + foot, rule.y - px(5)), pal().line,
+                                      px(1));
+  const float right = upcoming ? px(140 + 8 + 80) : px(96);
+  if (foot >= px(140 + 8) + right) {  // the quick panel is too narrow for all three
+    if (dialog_button("Release page##notes", Variant::ghost, "external", false, 140)) {
       Json args = Json::object();
       args.set("url", Json(kReleasesUrl));
       env.store.attempt("app.open_url", args, "The page did not open");
     }
-  } else if (dialog_button("Load notes##notes", Variant::ghost, "refresh", false, 120)) {
-    panel.notes_loading = true;
-    PanelState* state = &panel;
-    UiShell* shell = &env.shell;
-    env.store.bridge_call("update.notes", Json::object(),
-                          [state, shell, version](bool ok, const Json& data, const std::string&) {
-                            state->notes_loading = false;
-                            if (state->pending_version != version) return;  // another version took the sheet
-                            state->notes_available = ok && data["found"].as_bool();
-                            if (state->notes_available) state->pending_notes = data["notes"].as_string();
-                            shell->save_layout();
-                          });
+    ImGui::SameLine(0, 0);
   }
-  ImGui::SameLine();
-  if (dialog_button("Close##notes", Variant::primary, "check", false, 96) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-    panel.version_seen = running;  // announced once, never again for this version
+  ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - right));
+  if (upcoming) {
+    if (dialog_button("Restart now##notes_restart", Variant::primary, "refresh", recording_now(env.store), 140)) {
+      env.shell.install_update();
+    }
+    ImGui::SameLine(0, px(8));
+  }
+  const bool close = dialog_button("Close##notes", upcoming ? Variant::normal : Variant::primary,
+                                   upcoming ? nullptr : "check", false, upcoming ? 80 : 96);
+  ImGui::SetItemDefaultFocus();
+  if (close || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (!preview) panel.version_seen = running;
+    panel.notes_preview_version.clear();
+    panel.notes_preview_body.clear();
     panel.notes_open = false;      // begin_dialog keeps the sheet up for its exit fade
     env.shell.save_layout();
     close_sheet();

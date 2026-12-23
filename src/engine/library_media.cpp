@@ -36,6 +36,7 @@ struct DurationEntry {
   // decoder sees the file: FFmpeg's demuxer is not safe with a file that is not a whole container
   // (half a recording, a stray .mp4 in the folder), and it took the engine down.
   bool decodable = false;
+  bool hdr = false;
 };
 
 // How many files one listing may open through FFmpeg. A cold library is 90 probes of about 55 ms
@@ -56,6 +57,19 @@ std::string cache_key(const std::string& file) {
     if (c == '/') c = '\\';
   }
   return key;
+}
+
+std::string thumbnail_path(const std::string& directory, const std::string& file) {
+  if (directory.empty()) return std::string();
+  char key[64];
+  std::snprintf(key, sizeof(key), "%016llx.jpg", static_cast<unsigned long long>(library_file_key(file)));
+  return directory + "\\" + key;
+}
+
+std::string cached_thumbnail_in(const std::string& directory, const std::string& file) {
+  std::string target = thumbnail_path(directory, file);
+  if (target.empty() || GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES) return std::string();
+  return target;
 }
 
 std::string cache_file_path() {
@@ -91,6 +105,7 @@ void load_cache_locked() {
     BX_LOG_WARN("library cache ignored: %s", error.empty() ? "not an object" : error.c_str());
     return;
   }
+  if (root["version"].as_int(0) != 2) return;
   const Json& files = root["files"];
   if (!files.is_object()) return;
   for (const auto& entry : files.fields()) {
@@ -102,6 +117,7 @@ void load_cache_locked() {
     cached.modified = value["mtime"].as_int(0);
     cached.seconds = value["duration"].as_double(0.0);
     cached.decodable = value["clip"].as_bool(false);
+    cached.hdr = value["hdr"].as_bool(false);
     g_durations[cache_key(entry.first)] = cached;
   }
 }
@@ -121,10 +137,11 @@ void save_cache_locked() {
     value.set("mtime", Json(entry.second.modified));
     value.set("duration", Json(entry.second.seconds));
     value.set("clip", Json(entry.second.decodable));
+    value.set("hdr", Json(entry.second.hdr));
     files.set(entry.first, std::move(value));
   }
   Json root = Json::object();
-  root.set("version", Json(1));
+  root.set("version", Json(2));
   root.set("files", std::move(files));
   const std::string text = root.dump(1);
   // Written beside and renamed into place: a crash halfway through must not leave a half file the
@@ -141,11 +158,14 @@ double probe_duration(const std::string& file) {
 }
 
 void library_annotate(std::vector<MediaItem>& items, int thumbnail_limit) {
+  LibraryPaths paths;
+  library_paths(paths);
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
   int made = 0;
   int probed = 0;
   bool dirty = false;
   for (MediaItem& item : items) {
+    const std::string key = cache_key(item.file);
     // What the cache knows holds when the file is the same bytes as when it was probed: a clip replaced
     // in place is probed again, everything else costs no open.
     bool decodable = false;
@@ -153,10 +173,11 @@ void library_annotate(std::vector<MediaItem>& items, int thumbnail_limit) {
     {
       std::lock_guard<std::mutex> lock(g_duration_mutex);
       load_cache_locked();
-      const auto found = g_durations.find(cache_key(item.file));
+      const auto found = g_durations.find(key);
       if (found != g_durations.end() && found->second.size == item.size && found->second.modified == item.modified) {
         item.duration = found->second.seconds;
         decodable = found->second.decodable;
+        item.hdr = found->second.hdr;
         known = true;
       }
     }
@@ -186,19 +207,21 @@ void library_annotate(std::vector<MediaItem>& items, int thumbnail_limit) {
       // it is refused without even that.
       if (item.size > 0 && check_clip_file(item.file).has_video_track) {
         decodable = true;
-        item.duration = probe_duration(item.file);
+        const MediaInfo info = media_probe(item.file);
+        item.duration = info.ok ? info.duration_seconds : 0.0;
+        item.hdr = info.ok && video_color_is_hdr(info.video_color);
       }
       // A probed length of 0 is remembered as 0: a valid file whose container carries no duration must
       // not be opened again on every listing.
       std::lock_guard<std::mutex> lock(g_duration_mutex);
-      g_durations[cache_key(item.file)] = DurationEntry{item.size, item.modified, item.duration, decodable};
+      g_durations[key] = DurationEntry{item.size, item.modified, item.duration, decodable, item.hdr};
       dirty = true;
     }
     if (!decodable) continue;
     // A thumbnail already on disk costs one lookup and no decode. Making one is only for the budget; past
     // it the thumbnail stays empty and the panel asks for it by path as the card is drawn. A failed
     // decode used to be retried on every listing, because only successes counted against the budget.
-    item.thumbnail = cached_thumbnail(item.file);
+    item.thumbnail = cached_thumbnail_in(paths.thumbnails_dir, item.file);
     if (item.thumbnail.empty() && made < thumbnail_limit) {
       item.thumbnail = ensure_thumbnail(item.file);
       if (!item.thumbnail.empty()) ++made;
@@ -219,9 +242,10 @@ std::vector<std::string> ensure_preview_frames(const std::string& file) {
   CreateDirectoryA(paths.thumbnails_dir.c_str(), nullptr);
   const double length = probe_duration(file);
   if (length <= 0) return frames;
+  const auto file_key = static_cast<unsigned long long>(library_file_key(file));
   for (int i = 0; i < kPreviewFrames; ++i) {
     char key[80];
-    std::snprintf(key, sizeof(key), "%016llx-f%d.jpg", static_cast<unsigned long long>(library_file_key(file)), i);
+    std::snprintf(key, sizeof(key), "%016llx-f%d.jpg", file_key, i);
     const std::string target = paths.thumbnails_dir + "\\" + key;
     if (GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
       std::string error;
@@ -235,23 +259,16 @@ std::vector<std::string> ensure_preview_frames(const std::string& file) {
 std::string cached_thumbnail(const std::string& file) {
   LibraryPaths paths;
   library_paths(paths);
-  if (paths.thumbnails_dir.empty()) return std::string();
-  char key[64];
-  std::snprintf(key, sizeof(key), "%016llx.jpg", static_cast<unsigned long long>(library_file_key(file)));
-  const std::string target = paths.thumbnails_dir + "\\" + key;
-  return GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES ? target : std::string();
+  return cached_thumbnail_in(paths.thumbnails_dir, file);
 }
 
 std::string ensure_thumbnail(const std::string& file, std::string* reason) {
   LibraryPaths paths;
   library_paths(paths);
-  if (paths.thumbnails_dir.empty()) return std::string();
+  const std::string target = thumbnail_path(paths.thumbnails_dir, file);
+  if (target.empty()) return std::string();
+  if (GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES) return target;
   CreateDirectoryA(paths.thumbnails_dir.c_str(), nullptr);
-  const std::string cached = cached_thumbnail(file);
-  if (!cached.empty()) return cached;
-  char key[64];
-  std::snprintf(key, sizeof(key), "%016llx.jpg", static_cast<unsigned long long>(library_file_key(file)));
-  const std::string target = paths.thumbnails_dir + "\\" + key;
 
   // A single frame one second in (a screenshot is its own first frame), scaled to a card size, and
   // frame 0 when a clip is shorter than a second. Failures are silent: a missing thumbnail must never

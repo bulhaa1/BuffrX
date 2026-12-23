@@ -46,7 +46,6 @@ import {
   selectionClamp,
   selectionOnSpan,
   snapMs,
-  timelineReadout,
   transportState,
   trimRange,
   viewFor,
@@ -64,9 +63,11 @@ import {
   type View,
 } from '../lib/timeline/model'
 import { nextSession } from '../lib/timeline/session-follow'
-import { GAP_MS } from '../lib/timeline/window'
-import { TimelinePlayer } from './player'
+import { clipStart, GAP_MS } from '../lib/timeline/window'
+import { HELD_END_MS, TimelinePlayer, type FallbackStatus } from './player'
+import { createTimelineSdrProxy } from './proxy'
 import { followLiveView, LiveViewClock } from './live-view'
+import { placeToKeep, placeToRestore, sessionToRestore } from './resume'
 import { mediaUrl } from './url'
 
 interface TauriInternals {
@@ -99,6 +100,23 @@ async function listen(event: string, handler: (event: { payload: string }) => vo
   await invoke('plugin:event|listen', { event, target: { kind: 'Any' }, handler: internals.transformCallback(handler) })
 }
 
+/** Shell events for the SDR preview client, with an unlisten function for the editor preview cleanup. */
+async function listenShell(event: string, handler: (payload: unknown) => void): Promise<() => void> {
+  const callback = internals.transformCallback((raw: { payload?: unknown }) => handler(raw?.payload))
+  const id = await invoke<number>('plugin:event|listen', { event, target: { kind: 'Any' }, handler: callback })
+  return () => {
+    try {
+      const internal = window as unknown as {
+        __TAURI_EVENT_PLUGIN_INTERNALS__?: { unregisterListener(event: string, eventId: number): void }
+      }
+      internal.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener(event, id)
+    } catch {
+      /* the window is closing: the listener goes with it */
+    }
+    void invoke('plugin:event|unlisten', { event, eventId: id }).catch(() => {})
+  }
+}
+
 /** One `timeline.get` reply, in the page's own spelling. */
 interface TimelineGet {
   enabled: boolean
@@ -107,10 +125,14 @@ interface TimelineGet {
   /** Absent when the page asked with `list: false`: it keeps the list it has. */
   sessions?: TimelineSessionSummary[]
   session: string
+  hdr?: boolean
   availableStartMs: number
   availableEndMs: number
   bytes: number
   chunks: TimelineChunk[]
+  /** Names the chunk list; sent back as `have_revision`, an unchanged list is left out. */
+  chunksRevision?: string
+  chunksUnchanged?: boolean
   chunkSeconds?: number
   currentSession?: string
   /** The chunk the writer holds right now; its flushed bytes are readable before it is published. */
@@ -146,11 +168,12 @@ async function engine<T>(cmd: string, args: Record<string, unknown> = {}): Promi
   return (await attempt<T>(cmd, args)).data
 }
 
-/** Where a probe reads how far the page got: logs/ui.log, through the shell. */
+/** Where a probe reads how far the page got: logs/timeline.log, through the shell. */
 function note(message: string) {
   void invoke('timeline_log', { message }).catch(() => {})
 }
 
+const PLACE_KEY = 'buffrx.timeline.place'
 /** The clip's name as the library words it: the file without its folders or extension. */
 const clipName = (path: string) => (path.split(/[\\/]/).pop() ?? path).replace(/\.[^.]+$/, '')
 
@@ -194,8 +217,8 @@ const POLL_MS = 2000
 const LIST_INTERVAL_MS = 10000
 /** Where the window opens: this far behind the newest saved footage, the moment that just happened. */
 const OPEN_BEHIND_MS = 1000
-// The stored theme, read once after the page is up; until it answers (or if it never does) the page
-// wears the main theme. Same ids as themes.css, whose blocks are keyed by data-theme.
+// The stored theme, read after the page is up and again when the config changes; until it answers
+// (or if it never does) the page wears the main theme. Same ids as themes.css, keyed by data-theme.
 async function applyTheme(): Promise<void> {
   const config = await engine<{ theme?: string }>('config.get')
   document.documentElement.dataset.theme = themeId(config?.theme)
@@ -255,7 +278,9 @@ async function main() {
   const ovCells = $('ovcells')
   const ovGaps = $('ovgaps')
   const ovView = $('ovview')
-  const trimRead = $('trimread')
+  const film = $('film')
+  const stampClock = $('stamp-clock')
+  const stampHalf = $('stamp-half')
   const clipGuide = $('clip-guide')
   const clipDetails = $('clip-details')
   const clipLength = $('clip-length')
@@ -264,21 +289,15 @@ async function main() {
   const bubbleImg = $<HTMLImageElement>('bubbleimg')
   const bubbleTime = $('bubbletime')
   const stateText = $('state')
+  const hdrChip = $('hdr')
   const spanText = $('span')
-  const clockText = $('current-clock')
-  // 3.7: the clock is written only when the minute changes (the one-second tick is then a comparison, not a repaint).
-  const paintClock = () => {
-    const text = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    if (clockText.textContent !== text) clockText.textContent = text
-  }
-  paintClock()
-  const clockTimer = window.setInterval(paintClock, 1000)
   let rulerTimer = 0
   const timeText = $('time')
-  const hereText = $('here')
   const playButton = $<HTMLButtonElement>('play')
   const muteButton = $<HTMLButtonElement>('mute')
   const volumeInput = $<HTMLInputElement>('volume')
+  // A slider moved by the mouse gives the keys back: the arrows seek again.
+  volumeInput.addEventListener('pointerup', () => volumeInput.blur())
   const liveButton = $<HTMLButtonElement>('live')
   const clipButton = $<HTMLButtonElement>('clip')
   const previewClipButton = $<HTMLButtonElement>('previewclip')
@@ -286,7 +305,6 @@ async function main() {
   const saveButton = $<HTMLButtonElement>('saveclip')
   const menuButton = $<HTMLButtonElement>('savemenu')
   const menu = $('menu')
-  const hideButton = $<HTMLButtonElement>('hidevideo')
   const emptyState = $('empty')
 
   // The blurred screen behind the window: the shell hands over a small copy of it (it never contains this window), asked
@@ -350,6 +368,7 @@ async function main() {
   /** The session a buffer stop closed, waiting for its index summary to say it really ended. */
   let endedCheckId = ''
   let pendingLive = false
+  let liveCodecFallback = false
   let transportIntent = 0
   let libraryOpen = false
   let disposeLibrary: (() => void) | undefined
@@ -366,6 +385,7 @@ async function main() {
     liveViewClock.reset()
     displayedLiveEdge = undefined
     liveButton.setAttribute('aria-pressed', String(on))
+    liveButton.textContent = on ? 'Live' : 'Show live'
     paintTime()
   }
   // `cancelIntent` is false when the page itself moves to another session: the caller's transport
@@ -388,7 +408,8 @@ async function main() {
     failText.textContent = message
     retryButton.hidden = !retryable
     fail.classList.add('on')
-    if (chip.textContent === 'BUFFERING') say('')
+    hdrChip.hidden = !session?.hdr
+    if (chip.textContent === 'BUFFERING' || chip.classList.contains('preview')) say('')
     else refreshPlaybackStatus()
   }
   const hideFail = () => fail.classList.remove('on')
@@ -399,6 +420,7 @@ async function main() {
    * stopped, paused and waiting for the first chunk each say which they are.
    */
   const showWaiting = (reason = '') => {
+    hdrChip.hidden = !session?.hdr
     hideFail()
     stage.classList.add('empty')
     emptyState.hidden = false
@@ -416,7 +438,7 @@ async function main() {
           : paused
             ? 'Timeline is paused.'
             : 'Waiting for the first chunk.'
-    $('emptysub').textContent = reason || 'The buffer fills while it runs. Edited footage stays in the panel.'
+    $('emptysub').textContent = reason || 'The buffer fills while it runs.'
   }
 
   // The frame the video element blanks over, kept sharp: a seek shows nothing for a frame or two and the
@@ -427,8 +449,11 @@ async function main() {
   let holdSeq = 0
   const paintHold = () => {
     if (!holdCtx || !video.videoWidth || video.readyState < 2) return
-    hold.width = video.videoWidth
-    hold.height = video.videoHeight
+    // Setting either size throws the canvas's memory away and takes it again: only when the picture changed shape.
+    if (hold.width !== video.videoWidth || hold.height !== video.videoHeight) {
+      hold.width = video.videoWidth
+      hold.height = video.videoHeight
+    }
     holdCtx.drawImage(video, 0, 0)
     holdValid = true
   }
@@ -459,12 +484,15 @@ async function main() {
   chip.className = 'chip playback'
   stage.append(chip)
   let chipTimer = 0
+  /** The player's viewing copy: being prepared, or on screen. */
+  let previewFallback: FallbackStatus = { active: false, converting: false, progress: 0, sdr: false }
   /**
    * One line, one tone: `problem` stays until something else is said, `new-session` holds a session
    * that started under a review until LIVE takes it back, and `ended` marks the session a buffer
    * stop closed. A gap playback steps over says nothing: its band already says why the hole is there.
+   * `preview` says a viewing copy is being prepared and stays until it is on screen.
    */
-  const say = (text: string, kind: 'state' | 'problem' | 'new-session' | 'ended' = 'state') => {
+  const say = (text: string, kind: 'state' | 'problem' | 'new-session' | 'ended' | 'preview' | 'saving' = 'state') => {
     window.clearTimeout(chipTimer)
     if (!text) {
       chip.className = 'chip playback'
@@ -483,13 +511,14 @@ async function main() {
       return
     }
     const live = liveMode && writerState === 'writing' && player.isLive() && !video.paused && !livePaused && !playerBuffering
-    const text = live ? 'LIVE' : `REPLAY${video.paused ? ' · PAUSED' : ''} · ${ageAt(wantMs)}`
+    const label = live ? 'LIVE' : `REPLAY${video.paused && !tailWait ? ' · PAUSED' : ''} · ${ageAt(wantMs)}`
+    const text = previewFallback.sdr ? `SDR PREVIEW · ${label}` : label
     if (chip.textContent !== text) {
       // The age ticks every second and is not a change of state: only the word before it (LIVE, REPLAY, PAUSED) fades.
       if (chip.textContent?.split(' · ')[0] !== text.split(' · ')[0] || chip.textContent?.includes('PAUSED') !== text.includes('PAUSED')) swapFade(chip)
       chip.textContent = text
     }
-    chip.className = 'chip on playback'
+    chip.className = previewFallback.sdr ? 'chip on playback sdr' : 'chip on playback'
   }
   /** The new-session pill holds until LIVE or another session: dropping the announcement drops the pill. */
   const dropAnnouncement = () => {
@@ -502,7 +531,7 @@ async function main() {
   selectionBand.id = 'sel'
   const barSelection = document.createElement('span')
   barSelection.id = 'bar-selection'
-  bar.insertBefore(barSelection, strip)
+  $('shade').append(barSelection)
   const inEdge = document.createElement('span')
   inEdge.className = 'edge'
   inEdge.title = inEdge.ariaLabel = 'Clip start'
@@ -530,6 +559,8 @@ async function main() {
   frame.append(card)
 
   let session: TimelineSession | undefined
+  /** Only the first session this window opens goes back to where the last window was. */
+  let firstOpen = true
   /** The clip being made; `undefined` is no clip (the Clip button is up, Save is not offered). */
   let selection: Selection | undefined
   let previewingClip = false
@@ -564,6 +595,8 @@ async function main() {
   let pinTimer = 0
   let playbackFrame = 0
   let playbackWaiting = false
+  /** The picture ran out of footage the writer is still making: the next piece plays on. The element itself is paused by then. */
+  let tailWait = false
   /** The player is buffering a new window, separate from the element's own waiting event. */
   let playerBuffering = false
   let lastListAt = 0
@@ -575,6 +608,20 @@ async function main() {
   // a probe can read where a seek landed.
   /** Whether the player's last append failed and the chip is carrying that word. */
   let appendProblem = false
+  const sdrProxy = createTimelineSdrProxy({
+    invoke: (command, args) => invoke(command, args),
+    listen: listenShell,
+  })
+  const showSdrChip = (status: FallbackStatus) => {
+    if (!status.active) {
+      if (chip.classList.contains('preview')) say('')
+      else refreshPlaybackStatus()
+      return
+    }
+    if (status.converting) say('PREPARING PREVIEW', 'preview')
+    else if (chip.classList.contains('preview')) say('')
+    else refreshPlaybackStatus()
+  }
   const player = new TimelinePlayer(video, {
     onState: (state, detail) => {
       // The first frame of a rebuilt window is the seek landing: the needle may follow the picture again.
@@ -605,6 +652,12 @@ async function main() {
         appendProblem = true
         say(detail ?? 'This Timeline footage could not be added to the preview.', 'problem')
       }
+      else if (state === 'codec' && liveMode && session && session.chunks.length > 0 && !liveCodecFallback) {
+        // Neither the writer's open chunk nor a copy of it can be shown: step back to the newest finalized chunk.
+        liveCodecFallback = true
+        note('player: live codec refused; reviewing the latest finalized chunk')
+        seekTo(Math.max(lo(), hi() - 1), false)
+      }
       else if (state === 'missing') {
         leaveLive()
         showFail(detail ?? 'This footage is no longer on disk.', true)
@@ -612,11 +665,23 @@ async function main() {
         leaveLive()
         showFail(detail, true)
       }
-      if (state === 'buffering') say('BUFFERING')
-      else if (state === 'ready' && chip.textContent === 'BUFFERING') say(player.loaded()?.startsInGap ? 'GAP · THE PICTURE JUMPS' : '')
+      if (state === 'buffering') {
+        if (previewFallback.active && previewFallback.converting) say('PREPARING PREVIEW', 'preview')
+        else say('BUFFERING')
+      } else if (state === 'ready' && chip.textContent === 'BUFFERING') {
+        say(player.loaded()?.startsInGap ? 'GAP · THE PICTURE JUMPS' : '')
+      } else if (state === 'ready' && chip.classList.contains('preview')) {
+        say('')
+      }
       note(`player: ${state}${detail ? `: ${detail}` : ''}`)
     },
     onLog: (message) => note(`player: ${message}`),
+    fallback: (chunk, signal, onProgress) => sdrProxy.prepare(chunk, signal, onProgress),
+    liveCopy: (file) => invoke<string>('timeline_live_copy', { input: file }),
+    onFallback: (status) => {
+      previewFallback = status
+      showSdrChip(status)
+    },
   })
 
   // ---- clocks: the footage, the stretch the bar shows, and where a clip may end ----
@@ -630,7 +695,9 @@ async function main() {
    * edge drag) must not pull a clip that reached the live moment back to the published edge.
    */
   const liveEdge = () =>
-    Math.max(hi(), liveMode && player.isLive() ? player.loaded()?.endMs ?? 0 : 0, selection ? clipEdge : 0)
+    Math.max(hi(), heldEdge(), selection ? clipEdge : 0)
+  /** The newest moment the player holds from Live, on screen or left a moment ago. */
+  const heldEdge = () => player.isLive() ? player.loaded()?.endMs ?? 0 : 0
   // The available edge arrives in fragments. The displayed edge follows the media clock instead, while
   // commands and selection bounds continue to use the real available edge.
   const visualEdge = () => liveMode && displayedLiveEdge !== undefined
@@ -687,15 +754,33 @@ async function main() {
 
   const paintTime = () => {
     if (!session) {
-      if (timeText.textContent !== '0:00 / 0:00') timeText.textContent = '0:00 / 0:00'
+      timeText.textContent = ''
       return
     }
-    // In Live the pressed Live button says it: a second LIVE beside the speed was read as two controls.
-    if (timeText.hidden !== liveMode) timeText.hidden = liveMode
-    // Footage published behind a frozen bar is not played by itself: the readout says how much waits.
-    const text = liveMode ? '' : ageAt(wantMs)
-    if (timeText.textContent !== text) timeText.textContent = text
+    paintStamp(wantMs)
     refreshPlaybackStatus()
+  }
+
+  /** Live, the big number is the Timeline's own count and it runs; rewound, it says how long ago the playhead is.
+   *  The wall clock of that moment is under it either way. */
+  let stampKey = ''
+  const paintStamp = (at: number) => {
+    if (!session) return
+    const startedAt = knownSessions.find((entry) => entry.id === session?.id)?.startedAt ?? 0
+    const ago = liveMode ? '' : ageAt(at)
+    // Called once a frame while it plays: the words change once a second.
+    const key = `${session.id}:${startedAt}:${Math.floor(at / 1000)}:${ago}`
+    if (key === stampKey) return
+    stampKey = key
+    const tail = ago.match(/\s+(ago|before end)$/i)
+    const big = liveMode ? clock(at) : tail ? ago.slice(0, tail.index) : ago
+    const half = tail?.[1] ?? ''
+    const wall = startedAt
+      ? new Date(startedAt * 1000 + at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+      : ''
+    if (stampClock.textContent !== big) stampClock.textContent = big
+    if (stampHalf.textContent !== half) stampHalf.textContent = half
+    if (timeText.textContent !== wall) timeText.textContent = wall
   }
 
   const paintHead = (at = wantMs) => {
@@ -711,9 +796,11 @@ async function main() {
     const inside = at >= shown.fromMs && (at <= shown.toMs || Boolean(frozenView && !zoom))
     head.style.display = inside ? '' : 'none'
     head.style.left = position(at)
+    // The label above it slides from left-aligned to right-aligned with the needle, so it never leaves the window.
+    head.style.setProperty('--shift', `${-pct(at)}%`)
     fill.style.width = position(at)
-    const time = timelineReadout(at, session.availableStartMs, session.availableEndMs)
-    hereText.textContent = `HERE ${time.position}`
+    const label = liveMode ? 'LIVE' : ageAt(at)
+    if (head.dataset.label !== label) head.dataset.label = label
     bar.setAttribute('aria-valuemin', '0')
     // The picture can be a moment past the published edge (Live plays the writer's open chunk): the bar's
     // own end must never read as less than where its playhead is.
@@ -735,9 +822,6 @@ async function main() {
     if (!on) closeMenu()
   }
 
-  let cutLeft = 0
-  let cutWidth = 0
-  let cutTop = 0
   const placeSelection = (sel: Selection) => {
     placeSpan(selectionBand, sel.inMs, sel.outMs, 0)
     placeSpan(barSelection, sel.inMs, sel.outMs, 0)
@@ -752,9 +836,7 @@ async function main() {
     outEdge.style.left = position(sel.outMs)
     inEdge.title = `Clip begins at ${clock(sel.inMs)} (drag)`
     outEdge.title = `Clip ends at ${clock(sel.outMs)} (drag)`
-    // The length floats over the range it describes, so a drag says what it will save without moving the eye.
     const text = clipLabel(sel)
-    if (trimRead.textContent !== text) trimRead.textContent = text
     clipDetails.textContent = `${text} · ${ageAt(sel.inMs)} – ${ageAt(sel.outMs)}`
     // The strip under the controls: the length first, then where the clip sits, in the ruler's own words.
     const nowMs = Date.now()
@@ -762,11 +844,9 @@ async function main() {
     const end = Math.max(hi(), player.loaded()?.endMs ?? 0)
     const length = clock(sel.outMs - sel.inMs)
     if (clipLength.textContent !== length) clipLength.textContent = length
+    selectionBand.dataset.length = length
     const range = `${rulerAge(nowMs, startedAt, sel.inMs, end)} \u2192 ${rulerAge(nowMs, startedAt, sel.outMs, end)}`
     if (clipRange.textContent !== range) clipRange.textContent = range
-    const middle = pct(sel.inMs + (sel.outMs - sel.inMs) / 2)
-    trimRead.style.left = `clamp(100px, ${cutLeft + (cutWidth * middle) / 100}px, calc(100% - 100px))`
-    trimRead.style.top = `${cutTop - 1}px`
   }
   const paintSelection = () => {
     paintClipMode()
@@ -774,7 +854,6 @@ async function main() {
     const shown = Boolean(session && sel && sel.outMs > sel.inMs)
     selectionBand.style.display = inEdge.style.display = outEdge.style.display = shown ? 'block' : 'none'
     barSelection.style.display = shown ? 'block' : 'none'
-    trimRead.hidden = !shown
     saveButton.disabled = menuButton.disabled = saving || !shown
     if (shown && sel) placeSelection(sel)
   }
@@ -794,6 +873,7 @@ async function main() {
       pin.dataset.atMs = String(at)
       pin.style.display = at >= v.fromMs && at <= v.toMs ? '' : 'none'
       pin.style.left = position(at)
+      pin.dataset.label = MARKER_NAMES[kind]
       pin.title = pin.ariaLabel = `${name}. Right-click to remove, or select and use Remove marker.`
       pin.setAttribute('aria-pressed', String(marker === selectedMarker))
       pin.addEventListener('click', (event) => {
@@ -809,6 +889,17 @@ async function main() {
         void removeMarker(marker)
       })
       markers.append(pin)
+    }
+    let labelledTo = -Infinity
+    for (const pin of [...markers.querySelectorAll<HTMLElement>('.mk')].sort((a, b) => Number(a.dataset.atMs) - Number(b.dataset.atMs))) {
+      if (pin.style.display === 'none') continue
+      const x = (pct(Number(pin.dataset.atMs)) / 100) * rulerWidth
+      // A tag about 110 px wide, centred on its pin except where that would put it past an end of the bar.
+      const edge = x < 55 ? 'edge-start' : x > rulerWidth - 55 ? 'edge-end' : ''
+      if (edge) pin.classList.add(edge)
+      const from = edge === 'edge-start' ? x : edge === 'edge-end' ? x - 110 : x - 55
+      if (from < labelledTo + 10) pin.classList.add('bare')
+      else labelledTo = from + 110
     }
   }
 
@@ -1067,7 +1158,7 @@ async function main() {
       profile.forEach((level, column) => {
         if (level <= 0 || highlights.has(column) !== loud) return
         const h = Math.max(1, level * (height - 4) * loudRise(loudGrow, column, columns))
-        context.globalAlpha = loud ? 1 : 0.35
+        context.globalAlpha = loud ? 1 : 0.75
         context.fillStyle = loud ? accent : ink
         context.fillRect(column * step, height - h, step - 1, h)
       })
@@ -1148,18 +1239,89 @@ async function main() {
     if (session && loudPending === 0 && session.chunks.map((chunk) => `${chunk.file}:${chunk.published}`).join('|') !== loudSeen) void refreshLoud()
   }, 4000)
 
+  // ---- the filmstrip: one still per stretch of the track, from the engine's thumbnail cache ----
+  // A stretch is a power of two of seconds (four at least), anchored to session time, so a growing or scrolling
+  // bar keeps its stills and asks only for the new one.
+  const stills = new Map<string, string>()
+  // A still that did not come (a save held the decoder) is asked for again, but not at once.
+  const stillsMissed = new Map<string, number>()
+  let filmTimer = 0
+  let filmBusy = false
+  const placeStill = (tile: HTMLElement) => {
+    placeSpan(tile, Number(tile.dataset.fromMs), Number(tile.dataset.toMs), 0)
+    const url = stills.get(tile.dataset.key ?? '')
+    if (!url || tile.firstChild) return
+    const picture = document.createElement('img')
+    picture.alt = ''
+    picture.src = url
+    tile.append(picture)
+  }
+  const fetchStills = async () => {
+    filmTimer = 0
+    const asked = session
+    if (!asked || document.hidden || libraryOpen) return
+    if (filmBusy) {
+      filmTimer = window.setTimeout(() => void fetchStills(), 250)
+      return
+    }
+    const wanted: { key: string; at: number }[] = []
+    for (const tile of film.children as HTMLCollectionOf<HTMLElement>) {
+      const key = tile.dataset.key ?? ''
+      const at = Math.round((Number(tile.dataset.fromMs) + Number(tile.dataset.toMs)) / 2)
+      if (!stills.has(key) && Date.now() - (stillsMissed.get(key) ?? 0) > 30000 && asked.chunks.some((chunk) => chunk.published && at >= chunk.startMs && at < chunk.endMs)) wanted.push({ key, at })
+    }
+    // Twelve is what one call decodes: the rest follow.
+    const batch = wanted.slice(0, 12)
+    if (!batch.length) return
+    filmBusy = true
+    const reply = await engine<{ thumbs: { atMs: number; file: string }[] }>('timeline.thumbs', { session: asked.id, times_ms: batch.map((still) => still.at) })
+    filmBusy = false
+    if (!reply || session?.id !== asked.id) return
+    for (const still of batch) {
+      const file = reply.thumbs.find((thumb) => thumb.atMs === still.at)?.file
+      if (file) stills.set(still.key, mediaUrl(file))
+      else stillsMissed.set(still.key, Date.now())
+    }
+    for (const tile of film.children) placeStill(tile as HTMLElement)
+    if (wanted.length > batch.length) filmTimer = window.setTimeout(() => void fetchStills(), 50)
+  }
+  const paintFilm = () => {
+    if (!session) {
+      film.replaceChildren()
+      return
+    }
+    const v = view()
+    const step = 1000 * 2 ** Math.max(2, Math.round(Math.log2((v.toMs - v.fromMs) / 14 / 1000)))
+    const old = new Map([...film.children].map((tile) => [(tile as HTMLElement).dataset.key, tile as HTMLElement]))
+    for (let from = Math.floor(v.fromMs / step) * step; from < v.toMs; from += step) {
+      const key = `${session.id}:${step}:${from}`
+      let tile = old.get(key)
+      if (!tile) {
+        tile = document.createElement('span')
+        tile.dataset.key = key
+        tile.dataset.fromMs = String(from)
+        tile.dataset.toMs = String(from + step)
+        film.append(tile)
+      }
+      old.delete(key)
+      placeStill(tile)
+    }
+    for (const tile of old.values()) tile.remove()
+    // A glide or a drag repaints every frame: the stills are asked for once it rests.
+    window.clearTimeout(filmTimer)
+    filmTimer = window.setTimeout(() => void fetchStills(), 250)
+  }
+
   let geometryView: View | undefined
   /** Everything the footage and the view decide. */
   const paintAll = () => {
     if (!session) return
     rulerWidth = bar.clientWidth || 480
-    cutLeft = bar.offsetLeft + cut.offsetLeft
-    cutWidth = cut.clientWidth
-    cutTop = bar.offsetTop + cut.offsetTop
     // Retention or a shorter session can leave a zoomed stretch past the footage: it is pulled back inside.
     if (zoom) zoom = isZoomed(zoom, lo(), visualEdge()) ? clampView(zoom, lo(), visualEdge()) : undefined
     paintRetention()
     paintChunks(session)
+    paintFilm()
     paintGaps()
     paintRuler()
     paintMarkers()
@@ -1175,6 +1337,10 @@ async function main() {
   const paintLiveGeometry = () => {
     if (!session) return
     const v = view()
+    // Live growth only moves the stills; a new one is added when a new stretch begins.
+    const last = film.lastElementChild as HTMLElement | null
+    if (!last || v.toMs > Number(last.dataset.toMs)) paintFilm()
+    else for (const tile of film.children) placeStill(tile as HTMLElement)
     for (const child of cells.children) {
       const element = child as HTMLElement
       placeSpan(element, Number(element.dataset.fromMs), Number(element.dataset.toMs))
@@ -1209,6 +1375,7 @@ async function main() {
 
   const draw = (next: TimelineSession) => {
     session = next
+    hdrChip.hidden = !next.hdr
     range.dataset.session = next.id
     paintAll()
   }
@@ -1223,9 +1390,12 @@ async function main() {
   // runs at rest and a person who asks for reduced motion gets the jump.
   const GLIDE_MS = 200
   let glideRaf = 0
+  /** Where a running glide is going: the next zoom notch starts there, or quick notches lose part of their step. */
+  let glideAim: View | undefined
   const stopGlide = () => {
     cancelAnimationFrame(glideRaf)
     glideRaf = 0
+    glideAim = undefined
   }
   const glideTo = (next: View | undefined) => {
     stopGlide()
@@ -1238,10 +1408,12 @@ async function main() {
       return
     }
     const began = performance.now()
+    glideAim = to
     const step = (now: number) => {
       const progress = (now - began) / GLIDE_MS
       if (progress >= 1) {
         glideRaf = 0
+        glideAim = undefined
         zoom = next
         paintAll()
         return
@@ -1267,13 +1439,13 @@ async function main() {
   }
   const zoomBy = (factor: number, anchorMs = wantMs) => {
     if (!session) return
-    setZoom(zoomView(view(), factor, anchorMs, lo(), visualEdge()), factor > 1 ? 'in' : 'out')
+    setZoom(zoomView(glideAim ?? view(), factor, anchorMs, lo(), visualEdge()), factor > 1 ? 'in' : 'out')
   }
   /** The window button: the next length (1 / 5 / 15 / 60 min / all), around the playhead, wrapping to the shortest. */
   const cycleWindow = () => {
     if (!session) return
     const edge = visualEdge()
-    const v = view()
+    const v = glideAim ?? view()
     const target = nextWindow(windowOf(v, lo(), edge))
     setZoom(target === Infinity ? { fromMs: lo(), toMs: edge } : zoomView(v, (v.toMs - v.fromMs) / target, wantMs, lo(), edge), 'window')
   }
@@ -1399,6 +1571,8 @@ async function main() {
   let seekInFlight = false
   let resumeAfterSeek = false
   let seekTimer = 0
+  /** The player has not answered the newest seek. The needle's hold ends on a timer; this does not, so Space still pauses. */
+  let seekPending = false
   /** Ends a seek's hold on the needle; a stale serial is another seek's business. */
   const settleSeek = (serial: number) => {
     if (serial !== seekSerial) return
@@ -1408,10 +1582,21 @@ async function main() {
       seekTimer = 0
     }
   }
+  /** Ends a wait at the newest footage; true when there was one, because the picture counted as playing. */
+  const endTailWait = () => {
+    const waited = tailWait
+    if (waited) {
+      tailWait = playbackWaiting = false
+      syncPlay()
+    }
+    return waited
+  }
   const cancelSeekResume = () => {
+    endTailWait()
     seekSerial += 1
     settleSeek(seekSerial)
     resumeAfterSeek = false
+    seekPending = false
   }
   /**
    * `fromMs` is where the movement started: a head already on the newest footage that steps one frame is
@@ -1426,9 +1611,13 @@ async function main() {
       label.hidden = false
       window.clearTimeout(ageTimer)
       ageTimer = window.setTimeout(() => { label.hidden = true }, 1800)
+    } else {
+      // Any other jump: the age the tag shows is no longer where the playhead is.
+      $('rewind-age').hidden = true
     }
     // The end timestamp is exclusive for the decoder; parking on it can reset playback.
-    let target = scrubBy(targetMs, 0, lo(), Math.max(lo(), hi() - 1))
+    const held = heldEdge()
+    let target = scrubBy(targetMs, 0, lo(), Math.max(lo(), hi() - 1, held - HELD_END_MS))
     // The end of the bar remains a review position; Live is an explicit action.
     leaveLive()
     // A seek is a review: the stretch on screen is what the playhead lands in, and it stays put.
@@ -1436,13 +1625,16 @@ async function main() {
     if (scrubRaf) {
       cancelAnimationFrame(scrubRaf)
       scrubRaf = 0
+      // The wheel had paused a playing picture for its gesture: this seek ends the gesture, so it starts it again.
+      resumeAfterSeek ||= scrubResume
+      scrubResume = false
     }
     const selected = currentSelection()
     if (previewingClip && selected && (target < selected.inMs || target >= selected.outMs)) {
       previewingClip = false
       paintClipMode()
     }
-    if (!isRecorded(session.chunks, target)) {
+    if (!(held && target >= hi()) && !isRecorded(session.chunks, target)) {
       const landing = seekableMoment(session.chunks, target, direction)
       if (landing === null) {
         say('Nothing recorded here.', 'problem')
@@ -1454,7 +1646,7 @@ async function main() {
     card.classList.remove('on')
     showStill(target)
     hideOnFrame()
-    resumeAfterSeek ||= !video.paused
+    if (endTailWait() || !video.paused) resumeAfterSeek = true
     const serial = ++seekSerial
     // The target is the position until the seek settles: the element still reports the old one while a
     // rebuild runs, and painting that put the needle back where it came from before it moved forward.
@@ -1462,16 +1654,25 @@ async function main() {
     // A seek asked for while the last one is still settling takes its wait over.
     if (seekTimer) window.clearTimeout(seekTimer)
     seekInFlight = true
+    seekPending = true
     syncPlay()
     // A fetch that never settles must not hold the needle, and with it the play/pause toggle, for good:
-    // the first frame of the new window or five seconds ends the wait, whichever comes first.
-    seekTimer = window.setTimeout(() => settleSeek(serial), 5000)
+    // the first frame of the new window ends the wait, else five quiet seconds. While the player says it is still
+    // loading (a viewing copy being made) the needle stays put, for two minutes at most.
+    const asked = performance.now()
+    const giveUp = () => {
+      if (serial !== seekSerial) return
+      if (seekPending && playerBuffering && performance.now() - asked < 120_000) seekTimer = window.setTimeout(giveUp, 5000)
+      else settleSeek(serial)
+    }
+    seekTimer = window.setTimeout(giveUp, 5000)
     void player.seek(target, () => {
       if (serial !== seekSerial || !resumeAfterSeek) return false
       resumeAfterSeek = false
       return true
     }).then(() => {
       if (serial !== seekSerial) return
+      seekPending = false
       settleSeek(serial)
       syncPlay()
       if (resumeAfterSeek && video.paused) void video.play().catch(() => {})
@@ -1494,8 +1695,8 @@ async function main() {
   const CROSS_GAP_MIN_MS = GAP_MS
   /** The chunk end already stepped over, so one stall cannot ask for the same skip twice. */
   let skippedGapAt = -1
-  const crossGap = (atMs: number): boolean => {
-    if (!session || liveMode || video.paused) return false
+  const crossGap = (atMs: number, ended = false): boolean => {
+    if (!session || liveMode || (video.paused && !ended)) return false
     if (scrubRaf || seeking || seekInFlight) return false
     if (skippedGapAt >= 0 && Math.abs(atMs - skippedGapAt) > NEAR_CHUNK_END_MS) skippedGapAt = -1
     for (const chunk of session.chunks) {
@@ -1574,7 +1775,7 @@ async function main() {
       scrubOutside = false
       // A wheel while the picture plays pauses it for the gesture: the decoder then serves one still
       // at a time instead of fighting the playhead, and the settle resumes it.
-      scrubResume = !video.paused
+      scrubResume = endTailWait() || !video.paused
       if (scrubResume) video.pause()
       syncPlay()
     }
@@ -1592,6 +1793,27 @@ async function main() {
     if (!scrubRaf) scrubRaf = requestAnimationFrame(stepScrub)
   }
 
+  /**
+   * Every press on the bar starts here: it takes over from a wheel ease still travelling and a seek still on its way, and pauses the
+   * picture for the gesture. True when the picture was playing, or was about to.
+   */
+  const takeOver = () => {
+    const playing = endTailWait() || (scrubRaf !== 0 && scrubResume) || resumeAfterSeek || !video.paused
+    if (scrubRaf) {
+      cancelAnimationFrame(scrubRaf)
+      scrubRaf = 0
+      scrubResume = false
+    }
+    cancelSeekResume()
+    video.pause()
+    return playing
+  }
+  /** The picture under a drag: the decoder's own inside the loaded stretch, the thumbnail still outside it. */
+  const dragPicture = (at: number) => {
+    if (!player.seekPreview(at)) showStill(at)
+    else if (!still.hidden || stillTimer) hideOnFrame()
+  }
+
   // ---- the clip ----
   /** Both ends of the clip are on the bar, whatever scale or place the bar had: a view that misses one is moved or widened. */
   const showWholeClip = () => {
@@ -1605,7 +1827,7 @@ async function main() {
     }
     glideTo(next)
   }
-  const openClip = () => {
+  const openClip = (lengthMs = CLIP_DEFAULT_MS) => {
     if (!session || liveEdge() <= lo()) return
     // Choosing a clip is a review: the edge the clip may reach is the moment it was opened at, and the
     // bar leaves the growing edge before it freezes, so the poll's review path is the one that runs from
@@ -1613,7 +1835,7 @@ async function main() {
     clipEdge = liveEdge()
     leaveLive()
     previewingClip = false
-    selection = clipAround(wantMs, lo(), clipEdge, CLIP_DEFAULT_MS)
+    selection = clipAround(wantMs, clipStart(session.chunks, wantMs, lo(), lengthMs), clipEdge, lengthMs)
     freezeView()
     // A 30-second clip on an hour of footage is a sliver nobody can grab: the bar zooms onto it, with
     // the clip's own length of context either side, as Steam's clip mode does.
@@ -1651,7 +1873,9 @@ async function main() {
     // bar must still show the range the clip can be saved over.
     clipEdge = edge
     const before = currentSelection()
+    const wasLive = liveMode
     leaveLive()
+    if (wasLive) video.pause()
     selection = markEdge(before, which, wantMs, lo(), edge, CLIP_DEFAULT_MS)
     freezeView()
     showWholeClip()
@@ -1662,7 +1886,8 @@ async function main() {
       : `Clip ${length}: ends at ${clock(selection.outMs)}`)
     note(`mark ${which}: in ${Math.round(selection.inMs)}, out ${Math.round(selection.outMs)}`)
   }
-  clipButton.addEventListener('click', openClip)
+  clipButton.addEventListener('click', () => openClip())
+  for (const button of $('quick').querySelectorAll('button')) button.addEventListener('click', () => openClip(Number(button.dataset.seconds) * 1000))
   previewClipButton.addEventListener('click', () => {
     const sel = currentSelection()
     if (!session || !sel) return
@@ -1678,7 +1903,6 @@ async function main() {
       say('The selected footage is still being written. Try again when it is available.', 'problem')
       return
     }
-    if (videoHidden) setVideoHidden(false)
     leaveLive()
     previewingClip = true
     paintClipMode()
@@ -1715,8 +1939,6 @@ async function main() {
     const picture = libraryOpen ? document.querySelector<HTMLVideoElement>('#timeline-library-preview video') : null
     const wasPlaying = Boolean(picture && !picture.paused)
     if (wasPlaying) picture?.pause()
-    const wasHidden = videoHidden
-    if (wasHidden) setVideoHidden(false)
     document.body.classList.add('sharing')
     const host = document.createElement('div')
     host.id = 'timeline-share-host'
@@ -1726,7 +1948,6 @@ async function main() {
       void disposeShare?.(); disposeShare = undefined
       host.remove()
       document.body.classList.remove('sharing')
-      if (wasHidden && !closing) setVideoHidden(true)
       if (wasPlaying && !closing) void picture?.play().catch(() => {})
       previousFocus?.focus()
     }
@@ -1755,8 +1976,13 @@ async function main() {
       selectionBand.animate([{ outline: '2px solid var(--bx-acc)', outlineOffset: '0px' }, { outline: '2px solid transparent', outlineOffset: '0px' }], { duration: 400, easing: 'ease-out' })
     }
   }
+  const sayStillSaving = () => say('STILL SAVING · TRY AGAIN IN A MOMENT', 'problem')
   async function saveClip(notify = false): Promise<string | undefined> {
-    if (!session || saving) return undefined
+    if (!session) return undefined
+    if (saving) {
+      sayStillSaving()
+      return undefined
+    }
     const sel = currentSelection()
     if (!sel) return saved?.file
     if (saved && saved.inMs === Math.round(sel.inMs) && saved.outMs === Math.round(sel.outMs)) {
@@ -1773,7 +1999,16 @@ async function main() {
     saving = true
     paintSelection()
     // Past the published edge the engine first closes the writer's open chunk, which takes a moment.
-    say(sel.outMs > hi() ? `SAVING ${clock(sel.outMs - sel.inMs)} · FINISHING THE NEWEST SECONDS` : `SAVING ${clock(sel.outMs - sel.inMs)}`)
+    const savingText = `SAVING ${clock(sel.outMs - sel.inMs)}`
+    say(sel.outMs > hi() ? `${savingText} · FINISHING THE NEWEST SECONDS` : savingText, 'saving')
+    // A long save counts its seconds, so it is seen to be working. Written past say(): a tick is not a new message to fade in.
+    const savingSince = performance.now()
+    const savingTick = window.setInterval(() => {
+      const seconds = Math.round((performance.now() - savingSince) / 1000)
+      if (seconds < 3 || !/\b(saving|playback)\b/.test(chip.className)) return
+      chip.textContent = `${savingText} · ${seconds} S`
+      chip.className = 'chip on saving'
+    }, 1000)
     note(`save: ${session.id} [${sel.inMs}, ${sel.outMs})`)
     const range = { inMs: Math.round(sel.inMs), outMs: Math.round(sel.outMs) }
     const selectionAtSave = selection
@@ -1784,8 +2019,11 @@ async function main() {
       end_ms: range.outMs,
       notify,
     })
+    window.clearInterval(savingTick)
     saving = false
     paintSelection()
+    // A reply that no longer matters says nothing below, so the message is taken down here.
+    if (chip.classList.contains('saving')) say('')
     const disposition = clipSaveDisposition(Boolean(reply.data?.file), selectionAtSave, selection, revisionAtSave, sessionRevision)
     if (reply.data?.file) {
       if (disposition !== 'stale') {
@@ -1797,8 +2035,9 @@ async function main() {
         const notes: string[] = []
         if (cutHead > 0) notes.push(`${clock(cutHead)} OMITTED FROM THE START AFTER A FORMAT CHANGE`)
         if (gap > 0) notes.push(`${clock(gap)} OF A PAUSE LEFT OUT`)
-        if (notes.length) say(`SAVED ${clipName(reply.data.file)} · ${notes.join(' · ')}`, 'problem')
-        else say(`SAVED ${clipName(reply.data.file)}`)
+        // The card under it names the clip.
+        if (notes.length) say(`SAVED · ${notes.join(' · ')}`, 'problem')
+        else say('SAVED')
         flashSaved()
         if (session) void loadMarkers(session)
       }
@@ -1816,6 +2055,7 @@ async function main() {
     closeMenu()
     if (then === 'game') {
       const sel = currentSelection()
+      if (saving) sayStillSaving()
       if (!sel || saving) return
       // Refused while the window is still up, so the reason is read; once hidden only the notice speaks.
       const refusal = saveRefusal(sel, lo(), liveEdge())
@@ -1855,13 +2095,11 @@ async function main() {
     if (menu.hidden) return
     menu.hidden = true
     menuButton.setAttribute('aria-expanded', 'false')
-    fitHidden()
   }
   menuButton.addEventListener('click', (event) => {
     event.stopPropagation()
     menu.hidden = !menu.hidden
     menuButton.setAttribute('aria-expanded', String(!menu.hidden))
-    fitHidden()
     if (!menu.hidden) menu.querySelector<HTMLButtonElement>('button')?.focus()
   })
   for (const item of menu.querySelectorAll<HTMLButtonElement>('button[data-then]')) {
@@ -1875,8 +2113,9 @@ async function main() {
   const addMarker = async () => {
     if (!session) return
     const at = Math.round(wantMs)
-    const reply = await attempt('markers.add', { session: session.id, at_ms: at, kind: 'marker', label: '' })
-    if (reply.error) return
+    const wanted = session.id
+    const reply = await attempt('markers.add', { session: wanted, at_ms: at, kind: 'marker', label: '' })
+    if (reply.error || session?.id !== wanted) return
     markersList = [...markersList, { atMs: at, kind: 'marker', label: '' }]
     paintMarkers()
     say('MARKED')
@@ -1894,6 +2133,23 @@ async function main() {
       : 'Select a marker above the timeline to remove it'
   }
   let removingMarker = false
+  /** The marker removed last, for Ctrl+Z: a right click removes at once. */
+  let removed: { session: string; marker: TimelineMarker } | undefined
+  const restoreMarker = async () => {
+    const last = removed
+    if (!last || session?.id !== last.session) return
+    removed = undefined
+    const { atMs, kind, label } = last.marker
+    const reply = await attempt('markers.add', { session: last.session, at_ms: atMs, kind, label })
+    if (reply.error) {
+      removed = last
+      say(`Could not restore marker: ${reply.error}`, 'problem')
+      return
+    }
+    if (session?.id !== last.session) return
+    await loadMarkers(session)
+    say('Marker restored')
+  }
   const removeMarker = async (target: TimelineMarker) => {
     if (!session || removingMarker) return
     const wanted = session
@@ -1908,8 +2164,9 @@ async function main() {
         return
       }
       if (selectedMarker === target) selectedMarker = undefined
+      removed = { session: wanted.id, marker: target }
       if (session?.id === wanted.id) await loadMarkers(wanted)
-      say('Marker removed')
+      say('Marker removed · Ctrl+Z puts it back')
     } finally {
       removingMarker = false
       paintMarkerAction()
@@ -1945,75 +2202,15 @@ async function main() {
     paintSound()
   })
 
-  // ---- Hide video: the window shrinks to the panel, so the game shows under the timeline ----
-  let videoHidden = false
-  /** While the video is hidden the window is exactly the panel, plus the save menu while it is open. */
-  const fitHidden = () => {
-    if (!videoHidden) return
-    const bottom = Math.max(panel.getBoundingClientRect().bottom, menu.hidden ? 0 : menu.getBoundingClientRect().bottom + 6)
-    void invoke('timeline_height', { height: Math.ceil(bottom) }).catch(() => {})
-  }
-  // The panel grows with a clip's overview row and shrinks without it; the window follows.
-  const fitObserver = new ResizeObserver(fitHidden)
-  fitObserver.observe(panel)
-  // I3: hiding fades the picture and scales it to 0.98 before the stage goes and the shell shrinks the window; showing grows the window
-  // at once and fades the picture in. The shell's resize itself stays instant.
-  let hideAnimation: Animation | null = null
-  const setVideoHidden = (on: boolean) => {
-    videoHidden = on
-    hideAnimation?.cancel()
-    hideAnimation = null
-    if (on && !reducedMotion.matches && !document.body.classList.contains('novideo')) {
-      const animation = stage.animate(
-        [{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.98)' }],
-        { duration: 140, easing: 'cubic-bezier(0.55, 0.055, 0.675, 0.19)', fill: 'forwards' },
-      )
-      hideAnimation = animation
-      void animation.finished.then(() => {
-        if (hideAnimation !== animation) return
-        hideAnimation = null
-        if (videoHidden) {
-          document.body.classList.add('novideo')
-          fitHidden()
-        }
-        animation.cancel()
-      }, () => {})
-    } else {
-      document.body.classList.toggle('novideo', on)
-      if (!on && !reducedMotion.matches) stage.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 140, easing: 'cubic-bezier(0.22, 0.9, 0.3, 1)' })
-    }
-    hideButton.setAttribute('aria-pressed', String(on))
-    hideButton.textContent = on ? 'Show video' : 'Hide video'
-    // Nothing is decoded for a picture nobody sees.
-    if (on) {
-      leaveLive()
-      cancelSeekResume()
-      video.pause()
-    }
-    if (on && document.body.classList.contains('novideo')) fitHidden()
-    else if (!on) void invoke('timeline_height', { height: 0 }).catch(() => {})
-    note(`video ${on ? 'hidden' : 'shown'}`)
-  }
-  hideButton.addEventListener('click', () => setVideoHidden(!videoHidden))
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 
   // ---- the window's other ways out ----
   // ---- the library: the saved clips and screenshots, on the picture's own stage ----
   // One button opens it and brings the Timeline back (View clips / Back to Timeline). A saved file plays inside the
   // preview card, so the card is where the page says it is a saved file and not the footage.
   const viewClips = $('viewclips')
-  const screen = $('screen')
   let libraryLeaving = false
   let leaveLibrary: (() => void) | undefined
-  // The bar and the transport fold away (or come back) at once and the stage glides from where it was to where it is: a transform
-  // on the compositor, not a height animated through layout every frame under the panel's blur.
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
-  const glideStage = (change: () => void) => {
-    const before = stage.getBoundingClientRect().top
-    change()
-    const shift = before - stage.getBoundingClientRect().top
-    if (!shift || reducedMotion.matches) return
-    stage.animate([{ transform: `translateY(${shift}px)` }, { transform: 'translateY(0)' }], { duration: 420, easing: 'cubic-bezier(0.22, 0.9, 0.3, 1)' })
-  }
   // The library's code is fetched before it is asked for: when the pointer reaches the button, and once the page is quiet.
   viewClips.addEventListener('pointerenter', () => void import('./library'), { once: true })
   window.setTimeout(() => void import('./library'), 2500)
@@ -2021,7 +2218,8 @@ async function main() {
   // the library's own header (Timeline), so the top bar never carries two buttons that both say "back".
   const setViewClips = (open: boolean) => {
     viewClips.setAttribute('aria-pressed', String(open))
-    viewClips.title = open ? 'Back to the Timeline' : 'Open the saved clips and screenshots here, in the preview'
+    viewClips.title = open ? 'Back to the Timeline (Esc)' : 'Open the saved clips and screenshots here'
+    viewClips.textContent = open ? '\u2039 Timeline' : 'View clips'
   }
   viewClips.addEventListener('click', async () => {
     if (libraryLeaving) return
@@ -2031,28 +2229,20 @@ async function main() {
     }
     libraryOpen = true
     setViewClips(true)
-    const previous = { id: session?.id, at: wantMs, live: liveMode, playing: !video.paused, hidden: videoHidden }
+    const previous = { id: session?.id, at: wantMs, live: liveMode, playing: takeOver() }
     leaveLive()
-    cancelSeekResume()
-    video.pause()
-    if (videoHidden) setVideoHidden(false)
     const host = document.createElement('div')
     host.id = 'timeline-library'
-    const previewHost = document.createElement('div')
-    previewHost.id = 'timeline-library-preview'
-    previewHost.hidden = true
-    screen.append(previewHost)
     // In two beats, so nothing snaps: the bar and the transport fade out (and the grid starts to arrive over the stage) first, and only
     // then do they fold away, with the stage gliding into its new place under the grid.
     stage.append(host)
     document.body.classList.add('library-fading')
     window.setTimeout(() => {
       if (!libraryOpen || !host.isConnected) return
-      glideStage(() => document.body.classList.add('library-mode'))
+      document.body.classList.add('library-mode')
     }, 150)
     const abandon = () => {
       host.remove()
-      previewHost.remove()
       document.body.classList.remove('library-mode', 'library-leaving', 'library-fading')
       libraryOpen = false
       setViewClips(false)
@@ -2067,16 +2257,12 @@ async function main() {
         libraryLeaving = true
         // The grid and the saved picture fade out while the Timeline comes back underneath them: the footage is
         // already resuming when they are gone, and the bar and the transport fade back in.
-        previewHost.querySelector('video')?.pause()
-        glideStage(() => {
-          document.body.classList.add('library-leaving')
-          document.body.classList.remove('library-mode', 'library-fading')
-        })
-        delete document.body.dataset.saved
+        host.querySelector('video')?.pause()
+        document.body.classList.add('library-leaving')
+        document.body.classList.remove('library-mode', 'library-fading')
         libraryOpen = false
         setViewClips(false)
-        if (previous.hidden) setVideoHidden(true)
-        else if (!session || previous.id !== session.id) say('The earlier Timeline is no longer available.', 'problem')
+        if (!session || previous.id !== session.id) say('The earlier Timeline is no longer available.', 'problem')
         else if (previous.live && currentSession === previous.id) void goLive()
         else { resumeAfterSeek = previous.playing; seekTo(previous.at, false) }
         window.setTimeout(() => {
@@ -2084,12 +2270,15 @@ async function main() {
           disposeLibrary = undefined
           leaveLibrary = undefined
           host.remove()
-          previewHost.remove()
           document.body.classList.remove('library-leaving')
           libraryLeaving = false
         }, 220)
       }
-      disposeLibrary = mountLibrary(host, previewHost, $('library-context'), () => leaveLibrary?.(), (item) => void openShare(item.file))
+      disposeLibrary = mountLibrary(host, {
+        share: (item) => void openShare(item.file),
+        back: () => leaveLibrary?.(),
+        done: () => void close('show in folder'),
+      })
     } catch {
       abandon()
       say('Could not open the library.', 'problem')
@@ -2130,6 +2319,9 @@ async function main() {
     if (closing) return
     closing = true
     generation += 1  // a reply that lands after this may not reinstall a session or take a pin
+    if (session) {
+      remember(PLACE_KEY, placeToKeep({ session: session.id, at: Math.round(wantMs), view: view(), selection: currentSelection() }, hi(), liveMode || Boolean(saved && !currentSelection()), Date.now()))
+    }
     void invoke('timeline_leave').catch(() => {})  // I2: the window fades out over 90 ms while the page lets go of its work
     shareGeneration++
     const shareClosed = disposeShare?.()
@@ -2144,16 +2336,15 @@ async function main() {
     }
     window.clearTimeout(pollTimer)
     window.clearInterval(pinTimer)
-    window.clearInterval(clockTimer)
     window.clearInterval(rulerTimer)
     // The screen grab, the sound probe and the panel's measurements end with the window: anything left
     // running asks the engine for work nothing draws.
     window.clearInterval(backdropTimer)
     window.clearInterval(loudPollTimer)
     window.clearTimeout(loudTimer)
-    fitObserver.disconnect()
     if (playbackFrame) cancelAnimationFrame(playbackFrame)
     player.close()
+    sdrProxy.close()
     cancelSeekResume()
     video.pause()
     video.srcObject = null
@@ -2182,8 +2373,8 @@ async function main() {
 
   // ---- the transport ----
   const syncPlay = () => {
-    const state = transportState({ paused: video.paused, waiting: playbackWaiting || playerBuffering || Boolean(scrubRaf), seeking: seekInFlight })
-    $('stage-play').hidden = state !== 'paused' || videoHidden || !session || !player.loaded() || fail.classList.contains('on')
+    const state = transportState({ paused: video.paused && !tailWait, waiting: playbackWaiting || playerBuffering || Boolean(scrubRaf), seeking: seekInFlight })
+    $('stage-play').hidden = state !== 'paused' || !session || !player.loaded() || fail.classList.contains('on')
     stage.classList.toggle('paused', state === 'paused')
     stage.classList.toggle('waiting', state === 'waiting')
     const playPath = playButton.querySelector('path')!
@@ -2199,9 +2390,39 @@ async function main() {
     playButton.title = playButton.ariaLabel = state === 'playing' ? 'Pause (Space)' : state === 'paused' ? 'Play (Space)' : 'Waiting for the picture'
     refreshPlaybackStatus()
   }
+  /** The end of an ended stream (the player's `feedTail`): on to the next run of footage, a clip's start again, a wait for the
+   *  piece being written, or stay on the last picture. */
+  const carryOn = () => {
+    skippedGapAt = -1
+    resumeAfterSeek = true
+    if (crossGap(player.positionMs(), true)) return
+    const clip = previewingClip ? currentSelection() : undefined
+    // The index ends a chunk a few ms after its last picture, so the loop's own check can miss the end of the footage.
+    if (clip && clip.outMs - player.positionMs() < NEAR_CHUNK_END_MS) return seekTo(clip.inMs, false)
+    resumeAfterSeek = false
+    tailWait = !liveMode && stillArriving()
+    playbackWaiting = tailWait
+    if (tailWait) note('waiting for the next piece of footage')
+    syncPlay()
+  }
+  /** New footage under a review: appended, and played when the picture had run out of it. */
+  const feedReview = async (chunks: TimelineChunk[]) => {
+    await player.append(chunks)
+    if (!tailWait || closing) return
+    if ((player.loaded()?.endMs ?? 0) <= player.positionMs() + NEAR_CHUNK_END_MS) return carryOn()
+    // Playing an ended element starts the loaded stretch over, and it can still count as ended here: a step back ends that.
+    if (video.ended) video.currentTime = Math.max(0, video.currentTime - 0.04)
+    void video.play().catch(() => {})
+  }
+  video.addEventListener('ended', carryOn)
   const toggle = () => {
-    if (videoHidden) setVideoHidden(false)
-    if (seekInFlight) {
+    // Waiting for the next piece counts as playing: a press pauses.
+    if (endTailWait()) return
+    if (scrubRaf) {
+      scrubResume = !scrubResume
+      return
+    }
+    if (seekInFlight || seekPending) {
       if (resumeAfterSeek || !video.paused) {
         cancelSeekResume()
         leaveLive()
@@ -2243,13 +2464,20 @@ async function main() {
       seekTo(sel.inMs, false)
       return
     }
+    // Out of footage: what was published since plays on, else the next run or the wait for the next piece.
+    if (video.ended && session) {
+      tailWait = true
+      return void feedReview(session.chunks)
+    }
     void video.play().catch(() => {})
   }
   video.addEventListener('click', toggle)
   $('stage-play').addEventListener('click', toggle)
   video.addEventListener('waiting', () => {
     if (crossGap(player.positionMs())) return
-    if (!liveMode && session && !scrubRaf && !seeking && !seekInFlight && !previewingClip && player.positionMs() >= hi() - 300) {
+    // Caught up with a writer that is still going: the next piece is seconds away, so wait for it instead of ending.
+    if (!liveMode && session && !scrubRaf && !seeking && !seekInFlight && !previewingClip && !stillArriving()
+      && player.positionMs() >= Math.max(hi(), heldEdge()) - 300) {
       video.pause()
       playbackWaiting = false
       syncPlay()
@@ -2262,7 +2490,7 @@ async function main() {
     if (liveMode) say('BUFFERING')
   })
   video.addEventListener('playing', () => {
-    playbackWaiting = false
+    playbackWaiting = tailWait = false
     syncPlay()
     if (!document.hidden && !playbackFrame) playbackFrame = requestAnimationFrame(paintPlaybackFrame)
     if (chip.textContent === 'BUFFERING') say('')
@@ -2278,6 +2506,7 @@ async function main() {
     // A press while Live is already playing is a no-op; a press while the writer is paused is the
     // owner asking to try again, so it falls through to the retry below.
     if (liveMode && !livePaused) return
+    liveCodecFallback = false
     // LIVE is the way back to a following bar: the review view goes even if the writer is not readable yet.
     releaseView()
     cancelSeekResume()
@@ -2305,7 +2534,6 @@ async function main() {
     // LIVE asked for the writer's session: follow it again, and forget the pill that announced it.
     shownChosen = false
     dropAnnouncement()
-    if (videoHidden) setVideoHidden(false)
     setSpeed(1)
     setLive(true)
     liveMissingSince = 0
@@ -2399,15 +2627,14 @@ async function main() {
       selection = selectionClamp(which === 'in' ? bounded : sel.inMs, which === 'out' ? bounded : sel.outMs, lo(), liveEdge())
       paintSelection()
       // The picture follows the handle, so the cut is made on what is seen, not on a number.
-      player.seekPreview(bounded)
+      dragPicture(bounded)
       paintHead(bounded)
     }
     edge.addEventListener('pointerdown', (event) => {
       if (event.button !== 0) return
+      takeOver()
       leaveLive()
       freezeView()
-      cancelSeekResume()
-      video.pause()
       edge.setPointerCapture(event.pointerId)
       startX = event.clientX
       moved = false
@@ -2428,8 +2655,9 @@ async function main() {
         if (!edge.hasPointerCapture(pointer.pointerId)) return
         if (end === 'pointerup' && (moved || pointer.clientX !== startX)) move(pointer)
         edge.releasePointerCapture(pointer.pointerId)
-        // The clip's end may sit on the newest footage on purpose: that is a cut, not a return to Live.
-        if (end === 'pointerup') seekTo(wantMs, false)
+        // The clip's end may sit on the newest footage on purpose: that is a cut, not a return to Live. A cancelled drag
+        // goes back to the playhead too, or the picture would stay on the handle's moment.
+        seekTo(wantMs, false)
       })
     }
   }
@@ -2498,8 +2726,12 @@ async function main() {
   let bubbleRaf = 0
   let bubbleLast = 0
   const bubbleMove = () => {
-    bubble.style.transform = `translate3d(${bubbleX.toFixed(1)}px, 0, 0) translateX(-50%)`
+    const half = bubble.offsetWidth / 2
+    const x = Math.min(Math.max(bubbleX, half), range.clientWidth - half)
+    bubble.style.transform = `translate3d(${x.toFixed(1)}px, 0, 0) translateX(-50%)`
   }
+  // The picture is wider than the words it replaces: placed again once it has a size.
+  bubbleImg.addEventListener('load', bubbleMove)
   const bubbleStep = (now: number) => {
     const dt = Math.min(48, now - bubbleLast)
     bubbleLast = now
@@ -2512,14 +2744,15 @@ async function main() {
     if (!session) return
     const at = momentAt(bar, event)
     bubbleTo = event.clientX - range.getBoundingClientRect().left
-    if (bubble.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const first = bubble.hidden
+    bubble.hidden = false
+    if (first || matchMedia('(prefers-reduced-motion: reduce)').matches) {
       bubbleX = bubbleTo
       bubbleMove()
     } else if (!bubbleRaf) {
       bubbleLast = performance.now()
       bubbleRaf = requestAnimationFrame(bubbleStep)
     }
-    bubble.hidden = false
     const id = session.id
     const recorded = isRecorded(session.chunks, at)
     const key = `${id}:${Math.floor(at / 1000)}:${recorded}`
@@ -2533,6 +2766,7 @@ async function main() {
       bubbleValidAfter = token + 1
       bubbleImg.hidden = true
       bubbleTime.textContent = 'NO FOOTAGE'
+      bubbleMove()
       return
     }
     bubbleWanted = { id, at, token }
@@ -2559,13 +2793,15 @@ async function main() {
   const aim = (at: number) => {
     wantMs = at
     paintHead(at)
-    player.seekPreview(at)
+    dragPicture(at)
   }
   let seeking = false
   let seekFrame = 0
   let seekTarget = 0
   /** Where the head drag began: dragging from the newest footage to it is a nudge, not a return to Live. */
   let dragFrom = 0
+  /** Whether the head drag took over a playing picture, which the release starts again. */
+  let dragResume = false
   const queueAim = (at: number) => {
     seekTarget = at
     if (!seekFrame) seekFrame = requestAnimationFrame(() => { seekFrame = 0; aim(seekTarget) })
@@ -2575,6 +2811,7 @@ async function main() {
     strip.setPointerCapture(event.pointerId)
     seeking = true
     dragFrom = wantMs
+    dragResume = takeOver()
     leaveLive()
     // The drag walks the bar it started on: the stretch is frozen before the pointer maps to it.
     freezeView()
@@ -2592,7 +2829,11 @@ async function main() {
       if (!seeking) return
       seeking = false
       if (seekFrame) { cancelAnimationFrame(seekFrame); seekFrame = 0 }
-      if (end === 'pointercancel') return
+      resumeAfterSeek = dragResume
+      if (end === 'pointercancel') {
+        seekTo(dragFrom, false)
+        return
+      }
       // The bar's own right end is the newest footage it can show, however long the session is: at a
       // 30-minute span a few pixels are seconds, and a tolerance measured in time would miss the end a
       // person aimed at. The drawn end is what is asked for; `seekTo` decides whether that is Live.
@@ -2605,6 +2846,8 @@ async function main() {
   // and neither can move the playhead.
   let trimAnchor = 0
   let trimMoved = false
+  /** A click on the clip track moves the playhead and keeps playing; a range drawn on it leaves the picture paused. */
+  let trimResume = false
   let movingSelection: Selection | undefined
   const insideSelection = (at: number) => {
     const sel = currentSelection()
@@ -2612,11 +2855,10 @@ async function main() {
   }
   cut.addEventListener('pointerdown', (event) => {
     if (!session || event.button !== 0) return
+    trimResume = takeOver()
     leaveLive()
     // A range is drawn on the stretch on screen: it must not rescale under the drag.
     freezeView()
-    cancelSeekResume()
-    video.pause()
     cut.setPointerCapture(event.pointerId)
     trimAnchor = momentAt(cut, event)
     movingSelection = insideSelection(trimAnchor) ? currentSelection() : undefined
@@ -2646,7 +2888,7 @@ async function main() {
       cut.style.cursor = insideSelection(momentAt(cut, pointer)) ? 'grab' : 'crosshair'
       movingSelection = undefined
       if (end === 'pointercancel') return
-      if (!trimMoved) { seekTo(momentAt(bar, pointer), false); return }
+      if (!trimMoved) { resumeAfterSeek = trimResume; seekTo(momentAt(bar, pointer), false); return }
       const sel = currentSelection()
       if (!sel) return
       say(`Clip ${clock(sel.outMs - sel.inMs)} ready: Save (Enter)`)
@@ -2669,8 +2911,7 @@ async function main() {
   }
   const stepFrame = (direction: -1 | 1) => {
     if (!session) return
-    cancelSeekResume()
-    video.pause()
+    takeOver()
     // A frame step is a frame step even on the newest one: it never turns into Live.
     seekTo(wantMs + direction * frameMs, false)
   }
@@ -2707,13 +2948,21 @@ async function main() {
     readKeyboardFocus(event.target)
     requestAnimationFrame(() => { if (event.target === document.activeElement) readKeyboardFocus(event.target) })
   }, true)
+  /** One press moves at once; a held arrow's repeats ease like the wheel, with one exact seek when it stops. */
+  const arrow = (deltaMs: number, repeat: boolean) => {
+    const from = scrubRaf ? scrubTarget : wantMs
+    if (repeat) scrubTo(from + deltaMs)
+    else seekTo(from + deltaMs)
+  }
   const onKey = (event: KeyboardEvent) => {
     if (libraryOpen || document.body.classList.contains('sharing')) return
     if (event.altKey || event.metaKey) return
     const target = event.target as HTMLElement | null
     const tag = target?.tagName ?? ''
     // A picker or a field has its own keys, Esc included: the page must not close under an open picker.
-    if (/^(SELECT|INPUT|TEXTAREA)$/.test(tag)) return
+    if (tag === 'SELECT' || tag === 'TEXTAREA') return
+    // The volume slider keeps the keys that move it and nothing else.
+    if (tag === 'INPUT' && ((target as HTMLInputElement).type !== 'range' || /^(Arrow|Home|End|Page)/.test(event.key))) return
     const key = event.key
     // Holding a key must not repeat an edit: a held M used to add about thirty markers a second, and
     // a held H toggled the window height the same way. The arrows keep repeating, because seeking is
@@ -2723,6 +2972,10 @@ async function main() {
       if (key.toLowerCase() === 'c' && (selection || saved)) {
         event.preventDefault()
         void after('copy')
+      }
+      if (key.toLowerCase() === 'z' && removed) {
+        event.preventDefault()
+        void restoreMarker()
       }
       return
     }
@@ -2737,8 +2990,8 @@ async function main() {
     if (tag === 'BUTTON' && (key === 'Enter' || (key === ' ' && keyboardFocus))) return
     const actions: Record<string, () => void> = {
       ' ': toggle,
-      ArrowLeft: () => seekTo(wantMs - (event.shiftKey ? 10000 : 1000)),
-      ArrowRight: () => seekTo(wantMs + (event.shiftKey ? 10000 : 1000)),
+      ArrowLeft: () => arrow(event.shiftKey ? -10000 : -1000, event.repeat),
+      ArrowRight: () => arrow(event.shiftKey ? 10000 : 1000, event.repeat),
       Home: () => seekTo(lo()),
       End: () => seekTo(hi() - OPEN_BEHIND_MS, false),
       Enter: () => (selection ? void after(event.shiftKey ? 'game' : 'stay') : openClip()),
@@ -2754,14 +3007,15 @@ async function main() {
       ']': () => speedBy(1),
       M: toggleMute,
       l: () => void goLive(),
-      h: () => setVideoHidden(!videoHidden),
       '+': () => zoomBy(2),
       '=': () => zoomBy(2),
       '-': () => zoomBy(0.5),
       '0': () => resetWindow(),
     }
-    const action = actions[key] ?? actions[key.toLowerCase()]
-    if (!action || (key === 'S' && !event.shiftKey)) return
+    // A letter is read with Shift, never with Caps Lock: Caps Lock turned M (add a marker) into Shift+M (mute).
+    const name = /^[a-z]$/i.test(key) ? (event.shiftKey ? key.toUpperCase() : key.toLowerCase()) : key
+    const action = actions[name] ?? actions[name.toLowerCase()]
+    if (!action) return
     event.preventDefault()
     action()
   }
@@ -2800,8 +3054,13 @@ async function main() {
     if (/paus/.test(state)) return 'Timeline is paused, so no new footage is arriving. What was kept still plays here.'
     return ''
   }
+  /** More of this footage is on its way. */
+  const stillArriving = () => writerState === 'writing' && session?.id === currentSession
   const paintState = (state: string) => {
     writerState = state
+    // A review that was waiting at the newest footage when the writer stopped has reached the end.
+    if (!stillArriving()) endTailWait()
+    if (playbackWaiting && !liveMode && !video.paused && !stillArriving() && session && player.positionMs() >= hi() - 300) video.pause()
     const writer = state === 'writing' ? 'Recording' : state === 'paused_no_game' ? 'Waiting for a game' : state === 'paused_idle' ? 'Idle' : state.startsWith('paused') ? 'Paused' : (state || 'unknown').replace(/_/g, ' ')
     const text = session && session.id !== currentSession ? `Earlier session · ${writer}` : writer
     if (stateText.textContent !== text) {
@@ -2821,9 +3080,10 @@ async function main() {
    * `explicit` is an id that was asked for (a launch session, the deck's history): it falls back to the
    * newest session with a notice when the footage is gone. `current` is the writer's session, whose index
    * may not be readable yet: it waits, because an older session is not a substitute for it.
+   * True when it went back to the place of a review closed a moment ago.
    */
-  const open = async (id: string, kind: 'explicit' | 'current' = 'explicit', fallback = true) => {
-    if (closing) return
+  const open = async (id: string, kind: 'explicit' | 'current' = 'explicit', fallback = true): Promise<boolean> => {
+    if (closing) return false
     const token = ++generation
     if (session && id && session.id !== id) {
       // The player drops its live tail with the old session, but the page's own live flag would stay
@@ -2839,12 +3099,12 @@ async function main() {
       delete range.dataset.session
     }
     const reply = await engine<TimelineGet>('timeline.get', id ? { session: id } : {})
-    if (token !== generation || closing) return
+    if (token !== generation || closing) return false
     if (!reply) {
       if (kind === 'current') {
         // The writer's index is not readable yet: this is waiting, not a reason to show yesterday's session.
         showWaiting('The first chunk is still being written.')
-        return
+        return false
       }
       // The command itself was refused: the session was erased or its footage expired. Fall back to
       // the newest session the page last heard of once, rather than asking for the dead id every poll.
@@ -2853,14 +3113,14 @@ async function main() {
         if (pick.id && pick.id !== id) {
           say('That footage is gone. Showing the newest session.', 'problem')
           await open(pick.id, 'explicit', false)
-          return
+          return false
         }
       }
       session = undefined
       player.clearSession()
       showFail('That footage is gone.', true)
       say('That footage was deleted: pick another session.', 'problem')
-      return
+      return false
     }
     fillChooser(reply.sessions ?? [])
     currentSession = reply.currentSession ?? ''
@@ -2871,11 +3131,13 @@ async function main() {
     const reason = stateReason(reply)
     if (!reply.session) {
       showWaiting(reason)
-      return
+      return false
     }
+    const summary = (reply.sessions ?? []).find((entry) => entry.id === reply.session)
     const next: TimelineSession = {
       id: reply.session,
-      title: (reply.sessions ?? []).find((entry) => entry.id === reply.session)?.title ?? reply.session,
+      title: summary?.title ?? reply.session,
+      hdr: Boolean(summary?.hdr ?? reply.hdr),
       availableStartMs: reply.availableStartMs,
       availableEndMs: reply.availableEndMs,
       chunks: reply.chunks ?? [],
@@ -2908,9 +3170,23 @@ async function main() {
     // The moment that just happened: Alt+4, C, Enter saves it. Opening on the oldest footage of a
     // two-hour session sent every person on a two-hour scrub for what they came for.
     wantMs = Math.max(next.availableStartMs, next.availableEndMs - OPEN_BEHIND_MS)
+    // Closed in the middle of a review a moment ago: go back to it, clip and all.
+    const back = firstOpen ? placeToRestore(remembered(PLACE_KEY), next.id, next.availableStartMs, next.availableEndMs, Date.now()) : undefined
+    firstOpen = false
+    if (back) {
+      wantMs = back.at
+      zoom = back.view
+    }
     card.classList.remove('on')
     fillChooser(knownSessions)
     draw(next)
+    // The bar holds the review as it did before the close: footage arriving now does not move it.
+    if (back) freezeView()
+    if (back?.selection) {
+      clipEdge = next.availableEndMs
+      selection = back.selection
+      paintSelection()
+    }
     paintState(reply.state)
     if (reason) say(reason, 'problem')
     // A session with nothing published yet is the normal first moments of a recording, never a failure.
@@ -2924,12 +3200,14 @@ async function main() {
     loudPending = 0
     void refreshLoud()
     note(`open: ${next.id}, ${next.chunks.length} chunk(s), ${next.availableEndMs} ms, at ${wantMs} ms, ${reply.state}`)
+    return Boolean(back)
   }
 
   // The footage the writer is still making appears by asking: `timeline.changed` is a writer-state
   // change, never one per chunk, so the page polls its own session and extends the window in place.
   // Nothing here resets the playhead or the clip: growth only adds. With no session at all (Alt+4
   // before anything was recorded) the same poll adopts the first one that appears.
+  let heldChunks: { session: string; revision: string; chunks: TimelineChunk[] } | undefined
   const poll = async () => {
     if (closing) return
     const wanted = session?.id ?? ''
@@ -2937,7 +3215,14 @@ async function main() {
     // The list (every index on the disk) is read every few polls; the rest read the one session shown.
     const listed = !wanted || Date.now() - lastListAt >= LIST_INTERVAL_MS
     if (listed) lastListAt = Date.now()
-    const reply = await engine<TimelineGet>('timeline.get', listed ? { session: wanted } : { session: wanted, list: false })
+    const held = heldChunks?.session === wanted ? heldChunks : undefined
+    const reply = await engine<TimelineGet>('timeline.get', {
+      session: wanted,
+      ...(listed ? {} : { list: false }),
+      ...(held ? { have_revision: held.revision } : {}),
+    })
+    if (reply?.chunksUnchanged && held) reply.chunks = held.chunks
+    if (reply?.chunksRevision) heldChunks = { session: reply.session, revision: reply.chunksRevision, chunks: reply.chunks }
     if (!reply || token !== generation) {
       if (!reply && wanted) {
         if (!listed) {
@@ -2950,7 +3235,6 @@ async function main() {
       }
       return
     }
-    paintState(reply.state)
     const previousCurrent = currentSession
     currentSession = reply.currentSession ?? ''
     paintState(reply.state)
@@ -3065,6 +3349,7 @@ async function main() {
       const notice = retentionNotice(previous.availableStartMs, next.availableStartMs)
       if (notice) say(notice, 'problem')
       note(`retention: start ${previous.availableStartMs} -> ${next.availableStartMs} ms`)
+      const playheadKept = wantMs >= next.availableStartMs
       if (selection) {
         const moved = selectionOnSpan(selection, next.availableStartMs, liveEdge())
         if (moved.selection.outMs > moved.selection.inMs) {
@@ -3081,13 +3366,17 @@ async function main() {
       // range that expired is trimmed; nothing here shifts the clip by itself, and the end never shrinks.
       if (frozenView) frozenView = clampView(frozenView, lo(), Math.max(hi(), frozenView.toMs))
       paintAll()
-      if (!liveMode) void player.load(next, wantMs)
+      if (!liveMode) {
+        const playing = !video.paused
+        if (playheadKept && player.loaded()) void feedReview(next.chunks)
+        else void player.load(next, wantMs).then(() => { if (playing) void video.play().catch(() => {}) })
+      }
     } else if (frozenView && !liveMode) {
       // A frozen review view is never repainted for growth: the bar, the clip and its handles stay where
       // the owner put them. The readout says what is waiting; a picture that is playing may take it now,
       // and a paused one is appended when it plays.
       if (!player.loaded()) void player.load(next, wantMs)
-      else if (!video.paused) void player.append(next.chunks)
+      else if (!video.paused || tailWait) void feedReview(next.chunks)
       paintTime()
       note(`poll: ${next.chunks.length} chunk(s) held under a frozen view`)
       return
@@ -3098,7 +3387,7 @@ async function main() {
       if (!liveMode) {
         // A session that was still waiting for its first chunk has no window yet: this growth is its
         // picture, and appending to a player that never opened would leave the stage empty.
-        if (player.loaded()) void player.append(next.chunks)
+        if (player.loaded()) void feedReview(next.chunks)
         else void player.load(next, wantMs)
       }
     }
@@ -3145,8 +3434,15 @@ async function main() {
     retentionMinutes = reply.minutes
     paintRetention()
     currentSession = reply.currentSession ?? ''
+    // A review closed a moment ago comes back, whether or not the buffer still runs. Nothing follows it to Live.
+    const reviewed = sessionToRestore(remembered(PLACE_KEY), reply.sessions ?? [], currentSession, Date.now())
+    if (reviewed) {
+      shownChosen = reviewed !== currentSession
+      if (await open(reviewed, 'explicit', false)) return
+      shownChosen = false
+    }
     if (!currentSession) {
-      showWaiting(stateReason(reply))
+      if (!session) showWaiting(stateReason(reply))
       return
     }
     await open(currentSession, 'current')
@@ -3160,6 +3456,7 @@ async function main() {
       const frame = JSON.parse(event.payload) as { event?: string; data?: { state?: string; id?: string } }
       if (frame.event === 'timeline.changed' && frame.data?.state) paintState(frame.data.state)
       else if (frame.event === 'markers.changed' && session && frame.data?.id === session.id) void loadMarkers(session)
+      else if (frame.event === 'config.changed') void applyTheme()
       else if (frame.event === 'timeline.close') void close('timeline.close')
     } catch {
       /* not ours */

@@ -94,4 +94,28 @@ inline std::vector<NoteRow> note_rows(const std::string& body, size_t max_rows =
   }
   return rows;
 }
+
+// A row that opens with a bold phrase, as {lead, the rest}; otherwise {"", the whole text}.
+inline std::pair<std::string, std::string> note_lead(const NoteRow& row) {
+  if (row.bold.empty() || row.bold.front().first != 0) return {std::string(), row.text};
+  const size_t length = row.bold.front().second;
+  const size_t rest = row.text.find_first_not_of(" :-", length);
+  std::string lead = row.text.substr(0, length);
+  while (!lead.empty() && (lead.back() == '.' || lead.back() == ':')) lead.pop_back();
+  return {lead, rest == std::string::npos ? std::string() : row.text.substr(rest)};
+}
+
+// A bullet's change tag ("New", "Improved", "Fixed") and its text without it; no tag gives {"", the text}.
+// The sheet shows the words in normal case under their tag, so they start with a capital here.
+inline std::pair<std::string, std::string> note_tag(const NoteRow& row) {
+  auto lead = note_lead(row);
+  if (lead.first != "New") {
+    lead = {std::string(), row.text};
+    for (const std::string tag : {"Improved", "Fixed"}) {
+      if (row.text.rfind(tag + ": ", 0) == 0) lead = {tag, row.text.substr(tag.size() + 2)};
+    }
+  }
+  if (!lead.first.empty() && !lead.second.empty() && lead.second[0] >= 'a' && lead.second[0] <= 'z') lead.second[0] -= 32;
+  return lead;
+}
 }  // namespace bx

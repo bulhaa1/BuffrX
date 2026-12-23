@@ -33,7 +33,8 @@ public:
   void set_wake(std::function<void()> wake) { wake_callback_ = std::move(wake); }
 
   // Queues a command; `reply` runs later on the interface's thread, from pump().
-  void call(const std::string& command, Json args = Json::object(), Reply reply = {});
+  // A quiet reply does not by itself ask for a frame: its caller marks the store when something changed.
+  void call(const std::string& command, Json args = Json::object(), Reply reply = {}, bool quiet = false);
   // An engine event frame ({"event":…,"data":…}), from any thread.
   void push_event(const std::string& frame);
 
@@ -47,12 +48,14 @@ private:
     std::string command;
     std::string payload;
     Reply reply;
+    bool quiet = false;
   };
   struct Done {
     Reply reply;
     bool ok = false;
     Json data;
     std::string error;
+    bool quiet = false;
   };
   struct Worker {
     std::thread thread;
@@ -66,7 +69,7 @@ private:
   mutable std::mutex mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;
-  // Phase 2.2: a third lane for the media listings and the thumbnails of the cards, so a screenshot list or a card's thumbnail
+  // Phase 2.2: a third lane for the media listings and the thumbnails of the cards, so a screenshot or recordings list or a card's thumbnail
   // never waits behind the clips list (which decodes what it can on the lock-free lane). A fourth lane carries the modal
   // dialogs: the folder and file pickers hold until the person answers, so they must not block any command behind them.
   Worker locked_, lock_free_, media_, dialog_;

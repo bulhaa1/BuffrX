@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace bx {
 
@@ -272,6 +273,25 @@ Json encoder_setting_value(const std::vector<EncoderSetting>& settings, const st
   return Json();
 }
 
+RateCap capped_rates(EncoderFamily family, const std::string& rate_control, int target_kbps, int peak_kbps) {
+  RateCap out{target_kbps, peak_kbps};
+  if (family == EncoderFamily::Qsv) {
+    auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    const bool cbr = rate_control.size() == 3 && lower(rate_control[0]) == 'c' && lower(rate_control[1]) == 'b' &&
+                     lower(rate_control[2]) == 'r';
+    const int target_cap = cbr ? 50000 : 65535;
+    if (out.target > target_cap) out.target = target_cap;
+    if (out.peak > 65535) out.peak = 65535;
+  } else if (family == EncoderFamily::Amf) {
+    if (out.target > 100000) out.target = 100000;
+    if (out.peak > 100000) out.peak = 100000;
+  } else {
+    return out;
+  }
+  if (out.peak > 0 && out.target > out.peak) out.target = out.peak;
+  return out;
+}
+
 Json encoder_options_after_edit(const Json& stored, const Json& requested, const std::vector<std::string>& keys,
                                 const std::string& name, const Json& value) {
   Json options = stored.is_object() ? stored : Json::object();
@@ -293,11 +313,14 @@ std::vector<EncoderSetting> configured_encoder_settings(EncoderFamily family, co
       config.encoder_mode == "custom" ? config.encoder_options : Json::object());
   // Never CBR, CQP, QVBR or a latency mode on AMD, nor anything but VBR on Intel (an older config's options could carry one):
   // a replay wants the rate to follow the picture. The host's own VBR path sizes the bit rate for every allowed value.
+  // AMD runs plain VBR unless a tester asks for the unproven HQVBR with BUFFRX_TEST_ALLOW_HQVBR=1; stored options stay as they are.
   if (family == EncoderFamily::Amf || family == EncoderFamily::Qsv) {
+    const char* allow = std::getenv("BUFFRX_TEST_ALLOW_HQVBR");
+    const bool allow_hq = family == EncoderFamily::Amf && allow && allow[0] == '1' && allow[1] == '\0';
     for (EncoderSetting& setting : settings) {
       if (setting.name != "rate_control") continue;
       const std::string value = setting.value.is_string() ? setting.value.as_string() : std::string();
-      if (value != "VBR" && !(family == EncoderFamily::Amf && value == "HQVBR")) setting.value = Json("VBR");
+      if (value != "VBR" && !(allow_hq && value == "HQVBR")) setting.value = Json("VBR");
     }
   }
   // Relief is the last layer in every mode: Fast, Balanced, Maximum and Custom get the same steps (decided 2026-11-14).

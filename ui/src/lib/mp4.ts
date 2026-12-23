@@ -107,6 +107,24 @@ export function codecString(init: Uint8Array): string {
 }
 
 /**
+ * The video track's coded width and height from its sample entry, or zero when the file does not say.
+ */
+export function videoSize(init: Uint8Array): { width: number; height: number } {
+  const top = boxes(init, 0, init.length)
+  const moov = top.find((box) => box.type === 'moov')
+  if (!moov) return { width: 0, height: 0 }
+  for (const track of children(init, moov)) {
+    if (track.type !== 'trak') continue
+    if (handlerOf(init, track) !== 'vide') continue
+    const entry = sampleEntry(init, track)
+    if (!entry || entry.body + 28 > entry.end) return { width: 0, height: 0 }
+    const view = new DataView(init.buffer, init.byteOffset, init.byteLength)
+    return { width: view.getUint16(entry.body + 24, false), height: view.getUint16(entry.body + 26, false) }
+  }
+  return { width: 0, height: 0 }
+}
+
+/**
  * Every moof+mdat pair in one chunk file, copied, with its decode time moved by `shiftMs` and its
  * `mfhd` sequence number set from `sequenceStart`. `shiftMs` is where this chunk sits in the session:
  * the durations of the chunks before it, in milliseconds.
@@ -179,6 +197,53 @@ export function segments(file: Uint8Array, shiftMs: number, sequenceStart: numbe
     out.push({ bytes: copy, decodeStartMs: Number.isFinite(startMs) ? startMs : 0, durationMs: pictureMs >= 0 ? pictureMs : durationMs })
   }
   return out
+}
+
+/**
+ * How many leading fragments Live may skip when it opens this file: it starts on the last one that begins with a
+ * keyframe and still leaves `seconds` of picture. 0 when the file is shorter than that.
+ */
+export function fragmentsBeforeEdge(file: Uint8Array, seconds: number): number {
+  const top = boxes(file, 0, file.length)
+  const moov = top.find((box) => box.type === 'moov')
+  if (!moov) return 0
+  const tracks = trackTimescales(file, moov)
+  const view = new DataView(file.buffer, file.byteOffset, file.byteLength)
+  const starts: { index: number; at: number }[] = []
+  let index = -1
+  let end = 0
+  for (const moof of top) {
+    if (moof.type !== 'moof') continue
+    index += 1
+    for (const traf of children(file, moof)) {
+      if (traf.type !== 'traf') continue
+      const inner = children(file, traf)
+      const tfhd = inner.find((box) => box.type === 'tfhd')
+      const tfdt = inner.find((box) => box.type === 'tfdt')
+      const track = tfhd && tracks.get(view.getUint32(tfhd.body + 4, false))
+      if (!tfhd || !tfdt || !track?.video) continue
+      const ticks = file[tfdt.body] === 1 ? Number(view.getBigUint64(tfdt.body + 4, false)) : view.getUint32(tfdt.body + 4, false)
+      const at = ticks / track.timescale
+      end = at + durationOf(file, inner, track.timescale) / 1000
+      if (startsOnKeyframe(file, inner, tfhd)) starts.push({ index, at })
+    }
+  }
+  return starts.reverse().find((start) => end - start.at >= seconds)?.index ?? 0
+}
+
+/** Whether a traf's first sample is a sync sample, by the flags its trun or tfhd gives it. */
+function startsOnKeyframe(file: Uint8Array, fields: Box[], tfhd: Box): boolean {
+  const trun = fields.find((box) => box.type === 'trun')
+  if (!trun) return false
+  const view = new DataView(file.buffer, file.byteOffset, file.byteLength)
+  const flags = flagsOf(file, trun)
+  const first = trun.body + 8 + (flags & 0x1 ? 4 : 0)
+  const defaults = flagsOf(file, tfhd)
+  let sample = 0
+  if (flags & 0x4) sample = view.getUint32(first, false)
+  else if (flags & 0x400) sample = view.getUint32(first + (flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0), false)
+  else if (defaults & 0x20) sample = view.getUint32(tfhd.body + 8 + extraTfhdLength(defaults) + (defaults & 0x8 ? 4 : 0) + (defaults & 0x10 ? 4 : 0), false)
+  return !(sample & 0x10000)
 }
 
 /** How long a traf's samples run, from its trun sample durations or its tfhd's default. */

@@ -23,6 +23,7 @@ struct SaveFiling {
   std::string path;   // where the clip is now: the original when it could not be moved
   std::string error;  // set only when the clip did not verify, the one case that is a failure
   int video_kbps = 0; // the probe's video rate, for the black-clip guard; 0 when unknown
+  int audio_streams = -1;  // the probe's audio stream count; -1 when unknown
   bool trimmed = false;
   bool filed = false;
 };

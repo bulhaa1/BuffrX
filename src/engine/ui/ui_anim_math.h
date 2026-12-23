@@ -12,6 +12,22 @@ namespace bx::ui {
 // A spinner has 8 cells and a bright head: about 30 frames a second move it smoothly.
 inline constexpr uint32_t kSpinnerMs = 33;
 
+struct UpdateBadgeMotion {
+  float lift;
+  uint32_t next_ms;
+};
+
+inline UpdateBadgeMotion update_badge_motion(uint64_t now_ms) {
+  constexpr uint32_t period = 2800, first_end = 170, second_start = 225, second_end = 375;
+  const uint32_t phase = static_cast<uint32_t>(now_ms % period);
+  if (phase >= first_end && phase < second_start) return {0.0f, second_start - phase};
+  if (phase >= second_end) return {0.0f, period - phase};
+  const bool second = phase >= second_start;
+  const uint32_t start = second ? second_start : 0, end = second ? second_end : first_end;
+  const float t = static_cast<float>(phase - start) / static_cast<float>(end - start);
+  return {(second ? 0.6f : 1.0f) * 4.0f * t * (1.0f - t), std::min(kSpinnerMs, end - phase)};
+}
+
 // One step of exponential smoothing toward `target`: it covers 1 - e^(-rate*dt) of the distance, so
 // `rate` 16 settles in about 0.2 s and 30 in about 0.1 s. A value within a thousandth of the target lands
 // on it, so a value that has arrived stops asking for frames.

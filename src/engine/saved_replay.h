@@ -9,6 +9,13 @@
 
 namespace bx {
 
+// How long accepted saves are waited for. Quit: a full queue starts 1.1 s apart and each long clip takes seconds to
+// write. Session end: Windows may end the process soon after the message, and waits about five seconds for it. Crash
+// salvage: the run has already gone wrong.
+constexpr uint32_t kQuitDrainMs = 60000;
+constexpr uint32_t kSessionEndDrainMs = 4000;
+constexpr uint32_t kSalvageDrainMs = 5000;
+
 // One save's verdict, as the output hands it over. `known` is false for an output that offers no `save_result`
 // procedure at all (OBS's own replay buffer): it keeps the host on the older route, the path its `get_last_replay`
 // procedure reports.
@@ -101,6 +108,12 @@ struct SalvageNotice {
   const char* title = nullptr;
   const char* detail = nullptr;
 };
+
+// How far back from "now" a queued save ends: it still ends where it was asked for. An ordinary tick's delay is left
+// alone, and a save that takes what the ring holds (a salvage, the whole buffer) is not moved.
+inline uint32_t queued_save_late_ms(uint32_t waited_ms, int seconds, bool takes_all) {
+  return takes_all || seconds <= 0 || waited_ms < 500 ? 0 : waited_ms;
+}
 
 inline SalvageNotice salvage_notice(bool salvage, SalvageResult result) {
   if (!salvage) return {};

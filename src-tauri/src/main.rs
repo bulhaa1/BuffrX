@@ -62,11 +62,14 @@ fn with_media_schemes<R: tauri::Runtime>(
     builder
         .register_asynchronous_uri_scheme_protocol("media", move |_ctx, request, responder| {
             let root = media_root.clone();
-            pool::run(move || responder.respond(media::serve(&root, &request)));
+            let path = request.uri().path().to_ascii_lowercase();
+            let image = path.ends_with(".jpg") || path.ends_with(".jpeg") || path.ends_with(".png");
+            let job = move || responder.respond(media::serve(&root, &request));
+            if image { pool::run_image(job) } else { pool::run(job) }
         })
         .register_asynchronous_uri_scheme_protocol("thumbnails", move |_ctx, request, responder| {
             let root = thumbnail_root.clone();
-            pool::run(move || {
+            pool::run_image(move || {
                 let name = media::percent_decode(request.uri().path().trim_start_matches('/'));
                 let body = resolve_thumbnail(&root, &name).and_then(|p| fs::read(p).ok());
                 let response = match body {
@@ -145,7 +148,15 @@ fn acquire_instance(name: &str) -> bool {
 
 /// True when this process is the first Timeline preview. A mutex of its own: the preview may run beside
 /// the editor, but there is only ever one preview.
-fn acquire_timeline_instance() -> bool { acquire_instance("Local\\BuffrX.timeline.SingleInstance") }
+fn acquire_timeline_instance() -> bool {
+    // A test strip takes a name of its own (its engine's pipe), so tests never stand in the way of the person's Alt+4
+    // or of each other.
+    let test = timeline_window::test_strip().then(|| env::var("BUFFRX_PIPE").unwrap_or_default().replace('\\', "_"));
+    acquire_instance(&match test {
+        Some(pipe) => format!("Local\\BuffrX.timeline.test.{pipe}"),
+        None => "Local\\BuffrX.timeline.SingleInstance".to_string(),
+    })
+}
 
 /// Sends one command to the engine and waits for its answer: how a second launch hands its request to
 /// the first instance.
@@ -395,6 +406,9 @@ fn start_failed(title: &str, text: &str) {
 }
 
 fn main() {
+    // The release profile aborts on a panic: without this the window went and no log said why.
+    let panic_root = data_root();
+    std::panic::set_hook(Box::new(move |info| pipe::write_log(&panic_root, &format!("shell: panic: {info}"))));
     let args: Vec<String> = env::args().collect();
     // WebView2 reads WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS from our environment; a leftover from a
     // debugging shell can turn on Chromium logging and a console window, so the value is replaced, not
@@ -447,18 +461,22 @@ fn main() {
             editor_leaving,
             parent_drag,
             parent_minimise,
+            parent_expand,
             get_data_root,
             preview_fullscreen,
             preview_fullscreen_state,
             preview_proxy,
+            timeline_preview_proxy,
             media_run,
             media_read_cancel,
             timeline_merge,
+            timeline_forget,
             media_export,
             media_cancel,
             unique_path,
             write_image,
-            pick_clips
+            pick_clips,
+            pick_music
         ]);
     let result = with_media_schemes(builder, media_root, thumbnail_root)
         .on_window_event(|window, event| match event {
@@ -569,11 +587,9 @@ fn main() {
                     let _ = editor.set_size(tauri::LogicalSize::new(width, height));
                 },
             ); }
-            // The page's text is the size of the engine's panel text. ImGui's "14 px" is the line height of the face (1.32 of
-            // its em), so a CSS 14 px is 1.32 times bigger than the panel's; the WebView zoom of 0.91 brings the em to the
-            // same 12.7 px. It is a zoom, so pointer positions and element rectangles stay in step and the trim and crop
-            // handles still land.
-            let _ = editor.set_zoom(0.91);
+            // The editor is drawn at the page's own size (the owner asked for it larger than the panel's text). It is a
+            // zoom, so pointer positions and element rectangles stay in step and the trim and crop handles still land.
+            let _ = editor.set_zoom(1.0);
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -609,7 +625,7 @@ fn run_timeline(launch: Launch) {
     let shared = Arc::new(Shared { data_root: data.clone(), launch: launch.clone(), exports: Arc::new(media::Exports::default()) });
     let builder = tauri::Builder::default()
         .manage(shared.clone())
-        .invoke_handler(tauri::generate_handler![engine_request, get_launch, timeline_log, timeline_exit, timeline_height, timeline_hide, timeline_ready, timeline_fade, timeline_leave, timeline_backdrop, preview_proxy, media_run, media_read_cancel, media_cancel]);
+        .invoke_handler(tauri::generate_handler![engine_request, get_launch, timeline_log, timeline_exit, timeline_height, timeline_hide, timeline_ready, timeline_fade, timeline_leave, timeline_backdrop, preview_proxy, timeline_preview_proxy, timeline_live_copy, media_run, media_read_cancel, media_cancel]);
     let result = with_media_schemes(builder, media_root, thumbnail_root)
         .on_window_event(|window, event| {
             // The process ends with its window, and takes the player with it.
@@ -645,8 +661,14 @@ fn run_timeline(launch: Launch) {
             #[cfg(windows)]
             if let Ok(port) = std::env::var("BUFFRX_WEBVIEW_DEBUG_PORT") {
                 if !port.is_empty() {
+                    // A test strip is mostly covered: Chromium must not treat the page as hidden and throttle it.
+                    let covered = if timeline_window::test_strip() {
+                        ",CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding"
+                    } else {
+                        ""
+                    };
                     preview = preview.additional_browser_args(&format!(
-                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"
+                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection{covered} --remote-debugging-port={port}"
                     ));
                 }
             }
@@ -678,7 +700,7 @@ fn run_timeline(launch: Launch) {
 /// A line from the Timeline page for ui.log: how far it got when something did not appear.
 #[tauri::command]
 fn timeline_log(message: String) {
-    pipe::write_log(&data_root(), &format!("timeline page: {}", message.chars().take(300).collect::<String>()));
+    pipe::write_timeline_log(&data_root(), &format!("timeline page: {}", message.chars().take(300).collect::<String>()));
 }
 
 /// Hide video: the window shrinks to the page's top `height` CSS pixels, so the game shows under the
@@ -799,6 +821,16 @@ fn parent_minimise(shared: tauri::State<'_, Arc<Shared>>) {
     }
 }
 
+/// Asks the panel to fill the work area, or to go back (kEditorExpand in ui_host.cpp).
+#[tauri::command]
+fn parent_expand(shared: tauri::State<'_, Arc<Shared>>) {
+    #[cfg(windows)]
+    if shared.launch.parent != 0 {
+        extern "system" { fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32; }
+        unsafe { PostMessageW(shared.launch.parent, 0x8000 + 0x426, 0, 0); }
+    }
+}
+
 #[tauri::command]
 fn preview_fullscreen(window: tauri::WebviewWindow, on: bool) -> bool {
     if on {
@@ -829,12 +861,36 @@ fn preview_fullscreen_state(window: tauri::WebviewWindow) -> bool {
 fn preview_proxy(
     app: AppHandle,
     input: String,
-    width: u32,
-    height: u32,
-    sar: f64,
     shared: tauri::State<'_, Arc<Shared>>,
 ) -> Result<serde_json::Value, String> {
-    media::preview_proxy(app, &shared.data_root, shared.exports.clone(), &input, width, height, sar)
+    media::preview_proxy(app, &shared.data_root, shared.exports.clone(), &input)
+}
+
+/// The copy that grows with the chunk the Timeline is writing now. Waits until the page can read it.
+#[tauri::command]
+async fn timeline_live_copy(input: String, shared: tauri::State<'_, Arc<Shared>>) -> Result<String, String> {
+    let root = shared.data_root.clone();
+    let exports = shared.exports.clone();
+    tauri::async_runtime::spawn_blocking(move || media::timeline_live_copy(&root, &exports, &input))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// One finalized Timeline chunk's fragmented viewing copy. Runs off the UI thread: it reads the disk.
+#[tauri::command]
+async fn timeline_preview_proxy(
+    app: AppHandle,
+    input: String,
+    duration_ms: f64,
+    shared: tauri::State<'_, Arc<Shared>>,
+) -> Result<serde_json::Value, String> {
+    let root = shared.data_root.clone();
+    let exports = shared.exports.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        media::timeline_preview_proxy(app, &root, exports, &input, duration_ms)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -865,6 +921,11 @@ async fn timeline_merge(files: Vec<String>, shared: tauri::State<'_, Arc<Shared>
 }
 
 #[tauri::command]
+fn timeline_forget(path: String, shared: tauri::State<'_, Arc<Shared>>) -> bool {
+    media::forget_timeline_merge(&shared.data_root, &shared.exports, &path)
+}
+
+#[tauri::command]
 fn media_export(app: AppHandle, job: serde_json::Value, shared: tauri::State<'_, Arc<Shared>>) -> Result<u64, String> {
     media::start_export(app, &shared.data_root, shared.exports.clone(), job)
 }
@@ -891,6 +952,26 @@ async fn pick_clips() -> Result<Vec<String>, String> {
         let list: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         media::allow_dropped(&list);
         Ok(paths)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("the file picker is only available on Windows".into())
+    }
+}
+
+/// One music file for the editor's soundtrack, readable the same way a picked clip is.
+#[tauri::command]
+async fn pick_music() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let paths = tauri::async_runtime::spawn_blocking(|| {
+            open_dialog("Music\0*.mp3;*.m4a;*.wav;*.ogg;*.flac;*.aac\0All files\0*.*\0\0", "Choose music\0", "Music")
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let list: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        media::allow_dropped(&list);
+        Ok(paths.into_iter().next())
     }
     #[cfg(not(windows))]
     {
@@ -930,6 +1011,13 @@ struct OpenFileNameW {
 /// The open dialog itself, on its own thread with its own message loop, as the dialog requires.
 #[cfg(windows)]
 fn open_clips_dialog() -> Result<Vec<String>, String> {
+    // Videos first, because that is what the editor joins; "All files" is there for a container the
+    // filter forgot, and the page decides what it can read.
+    open_dialog("Videos and pictures\0*.mp4;*.mkv;*.mov;*.webm;*.m4v;*.avi;*.png;*.jpg;*.jpeg\0All files\0*.*\0\0", "Choose files\0", "Videos")
+}
+
+#[cfg(windows)]
+fn open_dialog(filter: &str, title: &str, folder: &str) -> Result<Vec<String>, String> {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
@@ -945,16 +1033,12 @@ fn open_clips_dialog() -> Result<Vec<String>, String> {
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
     const OFN_HIDEREADONLY: u32 = 0x0000_0004;
-    // Videos first, because that is what the editor joins; "All files" is there for a container the
-    // filter forgot, and the page decides what it can read.
-    let filter: Vec<u16> = "Videos and pictures\0*.mp4;*.mkv;*.mov;*.webm;*.m4v;*.avi;*.png;*.jpg;*.jpeg\0All files\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "Choose files\0".encode_utf16().collect();
-    // This button is for files that are not in BuffrX's library, which the editor already lists: start in the
-    // user's Videos folder, not wherever the last dialog left off (usually the library's own folder).
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().collect();
+    // These buttons are for files that are not in BuffrX's library, which the editor already lists: start in the
+    // user's own folder, not wherever the last dialog left off (usually the library's own folder).
     let start_dir: Option<Vec<u16>> = env::var_os("USERPROFILE")
-        .map(|home| PathBuf::from(home).join("Videos"))
+        .map(|home| PathBuf::from(home).join(folder))
         .filter(|dir| dir.is_dir())
         .map(|dir| dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect());
     // The dialog writes a folder and then one name a file, so the buffer holds many paths.
@@ -1039,7 +1123,7 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
 
 /// Writes an edited image (PNG or JPEG) into the allowed folders only.
 #[tauri::command]
-fn write_image(path: String, bytes_base64: String, shared: tauri::State<'_, Arc<Shared>>) -> Result<(), String> {
+fn write_image(path: String, bytes_base64: String, replace: bool, shared: tauri::State<'_, Arc<Shared>>) -> Result<String, String> {
     // A page-chosen image has no business being unbounded: the editor encodes a 4K/8K picture, but a
     // runaway payload must not allocate twice its size on the IPC thread.
     const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
@@ -1055,17 +1139,7 @@ fn write_image(path: String, bytes_base64: String, shared: tauri::State<'_, Arc<
     if !image || !media::is_allowed(&shared.data_root, target) {
         return Err("images can only be written inside the BuffrX folders".into());
     }
-    if let Some(parent) = target.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    // Written beside the target and moved over it, as the export is: "Replace" writes onto the
-    // original, and a save that is closed half way used to leave it truncated.
-    let staged = target.with_extension(format!("{}.part", target.extension().and_then(|e| e.to_str()).unwrap_or("png")));
-    fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
-    media::move_over(&staged, target).map_err(|e| {
-        let _ = fs::remove_file(&staged);
-        e.to_string()
-    })
+    media::publish_image(target, &bytes, replace).map(|saved| saved.to_string_lossy().into_owned())
 }
 
 /// A thumbnail by name, confined to the engine's thumbnails folder.

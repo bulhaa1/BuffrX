@@ -18,18 +18,35 @@ pub(crate) fn pipe_name() -> String {
 /// One line into ui.log with an engine.log-style timestamp. The shell only logs failures and
 /// engine lifetime events; this is the one record of why the engine went away.
 pub(crate) fn write_log(data_root: &Path, msg: &str) {
+    write_log_to(data_root, "ui.log", "shell", msg, true);
+}
+
+/// The Timeline page's own lines join the engine's timeline.log (one file for the Timeline). The engine rotates that file, so
+/// this writer never does. The page's poll lines (thousands a day, each a heartbeat) are written only when a probe asks for them.
+pub(crate) fn write_timeline_log(data_root: &Path, msg: &str) {
+    if msg.contains("poll:") && std::env::var_os("BUFFRX_TIMELINE_DUMP").is_none() {
+        return;
+    }
+    write_log_to(data_root, "timeline.log", "timeline", msg, false);
+}
+
+fn write_log_to(data_root: &Path, file: &str, tag: &str, msg: &str, rotate: bool) {
     use std::io::Write;
     let dir = data_root.join("logs");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("ui.log");
-    // Failures only, and bounded: a log past 1 MiB is dropped on the next write's open.
+    let path = dir.join(file);
+    // Failures only, and bounded like engine.log: a log past 1 MiB moves to <file>.1 (the one before it goes), never
+    // deleted, because what the last run left in it is what the next one is read for.
     if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 1024 * 1024 {
-            let _ = std::fs::remove_file(&path);
+        if rotate && meta.len() > 1024 * 1024 {
+            let previous = dir.join(format!("{file}.1"));
+            let _ = std::fs::remove_file(&previous);
+            let _ = std::fs::rename(&path, &previous);
         }
     }
+    // The same shape as an engine.log line, so one filter reads both: [time] [level] [shell] text.
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "[{}] {}", timestamp(), msg);
+        let _ = writeln!(f, "[{}] [note] [{}] {}", timestamp(), tag, msg);
     }
 }
 
@@ -50,10 +67,11 @@ fn timestamp() -> String {
     extern "system" {
         fn SystemTimeToTzSpecificLocalTime(time_zone: *const std::ffi::c_void, utc: *const SystemTime, local: *mut SystemTime) -> i32;
     }
-    let now = std::time::SystemTime::now()
+    let since_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let now = since_epoch.as_secs();
+    let millis = since_epoch.subsec_millis();
     // FILETIME is 100 ns units since 1601-01-01.
     let file_time = (now + 11_644_473_600) * 10_000_000;
     let mut utc = SystemTime {
@@ -92,8 +110,8 @@ fn timestamp() -> String {
         return String::new();
     }
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        local.year, local.month, local.day, local.hour, local.minute, local.second
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        local.year, local.month, local.day, local.hour, local.minute, local.second, millis
     )
 }
 
@@ -378,7 +396,9 @@ impl PipeClient {
         // chunk and copies through the 180 s media lock, and a Timeline read can walk a whole session.
         let timeout_s = match cmd.as_str() {
             "clips.list" | "screenshots.list" | "timeline.get" | "timeline.edit_source" | "timeline.loudness" => 60,
-            "timeline.save" => 180,
+            // Saves run one after another on their own engine worker: giving up early reported "failed" for a save that
+            // still finished, and the retry made the clip twice.
+            "timeline.save" => 900,
             "app.pick_folder" => 900,
             _ => 10,
         };
@@ -402,5 +422,61 @@ impl PipeClient {
                 Err(format!("{cmd} timed out after {timeout_s} seconds"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("buffrx-shell-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_shell_line_has_the_engine_shape() {
+        let root = scratch("shape");
+        write_log(&root, "shell: the engine sent x");
+        let text = read(&root.join("logs").join("ui.log"));
+        // [2026-11-15 18:03:00.123] [note] [shell] text
+        assert!(text.starts_with('['), "{text}");
+        assert!(text.contains("] [note] [shell] shell: the engine sent x"), "{text}");
+        let stamp = &text[1..24];
+        assert_eq!(&stamp[4..5], "-");
+        assert_eq!(&stamp[19..20], ".", "milliseconds follow the seconds: {stamp}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_timeline_page_joins_timeline_log_without_its_heartbeats() {
+        let root = scratch("timeline");
+        write_timeline_log(&root, "timeline page: poll: 10 chunk(s) held");
+        write_timeline_log(&root, "timeline page: seek to 7662 ms");
+        let text = read(&root.join("logs").join("timeline.log"));
+        assert!(!text.contains("poll:"), "a heartbeat is not written: {text}");
+        assert!(text.contains("] [note] [timeline] timeline page: seek to 7662 ms"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_shell_log_moves_aside_past_a_mebibyte_and_timeline_log_never_does() {
+        let root = scratch("rotate");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("ui.log"), vec![b'x'; 1024 * 1024 + 10]).unwrap();
+        std::fs::write(logs.join("timeline.log"), vec![b'y'; 1024 * 1024 + 10]).unwrap();
+        write_log(&root, "shell: after");
+        write_timeline_log(&root, "timeline page: after");
+        assert!(logs.join("ui.log.1").exists(), "the shell's log is kept as .1, not deleted");
+        assert!(read(&logs.join("ui.log")).contains("shell: after"));
+        assert!(!logs.join("timeline.log.1").exists(), "the engine owns timeline.log's rotation");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

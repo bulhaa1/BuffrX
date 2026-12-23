@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 #include "../shared/files.h"
 #include "../shared/json.h"
@@ -106,10 +107,58 @@ bool read_text(const std::string& path, std::string& text) {
 
 bool known_role(const std::string& role) {
   return role == "mix" || role == "desktop" || role == "microphone" || role == "application" ||
-         role == "combined" || role == "empty";
+         role == "combined" || role == "empty" || role == "isolated";
+}
+
+const char* leak_kind_name(LeakKind kind) {
+  switch (kind) {
+    case LeakKind::leak: return "leak";
+    case LeakKind::blocked: return "blocked";
+    case LeakKind::unavailable: return "unavailable";
+  }
+  return "leak";
+}
+
+bool leak_kind_from_name(const std::string& name, LeakKind& kind) {
+  if (name == "leak") {
+    kind = LeakKind::leak;
+    return true;
+  }
+  if (name == "blocked") {
+    kind = LeakKind::blocked;
+    return true;
+  }
+  if (name == "unavailable") {
+    kind = LeakKind::unavailable;
+    return true;
+  }
+  return false;
 }
 
 std::string clipped(const std::string& text) { return text.size() > kMaxText ? text.substr(0, kMaxText) : text; }
+
+// A malformed list is ignored (empty) and never makes the tracks themselves an import.
+void read_leaks(const Json& json, std::vector<LeakInterval>& leaks) {
+  leaks.clear();
+  const Json& field = json["leaks"];
+  if (!field.is_array() || field.items().size() > 256) return;
+  std::vector<LeakInterval> parsed;
+  parsed.reserve(field.items().size());
+  for (const Json& entry : field.items()) {
+    if (!entry.is_object() || !entry["kind"].is_string() || !entry["name"].is_string() ||
+        !entry["start_ms"].is_number() || !entry["end_ms"].is_number()) {
+      return;
+    }
+    LeakKind kind = LeakKind::leak;
+    if (!leak_kind_from_name(entry["kind"].as_string(), kind)) return;
+    const int64_t start = entry["start_ms"].as_int(-1);
+    const int64_t end = entry["end_ms"].as_int(-1);
+    if (start < 0 || end < 0) return;
+    parsed.push_back(LeakInterval{kind, clipped(entry["name"].as_string()), static_cast<uint64_t>(start),
+                                  static_cast<uint64_t>(end)});
+  }
+  leaks = std::move(parsed);
+}
 
 // True when the text names this product's sidecar, whatever else is wrong with it. Used only to decide
 // whether an existing file may be deleted or replaced: a file nobody here wrote is never removed, and a
@@ -164,12 +213,31 @@ bool read_tracks(const Json& json, AudioLayout& layout) {
   }
   read.aggregate = read.tracks.size() >= 2 && read.tracks.front().role == "mix";
 
-  // The mix can be rebuilt only when each of its sources is exactly one of the tracks after it, and no
-  // track holds something the mix does not. `combined` (two apps on one track) is fine: it is one entry.
+  // An isolated track is recorded beside the mix, never a source of it: it must follow the mix,
+  // carry at least one source, and share none with the mix.
+  for (size_t track = 0; track < read.tracks.size(); ++track) {
+    if (read.tracks[track].role != "isolated") continue;
+    if (track == 0 || read.tracks.front().role != "mix") return false;
+    if (read.tracks[track].sources.empty()) return false;
+    for (const std::string& source : read.tracks[track].sources) {
+      if (std::find(read.tracks.front().sources.begin(), read.tracks.front().sources.end(), source) !=
+          read.tracks.front().sources.end()) {
+        return false;
+      }
+    }
+  }
+
+  // The mix can be rebuilt only when each of its sources is exactly one of the non-isolated tracks
+  // after it, and no non-isolated track holds something the mix does not. `combined` (two apps on
+  // one track) is fine: it is one entry.
   if (read.aggregate && !read.tracks.front().sources.empty()) {
     std::vector<std::string> mix = read.tracks.front().sources;
-    bool complete = true;
+    // A mix made from the backup copy also holds sound no track has. Unedited it is kept as recorded; an edit
+    // rebuilds it from the tracks, which leaves that sound out, so the marker is not a source to match.
+    mix.erase(std::remove(mix.begin(), mix.end(), std::string("spare")), mix.end());
+    bool complete = !mix.empty();
     for (size_t track = 1; track < read.tracks.size() && complete; ++track) {
+      if (read.tracks[track].role == "isolated") continue;
       for (const std::string& source : read.tracks[track].sources) {
         if (std::find(mix.begin(), mix.end(), source) == mix.end()) complete = false;
       }
@@ -177,12 +245,14 @@ bool read_tracks(const Json& json, AudioLayout& layout) {
     for (const std::string& source : mix) {
       size_t found = 0;
       for (size_t track = 1; track < read.tracks.size(); ++track) {
+        if (read.tracks[track].role == "isolated") continue;
         found += static_cast<size_t>(std::count(read.tracks[track].sources.begin(), read.tracks[track].sources.end(), source));
       }
       if (found != 1) complete = false;
     }
     read.complete = complete;
   }
+  read_leaks(json, read.leaks);
   layout = std::move(read);
   return true;
 }
@@ -204,6 +274,18 @@ Json sidecar_json(const AudioLayout& layout, const MediaIdentity* identity) {
     tracks.push(entry);
   }
   json.set("tracks", tracks);
+  if (!layout.leaks.empty()) {
+    Json leaks = Json::array();
+    for (const LeakInterval& leak : layout.leaks) {
+      Json entry = Json::object();
+      entry.set("kind", Json(leak_kind_name(leak.kind)));
+      entry.set("name", Json(leak.name));
+      entry.set("start_ms", Json(leak.start_ms));
+      entry.set("end_ms", Json(leak.end_ms));
+      leaks.push(entry);
+    }
+    json.set("leaks", leaks);
+  }
   return json;
 }
 
@@ -277,6 +359,14 @@ AudioLayout imported_audio_layout(int audio_streams) {
     layout.tracks.push_back(std::move(label));
   }
   return layout;
+}
+
+bool read_pending_audio_layout(const std::string& media_path, AudioLayout& layout) {
+  layout = AudioLayout{};
+  std::string text, error;
+  Json json;
+  return read_text(media_path + kAudioLayoutSuffix, text) && Json::parse(text, json, error) && declares_buffrx(json) &&
+         read_tracks(json, layout);
 }
 
 bool read_bound_audio_layout(const std::string& media_path, AudioLayout& layout) {
@@ -426,11 +516,27 @@ JoinAudioLayout join_audio_layout(const std::vector<AudioLayout>& inputs) {
     return result;
   }
 
+  // Isolated lanes stay outside the mix, so every input must place them at the same ordinals: one
+  // clip's isolated stem must never become another clip's mix stem (or the reverse).
+  for (size_t lane = 0; lane < tracks; ++lane) {
+    const bool isolated = inputs.front().tracks[lane].role == "isolated";
+    for (size_t i = 1; i < inputs.size(); ++i) {
+      if ((inputs[i].tracks[lane].role == "isolated") != isolated) {
+        result.error =
+            "These clips place their extra audio tracks differently: a join cannot combine them "
+            "without changing how they sound. Export the clips separately, or join clips with the "
+            "same track layout.";
+        return result;
+      }
+    }
+  }
+
   bool identical = true;
   for (size_t i = 1; i < inputs.size() && identical; ++i) identical = same_audio_layout(inputs[i], inputs.front());
   if (identical) {
     result.carries = true;
     result.layout = inputs.front();
+    result.layout.leaks.clear();
     return result;
   }
 
@@ -453,6 +559,7 @@ JoinAudioLayout join_audio_layout(const std::vector<AudioLayout>& inputs) {
 
   for (size_t lane = 1; lane < tracks; ++lane) {
     const AudioTrackLabel& first = inputs.front().tracks[lane];
+    const bool isolated = first.role == "isolated";
     bool same_source = true;
     bool same_title = true;
     bool any_source = false;
@@ -507,6 +614,12 @@ JoinAudioLayout join_audio_layout(const std::vector<AudioLayout>& inputs) {
       } else {
         label.title = "BuffrX Track " + std::to_string(lane + 1);
       }
+    } else if (isolated) {
+      // The isolated lane changed program between clips: keep it isolated and give it a positional
+      // logical id, never one clip's program name for another clip's sound.
+      label.role = "isolated";
+      label.title = "BuffrX Track " + std::to_string(lane + 1);
+      label.sources.push_back("join:track:" + std::to_string(lane + 1));
     } else {
       // The lane carried different sources across the clips. No single name is true for all of it, so it
       // gets a logical id of its own (`join:track:<ordinal>`): honest to the output, never a claim about
@@ -515,7 +628,9 @@ JoinAudioLayout join_audio_layout(const std::vector<AudioLayout>& inputs) {
       label.title = "BuffrX Track " + std::to_string(lane + 1);
       label.sources.push_back("join:track:" + std::to_string(lane + 1));
     }
-    for (const std::string& source : label.sources) mix.sources.push_back(source);
+    if (label.role != "isolated") {
+      for (const std::string& source : label.sources) mix.sources.push_back(source);
+    }
     out.tracks.push_back(std::move(label));
   }
   // An incomplete input's mix holds sound no stem carries. The output keeps the same mix-first meaning,
@@ -523,9 +638,85 @@ JoinAudioLayout join_audio_layout(const std::vector<AudioLayout>& inputs) {
   if (!complete) mix.sources.push_back("join:unlisted");
   out.tracks.insert(out.tracks.begin(), std::move(mix));
   out.complete = complete;
+  out.leaks.clear();
   result.carries = true;
   result.layout = std::move(out);
   return result;
+}
+
+SpareDecision decide_join_spare(const std::vector<AudioLayout>& run, size_t first_index_in_request,
+                                double start_in_first_seconds, double end_in_last_seconds, int track_count,
+                                int spare_index) {
+  // Each file is judged alone: one that heard something forbidden, or had no backup copy, keeps its own first track,
+  // and the others still use theirs.
+  bool clean_leak = false;
+  std::vector<char> own(run.size(), 0);
+  std::vector<std::string> all_names;
+  std::vector<std::string> unrestored;
+  const double infinity = std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < run.size(); ++i) {
+    double start = (first_index_in_request + i == 0 ? std::max(start_in_first_seconds, 0.0) : 0.0) * 1000.0;
+    double end = (i + 1 == run.size() ? std::max(end_in_last_seconds, 0.0) : infinity) * 1000.0;
+    if (end < start) std::swap(start, end);
+    std::vector<std::string> names;
+    for (const LeakInterval& interval : run[i].leaks) {
+      const double interval_start = static_cast<double>(interval.start_ms);
+      const double interval_end = static_cast<double>(interval.end_ms);
+      if (interval_start > end || interval_end < start) continue;
+      if (interval.kind == LeakKind::leak) names.push_back(interval.name);
+      else own[i] = 1;
+    }
+    all_names.insert(all_names.end(), names.begin(), names.end());
+    if (own[i]) unrestored.insert(unrestored.end(), names.begin(), names.end());
+    else if (!names.empty()) clean_leak = true;
+  }
+  const auto unique = [](std::vector<std::string>& names) {
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+  };
+  unique(all_names);
+  unique(unrestored);
+  SpareDecision decision = decide_spare(track_count, spare_index, clean_leak || !all_names.empty(), !clean_leak, {},
+                                        all_names);
+  if (decision.used) {
+    decision.keep_own = std::move(own);
+    decision.missed = std::move(unrestored);
+  }
+  return decision;
+}
+
+bool join_spare_decision(const AudioLayout& joined, const std::vector<AudioLayout>& run, size_t first_index_in_request,
+                         double start_in_first_seconds, double end_in_last_seconds, SpareDecision& decision) {
+  int spare = -1;
+  for (size_t i = 0; i < joined.tracks.size(); ++i) {
+    if (joined.tracks[i].sources.size() == 1 && joined.tracks[i].sources[0] == "spare") {
+      spare = static_cast<int>(i);
+      break;
+    }
+  }
+  if (spare < 0) return false;
+  decision = decide_join_spare(run, first_index_in_request, start_in_first_seconds, end_in_last_seconds,
+                               static_cast<int>(joined.tracks.size()), spare);
+  return true;
+}
+
+AudioLayout layout_after_spare(const AudioLayout& layout, const SpareDecision& decision) {
+  if (decision.map.empty()) return layout;
+  AudioLayout out = layout;
+  out.tracks.clear();
+  for (int index : decision.map) {
+    if (index < 0 || static_cast<size_t>(index) >= layout.tracks.size()) continue;
+    out.tracks.push_back(layout.tracks[static_cast<size_t>(index)]);
+  }
+  for (size_t i = 0; i < out.tracks.size(); ++i) out.tracks[i].index = static_cast<int>(i) + 1;
+  if (decision.used && !out.tracks.empty()) {
+    out.tracks[0].role = "mix";
+    out.tracks[0].title = "BuffrX Mix";
+    out.tracks[0].sources = layout.tracks.empty() ? std::vector<std::string>() : layout.tracks[0].sources;
+    out.tracks[0].sources.push_back("spare");
+  }
+  out.aggregate = out.tracks.size() >= 2 && out.tracks.front().role == "mix";
+  return out;
 }
 
 }  // namespace bx

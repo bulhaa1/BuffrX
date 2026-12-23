@@ -1,4 +1,4 @@
-﻿#include "commands.h"
+#include "commands.h"
 #include "protocol_commands.h"
 #include "update_feed.h"
 #include "update_math.h"
@@ -9,6 +9,7 @@
 #include "public_links.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <shellapi.h>
 
 #include <cctype>
@@ -27,18 +28,26 @@
 #include "../shared/files.h"
 #include "../shared/log.h"
 #include "audio_layout.h"
+#include "audio_mixer.h"
 #include "audio_routing.h"
 #include "audio_sessions.h"
+#include "mixer_status.h"
+#include "capture_patch_policy.h"
 #include "gpu.h"
 #include "capture_follow.h"
 #include "capacity_memory.h"
 #include "clip_check.h"
 #include "command_policy.h"
+#include "elevation_policy.h"
 #include "encoder_settings.h"
+#include "hook_memory.h"
 #include "lock_watch.h"
+#include "log_policy.h"
+#include "anticheat.h"
 #include "library.h"
 #include "media.h"
 #include "media_export.h"
+#include "compat_selftest.h"
 #include "save_publish.h"
 #include "session_store.h"
 #include "timeline_overlay.h"
@@ -55,7 +64,10 @@
 #include "short_link.h"
 #include "share.h"
 #include "obs_host.h"
+#include "hdr_status_json.h"
 #include "recovery_policy.h"
+#include "sound_sets.h"
+#include "toast.h"
 
 namespace bx {
 namespace {
@@ -101,6 +113,87 @@ std::string file_name_of(const std::string& path) {
   return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+std::string sounds_directory(const std::string& data_root) {
+  std::string base = data_root;
+  if (!base.empty() && (base.back() == '\\' || base.back() == '/')) base.pop_back();
+  return base.empty() ? "sounds" : base + "\\sounds";
+}
+
+double wav_seconds(const std::vector<uint8_t>& wav) {
+  if (wav.size() < 44) return 0.0;
+  auto u16 = [&wav](size_t at) {
+    return static_cast<uint16_t>(wav[at]) | static_cast<uint16_t>(static_cast<uint16_t>(wav[at + 1]) << 8);
+  };
+  auto u32 = [&wav](size_t at) {
+    return static_cast<uint32_t>(wav[at]) | (static_cast<uint32_t>(wav[at + 1]) << 8) |
+           (static_cast<uint32_t>(wav[at + 2]) << 16) | (static_cast<uint32_t>(wav[at + 3]) << 24);
+  };
+  const uint32_t channels = u16(22);
+  const uint32_t rate = u32(24);
+  const uint32_t bits = u16(34);
+  const uint32_t declared = u32(40);
+  const uint32_t frame = channels * (bits / 8);
+  if (rate == 0 || frame == 0) return 0.0;
+  const uint64_t bytes = std::min<uint64_t>(declared, wav.size() - 44);
+  return static_cast<double>(bytes) / (static_cast<double>(rate) * frame);
+}
+
+std::string sound_leaf_stem(const std::string& path) {
+  std::string name = file_name_of(path);
+  const size_t dot = name.find_last_of('.');
+  if (dot != std::string::npos && dot > 0) name.resize(dot);
+  size_t cut = 0;
+  size_t at = 0;
+  while (at < name.size() && cut < 40) {
+    const unsigned char c = static_cast<unsigned char>(name[at]);
+    size_t length = 1;
+    if ((c & 0xE0) == 0xC0) length = 2;
+    else if ((c & 0xF0) == 0xE0) length = 3;
+    else if ((c & 0xF8) == 0xF0) length = 4;
+    if (at + length > name.size()) length = 1;
+    if (cut + length > 40) break;
+    cut += length;
+    at += length;
+  }
+  name.resize(cut);
+  for (char& ch : name) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c < 0x20 || ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' ||
+        ch == '>' || ch == '|' || ch == '.') {
+      ch = '_';
+    }
+  }
+  return name;
+}
+
+std::string random_hex6() {
+  unsigned char bytes[3] = {};
+  if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return std::string();
+  static const char digits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(6);
+  for (unsigned char byte : bytes) {
+    out.push_back(digits[(byte >> 4) & 0x0f]);
+    out.push_back(digits[byte & 0x0f]);
+  }
+  return out;
+}
+
+bool write_bytes_file(const std::wstring& path, const std::vector<uint8_t>& bytes) {
+  FILE* file = _wfopen(path.c_str(), L"wb");
+  if (!file) return false;
+  const bool written = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+  const bool flushed = std::fflush(file) == 0;
+  const bool closed = std::fclose(file) == 0;
+  return written && flushed && closed;
+}
+
+void delete_sound_leaf(const std::string& data_root, const std::string& leaf) {
+  if (!sound_leaf_valid(leaf)) return;
+  const std::string path = sounds_directory(data_root) + "\\" + leaf;
+  DeleteFileW(wide_path(path).c_str());
+}
+
 // One rule for a command that names footage: the index is read, and only a Timeline entry - not a clip
 // session - is handed on. `what` completes "only timeline footage ", so each command still says what
 // it wanted the entry for.
@@ -137,9 +230,12 @@ Json media_json(const std::vector<MediaItem>& items, bool with_thumbnails) {
     entry.set("size", Json(item.size));
     entry.set("mtime", Json(item.modified));
     entry.set("duration", Json(item.duration));
-    // The library folder: the game name for a clip ("Counter-Strike 2"), "Display Capture",
+    // The library folder: the game name for a clip ("Counter-Strike 2"), "Desktop", "Received",
     // "Recordings", "Edits"; empty for a file at the root.
     entry.set("folder", Json(item.folder));
+    // True for a recording (recordings.list); clips and screenshots leave it false.
+    entry.set("recording", Json(item.recording));
+    entry.set("hdr", Json(item.hdr));
     if (with_thumbnails && !item.thumbnail.empty()) {
       // Thumbnails are served by the shell's virtual host, never as absolute paths.
       entry.set("thumbnail", Json("https://buffrx.local/thumbnails/" + file_name_of(item.thumbnail)));
@@ -167,6 +263,8 @@ Json audio_json(const Config& c) {
   audio.set("audio_bitrate_kbps", Json(c.audio_bitrate_kbps));
   audio.set("audio_capture_mode", Json(c.audio_capture_mode));
   audio.set("audio_capture_legacy_mode", Json(c.audio_capture_legacy_mode));
+  audio.set("mixer_enabled", Json(c.mixer_enabled));
+  audio.set("audio_sources", mixer_sources_json(c.audio_sources));
   audio.set("apps", audio_apps_json(c.audio_apps));
   audio.set("audio_app_prefs", auto_audio_prefs_json(c.audio_app_prefs));
   audio.set("audio_other_volume", Json(auto_volume(c.audio_other_volume)));
@@ -193,6 +291,10 @@ Json auto_lane_json(const AutoAudioLane& lane) {
     item.set("state", Json(app.state));
     item.set("volume", Json(auto_volume(app.volume)));
     item.set("muted", Json(app.muted));
+    item.set("key", Json(app.key));
+    item.set("capturable", Json(app.capturable));
+    item.set("note", Json(app.note));
+    item.set("game", Json(app.game));
     apps.push(item);
   }
   entry.set("apps", apps);
@@ -214,6 +316,7 @@ Json auto_audio_json(const ObsHost::AutoAudioView& view, bool watching, const st
   json.set("error", Json(!view.error.empty() ? view.error : watch_error));
   json.set("sources", Json(view.sources));
   json.set("performance_override", Json(performance_override));
+  json.set("group", Json(view.group));
   Json lanes = Json::array();
   for (const AutoAudioLane& lane : view.lanes) lanes.push(auto_lane_json(lane));
   json.set("lanes", lanes);
@@ -227,31 +330,55 @@ Json auto_audio_json(const ObsHost::AutoAudioView& view, bool watching, const st
     uncaptured.push(item);
   }
   json.set("uncaptured", uncaptured);
+  Json removed = Json::array();
+  for (const AutoAudioApp& app : view.removed) {
+    Json item = Json::object();
+    item.set("key", Json(app.key));
+    item.set("exe", Json(app.exe));
+    item.set("name", Json(app.name));
+    item.set("state", Json(app.state));
+    removed.push(item);
+  }
+  json.set("removed", removed);
+  Json spare = Json::object();
+  spare.set("state", Json(view.spare_state));
+  spare.set("error", Json(view.spare_error));
+  json.set("spare", spare);
   return json;
+}
+
+bool automatic_audio_configured(const Config& c) {
+  if (mixer_group_audio(c)) return process_loopback_supported();
+  return c.mixer_enabled ? mixer_auto_source_enabled(c) : c.audio_capture_mode == "auto";
 }
 
 // The facts the missed-audio card judges in automatic mode: the lanes that are on, never a game named
 // because the manual selection is empty. A quiet desktop has no lanes and therefore nothing to say.
+void append_auto_health_facts(AudioHealthFacts& facts, const ObsHost::AutoAudioView& view) {
+  append_auto_lane_health_facts(facts, view.lanes);
+}
+
 AudioHealthFacts auto_health_facts(const ObsHost::AutoAudioView& view, bool capture_active) {
   AudioHealthFacts facts;
   facts.apps_mode = true;
   facts.capture_active = capture_active;
-  for (const AutoAudioLane& lane : view.lanes) {
-    if (lane.other) {
-      for (const AutoAudioApp& app : lane.apps) {
-        AudioHealthSlot slot;
-        slot.exe = app.exe;
-        slot.connected = app.state == "connected";
-        facts.slots.push_back(std::move(slot));
-      }
-    } else {
-      AudioHealthSlot slot;
-      slot.exe = lane.exe;
-      slot.connected = lane.state == "connected";
-      facts.slots.push_back(std::move(slot));
-    }
-  }
+  append_auto_health_facts(facts, view);
   return facts;
+}
+
+bool validate_audio_sources_patch(const Config& current, const Json& patch, std::string& error) {
+  const auto validate = [&current, &error](const Json& sources) {
+    if (!valid_mixer_sources(sources, error, mixer_has_desktop_group(current))) {
+      if (error.empty()) error = "invalid audio_sources";
+      return false;
+    }
+    return mixer_sources_keep_legacy_blocked(current, sources, error);
+  };
+  if (patch.has("audio_sources") && !validate(patch["audio_sources"])) return false;
+  if (patch.has("audio") && patch["audio"].has("audio_sources") && !validate(patch["audio"]["audio_sources"])) {
+    return false;
+  }
+  return true;
 }
 
 // The graphics vendor and adapter name, read once: hello is answered many times, DXGI is not asked
@@ -370,7 +497,7 @@ Protocol::Protocol(ObsHost& host, PlatformWindow& window, std::string data_root,
   if (update_pending_read(data_root_, pending, pending_error)) {
     update_version_ = pending.version;
     if (update_install_exhausted(pending.install_attempts)) {
-      update_state_ = "failed";
+      update_state_ = "manual";
       update_state_error_ = pending.error.empty() ? "the update did not install after three tries" : pending.error;
     } else if (GetFileAttributesA(update_failure_path(data_root_).c_str()) != INVALID_FILE_ATTRIBUTES) {
       update_state_ = "failed";
@@ -392,12 +519,18 @@ Protocol::Protocol(ObsHost& host, PlatformWindow& window, std::string data_root,
 }
 
 Protocol::~Protocol() {
+  std::string unsaved_error;
+  if (unsaved_) persist(unsaved_error);
   auto_watcher_.stop();
   stop_update_download();
 }
 
 void Protocol::stop_update_download() {
-  update_stop_.store(true, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(update_mutex_);
+    update_stop_.store(true, std::memory_order_relaxed);
+    update_retry_cv_.notify_all();
+  }
   std::lock_guard<std::mutex> lock(update_thread_mutex_);
   if (update_thread_.joinable()) update_thread_.join();
 }
@@ -420,7 +553,7 @@ Json Protocol::update_json() {
   return json;
 }
 
-void Protocol::maybe_start_update_download(const Json& feed) {
+void Protocol::maybe_start_update_download(const Json& feed, bool force) {
   if (!kAutoUpdate) return;
   std::lock_guard<std::mutex> worker_lock(update_thread_mutex_);
   if (update_stop_.load(std::memory_order_relaxed)) return;
@@ -433,7 +566,13 @@ void Protocol::maybe_start_update_download(const Json& feed) {
   bool start = false;
   {
     std::lock_guard<std::mutex> lock(update_mutex_);
-    if (update_running_) return;
+    if (update_running_) {
+      if (update_check_wakes_retry(force, update_retry_waiting_)) {
+        update_retry_wake_ = true;
+        update_retry_cv_.notify_one();
+      }
+      return;
+    }
     // Keep a ready installer stable until it is installed; a newer download must not replace it during restart.
     if (update_state_ == "ready") {
       PendingUpdate ready;
@@ -448,14 +587,24 @@ void Protocol::maybe_start_update_download(const Json& feed) {
     if (update_pending_read(data_root_, existing, existing_error) && existing.version == latest) {
       update_version_ = latest;
       if (update_install_exhausted(existing.install_attempts)) {
-        update_state_ = "failed";
+        // "manual": nothing here will run it again, so the interface offers the release page, not "Try again".
+        update_state_ = "manual";
         update_state_error_ = existing.error.empty() ? "the update did not install after three tries" : existing.error;
         return;
       }
-      if (existing.error.empty() && GetFileAttributesA(existing.setup.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      if (GetFileAttributesA(existing.setup.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        // Retrying Setup keeps the verified download and its install attempts. The file is verified again before use.
+        if (!existing.error.empty()) {
+          existing.error.clear();
+          if (!update_pending_write(data_root_, existing)) {
+            update_state_ = "failed";
+            update_state_error_ = "the update state could not be saved";
+            return;
+          }
+        }
         DeleteFileA(update_failure_path(data_root_).c_str());
         update_state_ = "ready";
-        update_state_error_ = existing.error;
+        update_state_error_.clear();
         update_make_apply_marker(data_root_);
         return;
       }
@@ -516,7 +665,7 @@ void Protocol::run_update_download(std::string version, std::string url, std::st
       update_percent_.store(100, std::memory_order_relaxed);
       set_update_state("ready");
       // A card for a window that is closed: the panel has its own toast and sheet when it is open.
-      if (notifier) notifier("UPDATE READY", version + " is ready. Restart BuffrX to install it.");
+      if (notifier) notifier("UPDATE READY", update_version_text(version) + " downloaded. Click to open BuffrX.");
       {
         std::lock_guard<std::mutex> lock(update_mutex_);
         update_running_ = false;
@@ -524,10 +673,19 @@ void Protocol::run_update_download(std::string version, std::string url, std::st
       return;
     }
     last_error = out.error;
+    BX_LOG_WARN("the update download failed, try %d of %d: %s", attempt, kUpdateDownloadAttempts, out.error.c_str());
     if (out.error == "the update was cancelled" || update_stop_.load(std::memory_order_relaxed)) break;
-    // Two minutes before another try, in a loop that notices a quit instead of sleeping through it.
-    if (attempt < kUpdateDownloadAttempts)
-      for (int waited = 0; waited < kUpdateRetryMs / 100 && !update_stop_.load(std::memory_order_relaxed); ++waited) Sleep(100);
+    // Two minutes before another try. A quit or a forced check wakes the wait at once.
+    if (attempt < kUpdateDownloadAttempts) {
+      std::unique_lock<std::mutex> lock(update_mutex_);
+      update_retry_waiting_ = true;
+      update_retry_cv_.wait_for(lock, std::chrono::milliseconds(kUpdateRetryMs), [this] {
+        return update_stop_.load(std::memory_order_relaxed) || update_retry_wake_;
+      });
+      update_retry_waiting_ = false;
+      update_retry_wake_ = false;
+      if (update_stop_.load(std::memory_order_relaxed)) break;
+    }
   }
   set_update_state("failed", last_error.empty() ? "the update did not download" : last_error);
   {
@@ -562,7 +720,7 @@ bool Protocol::spawn_pending_installer(std::string& error) {
     pending.error = started.error;
     update_pending_write(data_root_, pending);
     update_drop_apply_marker(data_root_);
-    set_update_state("failed", started.error);
+    set_update_state(update_install_exhausted(pending.install_attempts) ? "manual" : "failed", started.error);
     error = started.error;
     return false;
   }
@@ -582,7 +740,23 @@ bool Protocol::load_settings(std::string& error) {
   return true;
 }
 
-bool Protocol::persist(std::string& error) { return save_config(config_path_, config_, error); }
+bool Protocol::persist(std::string& error) {
+  const bool saved = save_config(config_path_, config_, error);
+  // A change already in force stays in force: it is written again until it holds (retry_unsaved), and said once.
+  if (!saved && !unsaved_ && host_.on_notice) {
+    host_.on_notice("Settings not saved", "BuffrX keeps trying. They are lost if it closes first.");
+  }
+  if (saved && unsaved_) BX_LOG_NOTE("the settings that could not be written are written now");
+  unsaved_ = !saved;
+  unsaved_try_ms_ = GetTickCount();
+  return saved;
+}
+
+void Protocol::retry_unsaved() {
+  if (!unsaved_ || GetTickCount() - unsaved_try_ms_ < 10000) return;
+  std::string error;
+  persist(error);
+}
 
 std::vector<std::string> Protocol::capabilities() { return protocol_capabilities(); }
 
@@ -608,6 +782,15 @@ static bool game_window_alive(const std::string& exe) {
   return false;
 }
 
+// The path of a running program with this executable name, from the least access Windows gives (a path, never memory).
+// It is needed only for the anti-cheat hint: anticheat_near lists file names beside the game.
+static std::string game_image_path(const std::string& exe) {
+  for (const std::string& path : window_process_paths()) {
+    if (process_path_is(path, exe)) return path;
+  }
+  return std::string();
+}
+
 // Whether the program still has a fullscreen window of its own: a game closed and reopened, as against a launcher or
 // tray window of the same program, which says nothing about the game.
 static bool game_fullscreen_alive(const std::string& exe) {
@@ -618,22 +801,42 @@ static bool game_fullscreen_alive(const std::string& exe) {
   return false;
 }
 
-// The libraries a process has loaded, by name. Empty when the process will not say (anti-cheat protected games).
-static std::vector<std::string> process_module_names(DWORD pid) {
-  std::vector<std::string> names;
-  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-  if (!process) return names;
-  HMODULE modules[1024];
-  DWORD needed = 0;
-  if (EnumProcessModulesEx(process, modules, sizeof(modules), &needed, LIST_MODULES_ALL)) {
-    const size_t count = std::min<size_t>(needed / sizeof(HMODULE), 1024);
-    for (size_t index = 0; index < count; ++index) {
-      char name[MAX_PATH] = {0};
-      if (GetModuleBaseNameA(process, modules[index], name, MAX_PATH) > 0) names.emplace_back(name);
-    }
-  }
+// Where a process's program lives, from the least access Windows has: enough to read the path, never its memory. Empty when it cannot be read.
+static std::string process_image_path(DWORD pid) {
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) return std::string();
+  char path[MAX_PATH * 2] = {0};
+  DWORD length = sizeof(path);
+  std::string out;
+  if (QueryFullProcessImageNameA(process, 0, path, &length) && length > 0) out.assign(path, length);
   CloseHandle(process);
-  return names;
+  return out;
+}
+
+void Protocol::poll_anticheat(uint32_t now_ms) {
+  // Only while a manual recording runs: the recording dot is the one thing of ours drawn over a game.
+  if (!host_.recording_busy()) {
+    anticheat_in_front_.clear();
+    return;
+  }
+  if (anticheat_checked_ms_ != 0 && now_ms - anticheat_checked_ms_ < 500) return;
+  anticheat_checked_ms_ = now_ms;
+  std::string found;
+  ForegroundWindow front;
+  if (foreground_window(front) && front.fullscreen && !game_process_excluded(front.exe, config_.game_exclusions)) {
+    const std::string key = normalized_exe_name(front.exe);
+    auto cached = anticheat_by_exe_.find(key);
+    if (cached == anticheat_by_exe_.end() || now_ms - cached->second.second >= 600000) {
+      DWORD pid = 0;
+      GetWindowThreadProcessId(reinterpret_cast<HWND>(front.hwnd), &pid);
+      cached = anticheat_by_exe_.insert_or_assign(key, std::make_pair(anticheat_near(process_image_path(pid)), now_ms)).first;
+    }
+    found = cached->second.first;
+  }
+  if (found != anticheat_in_front_) {
+    anticheat_in_front_ = found;
+    if (!found.empty()) BX_LOG_NOTE("recording dot hidden over %s, which ships with %s", front.exe.c_str(), found.c_str());
+  }
 }
 
 std::string Protocol::poll_windowed_game(uint32_t now_ms, bool other_game_running) {
@@ -657,7 +860,7 @@ std::string Protocol::poll_windowed_game(uint32_t now_ms, bool other_game_runnin
       if (pid != 0 && pid != GetCurrentProcessId()) {
         auto verdict = timeline_windowed_verdicts_.find(front.exe);
         if (verdict == timeline_windowed_verdicts_.end() || now_ms - verdict->second.second >= 60000) {
-          const bool game = modules_look_like_game(process_module_names(pid));
+          const bool game = path_looks_like_game(process_image_path(pid));
           verdict = timeline_windowed_verdicts_.insert_or_assign(front.exe, std::make_pair(game, now_ms)).first;
         }
         if (verdict->second.first) {
@@ -677,18 +880,51 @@ bool Protocol::game_in_focus() const {
 }
 
 bool Protocol::take_screenshot(const std::string& format, std::string& path, std::string& error) {
-  ForegroundWindow foreground;
-  std::string game;
-  if (foreground_window(foreground)) {
-    game = screenshot_game_title(foreground.exe, foreground.title, foreground.fullscreen, config_.game_exclusions);
-    const std::string exe = normalized_exe_name(foreground.exe);
-    // A click in BuffrX moves focus away from the game; the capture detector still knows the live game.
-    if (game.empty() && (exe == "buffrx-engine" || exe == "buffrx-ui") && game_capture_.capturing &&
-        active_game_alive(GetTickCount())) {
-      game = game_capture_.active_title.empty() ? game_capture_.active_exe : game_capture_.active_title;
+  // One producer at a time, as when the whole command held the engine lock: names, files,
+  // clipboard and callbacks stay in press order. The lock is this mutex, not the engine's, so a
+  // second press waits here while the tick keeps running.
+  std::lock_guard<std::mutex> serialize(screenshot_mutex_);
+  CapturedScreenshot shot;
+  bool clipboard = false;
+  {
+    // Source selection and the readback it renders from read live host and config state.
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    const LockWatch::Scope held(engine_lock_watch(), "screenshot.take (capture)");
+    ForegroundWindow foreground;
+    std::string game;
+    if (foreground_window(foreground)) {
+      game = screenshot_game_title(foreground.exe, foreground.title, foreground.fullscreen, config_.game_exclusions);
+      const std::string exe = normalized_exe_name(foreground.exe);
+      // A click in BuffrX moves focus away from the game; the capture detector still knows the live game.
+      if (game.empty() && (exe == "buffrx-engine" || exe == "buffrx-ui") && game_capture_.capturing &&
+          active_game_alive(GetTickCount())) {
+        game = game_capture_.active_title.empty() ? game_capture_.active_exe : game_capture_.active_title;
+      }
+    }
+    if (!host_.capture_screenshot(format, game, shot, error)) return false;
+    clipboard = config_.screenshot_clipboard;
+  }
+  // The pixels are owned memory now: the WIC encode (200 ms and more at 4K) and the file it
+  // writes run with no engine lock held, so the tick, hotkeys and other commands keep moving.
+  // A failed encode deletes its own partial file, as it always has.
+  if (!write_captured_screenshot(shot, error)) return false;
+  {
+    // The saved event and card fire under the lock, as they did when the encode held it too.
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    const LockWatch::Scope held(engine_lock_watch(), "screenshot.take (saved)");
+    host_.screenshot_saved(shot.path);
+  }
+  // Both the pipe command and the hotkey reach this on a worker: putting a 4K image on the clipboard is
+  // never window-thread work. The file is already complete, so WIC can decode it for CF_DIB and the same
+  // helper adds CF_HDROP, letting one paste land as a picture or as a file.
+  if (clipboard) {
+    std::string clipboard_error;
+    if (!copy_screenshot_to_clipboard(shot.path, clipboard_error) && !clipboard_error.empty()) {
+      BX_LOG_WARN("screenshot copied to %s but not to the clipboard: %s", shot.path.c_str(), clipboard_error.c_str());
     }
   }
-  return host_.take_screenshot(format, path, error, game);
+  path = shot.path;
+  return true;
 }
 
 Json Protocol::timeline_status_json() const {
@@ -739,8 +975,29 @@ Json Protocol::status_json() {
   capture.set("height", Json(stats.height));
   capture.set("fps", Json(stats.fps));
   capture.set("refresh_hz", Json(stats.display_hz));
+  const auto recovery_status = host_.capture_recovery_status();
+  Json recovery = Json::object();
+  recovery.set("generation", Json(static_cast<int64_t>(recovery_status.generation)));
+  recovery.set("target_revision", Json(static_cast<int64_t>(recovery_status.target_revision)));
+  recovery.set("requested_method", Json(recovery_status.requested_method));
+  recovery.set("attempted_method", Json(recovery_status.attempted_method));
+  recovery.set("current_ready", Json(recovery_status.current_ready));
+  recovery.set("cursor_enabled", Json(recovery_status.cursor_enabled));
+  recovery.set("retries", Json(recovery_status.retries));
+  recovery.set("pending", Json(recovery_status.pending));
+  recovery.set("exhausted", Json(recovery_status.exhausted));
+  recovery.set("message", Json(recovery_status.message));
+  capture.set("recovery", recovery);
   json.set("capture", capture);
   Json samples = Json::object();
+  // What actually delivers the picture and why the hook is not in use (docs/protocol.md, hook-plan item 8).
+  samples.set("capture_method", Json(stats.capture_method));
+  samples.set("fallback_reason", Json(stats.fallback_reason));
+  // H2: the explicit hook state, from the same live source and block the method and reason come from.
+  samples.set("hook_state", Json(buffrx::hook_state_name(host_.hook_state())));
+  // F2: the standing window under the game source, and the hook standby that pauses and retries the game (game_hook.h).
+  samples.set("backdrop", Json(host_.backdrop_status()));
+  samples.set("hook_standby", Json(host_.hook_standby_status()));
   samples.set("capture_fps", Json(stats.capture_fps));
   samples.set("encoder_fps", Json(stats.encoder_fps));
   samples.set("total_frames", Json(stats.total_frames));
@@ -789,6 +1046,7 @@ Json Protocol::status_json() {
   samples.set("levels", levels);
   json.set("stats", samples);
   json.set("encoder", Json(stats.encoder_id));
+  json.set("hdr", hdr_status_json(host_.hdr_output_state()));
   {
     // The dynamic controller (plan 008): what level the encoder runs at, and what that means for the clips (the rate the encoder keeps).
     const ObsHost::ControllerStatus control = host_.controller_status();
@@ -801,6 +1059,7 @@ Json Protocol::status_json() {
     encoder_control.set("canvas_fps", Json(control.canvas_fps));
     encoder_control.set("fps", Json(control.fps));
     encoder_control.set("label", Json(control.label));
+    encoder_control.set("fallback", Json(control.fallback));
     json.set("encoder_control", encoder_control);
   }
   Json performance = Json::object();
@@ -824,67 +1083,130 @@ Json Protocol::status_json() {
   game.set("detected_title", Json(detected ? (game_capture_.capturing ? game_capture_.active_title : observed_title_) : ""));
   game.set("capturing_game", Json(game_capture_.capturing));
   game.set("auto_capture", Json(config_.auto_game_capture));
+  if (game_wait_ && !last_game_id_.empty() && GetTickCount() - last_game_seen_ms_ < 2000 &&
+      !game_process_excluded(last_game_exe_, config_.game_exclusions) &&
+      (!last_game_included_windowed_ || game_only_includes(last_game_exe_))) {
+    game.set("suggested_window", Json(last_game_id_));
+    game.set("suggested_title", Json(last_game_title_));
+  }
+  game.set("can_try_window", Json(config_.game_only && config_.auto_game_capture &&
+                                  host_.can_try_game_window_capture()));
+  // A hook miss with an anti-cheat hint is the card's data: the UI names it and offers "Never inject this game".
+  // Nothing here says the anti-cheat did anything; it is the names of files beside the game (anticheat.h).
+  Json miss = Json::object();
+  miss.set("exe", Json(hook_miss_exe_));
+  miss.set("anticheat", Json(hook_miss_anticheat_));
+  miss.set("exclusive", Json(hook_miss_exclusive_));
+  miss.set("reason", Json(host_.hook_block_reason()));
+  miss.set("active", Json(host_.game_hook_fallback() && !hook_miss_exe_.empty()));
+  game.set("hook_miss", std::move(miss));
+  Json hook_off = Json::array();
+  for (const std::string& exe : config_.hook_off_games) hook_off.push(Json(exe));
+  game.set("hook_off_games", std::move(hook_off));
+  // The crash breaker's own memory, not a setting: the exe names it decided never to hook again (R2).
+  Json hook_crashed = Json::array();
+  for (const std::string& exe : host_.hook_crashed_games()) hook_crashed.push(Json(exe));
+  game.set("hook_crashed", std::move(hook_crashed));
+  Json hook_skipped = Json::array();
+  for (const std::string& exe : host_.hook_skipped_games()) hook_skipped.push(Json(exe));
+  game.set("hook_skipped", std::move(hook_skipped));
   json.set("game", game);
   // The selected audio slots as they really are, per slot: the page says "Recording now", "Waiting for
   // Discord to start" or "Could not capture", never that a route records because it is saved. `recorded`
-  // is false in desktop mode and while Performance mode's own mix runs: the saved selection is kept but
-  // is not what is being written.
+  // is false in legacy desktop mode and while Performance mode's own mix runs; the universal mixer keeps
+  // its enabled manual routes recording with Auto present and under Performance mode.
   {
     Json audio = Json::object();
     audio.set("mode", Json(config_.audio_capture_mode));
-    const bool auto_mode = config_.audio_capture_mode == "auto";
+    const bool universal = config_.mixer_enabled;
+    const bool auto_mode = !universal && config_.audio_capture_mode == "auto";
     const bool capturing = host_.buffer_wanted() || host_.recording_busy() || host_.timeline_writer_active();
     const ObsHost::AutoAudioView auto_view = host_.auto_audio_view();
     // Automatic mode is on even while the desktop is quiet: `on` is the setting, `watching` is the event
     // watcher that runs only while something is capturing, and `lanes` is what is audible right now.
     audio.set("auto", auto_audio_json(auto_view, auto_watcher_.ready(), auto_watch_error(auto_watcher_), false));
-    const bool recorded = config_.audio_capture_mode == "apps" && !host_.performance_active();
+    const Json source_states = host_.mixer_source_states();
+    audio.set("source_states", source_states);
+    const bool recorded = audio_slots_recorded(config_, host_.performance_active());
     const std::vector<ObsHost::AudioSlotHealth> health = host_.audio_slot_health();
     const std::vector<AudioApp> selected = effective_audio_apps(config_);
     // The same facts the card's policy uses (audio_health.h), built from what is already on hand: the game the
     // capture covers comes from the last poll, the tracks' own hook state from the host. Nothing here samples
     // a meter, lists a window or starts a thread.
     AudioHealthFacts facts;
-    facts.apps_mode = recorded;
-    facts.capture_active = host_.buffer_wanted() || host_.recording_busy() || host_.timeline_writer_active();
-    facts.captured_game_exe = audio_warning_game_;
+    if (universal) {
+      facts = mixer_health_facts(config_, source_states, auto_view.lanes, capturing);
+      facts.captured_game_exe = audio_warning_game_;
+    } else {
+      facts.apps_mode = recorded;
+      facts.capture_active = capturing;
+      facts.captured_game_exe = audio_warning_game_;
+    }
     Json slots = Json::array();
     int connected = 0;
-    for (size_t i = 0; i < selected.size(); ++i) {
-      const AudioApp& app = selected[i];
-      ObsHost::AudioSlotHealth slot_health;
-      if (i < health.size()) slot_health = health[i];
-      const bool is_game = audio_app_is_game(app);
-      AudioHealthSlot fact;
-      fact.game = is_game;
-      fact.exe = !slot_health.exe.empty() ? slot_health.exe : app.exe;
-      fact.connected = slot_health.connected;
-      facts.slots.push_back(std::move(fact));
-      Json slot = Json::object();
-      slot.set("game", Json(is_game));
-      slot.set("covered", Json(slot_health.covered));
-      slot.set("track", Json(kAudioAppFirstTrack + static_cast<int>(i)));
-      slot.set("exe", Json(is_game ? slot_health.exe : app.exe));
-      slot.set("title", Json(is_game ? std::string("Current game") : app.title));
-      slot.set("volume", Json(audio_app_volume(app.volume)));
-      slot.set("muted", Json(app.muted));
-      std::string state;
-      if (!recorded) state = "off";
-      else if (slot_health.covered) state = "covered";
-      else if (slot_health.failed) state = "failed";
-      else if (slot_health.connected) state = "connected";
-      else state = "waiting";
-      if (state == "connected") ++connected;
-      slot.set("state", Json(state));
-      slot.set("allocated", Json(slot_health.allocated));
-      slots.push(slot);
-    }
-    (void)capturing;
-    if (auto_mode) {
-      facts = auto_health_facts(auto_view, capturing);
-      connected = 0;
-      for (const AutoAudioLane& lane : auto_view.lanes) {
-        if (lane.state == "connected") ++connected;
+    if (universal) {
+      // Universal slots follow the stable audio_sources id into the host's source states, so the actual
+      // track (0 included) and each route's real state survive Auto and Performance mode.
+      const std::vector<MixerProtocolSlot> universal_slots = universal_mixer_slots(config_, source_states);
+      for (const MixerProtocolSlot& slot_view : universal_slots) {
+        Json slot = Json::object();
+        slot.set("game", Json(slot_view.game));
+        slot.set("covered", Json(slot_view.covered));
+        slot.set("track", Json(slot_view.track));
+        slot.set("exe", Json(slot_view.exe));
+        slot.set("title", Json(slot_view.title));
+        slot.set("volume", Json(slot_view.volume));
+        slot.set("muted", Json(slot_view.muted));
+        slot.set("inactive", Json(slot_view.inactive));
+        slot.set("inactive_reason", Json(slot_view.inactive_reason));
+        slot.set("state", Json(slot_view.state));
+        slot.set("allocated", Json(slot_view.allocated));
+        slots.push(slot);
+      }
+      connected = mixer_connected_sources(config_, source_states, auto_view.lanes);
+    } else {
+      for (size_t i = 0; i < selected.size(); ++i) {
+        const AudioApp& app = selected[i];
+        ObsHost::AudioSlotHealth slot_health;
+        if (i < health.size()) slot_health = health[i];
+        const bool is_game = audio_app_is_game(app);
+        const std::string inactive_reason = manual_audio_app_inactive_reason(app, slot_health.exe);
+        const bool inactive = !inactive_reason.empty();
+        if (!inactive) {
+          AudioHealthSlot fact;
+          fact.game = is_game;
+          fact.exe = !slot_health.exe.empty() ? slot_health.exe : app.exe;
+          fact.connected = slot_health.connected;
+          facts.slots.push_back(std::move(fact));
+        }
+        Json slot = Json::object();
+        slot.set("game", Json(is_game));
+        slot.set("covered", Json(slot_health.covered));
+        slot.set("track", Json(kAudioAppFirstTrack + static_cast<int>(i)));
+        slot.set("exe", Json(is_game ? slot_health.exe : app.exe));
+        slot.set("title", Json(is_game ? std::string("Current game") : app.title));
+        slot.set("volume", Json(audio_app_volume(app.volume)));
+        slot.set("muted", Json(app.muted));
+        slot.set("inactive", Json(inactive));
+        slot.set("inactive_reason", Json(inactive_reason));
+        std::string state;
+        if (inactive) state = "inactive";
+        else if (!recorded) state = "off";
+        else if (slot_health.covered) state = "covered";
+        else if (slot_health.failed) state = "failed";
+        else if (slot_health.connected) state = "connected";
+        else state = "waiting";
+        if (state == "connected") ++connected;
+        slot.set("state", Json(state));
+        slot.set("allocated", Json(!inactive && slot_health.allocated));
+        slots.push(slot);
+      }
+      if (auto_mode) {
+        facts = auto_health_facts(auto_view, capturing);
+        connected = 0;
+        for (const AutoAudioLane& lane : auto_view.lanes) {
+          if (lane.state == "connected") ++connected;
+        }
       }
     }
     const AudioProblem problem = audio_health_problem(facts);
@@ -917,20 +1239,36 @@ Json Protocol::status_json() {
   // happen at the next launch, and this says what is true now. An anti-cheat title or a game the
   // installer started elevated will only capture if this is true.
   json.set("is_elevated", Json(process_is_elevated()));
+  json.set("log_detail_seconds", Json(Log::instance().detail_seconds_left()));
   return json;
 }
 
 Json Protocol::apply_patch(const Json& patch, std::string& error) {
+  if (!validate_audio_sources_patch(config_, patch, error)) return Json::object();
   const Config before = config_;
+  const std::string range_error = dynamic_range_patch_error(patch);
+  if (!range_error.empty()) {
+    error = range_error;
+    return Json::object();
+  }
   config_from_json(patch, config_);
   // Partial patches that do not touch the quality choice must not turn a Custom preset back into its quality level.
   if (!patch.has("video_preset") && !patch.has("quality") && !patch.has("quality_tier") && !patch.has("peak_mode"))
     config_.video_preset = before.video_preset;
   if (patch.has("audio")) config_apply_audio(patch["audio"], config_);
+  if (patch.has("audio_app_prefs") || (patch.has("audio") && patch["audio"].has("audio_app_prefs"))) {
+    const std::string place_error = group_place_error(config_.audio_app_prefs);
+    if (!place_error.empty()) {
+      config_ = before;
+      error = place_error;
+      return Json::object();
+    }
+  }
   // Four selected slots, enforced here and not only by the page: a client cannot hand the engine a fifth
   // route. A file that already holds more than four (written when eight were allowed) may still be edited
   // or shrunk: only a selection larger than what is stored is refused.
-  if (patch.has("audio_apps") || (patch.has("audio") && patch["audio"].has("apps"))) {
+  if (patch.has("audio_apps") || patch.has("apps") ||
+      (patch.has("audio") && patch["audio"].has("apps"))) {
     const std::vector<AudioApp> patched = normalize_audio_apps(config_.audio_apps);
     const std::vector<AudioApp> stored = normalize_audio_apps(before.audio_apps);
     if (patched.size() > static_cast<size_t>(kAudioAppMax) && patched.size() > stored.size()) {
@@ -938,6 +1276,17 @@ Json Protocol::apply_patch(const Json& patch, std::string& error) {
       error = "Four apps at most can be recorded. Remove one first.";
       return Json::object();
     }
+    const std::string blocked_error = newly_added_blocked_audio_app_error(before.audio_apps, config_.audio_apps);
+    if (!blocked_error.empty()) {
+      config_ = before;
+      error = blocked_error;
+      return Json::object();
+    }
+  }
+  if (const std::string long_path = long_folder_refusal(before, config_); !long_path.empty()) {
+    config_ = before;
+    error = long_path;
+    return Json::object();
   }
   apply_path_defaults(config_, data_root_);
   // The monitor is saved by its Windows device name, because the index in EnumDisplayMonitors order
@@ -980,10 +1329,12 @@ Json Protocol::apply_patch(const Json& patch, std::string& error) {
   // pipeline is rebuilt; the field lists used to be written twice and drifted.
   const unsigned changed = config_change_bits(before, config_);
   const bool restart = (changed & kConfigRebuilds) != 0;
-  if (bx::config_change_waits_for_recording(restart, before.performance_when != config_.performance_when,
-                                            host_.recording_busy())) {
+  const std::string guard_error =
+      capture_patch_guard_error(restart, before.performance_when != config_.performance_when,
+                                host_.recording_busy());
+  if (!guard_error.empty()) {
     config_ = before;
-    error = "Stop the recording first: these settings rebuild the encoder.";
+    error = guard_error;
     return Json::object();
   }
   if (!host_.apply(config_, restart, error)) {
@@ -992,6 +1343,7 @@ Json Protocol::apply_patch(const Json& patch, std::string& error) {
     config_ = before;
     return Json::object();
   }
+  if (patch.has("display_method") && before.display_method != config_.display_method) host_.retry_display_device();
   // "Start from full speed again" (the Video page's button sends encoder_speed_step: 0, a trigger that is never stored): the level the controller
   // settled at is forgotten, for this GPU and these settings, and the encoder goes back to the person's own. Done after apply, so a patch the
   // running recording refused leaves the memory alone.
@@ -1009,7 +1361,12 @@ Json Protocol::apply_patch(const Json& patch, std::string& error) {
       !set_launch_on_startup(config_.launch_on_startup, executable_path())) {
     BX_LOG_WARN("the start-with-Windows entry could not be changed");
   }
-  if (!persist(error)) BX_LOG_WARN("settings could not be written: %s", error.c_str());
+  // The change is in force whether or not the file took it: the reply says what is in force, the card and the retry
+  // say the rest (persist).
+  if (!persist(error)) {
+    BX_LOG_WARN("settings could not be written: %s", error.c_str());
+    error.clear();
+  }
   // Every configuration change comes through here, whoever asked for it: the panel, a hotkey, a
   // profile switch, another client on the pipe. The interface is told, because a settings page that
   // shows the old values after a profile switch is how "changing the preset does nothing" happens.
@@ -1018,16 +1375,13 @@ Json Protocol::apply_patch(const Json& patch, std::string& error) {
 }
 
 void Protocol::check_capture_target() {
-  // Only a pinned target can go away: "any fullscreen game" has no window to close, and the display
-  // is always there.
-  const bool pinned = config_.capture_mode == "window" ||
-                      (config_.capture_mode == "game" && !config_.game_title.empty());
-  if (!pinned) return;
+  // A pinned window stays selected through a close and reopen. WGC reacquires it on the same source.
+  // An unnamed "any fullscreen game" has no window to check here.
+  if (config_.capture_mode != "game" || config_.game_title.empty()) return;
   // Games only never puts the desktop under the ring: a game that closed leaves its capture as it is (a black frame at
   // worst) and the policy pauses the buffer a few seconds later, which is when the target goes back to the display.
   if (config_.game_only && config_.auto_game_capture && config_.capture_mode == "game") return;
-  const std::string& target = config_.capture_mode == "game" ? config_.game_title : config_.window_id;
-  if (capture_target_alive(target, config_.capture_mode == "game")) return;
+  if (capture_target_alive(config_.game_title, true)) return;
   // The same fallback the launch path uses (validate_capture_target): the dead id is kept, so the
   // user can see what it was, and the capture goes back to the display so the buffer keeps working.
   Json patch = Json::object();
@@ -1040,8 +1394,32 @@ void Protocol::check_capture_target() {
   }
   BX_LOG_INFO("the capture target closed: capturing the display instead");
   if (notifier) {
-    notifier(config_.capture_mode == "game" ? "The game closed" : "The window closed",
-             "Capturing the display until you pick another");
+    notifier("The game closed", "Capturing the display until you pick another");
+  }
+}
+
+void Protocol::poll_folder_subject(uint32_t now_ms) {
+  // Only a display capture is named after what is on screen: a game or a window capture has its own name.
+  if (host_.capture_mode_now() != "display") {
+    if (!host_.folder_subject().empty()) host_.set_folder_subject(std::string());
+    folder_subject_ = FolderSubject{};
+    return;
+  }
+  if (!host_.capture_wanted()) return;  // nothing is saved while nothing captures
+  std::string game_now;
+  ForegroundWindow front;
+  // The rule a screenshot is filed by: a fullscreen program that is not on the "not a game" list. Naming a folder never turns
+  // game capture on, so "Display" keeps meaning the whole display.
+  if (foreground_window(front)) game_now = screenshot_game_title(front.exe, front.title, front.fullscreen, config_.game_exclusions);
+  if (game_now.empty() && game_capture_.capturing && active_game_alive(now_ms)) {
+    game_now = game_capture_.active_title.empty() ? game_capture_.active_exe : game_capture_.active_title;
+  }
+  // The buffer holds `buffer_seconds`, so a game left that long ago is no longer in the clip.
+  const unsigned span_ms = static_cast<unsigned>(std::clamp(config_.buffer_seconds, 30, 300)) * 1000u;
+  const std::string subject = folder_subject_update(folder_subject_, game_now, now_ms, span_ms);
+  if (subject != host_.folder_subject()) {
+    host_.set_folder_subject(subject);
+    BX_LOG_NOTE("saves from the display are filed under %s", subject.empty() ? kDisplayFolder : media_folder_name(subject).c_str());
   }
 }
 
@@ -1052,6 +1430,8 @@ void Protocol::poll_game(uint32_t now_ms) {
     last_target_check_ = now_ms;
     check_capture_target();
   }
+  poll_folder_subject(now_ms);
+  poll_anticheat(now_ms);
   // Detection switched off while a game was being captured: hand capture back to what it was.
   if (!config_.auto_game_capture && game_capture_.capturing) {
     // Timeline still needs the same running game after automatic capture is switched off, including
@@ -1078,6 +1458,15 @@ void Protocol::poll_game(uint32_t now_ms) {
   // Game capture looks at the foreground every tick: a game is on the buffer half a second after it fills
   // the screen, not after two polls five seconds apart.
   poll_game_capture(now_ms);
+  // The hook missed: say so once, with the anti-cheat hint beside the game. The card in Settings > Games carries the
+  // "never inject" action; a notification is only the pointer to it, never a claim about what the anti-cheat did.
+  if (host_.game_hook_fallback() && !hook_miss_exe_.empty() && !hook_miss_notified_) {
+    hook_miss_notified_ = true;
+    if (notifier && !hook_miss_anticheat_.empty()) {
+      notifier("Game hook missed: " + hook_miss_anticheat_,
+               hook_miss_exe_ + " is capturing through its window. Open Settings > Games to never inject it.");
+    }
+  }
   update_performance_for_game();
 }
 
@@ -1253,7 +1642,7 @@ void Protocol::poll_timeline(uint32_t now_ms) {
     // Timeline off: footage it left behind expires on the keep-hours clock, at start and then hourly, not only
     // at the next recording boundary (which may never come).
     const int64_t now_wall_ms = static_cast<int64_t>(std::time(nullptr)) * 1000;
-    if (timeline_prune_last_ms_ == 0 || now_wall_ms - timeline_prune_last_ms_ >= 3600000) {
+    if (timeline_prune_last_ms_ == 0 || now_wall_ms - timeline_prune_last_ms_ >= 3600000 || now_wall_ms < timeline_prune_last_ms_) {
       timeline_prune_last_ms_ = now_wall_ms;
       host_.prune_idle_now();
     }
@@ -1288,9 +1677,10 @@ void Protocol::poll_timeline(uint32_t now_ms) {
 TimelineState Protocol::timeline_state() const { return host_.timeline_state(); }
 
 void Protocol::poll_auto_audio(uint32_t now_ms) {
-  const bool wanted = config_.audio_capture_mode == "auto" &&
-                      (host_.buffer_wanted() || host_.recording_busy() || host_.timeline_writer_active());
-  if (!wanted || config_.audio_capture_mode != "auto") {
+  const bool auto_configured = automatic_audio_configured(config_);
+  const bool wanted =
+      auto_configured && (host_.buffer_wanted() || host_.recording_busy() || host_.timeline_writer_active());
+  if (!wanted || !auto_configured) {
     if (auto_watcher_.running()) auto_watcher_.stop();
     host_.stop_auto_audio();
     auto_generation_ = ~0ull;
@@ -1309,6 +1699,8 @@ void Protocol::poll_auto_audio(uint32_t now_ms) {
     }
   }
   if (!auto_watcher_.ready()) return;
+  host_.note_audible_spans(auto_watcher_.take_audible_spans(GetTickCount64()));
+  auto_watcher_.set_metered(host_.metered_session_keys());
   const uint64_t generation = auto_watcher_.generation();
   if (generation == auto_generation_ && now_ms - auto_apply_ms_ < 2000) return;
   auto_generation_ = generation;
@@ -1316,7 +1708,9 @@ void Protocol::poll_auto_audio(uint32_t now_ms) {
   // The watcher and the journal run on GetTickCount64: a 32-bit tick here would place every session and
   // span on a clock that wrapped after 49 days and no longer matched the entries it is compared with.
   const uint64_t now64 = GetTickCount64();
-  const std::vector<WatchedSession> watched = auto_watcher_.sessions(now64, 1500);
+  // Group mode keeps every session that has not expired, so a program's first sound after a pause is not lost.
+  const uint32_t grace = mixer_group_audio(config_) ? 0xFFFFFFFFu : 1500u;
+  const std::vector<WatchedSession> watched = auto_watcher_.sessions(now64, grace);
   std::vector<AutoAudioSession> sessions;
   sessions.reserve(watched.size());
   for (const WatchedSession& one : watched) {
@@ -1327,6 +1721,7 @@ void Protocol::poll_auto_audio(uint32_t now_ms) {
     session.active = one.active;
     session.system_sounds = one.system_sounds;
     session.changed_ms = one.changed_ms;
+    session.endpoint_id = one.endpoint_id;
     sessions.push_back(std::move(session));
   }
   const std::string captured_game =
@@ -1395,24 +1790,33 @@ void Protocol::poll_audio(uint32_t now_ms) {
   // One card per unresolved problem, and the page keeps saying it after the card is gone. A slot waiting
   // for a program that is simply closed is quiet: it is not a failure.
   AudioHealthFacts facts;
-  facts.apps_mode = config_.audio_capture_mode == "apps" && !host_.performance_active();
-  facts.capture_active = host_.buffer_wanted() || host_.recording_busy() || host_.timeline_writer_active();
-  facts.captured_game_exe = game_exe;
-  const std::vector<ObsHost::AudioSlotHealth> health = host_.audio_slot_health();
-  const std::vector<AudioApp> selected = effective_audio_apps(config_);
-  for (size_t i = 0; i < selected.size(); ++i) {
-    AudioHealthSlot slot;
-    slot.game = audio_app_is_game(selected[i]);
-    slot.exe = i < health.size() && !health[i].exe.empty() ? health[i].exe : selected[i].exe;
-    slot.connected = i < health.size() && health[i].connected;
-    facts.slots.push_back(std::move(slot));
+  const bool universal = config_.mixer_enabled;
+  const bool capturing = host_.buffer_wanted() || host_.recording_busy() || host_.timeline_writer_active();
+  if (universal) {
+    facts = mixer_health_facts(config_, host_.mixer_source_states(), host_.auto_audio_view().lanes, capturing);
+    facts.captured_game_exe = game_exe;
+  } else {
+    facts.apps_mode = config_.audio_capture_mode == "apps" && !host_.performance_active();
+    facts.capture_active = capturing;
+    facts.captured_game_exe = game_exe;
+    const std::vector<ObsHost::AudioSlotHealth> health = host_.audio_slot_health();
+    const std::vector<AudioApp> selected = effective_audio_apps(config_);
+    for (size_t i = 0; i < selected.size(); ++i) {
+      const std::string resolved_exe = i < health.size() && !health[i].exe.empty() ? health[i].exe : selected[i].exe;
+      if (manual_audio_app_inactive(selected[i], i < health.size() ? health[i].exe : std::string())) continue;
+      AudioHealthSlot slot;
+      slot.game = audio_app_is_game(selected[i]);
+      slot.exe = resolved_exe;
+      slot.connected = i < health.size() && health[i].connected;
+      facts.slots.push_back(std::move(slot));
+    }
+    if (config_.audio_capture_mode == "auto") {
+      // Automatic capture is judged by the lanes that are actually on. An empty desktop is quiet, not a
+      // missing game: no card says the game is unrecorded because no manual selection exists.
+      facts = auto_health_facts(host_.auto_audio_view(), facts.capture_active);
+    }
   }
-  const bool auto_mode = config_.audio_capture_mode == "auto";
-  if (auto_mode) {
-    // Automatic capture is judged by the lanes that are actually on. An empty desktop is quiet, not a
-    // missing game: no card says the game is unrecorded because no manual selection exists.
-    facts = auto_health_facts(host_.auto_audio_view(), facts.capture_active);
-  }
+  const bool auto_mode = automatic_audio_configured(config_);
   const AudioProblem problem = audio_health_problem(facts);
   const std::string key = audio_health_key(facts, problem);
   // The policy's own result and the game it judged ride on status.audio, so the page can keep saying what the
@@ -1500,6 +1904,17 @@ bool create_new_file(const std::string& path) {
   if (file == INVALID_HANDLE_VALUE) return false;
   CloseHandle(file);
   return true;
+}
+
+// The folder a Timeline save is filed in: the game that named the session (its first game marker), else Desktop, as a replay of a
+// display capture is. It used to land in the root of the clips folder, loose among the folders.
+std::string timeline_save_folder(const SessionEntry& entry) {
+  for (const SessionMarker& marker : entry.markers) {
+    if (marker.kind != "game" || marker.label.empty()) continue;
+    const std::string name = program_folder_name(marker.label);
+    if (!name.empty()) return name;
+  }
+  return kDisplayFolder;
 }
 
 // The files one staged copy owns: the copy itself, then - for a copy a join child writes - its two sidecars, named by
@@ -1727,6 +2142,9 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
   // refuses a join whose sound cannot be described before it writes a byte (audio_layout.h). It writes them
   // beside the staged copy, bound to its final bytes; they follow the copy when it is published.
   join.carry_audio_labels = true;
+  // The chunks are one continuous capture rotated into files, so each seam is a frame boundary:
+  // advance by the video end, never by a chunk's audio tail (join_cursor_advance).
+  join.video_aligned_seams = true;
   MediaJoinResult joined;
   if (!media_join_process(join, joined, error)) {
     remove_audio_layout(staged);
@@ -1756,7 +2174,7 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
   // A rename within one folder is a directory entry change, so a reader sees the clip or nothing, never half of it.
   SaveNameClaim name_claim;
   const bx::SavePublishResult published = bx::publish_staged_clip(
-      staged, [&] { return claim_save_path(clips_dir, stem, "." + container, name_claim); },
+      staged, [&] { return claim_save_path(clips_dir + "\\" + timeline_save_folder(entry), stem, "." + container, name_claim); },
       [](const std::string& from, const std::string& to, unsigned long* move_error) {
         if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
         if (move_error) *move_error = GetLastError();
@@ -1774,6 +2192,15 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
   // from the run that holds the range's end, never from every planned chunk or from this moment's settings
   // (audio_layout.h). They sat beside the staged copy and move to the name the library lists.
   move_staged_audio_layout(staged, path);
+  if (!joined.missed.empty()) {
+    std::string names;
+    for (const std::string& name : joined.missed) {
+      if (!names.empty()) names += ", ";
+      names += name;
+    }
+    BX_LOG_INFO("some sound was not recorded into %s: %s", path.c_str(), names.c_str());
+    if (host_.on_notice) host_.on_notice("Some sound wasn't recorded", names);
+  }
   BX_LOG_INFO("timeline save of %s: %s (%lld bytes, %zu chunks)", session_id.c_str(), path.c_str(),
               static_cast<long long>(verified.bytes), plan.files.size());
   if (broadcaster) broadcaster(make_event("library.changed", Json::object()));
@@ -1817,7 +2244,13 @@ buffrx::RecordAction Protocol::record_pressed(std::string& error) {
   return action;
 }
 
+bool Protocol::game_only_includes(const std::string& exe) const {
+  return config_.game_only && config_.auto_game_capture &&
+         game_windowed_eligible(exe, config_.game_inclusions, config_.game_exclusions);
+}
+
 bool Protocol::active_game_alive(uint32_t now_ms) {
+  if (active_game_included_windowed_ && !game_only_includes(game_capture_.active_exe)) return false;
   if (window_still_exists(active_game_hwnd_)) return true;  // the usual answer, with no window list
   if (alive_checked_ms_ != 0 && now_ms - alive_checked_ms_ < 1000) return alive_cached_;
   alive_checked_ms_ = now_ms;
@@ -1851,17 +2284,46 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
   if (have) {
     observed_exe_ = sample.exe;
     observed_title_ = sample.title;
+    observed_fullscreen_ = sample.fullscreen;
+    observed_exclusive_ = sample.exclusive;
   }
   // The built-in list already carries this product line and the capture tools, so the engine's own
   // window can never be mistaken for a game.
   const bool excluded = game_process_excluded(exe, config_.game_exclusions);
-  // Remembered even while nothing is captured: the buffer is usually started from the panel, which is in
-  // front of the game by then, and it should start on the game, not on the display.
-  if (fullscreen && !exe.empty() && !excluded) {
+  const bool included_windowed = !fullscreen && sample.capturable && game_only_includes(exe);
+  const bool eligible_window = fullscreen || included_windowed;
+  if (eligible_window && !exe.empty() && !excluded) {
     last_game_id_ = sample.id;
     last_game_exe_ = exe;
     last_game_title_ = sample.title;
+    last_game_exclusive_ = sample.exclusive;
+    last_game_included_windowed_ = included_windowed;
     last_game_seen_ms_ = GetTickCount();
+  } else if (!wanted && game_wait_ && config_.game_only && config_.auto_game_capture) {
+    // A windowed game may open behind the panel. The idle sample rate also bounds this window scan.
+    for (const WindowInfo& window : enumerate_game_windows(config_.game_inclusions)) {
+      if (!game_only_includes(window.exe)) continue;
+      last_game_id_ = window.title;
+      last_game_exe_ = window.exe;
+      last_game_title_ = window.label;
+      last_game_exclusive_ = false;
+      last_game_included_windowed_ = window.included_windowed;
+      last_game_seen_ms_ = GetTickCount();
+      break;
+    }
+  }
+  // Remembered games follow detection, not capture: a buffer that is off or a capture refused by policy
+  // still leaves the opened game on the list. Only a game that holds the foreground through the settle
+  // window is added; leaving or switching starts the candidate over.
+  if (!eligible_window || exe.empty() || excluded) {
+    remember_watch_ = GameCaptureState{};
+  } else if (remember_game_exe_.empty() &&
+             game_capture_observe(remember_watch_, now_ms, exe, sample.title, true, false, true) ==
+                 GameCaptureDecision::enter &&
+             game_can_auto_remember(exe, config_.game_inclusions, config_.game_exclusions,
+                                    config_.game_auto_remember_ignored)) {
+    remember_game_exe_ = exe;
+    remember_game_title_ = sample.title;
   }
   // The buffer is off and nothing is being recorded: the engine does not capture the game. The game
   // is still detected and still shown, but a capture source with nobody watching costs CPU and GPU
@@ -1871,19 +2333,34 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     // A stopped buffer must not leave capture swapped to the display: the next start would snapshot the
     // swap as the user's own target and keep recording the desktop with the Timeline off.
     if (follow_display_) restore_follow_capture("the buffer stopped", false);
-    if (game_capture_.capturing) {
-      if (!active_game_alive(now_ms)) game_capture_ = GameCaptureState{};  // it closed while nothing was captured
-    } else {
+    if (game_capture_.capturing && !active_game_alive(now_ms)) {
+      // Keep the dead game's executable as a marker while Games only config still points at it, so replacing
+      // it later preserves the original pre-game target instead of overwriting it with the dead game.
+      game_capture_.capturing = false;
+      game_capture_.active_title.clear();
       game_capture_.candidate_exe.clear();
       game_capture_.candidate_title.clear();
       game_capture_.candidate_since_ms = 0;
+    }
+    if (!game_capture_.capturing) {
+      const bool keep_dead_target =
+          !game_capture_.active_exe.empty() && config_.game_only && config_.auto_game_capture &&
+          buffrx::game_only_config_points_to_captured_game(config_.capture_mode, config_.game_title,
+                                                            game_capture_.active_exe);
+      if (keep_dead_target) {
+        game_capture_.candidate_exe.clear();
+        game_capture_.candidate_title.clear();
+        game_capture_.candidate_since_ms = 0;
+      } else {
+        game_capture_ = GameCaptureState{};
+      }
     }
     return;
   }
   const bool was_capturing = game_capture_.capturing;
   const bool active_alive = !was_capturing || active_game_alive(now_ms);
   const GameCaptureDecision decision =
-      game_capture_observe(game_capture_, now_ms, exe, sample.title, fullscreen, excluded, active_alive);
+      game_capture_observe(game_capture_, now_ms, exe, sample.title, eligible_window, excluded, active_alive);
   if (decision == GameCaptureDecision::none) {
     // Nothing to detect, but the picture still has to follow the foreground while the Timeline records:
     // a game that lost focus hands capture to the display, and takes it back when it is in front again.
@@ -1893,9 +2370,9 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     // The preview is excluded from every capture, so a game behind it is still the picture its user opened
     // it to see: counting the preview as "not the game" would swap the ring to the desktop under it.
     const bool in_front =
-        game_capture_.capturing && ((same_game && fullscreen) || timeline_preview_is_foreground());
+        game_capture_.capturing && ((same_game && eligible_window) || timeline_preview_is_foreground());
     const CaptureTarget want =
-        capture_follow_target(config_.timeline_minutes > 0, true, game_capture_.capturing, in_front);
+        capture_follow_target(config_.timeline_minutes > 0, true, game_capture_.capturing, in_front, config_.game_only);
     if (want == CaptureTarget::display && config_.capture_mode == "game") {
       // The layer in the host, over the config: nothing is written, so a crash mid-follow leaves the user's target as it was,
       // and a rebuild (a settings change, a governor step) keeps the swap instead of undoing it.
@@ -1918,7 +2395,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
         BX_LOG_WARN("capture could not follow focus back: %s", follow_error.c_str());
       }
     } else if (want == CaptureTarget::leave && follow_display_) {
-      restore_follow_capture("the Timeline turned off", true);
+      restore_follow_capture(config_.game_only ? "Games only is on" : "the Timeline turned off", true);
     }
     return;
   }
@@ -1943,13 +2420,52 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     // The full "title:class:exe" id: game capture resolves its target by class and exe, so a bare
     // title never hooks and the buffer would sit on an empty source.
     patch.set("game_title", Json(sample.id));
+    // Keep the anti-cheat hint and the game's name for the hook-miss card. Only names beside the game are read.
+    hook_miss_exe_ = bx::normalized_exe_name(exe);
+    hook_miss_anticheat_ = bx::anticheat_near(game_image_path(exe));
+    hook_miss_exclusive_ = sample.exclusive;
+    hook_miss_notified_ = false;
+    // The runtime exclusivity of this game is kept with the source, not read from a UI flag. The shared decision
+    // refuses injection only for a real block; an allowed exclusive game hooks just as OBS hooks it.
+    host_.set_runtime_exclusive(sample.exclusive);
+    DWORD game_pid = 0;
+    GetWindowThreadProcessId(reinterpret_cast<HWND>(sample.hwnd), &game_pid);
+    host_.set_target_pid(game_pid);
+    // OBS parity: the anti-cheat hint decides which process reads the engine makes for this game (ObsHost::target_elevation).
+    host_.set_target_anticheat(!hook_miss_anticheat_.empty());
+    buffrx::HookDecisionInput input;
+    input.exclusive = sample.exclusive;
+    input.opted_out = bx::game_hook_off(exe, config_.hook_off_games, config_.hook_allowed_games);
+    input.files = host_.hook_files_verdict();
+    input.crash_policy = host_.hook_crash_policy(buffrx::hook_exe_of(exe));
+    input.elevation_mismatch = bx::elevation_mismatch(bx::process_is_elevated(), host_.target_elevation());
+    const buffrx::HookDecision decision = buffrx::decide_game_capture(input);
     const uint32_t started = GetTickCount();
-    apply_patch(patch, error);
+    if (!decision.inject) {
+      std::string reason = buffrx::hook_block_reason(decision.block, hook_miss_anticheat_);
+      if (decision.borderless_notice) reason += " " + buffrx::hook_block_reason(buffrx::HookBlock::exclusive_fullscreen);
+      host_.set_hook_block_reason(reason);
+      if (decision.borderless_notice && notifier) {
+        notifier("Set this game to Borderless Windowed",
+                 "BuffrX did not inject, and window capture cannot take an exclusive-fullscreen game.");
+      }
+    }
+    // A blocked hook still captures the game's window (never-inject, a remembered crash, a game that needs
+    // administrator): configure_capture builds that fallback from the same decision. Only a block with no window
+    // fallback (an exclusive-fullscreen game) leaves the target alone, and the person is told why above.
+    const bool capture_it = buffrx::decision_captures(decision);
+    if (capture_it) apply_patch(patch, error);
     active_game_hwnd_ = sample.hwnd;
+    active_game_included_windowed_ = included_windowed;
     alive_cached_ = true;
     alive_checked_ms_ = now_ms;
     if (!error.empty()) {
       BX_LOG_WARN("game capture not applied: %s", error.c_str());
+    } else if (!capture_it) {
+      BX_LOG_NOTE("game %s: hook not allowed (%s), target left as it was", was_capturing ? "hand-over" : "detected",
+                  decision.status);
+    } else if (!host_.capture_source_created()) {
+      BX_LOG_WARN("game %s: the capture source could not be built; no capturing notice", was_capturing ? "hand-over" : "detected");
     } else {
       BX_LOG_INFO("game %s: capturing \"%s\" (%s), switched in %u ms", was_capturing ? "hand-over" : "detected",
                   sample.title.c_str(), exe.c_str(), GetTickCount() - started);
@@ -1961,7 +2477,8 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     // game that closed; pause_for_game_wait puts the target back once the buffer has stopped.
     game_only_held_ = true;
     active_game_hwnd_ = 0;
-    BX_LOG_INFO("game left: games only keeps the capture off the desktop until the buffer pauses");
+    host_.set_runtime_exclusive(false);
+    BX_LOG_NOTE("game left: games only keeps the capture off the desktop until the buffer pauses");
   } else {
     Json patch = Json::object();
     const std::string mode = before_capture_mode_.empty() ? "display" : before_capture_mode_;
@@ -1969,6 +2486,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     if (mode == "game") patch.set("game_title", Json(before_capture_title_));
     apply_patch(patch, error);
     active_game_hwnd_ = 0;
+    host_.set_runtime_exclusive(false);
     if (!error.empty()) BX_LOG_WARN("capture not restored after the game: %s", error.c_str());
     else BX_LOG_INFO("game left: capture restored to %s", mode.c_str());
   }
@@ -2183,52 +2701,201 @@ void Protocol::update_performance_for_game() {
   if (!host_.set_performance_game(listed, error)) BX_LOG_WARN("Performance mode could not be switched: %s", error.c_str());
 }
 
-bool Protocol::start_on_running_game() {
+bool Protocol::start_on_running_game(const WindowInfo* chosen) {
   if (!config_.auto_game_capture) return false;
   const uint32_t now = GetTickCount();
-  if (game_capture_.capturing) {
+  const bool games_only = config_.game_only && config_.auto_game_capture;
+  bool revalidating_game = false;
+  bool dead_captured_game = false;
+  bool dead_captured_game_in_config = false;
+  if (games_only) {
+    const bool live_capture = game_capture_.capturing;
+    if (live_capture && active_game_alive(now)) {
+      revalidating_game = true;
+    } else if (live_capture || !game_capture_.active_exe.empty()) {
+      // A dead auto-captured game, whether its capture flag is still set or the poll kept the executable
+      // marker while buffering was off. Preserve the original pre-game target only while config still
+      // points at that game; a manual target change replaces the saved return target.
+      dead_captured_game = true;
+      dead_captured_game_in_config = buffrx::game_only_config_points_to_captured_game(
+          config_.capture_mode, config_.game_title, game_capture_.active_exe);
+      if (!dead_captured_game_in_config) {
+        game_capture_ = GameCaptureState{};
+      } else {
+        game_capture_.capturing = false;
+        game_capture_.active_title.clear();
+      }
+    }
+  } else if (game_capture_.capturing) {
     if (active_game_alive(now)) return true;  // already on a game that runs
     game_capture_ = GameCaptureState{};  // it closed while the buffer was off
+  } else if (!game_capture_.active_exe.empty()) {
+    game_capture_ = GameCaptureState{};  // clear a dead Games only marker after the mode turned off
   }
   std::string id, exe, title;
   uintptr_t hwnd = 0;
+  DWORD game_pid = 0;  // live target only; a remembered game has no process to query
+  bool exclusive = false;
+  bool selected = false;
+  bool included_windowed = false;
   ForegroundWindow foreground;
-  if (foreground_window(foreground) && foreground.fullscreen && !game_process_excluded(foreground.exe, config_.game_exclusions)) {
-    id = foreground.id;
-    exe = foreground.exe;
-    title = foreground.title;
-    hwnd = foreground.hwnd;
-  } else if (!last_game_id_.empty() && now - last_game_seen_ms_ < 60000 && game_window_alive(last_game_exe_)) {
-    // The panel is in front: the game seen a moment ago, still running, is what the user means.
-    id = last_game_id_;
-    exe = last_game_exe_;
-    title = last_game_title_;
-  } else {
-    // BuffrX started after the game, and the game is not in front: any fullscreen game already on screen.
-    for (const WindowInfo& window : enumerate_game_windows()) {
-      if (game_process_excluded(window.exe, config_.game_exclusions)) continue;
-      id = window.title;
-      exe = window.exe;
-      title = window.label;
-      break;
+  const bool have_front = foreground_window(foreground);
+  const bool include_front = have_front && !foreground.fullscreen && foreground.capturable &&
+                             game_only_includes(foreground.exe);
+  if (chosen) {
+    id = chosen->title;
+    exe = chosen->exe;
+    title = chosen->label;
+    hwnd = chosen->hwnd;
+    GetWindowThreadProcessId(reinterpret_cast<HWND>(hwnd), &game_pid);
+    if (!buffrx::game_only_window_target_valid(hwnd != 0, game_pid)) return false;
+    exclusive = have_front && foreground.hwnd == hwnd && foreground.exclusive;
+    included_windowed = !(have_front && foreground.hwnd == hwnd && foreground.fullscreen);
+    selected = true;
+  } else if (have_front && (foreground.fullscreen || include_front) &&
+             !game_process_excluded(foreground.exe, config_.game_exclusions)) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(reinterpret_cast<HWND>(foreground.hwnd), &pid);
+    if (!games_only || buffrx::game_only_window_target_valid(foreground.hwnd != 0, static_cast<uint32_t>(pid))) {
+      id = foreground.id;
+      exe = foreground.exe;
+      title = foreground.title;
+      hwnd = foreground.hwnd;
+      game_pid = pid;
+      exclusive = foreground.exclusive;
+      included_windowed = include_front;
+      selected = true;
+    }
+  }
+  if (!selected) {
+    if (games_only) {
+      // Resolve the remembered exact window id and pid among eligible games, or take the first fresh
+      // eligible one. A different window of the same program is not the remembered one.
+      const bool remember = !last_game_id_.empty() && now - last_game_seen_ms_ < 60000 &&
+                            !game_process_excluded(last_game_exe_, config_.game_exclusions) &&
+                            (!last_game_included_windowed_ || game_only_includes(last_game_exe_));
+      std::vector<WindowInfo> eligible;
+      std::vector<buffrx::GameOnlyWindowRef> refs;
+      std::vector<DWORD> pids;
+      for (const WindowInfo& window : enumerate_game_windows(config_.game_inclusions)) {
+        if (game_process_excluded(window.exe, config_.game_exclusions)) continue;
+        DWORD pid = 0;
+        if (window.hwnd != 0) GetWindowThreadProcessId(reinterpret_cast<HWND>(window.hwnd), &pid);
+        eligible.push_back(window);
+        buffrx::GameOnlyWindowRef ref;
+        ref.id = window.title;
+        ref.hwnd_present = window.hwnd != 0;
+        ref.pid = static_cast<uint32_t>(pid);
+        refs.push_back(std::move(ref));
+        pids.push_back(pid);
+      }
+      const buffrx::GameOnlyWindowPick pick =
+          buffrx::game_only_choose_window(refs, remember ? last_game_id_ : std::string());
+      if (pick.index >= 0) {
+        const size_t chosen = static_cast<size_t>(pick.index);
+        const WindowInfo& window = eligible[chosen];
+        id = window.title;
+        exe = window.exe;
+        title = window.label;
+        hwnd = window.hwnd;
+        game_pid = pids[chosen];
+        // A freshly enumerated window is exclusive only if Windows also reports the foreground presentation for it.
+        exclusive = pick.remembered ? last_game_exclusive_
+                                    : (have_front && foreground.exclusive && foreground.hwnd == window.hwnd);
+        included_windowed = window.included_windowed;
+        selected = true;
+      }
+    } else if (!last_game_id_.empty() && !last_game_included_windowed_ && now - last_game_seen_ms_ < 60000 &&
+               !game_process_excluded(last_game_exe_, config_.game_exclusions) && game_window_alive(last_game_exe_)) {
+      // The panel is in front: the game seen a moment ago, still running, is what the user means.
+      id = last_game_id_;
+      exe = last_game_exe_;
+      title = last_game_title_;
+      exclusive = last_game_exclusive_;
+      selected = true;
+    } else {
+      // BuffrX started after the game, and the game is not in front: any fullscreen game already on screen.
+      for (const WindowInfo& window : enumerate_game_windows()) {
+        if (game_process_excluded(window.exe, config_.game_exclusions)) continue;
+        id = window.title;
+        exe = window.exe;
+        title = window.label;
+        GetWindowThreadProcessId(reinterpret_cast<HWND>(window.hwnd), &game_pid);
+        // An enumerated window is exclusive only if Windows also reports the foreground presentation for that window.
+        exclusive = have_front && foreground.exclusive && foreground.hwnd == window.hwnd;
+        selected = true;
+        break;
+      }
     }
   }
   if (id.empty()) return false;
-  if (!(config_.capture_mode == "game" && config_.game_title == id)) {
-    before_capture_mode_ = config_.capture_mode;
-    before_capture_title_ = config_.game_title;
+  // The same decision the poll uses, so a pinned/remembered game cannot get a hook it was refused, or a false window
+  // fallback that cannot show an exclusive game at all.
+  host_.set_runtime_exclusive(exclusive);
+  host_.set_target_pid(game_pid);
+  // OBS parity: the same anti-cheat hint the poll path sets, read from the same file names beside the game.
+  host_.set_target_anticheat(!bx::anticheat_near(game_image_path(exe)).empty());
+  buffrx::HookDecisionInput input;
+  input.exclusive = exclusive;
+  input.opted_out = bx::game_hook_off(exe, config_.hook_off_games, config_.hook_allowed_games);
+  input.files = host_.hook_files_verdict();
+  input.crash_policy = host_.hook_crash_policy(buffrx::hook_exe_of(exe));
+  input.elevation_mismatch = bx::elevation_mismatch(bx::process_is_elevated(), host_.target_elevation());
+  const buffrx::HookDecision decision = buffrx::decide_game_capture(input);
+  if (!buffrx::decision_captures(decision)) {
+    std::string reason = buffrx::hook_block_reason(decision.block);
+    if (decision.borderless_notice) reason += " " + buffrx::hook_block_reason(buffrx::HookBlock::exclusive_fullscreen);
+    host_.set_hook_block_reason(reason);
+    BX_LOG_NOTE("start on running game refused: %s", decision.status);
+    return false;
+  }
+  const bool same_target = config_.capture_mode == "game" && config_.game_title == id;
+  const std::string previous_mode = config_.capture_mode;
+  const std::string previous_title = config_.game_title;
+  if (!same_target || chosen) {
     Json patch = Json::object();
     patch.set("capture_mode", Json("game"));
     patch.set("game_title", Json(id));
+    if (chosen) {
+      const std::string key = normalized_exe_name(exe);
+      Json games = Json::array();
+      for (const std::string& name : config_.game_inclusions) games.push(Json(name));
+      if (!game_process_included(exe, config_.game_inclusions, config_.game_exclusions)) games.push(Json(key));
+      patch.set("game_inclusions", std::move(games));
+      Json labels = config_.game_inclusion_labels;
+      labels.set(key, Json(title));
+      patch.set("game_inclusion_labels", std::move(labels));
+      // An explicit choice is a re-add: Forget's automatic suppression ends here.
+      Json ignored = Json::array();
+      for (const std::string& name : game_auto_remember_cleared(config_.game_auto_remember_ignored, key))
+        ignored.push(Json(name));
+      patch.set("game_auto_remember_ignored", std::move(ignored));
+    }
     std::string patch_error;
-    apply_patch(patch, patch_error);
-    if (!patch_error.empty()) {
-      BX_LOG_WARN("could not start on the game: %s", patch_error.c_str());
+    const Json applied = apply_patch(patch, patch_error);
+    const bool patch_ok =
+        patch_error.empty() && applied.is_object() && applied.has("capture_mode") && applied.has("game_title");
+    if (!buffrx::game_only_target_applied(patch_ok, applied["capture_mode"].as_string(),
+                                         applied["game_title"].as_string(), id)) {
+      BX_LOG_WARN("could not start on the game: %s",
+                  patch_error.empty() ? "the game target did not apply" : patch_error.c_str());
       return false;
     }
-  } else {
+  }
+  const bool target_ok = buffrx::game_only_target_applied(true, config_.capture_mode, config_.game_title, id);
+  if (!target_ok) {
+    BX_LOG_WARN("could not start on the game: capture target is %s, not this game", config_.capture_mode.c_str());
+    return false;
+  }
+  const buffrx::GameOnlyReturnTarget return_target =
+      buffrx::game_only_return_target(target_ok, revalidating_game, game_only_held_, dead_captured_game,
+                                      dead_captured_game_in_config, same_target);
+  if (return_target == buffrx::GameOnlyReturnTarget::display) {
     before_capture_mode_ = "display";  // already on it (a pinned game): leaving goes back to the display
     before_capture_title_.clear();
+  } else if (return_target == buffrx::GameOnlyReturnTarget::current) {
+    before_capture_mode_ = previous_mode;
+    before_capture_title_ = previous_title;
   }
   // The game is the active one from the first frame, so leaving it, handing over and alt-tabbing behave as if
   // the foreground poll had entered it.
@@ -2238,7 +2905,11 @@ bool Protocol::start_on_running_game() {
   game_capture_.candidate_exe.clear();
   game_capture_.candidate_title.clear();
   game_capture_.candidate_since_ms = 0;
+  game_only_held_ = false;  // this game replaces the one that was held
   active_game_hwnd_ = hwnd;
+  active_game_included_windowed_ = included_windowed;
+  game_only_notice_pending_ = games_only && !host_.buffer_wanted();
+  hook_miss_exclusive_ = exclusive;
   alive_cached_ = true;
   alive_checked_ms_ = now;
   // A listed game starts the buffer in Performance mode, instead of building it twice. A manual recording in
@@ -2252,11 +2923,69 @@ bool Protocol::start_on_running_game() {
   return true;
 }
 
+bool Protocol::take_remembered_game(std::string& exe, std::string& title) {
+  if (remember_game_exe_.empty()) return false;
+  exe = std::move(remember_game_exe_);
+  title = std::move(remember_game_title_);
+  remember_game_exe_.clear();
+  remember_game_title_.clear();
+  return true;
+}
+
+void Protocol::restore_remembered_game(std::string exe, std::string title) {
+  if (!remember_game_exe_.empty()) return;
+  remember_game_exe_ = std::move(exe);
+  remember_game_title_ = std::move(title);
+}
+
+void Protocol::remember_captured_game(const std::string& exe, const std::string& title) {
+  // Detection, the game or the user's rules may have changed while this waited on the action queue.
+  if (!config_.auto_game_capture) return;
+  if (!game_can_auto_remember(exe, config_.game_inclusions, config_.game_exclusions,
+                              config_.game_auto_remember_ignored))
+    return;
+  std::string error;
+  if (!update_remembered_game(exe, title, false, error))
+    BX_LOG_WARN("could not remember the detected game: %s", error.c_str());
+  else
+    BX_LOG_NOTE("remembered game %s (%s)", normalized_exe_name(exe).c_str(), title.c_str());
+}
+
+bool Protocol::update_remembered_game(const std::string& exe, const std::string& title, bool forget,
+                                     std::string& error) {
+  const std::string key = normalized_exe_name(exe);
+  if (key.empty() || key == ".exe" || key.find_first_of("\\/:*?\"<>|") != std::string::npos) {
+    error = "enter an executable name, such as mygame.exe";
+    return false;
+  }
+  Config next = config_;
+  const auto matches = [&](const std::string& name) { return normalized_exe_name(name) == key; };
+  auto& included = next.game_inclusions;
+  auto& ignored = next.game_auto_remember_ignored;
+  if (forget) {
+    std::erase_if(included, matches);
+    next.game_inclusion_labels.erase(key);
+    if (!std::any_of(ignored.begin(), ignored.end(), matches)) ignored.push_back(key);
+  } else {
+    if (!std::any_of(included.begin(), included.end(), matches)) included.push_back(key);
+    if (!title.empty()) next.game_inclusion_labels.set(key, Json(title));
+    ignored = game_auto_remember_cleared(ignored, key);
+  }
+  if (!save_config(config_path_, next, error)) return false;
+  config_ = std::move(next);
+  if (broadcaster) broadcaster(make_event("config.changed", Json::object()));
+  return true;
+}
+
 bool Protocol::wait_for_game_instead(bool game_found) {
-  if (!config_.game_only || !config_.auto_game_capture || game_found) return false;
+  const bool enabled = config_.game_only && config_.auto_game_capture;
+  if (buffrx::game_only_start_decide(enabled, game_found) == buffrx::GameOnlyStart::start) return false;
   game_wait_ = true;
   game_gone_since_ms_ = 0;
-  BX_LOG_INFO("games only: the buffer waits for a game");
+  // A fresh start is tried at once; an old refusal's backoff stays with the wait it belonged to.
+  game_only_gave_up_ms_ = 0;
+  game_only_gave_up_count_ = 0;
+  BX_LOG_NOTE("games only: the buffer waits for a game");
   return true;
 }
 
@@ -2265,12 +2994,29 @@ buffrx::GameOnlyAction Protocol::game_only_tick(uint32_t now_ms) {
     if (now_ms - game_only_asked_ms_ < 10000) return buffrx::GameOnlyAction::none;
     game_only_pending_ = false;  // the action never ran (the queue was full): ask again
   }
-  // A game is here while one is captured and alive, or one filled the screen a moment ago (the foreground poll runs
-  // every second while the buffer waits, and every tick while it runs).
+  // A game is here while it is captured and alive, or the detector found an eligible game recently.
   const bool here = (game_capture_.capturing && active_game_alive(now_ms)) ||
-                    (last_game_seen_ms_ != 0 && GetTickCount() - last_game_seen_ms_ < 2000);
+                    (last_game_seen_ms_ != 0 && GetTickCount() - last_game_seen_ms_ < 2000 &&
+                     (!last_game_included_windowed_ || game_only_includes(last_game_exe_)));
+  if (game_only_notice_pending_) {
+    if (!config_.game_only || !config_.auto_game_capture || !game_capture_.capturing || !host_.buffer_wanted() || game_wait_) {
+      game_only_notice_pending_ = false;
+    } else if (!host_.buffer_starting()) {
+      const auto stats = host_.stats();
+      if (stats.buffer_active && stats.capture_ready) {
+        game_only_notice_pending_ = false;
+        if (notifier) notifier("Capturing " + media_folder_name(game_capture_.active_title), "Replay buffer is running");
+      }
+    }
+  }
   if (here) game_gone_since_ms_ = 0;
   else if (game_gone_since_ms_ == 0) game_gone_since_ms_ = now_ms;
+  // How long the buffer has waited for its first frame. A game whose window is alive but never draws keeps `here` true,
+  // so without this the policy never pauses and the person sits on "waiting for frames" with nothing to press.
+  if (!host_.buffer_starting()) game_only_starting_since_ms_ = 0;
+  else if (game_only_starting_since_ms_ == 0) game_only_starting_since_ms_ = now_ms;
+  // A buffer that is running got its first frame: the game it has was a game, and the next give-up starts the count again.
+  if (host_.buffer_wanted() && !host_.buffer_starting()) game_only_gave_up_count_ = 0;
   buffrx::GameOnlyView view;
   view.enabled = config_.game_only && config_.auto_game_capture;
   view.buffer_wanted = host_.buffer_wanted();
@@ -2278,16 +3024,40 @@ buffrx::GameOnlyAction Protocol::game_only_tick(uint32_t now_ms) {
   view.game_here = here;
   view.recording_busy = host_.recording_busy();
   view.no_game_ms = game_gone_since_ms_ == 0 ? 0 : now_ms - game_gone_since_ms_;
+  view.frame_wait_ms = game_only_starting_since_ms_ == 0 ? 0 : now_ms - game_only_starting_since_ms_;
+  view.since_gave_up_ms = game_only_gave_up_ms_ == 0 ? UINT32_MAX : now_ms - game_only_gave_up_ms_;
+  view.gave_up_in_a_row = game_only_gave_up_count_;
   const buffrx::GameOnlyAction action = buffrx::game_only_decide(view);
   if (action != buffrx::GameOnlyAction::none) {
     game_only_pending_ = true;
     game_only_asked_ms_ = now_ms;
+    // A note, not an info line: info never reaches engine.log, and "stuck waiting for frames" went unexplained for
+    // want of exactly this line.
+    BX_LOG_NOTE("games only: %s (game here %d, no game for %u ms, no first frame for %u ms, buffer wanted %d)",
+                action == buffrx::GameOnlyAction::resume ? "resume" : "pause", here ? 1 : 0, view.no_game_ms,
+                view.frame_wait_ms, view.buffer_wanted ? 1 : 0);
+    if (action == buffrx::GameOnlyAction::pause && view.frame_wait_ms >= buffrx::kGameOnlyFrameWaitMs) {
+      buffrx::game_only_note_give_up(now_ms, game_only_gave_up_ms_, game_only_gave_up_count_);
+      BX_LOG_WARN("games only: no first frame in %u s (capture %s); waiting for a game again, give-up %d, next try in %u s",
+                  view.frame_wait_ms / 1000, host_.capture_mode_now().c_str(), game_only_gave_up_count_,
+                  buffrx::game_only_retry_ms(game_only_gave_up_count_) / 1000);
+      // Said once per run of give-ups, and only for a game capture: a driver backoff or a rebuild is also "starting", and
+      // telling the person the game did not draw would be wrong there.
+      if (notifier && game_only_gave_up_count_ == 1 && host_.capture_mode_now() == "game" && !host_.rebuilding()) {
+        notifier("Waiting for the game", "It has not drawn a frame. BuffrX tries again in a moment.");
+      }
+    }
   }
   return action;
 }
 
 void Protocol::pause_for_game_wait() {
   game_only_pending_ = false;
+  // The tick queued this earlier: turning the mode off, starting a manual recording or stopping the buffer since
+  // then wins over the queued pause.
+  if (!config_.game_only || !config_.auto_game_capture) return;
+  if (host_.recording_busy()) return;
+  if (!host_.buffer_wanted() && !game_wait_) return;
   // Stops the output only: the Timeline session keeps its place, as any internal stop does.
   host_.stop_buffer();
   game_wait_ = true;
@@ -2301,21 +3071,39 @@ void Protocol::pause_for_game_wait() {
     apply_patch(patch, patch_error);
     if (!patch_error.empty()) BX_LOG_WARN("capture not restored when games only paused: %s", patch_error.c_str());
   }
-  BX_LOG_INFO("games only: no game for %u s, the buffer is paused", buffrx::kGameOnlyPauseMs / 1000);
+  BX_LOG_NOTE("games only: the buffer is paused and waits for a game (capture target %s)", config_.capture_mode.c_str());
   if (broadcaster) broadcaster(make_event("status", status_json()));
 }
 
-bool Protocol::resume_for_game(std::string& error) {
+bool Protocol::resume_for_game(std::string& error, const WindowInfo* chosen) {
   game_only_pending_ = false;
+  if (!game_wait_) {
+    // A manual stop cleared the wait while this resume was queued: it must not start the buffer again.
+    BX_LOG_NOTE("games only: resume ignored because the buffer is no longer waiting");
+    return true;
+  }
+  const uint32_t now = GetTickCount();
+  const bool enabled = config_.game_only && config_.auto_game_capture;
+  const bool game_found = start_on_running_game(chosen);
+  const buffrx::GameOnlyResume action = buffrx::game_only_resume_decide(game_wait_, enabled, game_found);
+  if (action == buffrx::GameOnlyResume::wait) {
+    // Refused, stale or disappearing target: stay waiting rather than falling back to the target left in config.
+    buffrx::game_only_note_give_up(now, game_only_gave_up_ms_, game_only_gave_up_count_);
+    BX_LOG_NOTE("games only: the game target was not accepted; still waiting (give-up %d, next try in %u s)",
+                game_only_gave_up_count_, buffrx::game_only_retry_ms(game_only_gave_up_count_) / 1000);
+    if (broadcaster) broadcaster(make_event("status", status_json()));
+    if (chosen) error = "Could not start capture on that window.";
+    return !chosen;
+  }
+  if (action == buffrx::GameOnlyResume::none) return true;
   game_wait_ = false;
   game_gone_since_ms_ = 0;
-  start_on_running_game();
-  poll_audio(GetTickCount());
+  poll_audio(now);
   host_.allow_video_init_now();
   std::string start_error;
   const bool ok = host_.start_buffer(start_error) || host_.stats().buffer_state == "starting";
   if (!ok) error = start_error;
-  BX_LOG_INFO("games only: a game is on screen, the buffer starts");
+  BX_LOG_NOTE("games only: a game is on screen, the buffer starts (ok %d, state %s)", ok ? 1 : 0, host_.stats().buffer_state.c_str());
   if (broadcaster) broadcaster(make_event("status", status_json()));
   return ok;
 }
@@ -2324,6 +3112,8 @@ Json Protocol::game_state_json() {
   Json observed = Json::object();
   observed.set("exe", Json(observed_exe_));
   observed.set("title", Json(observed_title_));
+  observed.set("fullscreen", Json(observed_fullscreen_));
+  observed.set("exclusive", Json(observed_exclusive_));
   Json state = Json::object();
   state.set("observed", std::move(observed));
   state.set("auto_game_capture", Json(config_.auto_game_capture));
@@ -2484,6 +3274,20 @@ Json Protocol::profiles_json() {
   return seeded;
 }
 
+bool Protocol::restore_startup_display_follow(std::string& error) {
+  if (!host_.set_capture_follow(true, false, error)) return false;
+  follow_display_ = true;
+  return true;
+}
+
+bool Protocol::begin_restart(std::string& error, bool allow_timeline_boundary) {
+  if (host_.recording_busy()) { error = "stop the recording first"; return false; }
+  if (!allow_timeline_boundary && host_.timeline_writer_active()) { error = "stop Timeline first"; return false; }
+  if (host_.save_busy()) { error = "wait for the save to finish first"; return false; }
+  if (!restart_gate_.begin_restart()) { error = "BuffrX is busy or already restarting; try again in a moment"; return false; }
+  return true;
+}
+
 std::string Protocol::handle(const std::string& payload) {
   Json request;
   std::string parse_error;
@@ -2497,6 +3301,16 @@ std::string Protocol::handle(const std::string& payload) {
   const int64_t id = request["id"].as_int(0);
   const std::string command = request["cmd"].as_string();
   const Json args = request["args"];
+
+  const bool protected_command = bx::restart_command_protected(command);
+  auto admission = protected_command ? restart_gate_.admit() : bx::RestartGate::Lease();
+  if (protected_command && !admission) {
+    Json response = Json::object();
+    response.set("id", Json(id));
+    response.set("ok", Json(false));
+    response.set("error", Json("BuffrX is restarting; try again in a moment"));
+    return response.dump();
+  }
 
   std::string error;
   Json data;
@@ -2543,6 +3357,93 @@ std::string Protocol::handle(const std::string& payload) {
   return response.dump();
 }
 
+namespace {
+
+// The last `max_bytes` of a file, from the start of a line.
+std::string log_file_tail(const std::string& path, size_t max_bytes) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return "";
+  const std::streamoff size = in.tellg();
+  const std::streamoff from = size > static_cast<std::streamoff>(max_bytes) ? size - static_cast<std::streamoff>(max_bytes) : 0;
+  in.seekg(from);
+  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (from > 0) {
+    const size_t newline = text.find('\n');
+    text = newline == std::string::npos ? "" : text.substr(newline + 1);
+  }
+  return text;
+}
+
+// Engine log lines at `min_level` and above since `since` (a prefix of a log timestamp, "" for all): the older file first,
+// so a run that rotated away its start still reads in order. Private prefixes are replaced, whichever build wrote the line.
+std::string engine_log_text(const std::string& data_root, int min_level, const std::string& since, size_t lines,
+                            const std::string& file = "engine.log") {
+  const std::string base = data_root + "\\logs\\" + file;
+  const std::string text = log_file_tail(base + ".1", 1024 * 1024) + log_file_tail(base, 1024 * 1024);
+  return Log::instance().redact(log_filter(text, min_level, since, lines));
+}
+
+std::string read_small_file(const std::string& path, size_t max_bytes) { return log_file_tail(path, max_bytes); }
+
+}  // namespace
+
+// One text file a person can paste into an issue: the compatibility report, the problems of the last day, the last lines of
+// both logs. Nothing is sent. What it holds went through the same private-prefix replacement as the log, and it leaves out
+// what names a game or a person (the config, the hook memory, the share settings).
+bool Protocol::logs_bundle(Json& data, std::string& error) {
+  Json report = Json::object();
+  if (!diagnostics_report(report, error)) return false;
+  const std::string now = Log::stamp_text(Log::wall_ms());
+  // Three days: a fault is often reported after the weekend it happened.
+  const std::string day_ago = Log::stamp_text(Log::wall_ms() - 72ll * 3600 * 1000).substr(0, 16);
+  const std::string logs = data_root_ + "\\logs\\";
+  std::string text;
+  text += "BuffrX debug bundle\nmade " + now + ", run " + Log::instance().run_id() + ", BuffrX " + kEngineVersion + "\n";
+  text += "Nothing here was sent anywhere. Folder names under your profile are shortened; the settings and state below name no game or window.\n\n";
+  // The settings, the state and the machine first: they answer most reports before a log line is read.
+  Json settings, state;
+  std::string clips_dir;
+  {
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    const Json config = config_json();
+    settings = bundle_settings_json(config);
+    state = bundle_state_json(status_json(), config);
+    clips_dir = config_.clips_dir;
+  }
+  text += "== this PC ==\n" + support_machine_text(data_root_, clips_dir) +
+          "running as administrator: " + (process_is_elevated() ? "yes" : "no") + "\n\n";
+  text += "== state now ==\n" + Log::instance().redact(state.dump(2)) + "\n";
+  text += "== settings ==\n" + Log::instance().redact(settings.dump(2)) + "\n";
+  Json selftest;
+  std::string selftest_error;
+  if (Json::parse(read_small_file(data_root_ + "\\BuffrX self-test report.json", 64 * 1024), selftest, selftest_error)) {
+    text += "== last GPU self-test ==\n" + Log::instance().redact(selftest["about"].as_string()) + "\n";
+  } else {
+    text += "== last GPU self-test ==\nnever run: Settings > System > GPU self-test\n\n";
+  }
+  text += "== compatibility report ==\n" + Log::instance().redact(read_small_file(report["file"].as_string(), 64 * 1024)) + "\n";
+  text += "== engine log: warnings and errors since " + day_ago + " (last 600 lines) ==\n" + engine_log_text(data_root_, 3, day_ago, 600) + "\n";
+  text += "== engine log: the last 400 lines, any level kept in the file ==\n" + engine_log_text(data_root_, 0, "", 400) + "\n";
+  // The areas with a file of their own (an area that said nothing has none), and the shell's.
+  for (const char* file : {"timeline.log", "media.log", "share.log", "ui.log"}) {
+    const std::string area = log_file_tail(logs + file, 256 * 1024);
+    if (area.empty()) continue;
+    text += std::string("== ") + file + ": the last 80 lines ==\n" + Log::instance().redact(log_filter(area, 0, "", 80)) + "\n";
+  }
+  text += "== encoder memory (capacity.json) ==\n" + Log::instance().redact(read_small_file(data_root_ + "\\capacity.json", 16 * 1024)) + "\n";
+  text += "== last libobs crash (driver_crash.json) ==\n" + Log::instance().redact(read_small_file(data_root_ + "\\driver_crash.json", 16 * 1024)) + "\n";
+  const std::string file = data_root_ + "\\BuffrX debug bundle.txt";
+  if (!write_file_atomic(file, text)) {
+    error = "the bundle could not be written";
+    return false;
+  }
+  BX_LOGT_NOTE("log", "debug bundle written (%zu bytes)", text.size());
+  data = Json::object();
+  data.set("file", Json(file));
+  data.set("bytes", Json(static_cast<int64_t>(text.size())));
+  return true;
+}
+
 bool Protocol::diagnostics_report(Json& data, std::string& error) {
   CompatFacts facts;
   ObsHost::EncodeCounters before;
@@ -2571,8 +3472,34 @@ bool Protocol::diagnostics_report(Json& data, std::string& error) {
   return true;
 }
 
+bool Protocol::diagnostics_selftest(Json& data, std::string& error) {
+  std::string file;
+  const auto progress = [this](int percent) {
+    Json event = Json::object();
+    event.set("percent", Json(percent));
+    if (broadcaster) broadcaster(make_event("diagnostics.progress", event));
+  };
+  if (!compat_selftest_child(data_root_, file, error, progress)) {
+    if (notifier) notifier("GPU self-test failed", error);
+    return false;
+  }
+  BX_LOG_NOTE("self-test report written");
+  Json report;
+  std::string parse_error;
+  SelfTestVerdict verdict;
+  if (Json::parse(read_small_file(file, 256 * 1024), report, parse_error)) verdict = selftest_verdict(report["selftest"]);
+  else verdict = {false, "The report could not be read."};
+  if (notifier) notifier("GPU self-test finished", verdict.line);
+  data = Json::object();
+  data.set("file", Json(file));
+  data.set("passed", Json(verdict.ok));
+  data.set("verdict", Json(verdict.line));
+  return true;
+}
+
 Json Protocol::handle_command(const std::string& command, const Json& args, std::string& error) {
-  BX_LOG_INFO("command: %s", command.c_str());
+  // The panel asks for the status many times a second: those would fill the recent-lines ring with nothing.
+  if (command != "status.get" && command != "config.get") BX_LOG_INFO("command: %s", command.c_str());
   if (command == "hello") {
     Json data = Json::object();
     data.set("protocol", Json(kProtocolVersion));
@@ -2601,6 +3528,49 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     }
     return report;
   }
+  if (command == "diagnostics.selftest") {
+    Json report = Json::object();
+    if (!diagnostics_selftest(report, error)) return Json::object();
+    if (args["copy"].as_bool(false)) {
+      report.set("copied", Json(copy_files_to_clipboard({report["file"].as_string()})));
+    }
+    return report;
+  }
+  if (command == "logs.tail") {
+    // {level: "debug|info|note|warn|error" (note), since: "2026-11-15 18:00" (all), lines: 200}: the engine log's lines for a
+    // client that has no file access (a probe, the editor). Private prefixes are already replaced.
+    const int level = args.has("level") ? log_level_rank(args["level"].as_string()) : 2;
+    if (level < 0) {
+      error = "logs.tail: level is debug, info, note, warn or error";
+      return Json::object();
+    }
+    const size_t lines = static_cast<size_t>(std::max<int64_t>(1, std::min<int64_t>(2000, args["lines"].as_int(200))));
+    // {area: "engine" (default) | "timeline" | "media" | "share" | "ui"}: which log file.
+    const std::string area = args["area"].as_string("engine");
+    if (area != "engine" && area != "timeline" && area != "media" && area != "share" && area != "ui") {
+      error = "logs.tail: area is engine, timeline, media, share or ui";
+      return Json::object();
+    }
+    Json out = Json::object();
+    out.set("text", Json(engine_log_text(data_root_, level, args["since"].as_string(), lines, area + ".log")));
+    out.set("run", Json(Log::instance().run_id()));
+    out.set("detail_seconds_left", Json(Log::instance().detail_seconds_left()));
+    return out;
+  }
+  if (command == "logs.detail") {
+    // {minutes: 0..720}: info lines go to the engine log for that long, then it turns itself off. 0 ends it.
+    const int minutes = static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(720, args["minutes"].as_int(0))));
+    Log::instance().set_detail(minutes);
+    Json out = Json::object();
+    out.set("detail_seconds_left", Json(Log::instance().detail_seconds_left()));
+    return out;
+  }
+  if (command == "logs.bundle") {
+    Json bundle = Json::object();
+    if (!logs_bundle(bundle, error)) return Json::object();
+    if (args["copy"].as_bool(false)) bundle.set("copied", Json(copy_files_to_clipboard({bundle["file"].as_string()})));
+    return bundle;
+  }
   if (command == "encoder.set") {
     // One advanced encoder knob, by its libobs setting name: exactly what encoder.properties listed.
     const std::string name = args["name"].as_string();
@@ -2620,6 +3590,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   }
   if (command == "config.reset") {
     Config defaults;
+    apply_first_run_audio(defaults);
     apply_path_defaults(defaults, data_root_);
     return apply_patch(config_to_json(defaults), error);
   }
@@ -2665,12 +3636,17 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     if (args.has("mode")) patch.set("capture_mode", Json(args["mode"].as_string("display")));
     if (args.has("display_id")) patch.set("display_id", Json(static_cast<int64_t>(args["display_id"].as_int(0))));
     if (args.has("display_name")) patch.set("display_name", Json(args["display_name"].as_string()));
+    if (args.has("capture_all_displays")) patch.set("capture_all_displays", Json(args["capture_all_displays"].as_bool()));
     if (args.has("window_id")) patch.set("window_id", Json(args["window_id"].as_string()));
     if (args.has("window_name")) patch.set("window_name", Json(args["window_name"].as_string()));
     if (args.has("game_title")) patch.set("game_title", Json(args["game_title"].as_string()));
+    // The detection switches travel with the target in one patch: picking a window sent them as a second command, and the
+    // game poll in between put the capture back on the display (or left a held game under a window pick).
+    if (args.has("auto_game_capture")) patch.set("auto_game_capture", Json(args["auto_game_capture"].as_bool(true)));
+    if (args.has("game_only")) patch.set("game_only", Json(args["game_only"].as_bool(false)));
     // An explicit choice is a fresh ask: a display the device refused before must not be suppressed by the retry
     // cap, even when the card clicked is the one already saved.
-    if (args.has("display_id") || args.has("display_name")) host_.reset_display_replan();
+    if (args.has("display_id") || args.has("display_name")) host_.retry_display_device();
     apply_patch(patch, error);
     if (!error.empty()) return Json::object();
     return status_json();
@@ -2684,6 +3660,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     }
     poll_audio(GetTickCount());  // the Current game slot's target is ready when the pipeline is built
     host_.allow_video_init_now();  // a press may try the graphics device once, even inside the backoff
+    host_.retry_refused_encoders();
     // A start that is only waiting for its first frame is accepted: the intent is recorded and the
     // watchdog starts the ring when the source has a frame (status reads buffer_state "starting").
     std::string start_error;
@@ -2724,16 +3701,25 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   }
   if (command == "screenshot.take") {
     std::string path;
-    const std::string format = args["format"].as_string(config_.screenshot_format);
+    // The dispatcher holds no lock for this command; the format is read under it and the marker
+    // is left under it, around the capture phase take_screenshot locks itself.
+    std::string format;
+    {
+      std::lock_guard<std::mutex> lock(engine_mutex_);
+      format = args["format"].as_string(config_.screenshot_format);
+    }
     if (!take_screenshot(format, path, error)) return Json::object();
-    mark(command, file_name_of(path));
+    {
+      std::lock_guard<std::mutex> lock(engine_mutex_);
+      mark(command, file_name_of(path));
+    }
     Json data = Json::object();
     data.set("file", Json(path));
     return data;
   }
 
   if (command == "clips.list") {
-    // One library: the clips the ring saved and every recording, in one list, newest first.
+    // Clips only: manual recordings live in the Recordings list and tab (recordings.list).
     // Phase 0.8: each part is timed, and a list over 200 ms says where its time went.
     const auto started = std::chrono::steady_clock::now();
     auto ms_since = [](std::chrono::steady_clock::time_point at) {
@@ -2741,20 +3727,27 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     };
     std::vector<MediaItem> clips = list_clips();
     const double listed_ms = ms_since(started);
-    const std::vector<MediaItem> recordings = list_recordings();
-    clips.insert(clips.end(), recordings.begin(), recordings.end());
-    std::sort(clips.begin(), clips.end(),
-              [](const MediaItem& a, const MediaItem& b) { return a.modified > b.modified; });
-    const double sorted_ms = ms_since(started);
     // The listing decodes no thumbnail: the ones on disk are attached, and each card the panel draws
     // without one asks for it (clips.thumbnail). Decoding here cost 195-673 ms of every 230-clip list.
     library_annotate(clips, 0);
     const double total_ms = ms_since(started);
     if (total_ms > 200.0) {
-      BX_LOG_WARN("clips.list took %.0f ms for %d clips: listing %.0f, recordings and sort %.0f, thumbnails %.0f", total_ms,
-                  static_cast<int>(clips.size()), listed_ms, sorted_ms - listed_ms, total_ms - sorted_ms);
+      BX_LOG_WARN("clips.list took %.0f ms for %d clips: listing %.0f, thumbnails %.0f", total_ms,
+                  static_cast<int>(clips.size()), listed_ms, total_ms - listed_ms);
     }
     return media_json(clips, true);
+  }
+  if (command == "recordings.list") {
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<MediaItem> recordings = list_recordings();
+    // Like clips.list, no thumbnail is decoded in the list: each card asks for its own as it draws.
+    library_annotate(recordings, 0);
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    if (total_ms > 200.0) {
+      BX_LOG_WARN("recordings.list took %.0f ms for %d recordings", total_ms, static_cast<int>(recordings.size()));
+    }
+    return media_json(recordings, true);
   }
   if (command == "clips.thumbnail") {
     // One clip's thumbnail, generated on demand because its card is on screen.
@@ -2825,6 +3818,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       s.set("started_ms", Json(static_cast<int64_t>(entry.started_ms)));
       s.set("ended_ms", Json(static_cast<int64_t>(entry.ended_ms)));
       s.set("closed", Json(entry.closed));
+      s.set("hdr", Json(entry.hdr));
       s.set("interrupted", Json(entry.interrupted));
       s.set("bytes", Json(entry.bytes()));
       s.set("chunk_count", Json(static_cast<int64_t>(entry.chunks.size())));
@@ -2846,6 +3840,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     result.set("started_ms", Json(static_cast<int64_t>(entry.started_ms)));
     result.set("ended_ms", Json(static_cast<int64_t>(entry.ended_ms)));
     result.set("closed", Json(entry.closed));
+    result.set("hdr", Json(entry.hdr));
     result.set("interrupted", Json(entry.interrupted));
     result.set("bytes", Json(entry.bytes()));
     result.set("chunk_count", Json(static_cast<int64_t>(entry.chunks.size())));
@@ -2908,6 +3903,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     // `list:false` with a session: the page's every-second refresh reads that one index, not every
     // session's, and keeps the list it already has (it asks for the list again every few polls).
     const bool listed = asked.empty() || !args.has("list") || args["list"].as_bool(true);
+    const DirListing chunk_listing;
     if (listed) {
       for (SessionEntry& entry : session_store_load(load_error)) {
         if (entry.kind == "timeline") sessions.push_back(std::move(entry));
@@ -2915,42 +3911,47 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     } else {
       SessionEntry one;
       std::string one_error;
-      if (session_store_load_one(asked, one, one_error) && one.kind == "timeline") sessions.push_back(std::move(one));
-    }
-    Json list = Json::array();
-    for (const SessionEntry& entry : sessions) {
-      size_t published = 0;
-      for (const SessionChunk& chunk : entry.chunks) {
-        if (chunk.published) ++published;
+      if (session_store_load_one(asked, one, one_error, chunk_listing) && one.kind == "timeline") {
+        sessions.push_back(std::move(one));
       }
-      const int64_t ended_at =
-          entry.closed && entry.ended_ms >= entry.started_ms
-              ? entry.started_at + static_cast<int64_t>(static_cast<uint32_t>(entry.ended_ms - entry.started_ms)) / 1000
-              : 0;
-      Json summary = Json::object();
-      summary.set("id", Json(entry.id));
-      // The first game captured in it names the session; a desktop-only session has no title of its own.
-      std::string title;
-      for (const SessionMarker& marker : entry.markers) {
-        if (marker.kind == "game" && !marker.label.empty()) {
-          title = marker.label;
-          break;
+    }
+    if (listed) {
+      Json list = Json::array();
+      for (const SessionEntry& entry : sessions) {
+        size_t published = 0;
+        for (const SessionChunk& chunk : entry.chunks) {
+          if (chunk.published) ++published;
         }
+        const int64_t ended_at =
+            entry.closed && entry.ended_ms >= entry.started_ms
+                ? entry.started_at + static_cast<int64_t>(static_cast<uint32_t>(entry.ended_ms - entry.started_ms)) / 1000
+                : 0;
+        Json summary = Json::object();
+        summary.set("id", Json(entry.id));
+        // The first game captured in it names the session; a desktop-only session has no title of its own.
+        std::string title;
+        for (const SessionMarker& marker : entry.markers) {
+          if (marker.kind == "game" && !marker.label.empty()) {
+            title = marker.label;
+            break;
+          }
+        }
+        summary.set("title", Json(title));
+        summary.set("started_at", Json(entry.started_at));
+        summary.set("ended_at", Json(ended_at));
+        summary.set("bytes", Json(entry.bytes()));
+        summary.set("published_chunks", Json(static_cast<int64_t>(published)));
+        // How much footage is still in the session, from its index alone: the panel's cards say how long a
+        // session is, and a session whose writer has not published a chunk yet is zero seconds of it. The
+        // disk is checked for the session that is played, never for every session listed.
+        int64_t span_start = 0, span_end = 0, span_bytes = 0;
+        timeline_published_span(entry, span_start, span_end, span_bytes);
+        summary.set("duration_ms", Json(span_end > span_start ? span_end - span_start : 0));
+        summary.set("hdr", Json(entry.hdr));
+        list.push(std::move(summary));
       }
-      summary.set("title", Json(title));
-      summary.set("started_at", Json(entry.started_at));
-      summary.set("ended_at", Json(ended_at));
-      summary.set("bytes", Json(entry.bytes()));
-      summary.set("published_chunks", Json(static_cast<int64_t>(published)));
-      // How much footage is still in the session, from its index alone: the panel's cards say how long a
-      // session is, and a session whose writer has not published a chunk yet is zero seconds of it. The
-      // disk is checked for the session that is played, never for every session listed.
-      int64_t span_start = 0, span_end = 0, span_bytes = 0;
-      timeline_published_span(entry, span_start, span_end, span_bytes);
-      summary.set("duration_ms", Json(span_end > span_start ? span_end - span_start : 0));
-      list.push(std::move(summary));
+      data.set("sessions", std::move(list));
     }
-    if (listed) data.set("sessions", std::move(list));
 
     const SessionEntry* selected = timeline_choose_session(sessions, asked, live_session, waiting_for_session);
     if (!asked.empty() && !selected) {
@@ -2959,12 +3960,13 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     }
     int64_t available_start = 0, available_end = 0, bytes = 0;
     Json chunks = Json::array();
+    bool unchanged = false;
     if (selected) {
       // A chunk named here must open. A published chunk whose file was deleted, pruned or moved is not
       // footage any more: it is left out of the list and out of the span - so `available_start_ms` and
       // `available_end_ms` stay true - and said once in the log. Leaving it in would give the page a
       // segment that never decodes and a save a file FFmpeg cannot open.
-      const std::vector<size_t> playable = timeline_playable_chunks(*selected, DirListing());
+      const std::vector<size_t> playable = timeline_playable_chunks(*selected, chunk_listing);
       timeline_published_span(*selected, playable, available_start, available_end, bytes);
       size_t published = 0;
       for (const SessionChunk& chunk : selected->chunks) {
@@ -2974,7 +3976,12 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
         BX_LOG_WARN("%d published chunk(s) of %s are no longer on disk and are not offered as footage",
                     static_cast<int>(published - playable.size()), selected->id.c_str());
       }
+      // A page that already holds this exact list (`have_revision`) is not sent it again, twice a second in Live.
+      const std::string revision = timeline_chunks_revision(*selected, playable);
+      unchanged = args.has("have_revision") && args["have_revision"].as_string() == revision;
+      data.set("chunks_revision", Json(revision));
       for (size_t index : playable) {
+        if (unchanged) break;
         const SessionChunk& chunk = selected->chunks[index];
         const int64_t chunk_start = timeline_session_ms(chunk.start_ms, selected->started_ms);
         const int64_t chunk_end = timeline_session_ms(chunk.end_ms, selected->started_ms);
@@ -2997,10 +4004,12 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       }
     }
     data.set("session", Json(selected ? selected->id : std::string()));
+    data.set("hdr", Json(selected ? selected->hdr : false));
     data.set("available_start_ms", Json(available_start));
     data.set("available_end_ms", Json(available_end));
     data.set("bytes", Json(bytes));
-    data.set("chunks", std::move(chunks));
+    if (unchanged) data.set("chunks_unchanged", Json(true));
+    else data.set("chunks", std::move(chunks));
     if (!load_error.empty()) BX_LOG_WARN("the timeline listing was incomplete: %s", load_error.c_str());
     return data;
   }
@@ -3447,76 +4456,106 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   if (command == "timeline.erase") {
     // Stops this session's writer under the lock, then deletes outside it: a stop needs the engine, a
     // delete waits on the file system. Only the Timeline's own temporary store is ever removed; a normal
-    // recording and a saved clip are refused by the store.
+    // recording and a saved clip are refused by the store. `all: true` erases every timeline session.
+    const bool all = args.has("all") && args["all"].as_bool(false);
     const std::string id = args.has("session") ? args["session"].as_string() : "";
-    if (id.empty()) {
+    if (!all && id.empty()) {
       error = "timeline.erase needs a session";
       return Json::object();
     }
-    // Held for the whole erase, the settle wait and every retry: a lease asked for meanwhile is refused, and a save
-    // or preview that was already reading the footage keeps the erase out.
-    TimelineRetentionTicket erasing;
-    {
-      // The gate is held for the decision only, never for the wait below: a writer letting go and then a
-      // file system letting go can take seconds, and an editor opening behind that 6-second gate said
-      // nothing for all of it. What the wait needs instead is the claim, which the edit below answers.
-      std::lock_guard<std::mutex> editor_gate(timeline_editor_gate_);
-      std::lock_guard<std::mutex> lock(engine_mutex_);
-      const int64_t now_wall_ms = static_cast<int64_t>(std::time(nullptr)) * 1000;
-      if (timeline_editor_holds(host_.timeline_pins(), id, now_wall_ms)) {
-        error = "that footage is open in the editor; close the editor before erasing it";
-        return Json::object();
+    std::string load_error;
+    const std::vector<std::string> ids = bx::timeline_erase_targets(all, id, load_error);
+    if (!load_error.empty()) BX_LOG_WARN("the timeline listing was incomplete: %s", load_error.c_str());
+    const auto erase_one = [&](const std::string& target, std::string& one_error) -> bool {
+      // Held for the whole erase, the settle wait and every retry: a lease asked for meanwhile is refused, and a save
+      // or preview that was already reading the footage keeps the erase out.
+      TimelineRetentionTicket erasing;
+      {
+        // The gate is held for the decision only, never for the wait below: a writer letting go and then a
+        // file system letting go can take seconds, and an editor opening behind that 6-second gate said
+        // nothing for all of it. What the wait needs instead is the claim, which the edit below answers.
+        std::lock_guard<std::mutex> editor_gate(timeline_editor_gate_);
+        std::lock_guard<std::mutex> lock(engine_mutex_);
+        const int64_t now_wall_ms = static_cast<int64_t>(std::time(nullptr)) * 1000;
+        if (timeline_editor_holds(host_.timeline_pins(), target, now_wall_ms)) {
+          one_error = "that footage is open in the editor; close the editor before erasing it";
+          return false;
+        }
+        // The claim is the whole session, decided under the retention gate against the leases in force: a save, a
+        // preview or an editor lease granted before this point is a reader still using the footage, and the erase is
+        // refused rather than pulling its files away. A lease asked for after this point is refused by the claim
+        // instead, so the two can never both be granted (timeline_retention.h). The ring's own dedupe lease is
+        // ignored here: it renews every second and would otherwise keep the erase out for as long as the buffer runs.
+        std::string leased_by;
+        erasing = TimelineRetentionTicket::claim_session(target, now_wall_ms, kTimelineRingLeaseOwner, leased_by);
+        if (!erasing.active()) {
+          one_error = leased_by.empty() ? "that footage is being removed; try again in a moment"
+                                        : "that footage is in use by a save or a preview; try again in a moment";
+          return false;
+        }
+        if (host_.timeline_writer_active() && host_.current_session_id() == target) {
+          BX_LOG_INFO("timeline erase stops the writer on %s", target.c_str());
+          host_.close_timeline(GetTickCount());
+        }
+        timeline_erasing_ = target;
       }
-      // The claim is the whole session, decided under the retention gate against the leases in force: a save, a
-      // preview or an editor lease granted before this point is a reader still using the footage, and the erase is
-      // refused rather than pulling its files away. A lease asked for after this point is refused by the claim
-      // instead, so the two can never both be granted (timeline_retention.h). The ring's own dedupe lease is
-      // ignored here: it renews every second and would otherwise keep the erase out for as long as the buffer runs.
-      std::string leased_by;
-      erasing = TimelineRetentionTicket::claim_session(id, now_wall_ms, kTimelineRingLeaseOwner, leased_by);
-      if (!erasing.active()) {
-        error = leased_by.empty() ? "that footage is being removed; try again in a moment"
-                                  : "that footage is in use by a save or a preview; try again in a moment";
-        return Json::object();
+      // A stop the writer answered releases its file in the muxer's own time; the session's index closes
+      // with it. Wait for that moment, then delete - retried, because Windows holds a file until it lets go.
+      const uint32_t settle_deadline = GetTickCount() + 4000;
+      while (host_.current_session_id() == target && static_cast<int32_t>(GetTickCount() - settle_deadline) < 0) {
+        Sleep(100);
       }
-      if (host_.timeline_writer_active() && host_.current_session_id() == id) {
-        BX_LOG_INFO("timeline erase stops the writer on %s", id.c_str());
-        host_.close_timeline(GetTickCount());
+      std::vector<std::string> locked;
+      std::string erase_error;
+      bool erased = session_store_erase_timeline(target, locked, erase_error, &erasing);
+      for (int attempt = 0; !erased && !locked.empty() && attempt < 8; ++attempt) {
+        Sleep(250);
+        erased = session_store_erase_timeline(target, locked, erase_error, &erasing);
       }
-      timeline_erasing_ = id;
-    }
-    // A stop the writer answered releases its file in the muxer's own time; the session's index closes
-    // with it. Wait for that moment, then delete - retried, because Windows holds a file until it lets go.
-    const uint32_t settle_deadline = GetTickCount() + 4000;
-    while (host_.current_session_id() == id && static_cast<int32_t>(GetTickCount() - settle_deadline) < 0) {
-      Sleep(100);
-    }
-    std::vector<std::string> locked;
-    std::string erase_error;
-    bool erased = session_store_erase_timeline(id, locked, erase_error, &erasing);
-    for (int attempt = 0; !erased && !locked.empty() && attempt < 8; ++attempt) {
-      Sleep(250);
-      erased = session_store_erase_timeline(id, locked, erase_error, &erasing);
-    }
-    {
-      // The claim ends with the attempt, whatever it answered, or a later edit of this session would be
-      // refused by an erase that already gave up.
-      std::lock_guard<std::mutex> editor_gate(timeline_editor_gate_);
-      if (timeline_erasing_ == id) timeline_erasing_.clear();
-    }
-    if (!erased) {
-      error = erase_error.empty() ? "the timeline session could not be erased" : erase_error;
-      return Json::object();
-    }
-    Json changed;
-    {
-      std::lock_guard<std::mutex> lock(engine_mutex_);
-      changed = timeline_status_json();
-    }
-    if (broadcaster) broadcaster(make_event("timeline.changed", changed));
+      {
+        // The claim ends with the attempt, whatever it answered, or a later edit of this session would be
+        // refused by an erase that already gave up.
+        std::lock_guard<std::mutex> editor_gate(timeline_editor_gate_);
+        if (timeline_erasing_ == target) timeline_erasing_.clear();
+      }
+      if (!erased) {
+        one_error = erase_error.empty() ? "the timeline session could not be erased" : erase_error;
+        return false;
+      }
+      Json changed;
+      {
+        std::lock_guard<std::mutex> lock(engine_mutex_);
+        changed = timeline_status_json();
+      }
+      if (broadcaster) broadcaster(make_event("timeline.changed", changed));
+      return true;
+    };
     Json data = Json::object();
-    data.set("session", Json(id));
-    data.set("erased", Json(true));
+    if (!all) {
+      std::string one_error;
+      if (!erase_one(id, one_error)) {
+        error = one_error;
+        return Json::object();
+      }
+      data.set("session", Json(id));
+      data.set("erased", Json(true));
+      return data;
+    }
+    Json erased = Json::array();
+    Json failed = Json::array();
+    for (const std::string& target : ids) {
+      std::string one_error;
+      if (erase_one(target, one_error)) {
+        erased.push(Json(target));
+      } else {
+        Json item = Json::object();
+        item.set("session", Json(target));
+        item.set("error", Json(one_error));
+        failed.push(std::move(item));
+      }
+    }
+    data.set("erased", std::move(erased));
+    data.set("failed", std::move(failed));
     return data;
   }
   if (command == "markers.add") {
@@ -3649,6 +4688,15 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       BX_LOG_WARN("range export from %s refused: %s", id.c_str(), error.c_str());
       return Json::object();
     }
+    SpareDecision spare_decision;
+    const bool has_spare =
+        joined.carries && join_spare_decision(joined.layout, layouts, 0, plan.start_in_first, plan.end_in_last,
+                                              spare_decision);
+    const std::vector<int>* audio_map = has_spare && !spare_decision.map.empty() ? &spare_decision.map : nullptr;
+    std::vector<std::string> own_first;
+    for (size_t index = 0; has_spare && index < spare_decision.keep_own.size(); ++index) {
+      if (spare_decision.keep_own[index]) own_first.push_back(plan.files[index]);
+    }
     // Two workers can export at once, so the staged copy is this export's own name, claimed by creating it: a
     // name another writer made in between is refused and the attempt moves on, never truncated. The join writes
     // under a name the library never lists, and only a verified file takes the name a person sees: a crash
@@ -3686,9 +4734,35 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
         if (error.empty()) error = "the range could not be re-encoded";
         return false;
       }
+      // The re-encode joined every chunk into one file, so the chunks cannot be told apart any more: with any that
+      // must keep its own track, none of the backup copy is used.
+      if (audio_map && !own_first.empty()) {
+        spare_decision.map[0] = 0;
+        spare_decision.used = false;
+      }
+      if (audio_map) {
+        const std::string remuxed = reserve_staging_path(clips_dir, stem, extension, false);
+        if (remuxed.empty()) {
+          error = "the re-encoded range could not be staged for its audio tracks";
+          return false;
+        }
+        if (!media_concat({staged}, remuxed, 0.0, 1e9, error, nullptr, nullptr, false, audio_map)) {
+          if (error.empty()) error = "the re-encoded range's audio tracks could not be remuxed";
+          DeleteFileA(remuxed.c_str());
+          return false;
+        }
+        if (!MoveFileExA(remuxed.c_str(), staged.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+          const unsigned long move_error = GetLastError();
+          DeleteFileA(remuxed.c_str());
+          error = "the re-encoded range's audio tracks could not be moved into place (" +
+                  std::to_string(move_error) + ")";
+          return false;
+        }
+      }
       return true;
     };
-    if (!media_concat(plan.files, staged, plan.start_in_first, plan.end_in_last, error, nullptr, nullptr, true)) {
+    if (!media_concat(plan.files, staged, plan.start_in_first, plan.end_in_last, error, nullptr, nullptr, true,
+                      audio_map, false, &own_first)) {
       BX_LOG_WARN("range export from %s failed: %s; re-encoding the range", id.c_str(), error.c_str());
       error.clear();
       if (!reencode_range()) {
@@ -3722,7 +4796,8 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     // wrote them beside its staging name; a stream copy did not. Writing them here, once, from the same
     // decision that refused an undescribable join above, is the one rule for both paths.
     if (joined.carries) {
-      if (!write_audio_layout(staged, joined.layout)) {
+      const AudioLayout labeled = has_spare ? layout_after_spare(joined.layout, spare_decision) : joined.layout;
+      if (!write_audio_layout(staged, labeled)) {
         BX_LOG_WARN("the audio track labels for the range export from %s were not written", id.c_str());
       }
     } else {
@@ -3734,7 +4809,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     // reader sees the clip or nothing, never half of it.
     SaveNameClaim name_claim;
     const bx::SavePublishResult published = bx::publish_staged_clip(
-        staged, [&] { return claim_save_path(clips_dir, stem, extension, name_claim); },
+        staged, [&] { return claim_save_path(clips_dir + "\\" + timeline_save_folder(entry), stem, extension, name_claim); },
         [](const std::string& from, const std::string& to, unsigned long* move_error) {
           if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
           if (move_error) *move_error = GetLastError();
@@ -3762,6 +4837,42 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     return data;
   }
   if (command == "game.state") return game_state_json();
+  if (command == "game.choices" || command == "game.choose") {
+    if (!config_.game_only || !config_.auto_game_capture || !game_wait_) {
+      error = "The buffer is no longer waiting for a game.";
+      return Json::object();
+    }
+    const auto windows = enumerate_windows();
+    if (command == "game.choices") {
+      Json choices = Json::array();
+      for (const auto& window : windows) {
+        if (!game_picker_window_allowed(window, config_.game_exclusions)) continue;
+        Json item = Json::object();
+        item.set("id", Json(window.title));
+        item.set("name", Json(window.label));
+        item.set("exe", Json(window.exe));
+        choices.push(std::move(item));
+      }
+      return choices;
+    }
+    const std::string id = args["window_id"].as_string();
+    for (const auto& window : windows) {
+      if (window.title != id || !game_picker_window_allowed(window, config_.game_exclusions)) continue;
+      if (resume_for_game(error, &window)) return status_json();
+      return Json::object();
+    }
+    error = "That window is unavailable. Refresh the list and choose again.";
+    return Json::object();
+  }
+  if (command == "game.window_capture") {
+    if (!config_.game_only || !config_.auto_game_capture) {
+      error = "Games only is off.";
+      return Json::object();
+    }
+    if (!host_.try_game_window_capture(error)) return Json::object();
+    game_only_starting_since_ms_ = 0;
+    return status_json();
+  }
   if (command == "game.exclusions") {
     // The denylist the product ships and the entries the user added, so the panel can show what is already excluded instead
     // of leaving a person to find out by watching a browser take the capture.
@@ -3774,6 +4885,45 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     }
     Json data = Json::object();
     data.set("exclusions", std::move(list));
+    return data;
+  }
+  if (command == "game.remembered.set") {
+    if (update_remembered_game(args["exe"].as_string(), "", args["forget"].as_bool(), error)) return config_json();
+    return Json::object();
+  }
+  if (command == "game.hook_off") {
+    // The per-game "never inject" list. Stored through apply_patch like every other setting, so a write during a
+    // recording obeys the same gate. Names are normalised like the game exclusions; duplicates collapse.
+    std::vector<std::string> names;
+    if (args["games"].is_array()) {
+      for (const Json& item : args["games"].items()) {
+        const std::string name = normalized_exe_name(item.as_string());
+        if (name.empty() || std::find(names.begin(), names.end(), name) != names.end()) continue;
+        names.push_back(name);
+      }
+    }
+    Json patch = Json::object();
+    Json list = Json::array();
+    for (const std::string& name : names) list.push(Json(name));
+    patch.set("hook_off_games", std::move(list));
+    std::string patch_error;
+    apply_patch(patch, patch_error);
+    if (!patch_error.empty()) {
+      error = patch_error;
+      return Json::object();
+    }
+    return game_state_json();
+  }
+  if (command == "game.hook_crash_clear") {
+    // The Undo behind the Settings row. Engine-owned memory, not config: clearing an entry also allows a fresh
+    // watch on that game's next capture. The exe is normalised like the other game names; no entry is not an error.
+    const std::string exe = normalized_exe_name(args["exe"].as_string());
+    if (exe.empty()) {
+      error = "a game executable is required";
+      return Json::object();
+    }
+    Json data = Json::object();
+    data.set("cleared", Json(host_.clear_hook_crash(exe)));
     return data;
   }
   if (command == "sessions.prune") {
@@ -3991,7 +5141,150 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   }
   if (command == "app.pick_file") {
     Json data = Json::object();
-    data.set("path", Json(pick_executable(args["title"].as_string("Choose a program"), args["start"].as_string())));
+    const std::string kind = args["kind"].as_string("program");
+    if (kind == "sound") {
+      data.set("path", Json(pick_sound(args["title"].as_string("Choose a sound"), args["start"].as_string())));
+    } else {
+      data.set("path", Json(pick_executable(args["title"].as_string("Choose a program"), args["start"].as_string())));
+    }
+    return data;
+  }
+  if (command == "sounds.import") {
+    SoundEvent event = SoundEvent::saved;
+    if (!sound_event_from_key(args["event"].as_string(), event)) {
+      error = "Unknown sound event.";
+      return Json::object();
+    }
+    const std::string path = args["path"].as_string();
+    const std::wstring wide = wide_path(path);
+    WIN32_FILE_ATTRIBUTE_DATA file{};
+    if (path.empty() || !GetFileAttributesExW(wide.c_str(), GetFileExInfoStandard, &file) ||
+        (file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      error = "The file was not found.";
+      return Json::object();
+    }
+    const uint64_t file_size = (static_cast<uint64_t>(file.nFileSizeHigh) << 32) | file.nFileSizeLow;
+    if (file_size > 64ull * 1024ull * 1024ull) {
+      error = "The file is too large.";
+      return Json::object();
+    }
+    std::vector<float> samples;
+    if (!media_decode_sound(path, 5.0, samples, error)) return Json::object();
+    if (!sound_prepare(samples, error)) return Json::object();
+    const std::vector<uint8_t> wav = wav_from_samples(samples, 48000);
+    const std::string key = sound_event_key(event);
+    const std::string stem = sound_leaf_stem(path);
+    const std::string directory = sounds_directory(data_root_);
+    CreateDirectoryW(wide_path(directory).c_str(), nullptr);
+    std::string leaf;
+    std::string final_path;
+    bool written = false;
+    for (int attempt = 0; attempt < 8 && !written; ++attempt) {
+      const std::string suffix = random_hex6();
+      if (suffix.size() != 6) {
+        error = "The sound could not be saved.";
+        return Json::object();
+      }
+      leaf = key + "-" + stem + "-" + suffix + ".wav";
+      final_path = directory + "\\" + leaf;
+      const std::string temp_path = final_path + ".tmp";
+      if (GetFileAttributesW(wide_path(final_path).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+      if (!write_bytes_file(wide_path(temp_path), wav)) {
+        DeleteFileW(wide_path(temp_path).c_str());
+        error = "The sound could not be saved.";
+        return Json::object();
+      }
+      if (MoveFileExW(wide_path(temp_path).c_str(), wide_path(final_path).c_str(), MOVEFILE_WRITE_THROUGH)) {
+        written = true;
+      } else {
+        const DWORD move_error = GetLastError();
+        DeleteFileW(wide_path(temp_path).c_str());
+        if (move_error != ERROR_FILE_EXISTS && move_error != ERROR_ALREADY_EXISTS) {
+          error = "The sound could not be saved.";
+          return Json::object();
+        }
+      }
+    }
+    if (!written) {
+      error = "The sound could not be saved.";
+      return Json::object();
+    }
+    std::string previous;
+    Json applied;
+    {
+      std::unique_lock<std::mutex> lock(engine_mutex_);
+      const auto found = config_.sound_custom.find(key);
+      if (found != config_.sound_custom.end()) previous = found->second;
+      Json custom = Json::object();
+      for (const auto& [name, existing] : config_.sound_custom) custom.set(name, Json(existing));
+      custom.set(key, Json(leaf));
+      Json patch = Json::object();
+      patch.set("sound_custom", custom);
+      applied = apply_patch(patch, error);
+    }
+    if (!error.empty()) {
+      DeleteFileW(wide_path(final_path).c_str());
+      return Json::object();
+    }
+    if (!previous.empty() && previous != leaf && sound_leaf_valid(previous)) delete_sound_leaf(data_root_, previous);
+    return applied;
+  }
+  if (command == "sounds.clear") {
+    SoundEvent event = SoundEvent::saved;
+    if (!sound_event_from_key(args["event"].as_string(), event)) {
+      error = "Unknown sound event.";
+      return Json::object();
+    }
+    const std::string key = sound_event_key(event);
+    std::string previous;
+    Json applied;
+    {
+      std::unique_lock<std::mutex> lock(engine_mutex_);
+      const auto found = config_.sound_custom.find(key);
+      if (found != config_.sound_custom.end()) previous = found->second;
+      Json custom = Json::object();
+      for (const auto& [name, existing] : config_.sound_custom) {
+        if (name != key) custom.set(name, Json(existing));
+      }
+      Json patch = Json::object();
+      patch.set("sound_custom", custom);
+      applied = apply_patch(patch, error);
+    }
+    if (!error.empty()) return Json::object();
+    if (!previous.empty() && sound_leaf_valid(previous)) delete_sound_leaf(data_root_, previous);
+    return applied;
+  }
+  if (command == "sounds.preview") {
+    SoundEvent event = SoundEvent::saved;
+    if (!sound_event_from_key(args["event"].as_string(), event)) {
+      error = "Unknown sound event.";
+      return Json::object();
+    }
+    const std::string requested_set = args["set"].as_string();
+    const bool known_set = sound_set_known(requested_set);
+    const bool play = args["play"].as_bool(true);
+    SoundBytes wav;
+    if (known_set) {
+      wav = set_sound(requested_set, event);
+    } else {
+      std::string set;
+      std::string leaf;
+      {
+        std::lock_guard<std::mutex> lock(engine_mutex_);
+        set = sound_set_for(event, config_.sound_set, config_.sound_event_set);
+        const auto found = config_.sound_custom.find(sound_event_key(event));
+        if (found != config_.sound_custom.end()) leaf = found->second;
+      }
+      wav = notice_sound(event, set, leaf, data_root_);
+    }
+    if (play) play_sound(wav);
+    Json data = Json::object();
+    data.set("seconds", Json(wav ? wav_seconds(*wav) : 0.0));
+    Json envelope = Json::array();
+    const std::vector<float> shape =
+        wav ? wav_envelope(wav->data(), wav->size(), 32) : std::vector<float>(32, 0.0f);
+    for (float value : shape) envelope.push(Json(static_cast<double>(value)));
+    data.set("envelope", envelope);
     return data;
   }
 
@@ -4065,6 +5358,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   }
 
   if (command == "devices.list") {
+    if (args["refresh"].as_bool(false)) host_.invalidate_audio_device_cache();
     Json data = Json::object();
     Json outputs = Json::array();
     for (const auto& device : host_.audio_devices(false)) {
@@ -4084,12 +5378,16 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     }
     data.set("outputs", outputs);
     data.set("inputs", inputs);
+    // Which listed device "Default" is right now, so a screen can say its name.
+    data.set("default_output_id", Json(host_.default_audio_device_id(false)));
+    data.set("default_input_id", Json(host_.default_audio_device_id(true)));
     return data;
   }
   if (command == "audio.get") {
     Json data = audio_json(config_);
     data.set("auto", auto_audio_json(host_.auto_audio_view(), auto_watcher_.ready(),
                                      auto_watch_error(auto_watcher_), false));
+    data.set("source_states", host_.mixer_source_states());
     return data;
   }
   if (command == "audio.sessions") {
@@ -4100,6 +5398,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     Json data = Json::object();
     Json list = Json::array();
     for (const AudioSessionEntry& session : sessions) {
+      if (!audio_process_choice_allowed(session.exe)) continue;
       Json entry = Json::object();
       entry.set("pid", Json(static_cast<int64_t>(session.pid)));
       entry.set("exe", Json(session.exe));
@@ -4135,6 +5434,12 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   }
   if (command == "profiles.update") {
     // {index, patch} merges capture/encoding settings into it.
+    const Json incoming = profile_patch(args["patch"]);
+    const std::string range_error = dynamic_range_patch_error(incoming);
+    if (!range_error.empty()) {
+      error = range_error;
+      return Json::object();
+    }
     Json profiles = profiles_json();
     const int64_t index = args["index"].as_int(-1);
     if (index < 0 || index >= static_cast<int64_t>(profiles.items().size())) {
@@ -4147,17 +5452,41 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       Json entry = profile;
       if (at == index) {
         Json patch = profile["patch"].is_object() ? profile["patch"] : Json::object();
-        for (const auto& [key, value] : profile_patch(args["patch"]).fields()) patch.set(key, value);
+        for (const auto& [key, value] : incoming.fields()) patch.set(key, value);
         entry.set("patch", patch);
       }
       updated.push(entry);
       ++at;
     }
-    if (!write_profiles(updated, error)) return Json::object();
-    // Editing the profile in force applies the edit (Rewind's behaviour).
+    // Known recording guard is checked before the profile file is touched. The
+    // engine can still refuse for its own reasons after the write; that path restores the file below.
     if (index == config_.active_profile) {
-      apply_patch(profile_patch(args["patch"]), error);
-      if (!error.empty()) return Json::object();
+      Config previewed = config_;
+      config_from_json(incoming, previewed);
+      const unsigned preview_changed = config_change_bits(config_, previewed);
+      const std::string preflight_error =
+          capture_patch_guard_error((preview_changed & kConfigRebuilds) != 0,
+                                    config_.performance_when != previewed.performance_when,
+                                    host_.recording_busy());
+      if (!preflight_error.empty()) {
+        error = preflight_error;
+        return Json::object();
+      }
+    }
+    if (!write_profiles(updated, error)) return Json::object();
+    // Editing the profile in force applies the edit (Rewind's behaviour). If the engine refuses the
+    // patch (recording guard, encoder refusal), the profile file is restored
+    // so a combined profile/config edit leaves neither half changed.
+    if (index == config_.active_profile) {
+      apply_patch(incoming, error);
+      if (!error.empty()) {
+        std::string rollback_error;
+        if (!write_profiles(profiles, rollback_error)) {
+          BX_LOG_WARN("the profile edit could not be rolled back: %s", rollback_error.c_str());
+          error += " The profile file could not be restored: " + rollback_error;
+        }
+        return Json::object();
+      }
     }
     return updated;
   }
@@ -4211,7 +5540,13 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       return Json::object();
     }
     const Json& profile = profiles.items()[static_cast<size_t>(index)];
-    apply_patch(profile_patch(profile["patch"]), error);
+    const Json patch = profile_patch(profile["patch"]);
+    const std::string range_error = dynamic_range_patch_error(patch);
+    if (!range_error.empty()) {
+      error = range_error;
+      return Json::object();
+    }
+    apply_patch(patch, error);
     if (!error.empty()) return Json::object();
     config_.active_profile = static_cast<int>(index);
     if (!persist(error)) BX_LOG_WARN("settings could not be written: %s", error.c_str());
@@ -4253,6 +5588,29 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     Json data = Json::object();
     data.set("file", Json(file));
     if (broadcaster) broadcaster(make_event("ui.share", data));
+    return data;
+  }
+  if (command == "ui.favorite") {
+    // The stars belong to the native interface (ui.json): the Timeline asks it to set one, the way ui.share does.
+    const std::string file = args["file"].as_string();
+    if (!library_owns_path(file)) {
+      error = "that file is not in the BuffrX library";
+      return Json::object();
+    }
+    Json data = Json::object();
+    data.set("file", Json(file));
+    data.set("on", Json(args["on"].as_bool()));
+    if (broadcaster) broadcaster(make_event("ui.favorite", data));
+    return data;
+  }
+  if (command == "ui.favorites") {
+    Json files = Json::array();
+    std::string text, parse_error;
+    Json layout;
+    if (read_file(data_root_ + "\\ui.json", text) && Json::parse(text, layout, parse_error))
+      for (const Json& file : layout["favorites"].items()) files.push(file);
+    Json data = Json::object();
+    data.set("files", files);
     return data;
   }
   if (command == "ui.capture") {
@@ -4372,7 +5730,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     {
       std::lock_guard<std::mutex> update_lock(update_mutex_);
       if (!args["force"].as_bool(false) && !update_cache_.is_null() &&
-          !update_check_due(update_cache_["checked_ms"].as_int(), now)) {
+          !update_check_due(update_cache_["checked_ms"].as_int(), now, !update_cache_["found"].as_bool())) {
         reply = update_cache_;
       }
     }
@@ -4396,7 +5754,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     }
     // The fetch is over before this: the download is a thread of its own and a cached answer starts it too,
     // so an app that stayed open overnight still picks the release up on the next panel open.
-    maybe_start_update_download(reply);
+    maybe_start_update_download(reply, args["force"].as_bool(false));
     reply.set("install", update_json());
     return reply;
   }
@@ -4478,22 +5836,13 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   }
 
   if (command == "engine.restart") {
-    // A recording or a Timeline session is being written, and a restart tears libobs down (recovery_policy.h). The
-    // person asked for the restart, so it is refused with a reason rather than blocking on a question nobody sees.
-    // The rebuild itself is handed to the action worker (main.cpp): doing it here held the engine lock for the whole
-    // shutdown and initialize, so the reply came only after it - and so did the tick, the hotkeys and every other
-    // client. The worker rebuilds, starts the buffer again if it was running, and its tail broadcasts `status`.
-    if (!action_queue) {
-      error = "the engine cannot restart itself right now";
+    if (restarting()) { error = "BuffrX is already restarting"; return Json::object(); }
+    if (!request_restart(host_.recording_busy(), host_.timeline_writer_active(), host_.buffer_wanted(),
+                         action_queue ? action_queue : [](QueuedAction) { return false; }, error, host_.save_busy()))
       return Json::object();
-    }
-    if (!request_restart(host_.recording_busy(), host_.timeline_writer_active(), host_.stats().buffer_active,
-                         action_queue, error)) {
-      return Json::object();
-    }
-    Json data = Json::object();
-    data.set("accepted", Json(true));
-    return data;
+    Json result = Json::object();
+    result.set("accepted", Json(true));
+    return result;
   }
 
   error = "unknown command: " + command;

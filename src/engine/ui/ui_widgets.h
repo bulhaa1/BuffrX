@@ -26,6 +26,8 @@ float unpx(float value);  // window pixels → design pixels
 
 void draw_icon(ImDrawList* draw, const std::string& name, ImVec2 min, float size, ImU32 color, float stroke = 1.7f,
                bool fill = false);
+// A five-point star centred at `center`: filled for a favorite, stroked otherwise.
+void draw_star(ImDrawList* draw, ImVec2 center, float size, ImU32 color, bool filled, float stroke = 1.6f);
 void draw_mark(ImDrawList* draw, ImVec2 center, float size, ImU32 accent);  // the BuffrX mark, filled
 // The mark's sampled bitmap, made once with the interface's device (UiHost::ensure_device). Until it exists the mark is
 // drawn from its triangles.
@@ -35,7 +37,8 @@ void draw_app_icon(ImDrawList* draw, ImVec2 center, float size);
 void spinner(ImDrawList* draw, ImVec2 center, float radius, ImU32 color);
 
 void text(ImFont* font, ImU32 color, const std::string& value);
-void text_ellipsis(ImFont* font, ImU32 color, const std::string& value, float max_width);
+// hover_tip false: the caller draws its own hover card, so the plain tooltip would stack under it.
+void text_ellipsis(ImFont* font, ImU32 color, const std::string& value, float max_width, bool hover_tip = true);
 void text_wrapped(ImFont* font, ImU32 color, const std::string& value, float width);
 // A field label: small, lower case. `color` 0 keeps it muted; the width drawn is returned so a control can sit beside it.
 float label(const std::string& value, ImU32 color = 0);
@@ -71,16 +74,20 @@ bool button(const char* label, Variant variant = Variant::normal, const char* ic
 bool toggle(const char* id, bool on, bool disabled = false, float scale = 1.0f);
 // A square box that ticks, for one choice beside its label in a row.
 bool checkbox(const char* id, bool on, bool disabled = false);
+// A compact on/off chip for a group of related switches on one row: true when pressed (the caller writes the new value).
+bool toggle_chip(const char* id_label, bool on, bool disabled = false, float height = 26);
 // `hints`: one line per cell; the row's description follows the cell under the pointer, and the chosen one's otherwise.
 bool segmented(const char* id, const std::vector<std::string>& labels, int& selected, float cell = 0.0f, float height = 28.0f,
                ImFont* font = nullptr, float padding = 12.0f, const std::vector<std::string>& hints = {});
 // `right`: a right-aligned second column per row, for a count beside a name.
 // `unavailable`: one flag per label; a flagged row is drawn grey and cannot be pressed, clicked or reached with the keys.
+// `emphasis`: one flag per label; a flagged row gets the accent text and a divider above it (an action among choices).
 // `fit_choices`: false keeps an explicit field width, for related fields that should match.
 bool select(const char* id, const std::vector<std::string>& labels, int& selected, float width = 220,
             bool disabled = false, const std::vector<std::string>& hints = {}, bool strong = false,
             const std::vector<std::string>& right = {}, bool compact_rows = false,
-            const std::vector<bool>& unavailable = {}, bool fit_choices = true);
+            const std::vector<bool>& unavailable = {}, bool fit_choices = true, bool flat = false,
+            const std::vector<bool>& emphasis = {});
 // Keycaps for a chord; clickable ones rebind it.
 bool chord_button(const char* id, const std::string& chord, const std::string& tip, bool clickable = true,
                   float height = 20, bool on_accent = false);
@@ -88,11 +95,16 @@ float chord_width(const std::string& chord, float height = 20);  // what chord_b
 // An integer slider that reports only when the user lets go (no engine write per drag step).
 bool slider_commit(const char* id, int& value, int minimum, int maximum, const char* format, float width = 220);
 bool slider_vertical_commit(const char* id, float& value, float height, bool disabled);
+// A slider that locks onto named steps (ticks on the rail, the chosen name beside it): reports the chosen index on release,
+// or at once from the arrows and the wheel.
+bool slider_steps(const char* id, int& index, const std::vector<std::string>& labels, float width);
+// A horizontal volume fader over its own level meter (16 units tall): commits on release, the arrows and the wheel at once.
+bool meter_fader_commit(const char* id, float& value, float level, float width, bool disabled, bool wheel = true);
 void level_bar(float width, float value, float height = 4);
 // A text field for `value`; true when it was committed (Enter or leaving the field).
 // `flags`: ImGuiInputTextFlags (Password for a secret).
 bool text_field(const char* id, std::string& value, float width, const char* hint = nullptr, int max_length = 256,
-                int flags = 0);
+                int flags = 0, bool flat = false);
 
 // The buffer as a tape: the seconds held, large, over a row of cells from the buffer's length ago to now,
 // with the quarters labelled. The whole strip starts and stops the buffer: true when clicked.
@@ -112,7 +124,7 @@ void end_section(float trim_bottom = 0.0f);
 // the usual 28 px row, so the label is centred on it rather than on the row. value is a chosen value shown beside
 // the label in the muted colour, so it reads as the answer to the label instead of another setting.
 void begin_row(const std::string& label, const std::string& hint = std::string(), ImU32 hint_color = 0,
-               float control_h = 0, const std::string& value = std::string());
+               float control_h = 0, const std::string& value = std::string(), ImU32 label_color = 0);
 void end_row();
 bool advanced(const char* id, const std::string& title, bool& open);  // the one disclosure per section
 void note(const std::string& value, bool warn = false);

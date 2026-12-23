@@ -42,20 +42,21 @@ void UiBridge::stop() {
   outstanding_ = 0;
 }
 
-void UiBridge::call(const std::string& command, Json args, Reply reply) {
+void UiBridge::call(const std::string& command, Json args, Reply reply, bool quiet) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (stopping_ || !handler_) return;
   Json frame = Json::object();
   frame.set("id", Json(next_id_++));
   frame.set("cmd", Json(command));
   frame.set("args", std::move(args));
-  const bool media = command == "screenshots.list" || command == "clips.thumbnail" || command == "clips.frames";
+  const bool media = command == "screenshots.list" || command == "recordings.list" || command == "clips.thumbnail" ||
+                     command == "clips.frames";
   // A picker holds until the person answers: it gets a lane of its own, ahead of every other rule. The compatibility report
   // waits 10 s on the encoder, so it shares that lane rather than hold up the library's.
-  const bool dialog = command == "app.pick_folder" || command == "app.pick_file" || command == "diagnostics.report";
+  const bool dialog = command == "app.pick_folder" || command == "app.pick_file" || command == "diagnostics.report" || command == "logs.bundle" || command == "diagnostics.selftest";
   Worker& worker = dialog ? dialog_ : command == "update.check" || command == "update.notes" ? update_ :
                    command_needs_engine_lock(command) ? locked_ : media ? media_ : lock_free_;
-  worker.jobs.push_back(Job{command, frame.dump(), std::move(reply)});
+  worker.jobs.push_back(Job{command, frame.dump(), std::move(reply), quiet});
   ++outstanding_;
   wake_.notify_all();
 }
@@ -80,6 +81,7 @@ void UiBridge::run(Worker& worker) {
     }
     Done done;
     done.reply = std::move(job.reply);
+    done.quiet = job.quiet;
     // A command that throws must not take the engine with it: this thread has no other way to
     // report it, and an exception on a thread ends the process.
     std::string response;
@@ -132,7 +134,10 @@ bool UiBridge::pump(std::vector<std::pair<std::string, Json>>& events) {
     std::string parse_error;
     if (Json::parse(frame, parsed, parse_error)) events.emplace_back(parsed["event"].as_string(), parsed["data"]);
   }
-  return !done.empty() || !frames.empty();
+  for (const Done& item : done) {
+    if (!item.quiet) return true;
+  }
+  return !frames.empty();
 }
 
 bool UiBridge::busy() const {

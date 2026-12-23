@@ -20,6 +20,10 @@
 
 namespace bx {
 
+inline bool pipeline_rebuild_allowed(bool rebuild_outputs, bool recording_busy, bool save_busy) {
+  return !rebuild_outputs || (!recording_busy && !save_busy);
+}
+
 inline bool config_change_waits_for_recording(bool rebuilds, bool performance_changed, bool recording) {
   return (rebuilds || performance_changed) && recording;
 }

@@ -1,28 +1,42 @@
+// Every BX_LOG_* in this file belongs to the media log (shared/log.h).
+#define BX_LOG_AREA "media"
 #include "media.h"
+#include "mp4_edit.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "audio_layout.h"
+#include "hdr_thumbnail.h"
 #include "log_policy.h"
 #include "packet_hash.h"
 #include "screenshot.h"
 
 #include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
+#include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libavutil/mastering_display_metadata.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #include <libswscale/swscale.h>
 }
@@ -31,6 +45,7 @@ extern "C" {
 #include "../shared/log.h"
 
 namespace bx {
+
 namespace {
 
 // FFmpeg is not thread-safe. The engine decodes on several threads at once - the library listing on
@@ -42,6 +57,7 @@ namespace {
 // lock: the engine keeps ticking, the watchdog keeps watching and the hotkeys keep working while a
 // trim holds it.
 //
+// Historical constraint before media_gate.h introduced recursive locking for nested exports:
 // The lock is not recursive, so nothing may call a public media function while holding it. A trim
 // is a one-file join and wants the same copy as a concat, so the copy is a separate worker the two
 // public entry points call - the first version took the lock in the trim and then called the
@@ -51,13 +67,6 @@ namespace {
 // otherwise hold it for good, and every listing, thumbnail and save would queue behind it: the engine
 // alive, its library answering nobody. Waiting callers give up with an answer instead. A save's trim
 // waits much longer than a thumbnail, because the user was promised that clip.
-std::timed_mutex& media_lock() {
-  static std::timed_mutex lock;
-  return lock;
-}
-
-constexpr std::chrono::seconds kInteractiveWait{8};  // a listing, a thumbnail, a preview
-constexpr std::chrono::seconds kSaveWait{180};       // a clip's trim, a range export
 
 const char* kMediaBusy = "the media work is busy; try again in a moment";
 
@@ -80,7 +89,10 @@ private:
 // they call it. A trim is a one-file join, so it needs the same worker.
 bool concat_files(const std::vector<std::string>& files, const std::string& output_path, double start_in_first,
                   double end_in_last, std::string& error, double* first_keyframe_seconds = nullptr,
-                  size_t* dropped_head = nullptr, bool rate_may_differ = false);
+                  size_t* dropped_head = nullptr, bool rate_may_differ = false,
+                  const std::vector<int>* audio_map = nullptr, bool video_aligned_seams = false,
+                  const std::vector<std::string>* own_first_files = nullptr, int spare_track = -1,
+                  const std::vector<SpareSpan>* spare_spans = nullptr);
 
 std::string av_error(int code) {
   char buffer[AV_ERROR_MAX_STRING_SIZE] = {0};
@@ -169,30 +181,80 @@ bool open_input(const std::string& path, Input& input, std::string& error) {
 }
 
 // What a copy must know about one file before it opens the output (media_math.h's StreamSignature): the
-// first video stream's codec, geometry and rate, and the first audio stream's rate and layout. False when
-// the file has no video: a chunk of the ring always does.
+// first video stream's codec, geometry, rate, color facts, mastering/content-light metadata and codec
+// initialization, and the first audio stream's rate and layout. False when the file has no video: a
+// chunk of the ring always does.
 bool read_signature(AVFormatContext* format, StreamSignature& out) {
   const int video = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
   if (video < 0) return false;
   const AVStream* stream = format->streams[video];
-  out.codec_id = static_cast<int>(stream->codecpar->codec_id);
-  out.width = stream->codecpar->width;
-  out.height = stream->codecpar->height;
-  out.pix_fmt = stream->codecpar->format;
+  const AVCodecParameters* parameters = stream->codecpar;
+  out.codec_id = static_cast<int>(parameters->codec_id);
+  out.width = parameters->width;
+  out.height = parameters->height;
+  out.pix_fmt = parameters->format;
   const AVRational rate = stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0
                               ? stream->avg_frame_rate
                               : stream->r_frame_rate;
   out.frame_rate = Rational{rate.num, rate.den};
   out.time_base = Rational{stream->time_base.num, stream->time_base.den};
+  out.color = media_color_from_codecpar(parameters);
+  out.chroma_location = static_cast<int>(parameters->chroma_location);
+  out.profile = parameters->profile;
+  out.level = parameters->level;
+  out.codec_extradata.clear();
+  if (parameters->extradata && parameters->extradata_size > 0) {
+    out.codec_extradata.assign(parameters->extradata, parameters->extradata + parameters->extradata_size);
+  }
+  // Stream-level HDR metadata lives in coded side data when the container and pinned demuxers expose
+  // it; a malformed side-data size is ignored rather than read past. Structs are copied to locals
+  // and compared field by field, never as raw bytes.
+  out.mastering = MasteringDisplayMetadata{};
+  if (const AVPacketSideData* side_data =
+          av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data,
+                                  AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+      side_data && side_data->data && side_data->size >= sizeof(AVMasteringDisplayMetadata)) {
+    AVMasteringDisplayMetadata mastering{};
+    std::memcpy(&mastering, side_data->data, sizeof(mastering));
+    if (mastering.has_primaries) {
+      out.mastering.has_primaries = true;
+      for (int component = 0; component < 3; ++component) {
+        for (int axis = 0; axis < 2; ++axis) {
+          const AVRational& value = mastering.display_primaries[component][axis];
+          out.mastering.primaries[component][axis] = Rational{value.num, value.den};
+        }
+      }
+      out.mastering.white_point[0] = Rational{mastering.white_point[0].num, mastering.white_point[0].den};
+      out.mastering.white_point[1] = Rational{mastering.white_point[1].num, mastering.white_point[1].den};
+    }
+    if (mastering.has_luminance) {
+      out.mastering.has_luminance = true;
+      out.mastering.min_luminance = Rational{mastering.min_luminance.num, mastering.min_luminance.den};
+      out.mastering.max_luminance = Rational{mastering.max_luminance.num, mastering.max_luminance.den};
+    }
+  }
+  out.content_light = ContentLightMetadata{};
+  if (const AVPacketSideData* side_data =
+          av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data,
+                                  AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+      side_data && side_data->data && side_data->size >= sizeof(AVContentLightMetadata)) {
+    AVContentLightMetadata light{};
+    std::memcpy(&light, side_data->data, sizeof(light));
+    if (light.MaxCLL != 0 || light.MaxFALL != 0) {
+      out.content_light.present = true;
+      out.content_light.max_cll = light.MaxCLL;
+      out.content_light.max_fall = light.MaxFALL;
+    }
+  }
   out.audio_streams = 0;
   for (unsigned index = 0; index < format->nb_streams; ++index) {
     if (format->streams[index]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) ++out.audio_streams;
   }
   const int audio = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
   if (audio >= 0) {
-    const AVCodecParameters* parameters = format->streams[audio]->codecpar;
-    out.sample_rate = parameters->sample_rate;
-    out.channel_layout = static_cast<uint64_t>(parameters->ch_layout.u.mask);
+    const AVCodecParameters* audio_parameters = format->streams[audio]->codecpar;
+    out.sample_rate = audio_parameters->sample_rate;
+    out.channel_layout = static_cast<uint64_t>(audio_parameters->ch_layout.u.mask);
   }
   return true;
 }
@@ -205,6 +267,11 @@ void media_install_log_callback() {
 
 bool media_keyframes(const std::string& path, std::vector<double>& times, std::string& error) {
   times.clear();
+  std::unique_lock<std::recursive_timed_mutex> lock(media_lock(), std::defer_lock);
+  if (!lock.try_lock_for(kSaveWait)) {
+    error = kMediaBusy;
+    return false;
+  }
   Input input;
   if (!open_input(path, input, error)) return false;
   AVFormatContext* format = input.format;
@@ -238,9 +305,9 @@ bool media_keyframes(const std::string& path, std::vector<double>& times, std::s
   return true;
 }
 
-MediaInfo media_probe(const std::string& path) {
+MediaInfo media_probe(const std::string& path, std::chrono::seconds wait) {
   MediaInfo info;
-  const MediaLock lock(kInteractiveWait);
+  const MediaLock lock(wait);
   if (!lock.owned()) {
     info.reason = kMediaBusy;
     return info;
@@ -257,6 +324,7 @@ MediaInfo media_probe(const std::string& path) {
     info.width = parameters->width;
     info.height = parameters->height;
     info.video_codec = codec_name(parameters->codec_id);
+    info.video_color = media_color_from_codecpar(parameters);
     info.video_kbps = static_cast<int>(parameters->bit_rate / 1000);
   }
   int64_t audio_bits = 0;
@@ -270,6 +338,11 @@ MediaInfo media_probe(const std::string& path) {
     info.reason = "the file has neither a video nor an audio stream";
     return info;
   }
+  int audio_streams = 0;
+  for (unsigned index = 0; index < input.format->nb_streams; ++index) {
+    if (input.format->streams[index]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) ++audio_streams;
+  }
+  info.audio_stream_count = audio_streams;
   info.ok = true;
   // Matroska rarely records a per-stream rate; the container's average less the sound is close.
   if (info.video_kbps <= 0 && input.format->bit_rate > 0) {
@@ -296,6 +369,151 @@ int send_video_packet(AVCodecContext* decoder, const AVPacket* packet, bool fix)
   }
   av_packet_free(&copy);
   return result;
+}
+
+namespace {
+
+// The decode profiles of the codecs BuffrX records, as Microsoft's headers define them. Written out here
+// because the pinned SDK headers do not all carry AV1's.
+constexpr GUID kDecodeH264 = {0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+constexpr GUID kDecodeHevcMain = {0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
+constexpr GUID kDecodeHevcMain10 = {0x107af0e0, 0xef1a, 0x4d19, {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}};
+constexpr GUID kDecodeAv1Profile0 = {0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
+
+AVPixelFormat pick_d3d11(AVCodecContext*, const AVPixelFormat* formats) {
+  for (; *formats != AV_PIX_FMT_NONE; ++formats) {
+    if (*formats == AV_PIX_FMT_D3D11) return *formats;
+  }
+  return AV_PIX_FMT_NONE;
+}
+
+// The first card whose driver says it decodes `profile`. A laptop's first card may be too old for AV1 when
+// its second is not. Cards are opened as they are needed and kept: opening one is most of a decoder's cost.
+// shortcut: a card that is reset stays dead here until the process ends, and its files decode in software.
+// Media work runs in short processes; open it again here if a long-lived one ever decodes.
+AVBufferRef* d3d11_decode_device(const GUID& profile, DXGI_FORMAT format) {
+  static std::vector<AVBufferRef*> cards;
+  IDXGIFactory1* factory = nullptr;
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return nullptr;
+  AVBufferRef* found = nullptr;
+  IDXGIAdapter1* adapter = nullptr;
+  for (UINT index = 0; !found && factory->EnumAdapters1(index, &adapter) == S_OK; ++index) {
+    DXGI_ADAPTER_DESC1 description{};
+    const bool real = SUCCEEDED(adapter->GetDesc1(&description)) && !(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
+    adapter->Release();
+    if (index == cards.size()) {
+      AVBufferRef* made = nullptr;
+      if (real) av_hwdevice_ctx_create(&made, AV_HWDEVICE_TYPE_D3D11VA, std::to_string(index).c_str(), nullptr, 0);
+      cards.push_back(made);
+    }
+    if (!cards[index]) continue;
+    const auto* context = reinterpret_cast<const AVHWDeviceContext*>(cards[index]->data);
+    ID3D11VideoDevice* video = static_cast<const AVD3D11VADeviceContext*>(context->hwctx)->video_device;
+    BOOL taken = FALSE;
+    if (video && SUCCEEDED(video->CheckVideoDecoderFormat(&profile, format, &taken)) && taken) found = cards[index];
+  }
+  factory->Release();
+  return found;
+}
+
+}  // namespace
+
+AVCodecContext* open_d3d11_decoder(const AVCodecParameters* parameters, AVRational time_base) {
+  const char* off = std::getenv("BUFFRX_NO_HW_DECODE");
+  if ((off && std::strcmp(off, "1") == 0) || media_name_refused("d3d11va")) return nullptr;
+  // Cards decode 4:2:0 video-range pictures; anything else is the processor's. A live file does not say its
+  // format before the first picture (AV_PIX_FMT_NONE), and is always one of ours.
+  const auto format = static_cast<AVPixelFormat>(parameters->format);
+  const bool deep = format == AV_PIX_FMT_YUV420P10LE || format == AV_PIX_FMT_P010LE ||
+                    parameters->profile == AV_PROFILE_HEVC_MAIN_10 || parameters->bits_per_raw_sample > 8;
+  if (!deep && format != AV_PIX_FMT_NONE && format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_NV12) return nullptr;
+  const GUID* profile = nullptr;
+  if (parameters->codec_id == AV_CODEC_ID_H264 && !deep) profile = &kDecodeH264;
+  if (parameters->codec_id == AV_CODEC_ID_HEVC) profile = deep ? &kDecodeHevcMain10 : &kDecodeHevcMain;
+  if (parameters->codec_id == AV_CODEC_ID_AV1) profile = &kDecodeAv1Profile0;
+  AVBufferRef* device = profile ? d3d11_decode_device(*profile, deep ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12) : nullptr;
+  // By name: FFmpeg's default AV1 decoder is a processor one, and only the decoder named "av1" reaches the card.
+  const char* name = avcodec_get_name(parameters->codec_id);
+  const AVCodec* codec = device ? avcodec_find_decoder_by_name(name) : nullptr;
+  AVCodecContext* context = codec ? avcodec_alloc_context3(codec) : nullptr;
+  if (!context) return nullptr;
+  if (avcodec_parameters_to_context(context, parameters) >= 0) {
+    context->pkt_timebase = time_base;
+    context->hw_device_ctx = av_buffer_ref(device);
+    context->get_format = pick_d3d11;
+    context->thread_count = 1;  // the card does the work
+    if (avcodec_open2(context, codec, nullptr) >= 0) {
+      BX_LOG_NOTE("decoding %s on the graphics card (d3d11va: d3d11 frames, %s readback)", name,
+                  deep ? "p010le" : "nv12");
+      return context;
+    }
+  }
+  avcodec_free_context(&context);
+  return nullptr;
+}
+
+bool decodes_on_d3d11(const AVCodecContext* decoder) {
+  return decoder && decoder->hw_device_ctx &&
+         reinterpret_cast<const AVHWDeviceContext*>(decoder->hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_D3D11VA;
+}
+
+bool read_back_frame(const AVFrame* card, AVFrame* software) {
+  // Probe only: makes a card decoder that opened fail on its first read-back, so the software retry runs.
+  if (const char* fail = std::getenv("BUFFRX_TEST_FAIL_HW_DECODE");
+      fail && std::strcmp(fail, "1") == 0 && GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0) > 0) {
+    return false;
+  }
+  av_frame_unref(software);
+  if (av_hwframe_transfer_data(software, card, 0) < 0) return false;
+  if (card->format != AV_PIX_FMT_D3D11) {
+    software->pts = card->pts;
+    return true;
+  }
+  // FFmpeg crops a card's frame on the right and bottom only; the left and top are cut here.
+  return av_frame_copy_props(software, card) >= 0 &&
+         av_frame_apply_cropping(software, AV_FRAME_CROP_UNALIGNED) >= 0;
+}
+
+bool encoder_is_usable(const AVCodecContext* encoder) {
+  // Direct3D 12's encoders write their parameter sets in the bitstream itself, so they have no extradata at open.
+  const bool in_band_headers = encoder->codec && encoder->codec->name &&
+                               std::strstr(encoder->codec->name, "_d3d12va") != nullptr;
+  if (!in_band_headers && (encoder->flags & AV_CODEC_FLAG_GLOBAL_HEADER) && encoder->extradata_size <= 0) return false;
+  const AVPacketSideData* crop =
+      av_packet_side_data_get(encoder->coded_side_data, encoder->nb_coded_side_data, AV_PKT_DATA_FRAME_CROPPING);
+  if (!crop || crop->size < 16) return true;
+  uint32_t edges[4];  // top, bottom, left, right
+  std::memcpy(edges, crop->data, sizeof(edges));
+  return edges[0] == 0 && edges[1] <= 2 && edges[2] == 0 && edges[3] == 0;
+}
+
+bool give_card_frames(AVCodecContext* encoder, int pixels) {
+  if (media_name_refused("d3d12va")) return false;
+  const auto sw_format = static_cast<AVPixelFormat>(pixels);
+  if (sw_format != AV_PIX_FMT_NV12 && sw_format != AV_PIX_FMT_P010LE) return false;
+  static AVBufferRef* const device = [] {
+    AVBufferRef* made = nullptr;
+    return av_hwdevice_ctx_create(&made, AV_HWDEVICE_TYPE_D3D12VA, nullptr, nullptr, 0) >= 0 ? made : nullptr;
+  }();
+  AVBufferRef* frames = device ? av_hwframe_ctx_alloc(device) : nullptr;
+  if (!frames) return false;
+  auto* context = reinterpret_cast<AVHWFramesContext*>(frames->data);
+  context->format = AV_PIX_FMT_D3D12;
+  context->sw_format = sw_format;
+  context->width = encoder->width;
+  context->height = encoder->height;
+  if (av_hwframe_ctx_init(frames) < 0) {
+    av_buffer_unref(&frames);
+    return false;
+  }
+  encoder->hw_frames_ctx = frames;  // released with the encoder
+  encoder->pix_fmt = AV_PIX_FMT_D3D12;
+  return true;
+}
+
+int encoder_input_format(const AVCodecContext* encoder) {
+  if (!encoder->hw_frames_ctx) return encoder->pix_fmt;
+  return reinterpret_cast<const AVHWFramesContext*>(encoder->hw_frames_ctx->data)->sw_format;
 }
 
 bool learn_video_format(AVFormatContext* format, int stream_index) {
@@ -348,6 +566,7 @@ bool decode_frame_bgra(const std::string& path, double at_seconds, int box, std:
     return false;
   }
   AVStream* stream = input.format->streams[video];
+  const VideoColorInfo stream_color = media_color_from_codecpar(stream->codecpar);
   const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
   if (!codec) {
     error = std::string("no decoder for ") + codec_name(stream->codecpar->codec_id);
@@ -406,6 +625,16 @@ bool decode_frame_bgra(const std::string& path, double at_seconds, int box, std:
     thumbnail_size(frame->width, frame->height, box, out_width, out_height);
     if (out_width <= 0 || out_height <= 0) {
       error = "the frame has no usable size";
+      break;
+    }
+    HdrThumbnailResult hdr = hdr_frame_to_sdr_bgra(frame, stream_color, out_width, out_height);
+    if (hdr.status == HdrThumbnailStatus::converted) {
+      pixels = std::move(hdr.bgra);
+      ok = true;
+      break;
+    }
+    if (hdr.status != HdrThumbnailStatus::not_applicable) {
+      error = hdr.error.empty() ? "the HDR frame could not be converted" : hdr.error;
       break;
     }
     scaler = sws_getContext(frame->width, frame->height, static_cast<AVPixelFormat>(frame->format), out_width,
@@ -589,13 +818,17 @@ bool media_trim(const std::string& path, const std::string& output_path, double 
 }
 
 bool media_concat(const std::vector<std::string>& files, const std::string& output_path, double start_in_first,
-                  double end_in_last, std::string& error, double* first_keyframe_seconds, size_t* dropped_head, bool rate_may_differ) {
+                  double end_in_last, std::string& error, double* first_keyframe_seconds, size_t* dropped_head,
+                  bool rate_may_differ, const std::vector<int>* audio_map, bool video_aligned_seams,
+                  const std::vector<std::string>* own_first_files, int spare_track,
+                  const std::vector<SpareSpan>* spare_spans) {
   const MediaLock lock(kSaveWait);
   if (!lock.owned()) {
     error = kMediaBusy;
     return false;
   }
-  return concat_files(files, output_path, start_in_first, end_in_last, error, first_keyframe_seconds, dropped_head, rate_may_differ);
+  return concat_files(files, output_path, start_in_first, end_in_last, error, first_keyframe_seconds, dropped_head,
+                      rate_may_differ, audio_map, video_aligned_seams, own_first_files, spare_track, spare_spans);
 }
 
 namespace {
@@ -603,7 +836,10 @@ namespace {
 // The copy itself, with no lock of its own: the two public entry points above hold the media lock
 // while they call it.
 bool concat_files(const std::vector<std::string>& requested_files, const std::string& output_path, double start_in_first,
-                  double end_in_last, std::string& error, double* first_keyframe_seconds, size_t* dropped_head, bool rate_may_differ) {
+                  double end_in_last, std::string& error, double* first_keyframe_seconds, size_t* dropped_head,
+                  bool rate_may_differ, const std::vector<int>* audio_map, bool video_aligned_seams,
+                  const std::vector<std::string>* own_first_files, int spare_track,
+                  const std::vector<SpareSpan>* spare_spans) {
   if (first_keyframe_seconds) *first_keyframe_seconds = -1.0;
   if (dropped_head) *dropped_head = 0;
   if (requested_files.empty()) {
@@ -624,6 +860,28 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
       return false;
     }
     signatures.push_back(signature);
+  }
+  // Color changes are refused for callers that need every chunk. A Timeline save keeps the run that
+  // holds the end of its range and reports the cut, as for any other layout change.
+  const size_t color_mismatch = first_stream_color_mismatch(signatures);
+  if (!dropped_head && color_mismatch < signatures.size()) {
+    const StreamSignature& signature = signatures[color_mismatch];
+    const StreamSignature& expected = signatures.back();
+    BX_LOG_WARN("chunk color mismatch in %s: depth %d/%d primaries %s/%s transfer %s/%s matrix %s/%s "
+                "range %s/%s chroma %d/%d mastering flags %d%d/%d%d content light %d:%u:%u/%d:%u:%u",
+                requested_files[color_mismatch].c_str(), signature.color.bit_depth, expected.color.bit_depth,
+                color_primaries_name(signature.color.primaries), color_primaries_name(expected.color.primaries),
+                color_transfer_name(signature.color.transfer), color_transfer_name(expected.color.transfer),
+                color_matrix_name(signature.color.matrix), color_matrix_name(expected.color.matrix),
+                color_range_name(signature.color.range), color_range_name(expected.color.range),
+                signature.chroma_location, expected.chroma_location, signature.mastering.has_primaries ? 1 : 0,
+                signature.mastering.has_luminance ? 1 : 0, expected.mastering.has_primaries ? 1 : 0,
+                expected.mastering.has_luminance ? 1 : 0, signature.content_light.present ? 1 : 0,
+                signature.content_light.max_cll, signature.content_light.max_fall,
+                expected.content_light.present ? 1 : 0, expected.content_light.max_cll,
+                expected.content_light.max_fall);
+    error = "the chunks do not share one color layout";
+    return false;
   }
   // The run that shares the last chunk's stream: all of them when nothing changed. A join across a change is refused unless
   // the caller (a Timeline save) asked for the part that holds the end of its range.
@@ -646,8 +904,10 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
     return false;
   }
   if (from > 0) {
-    BX_LOG_INFO("a join crosses a change of stream layout: copying the last %zu of %zu chunks", requested_files.size() - from,
-                requested_files.size());
+    BX_LOG_INFO(!streams_color_compatible(signatures[from - 1], signatures.back())
+                    ? "a join crosses a change of color layout: copying the last %zu of %zu chunks"
+                    : "a join crosses a change of stream layout: copying the last %zu of %zu chunks",
+                requested_files.size() - from, requested_files.size());
     *dropped_head = from;
     start_in_first = 0.0;  // the run begins at a chunk's own start
   }
@@ -659,7 +919,10 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
   }
   AVPacket* packet = av_packet_alloc();
   std::vector<int64_t> last_dts;  // per output stream, in the output time base
+  std::vector<int64_t> written_end;  // likewise: where each stream's written packets end
   double cursor = 0.0;            // seconds of footage already written
+  double presentation_limit = 0.0;
+  const bool mp4 = std::string(output->oformat->name) == "mp4";
   bool header_written = false;
 
   for (size_t file_index = 0; file_index < files.size() && error.empty(); ++file_index) {
@@ -671,12 +934,39 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
     if (!open_input(files[file_index], input, error)) break;
 
     // Video and audio only, mapped in order; the first file defines the layout the others must match.
+    // An audio map (0-based audio ordinals) puts video first and audio in map order, dropping the rest.
     std::vector<int> map(input.format->nb_streams, -1);
+    std::vector<int> order;
+    std::vector<int> audio_streams;
+    order.reserve(input.format->nb_streams);
+    audio_streams.reserve(input.format->nb_streams);
+    for (unsigned index = 0; index < input.format->nb_streams; ++index) {
+      const AVMediaType type = input.format->streams[index]->codecpar->codec_type;
+      if (type == AVMEDIA_TYPE_AUDIO) audio_streams.push_back(static_cast<int>(index));
+    }
+    const bool remap_audio = audio_map && !audio_map->empty();
+    if (remap_audio) {
+      for (unsigned index = 0; index < input.format->nb_streams; ++index) {
+        if (input.format->streams[index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+          order.push_back(static_cast<int>(index));
+      }
+      const bool own_first = own_first_files && std::find(own_first_files->begin(), own_first_files->end(),
+                                                          files[file_index]) != own_first_files->end();
+      for (size_t slot = 0; slot < audio_map->size(); ++slot) {
+        const int ordinal = slot == 0 && own_first ? 0 : (*audio_map)[slot];
+        if (ordinal < 0 || static_cast<size_t>(ordinal) >= audio_streams.size()) continue;
+        order.push_back(audio_streams[static_cast<size_t>(ordinal)]);
+      }
+    } else {
+      for (unsigned index = 0; index < input.format->nb_streams; ++index) {
+        const AVMediaType type = input.format->streams[index]->codecpar->codec_type;
+        if (type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO) order.push_back(static_cast<int>(index));
+      }
+    }
     unsigned mapped = 0;
-    for (unsigned index = 0; index < input.format->nb_streams && error.empty(); ++index) {
-      AVStream* source = input.format->streams[index];
+    for (int index : order) {
+      AVStream* source = input.format->streams[static_cast<unsigned>(index)];
       const AVMediaType type = source->codecpar->codec_type;
-      if (type != AVMEDIA_TYPE_VIDEO && type != AVMEDIA_TYPE_AUDIO) continue;
       if (file_index == 0) {
         AVStream* target = avformat_new_stream(output, nullptr);
         if (!target || avcodec_parameters_copy(target->codecpar, source->codecpar) < 0) {
@@ -688,13 +978,38 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
       } else if (mapped >= output->nb_streams || output->streams[mapped]->codecpar->codec_type != type) {
         error = "the chunks do not share one stream layout";
         break;
+      } else if (remap_audio && type == AVMEDIA_TYPE_AUDIO) {
+        // One output track may be fed by two source tracks (own_first_files): both must decode the same way.
+        const AVCodecParameters* have = output->streams[mapped]->codecpar;
+        const AVCodecParameters* next = source->codecpar;
+        if (have->extradata_size != next->extradata_size ||
+            (have->extradata_size > 0 && std::memcmp(have->extradata, next->extradata, have->extradata_size) != 0)) {
+          error = "the chunks do not share one stream layout";
+          break;
+        }
       }
-      map[index] = static_cast<int>(mapped++);
+      map[static_cast<size_t>(index)] = static_cast<int>(mapped++);
     }
     if (!error.empty()) break;
     if (mapped == 0 || mapped != output->nb_streams) {
       error = "the chunks do not share one stream layout";
       break;
+    }
+    // The backup copy stands in for output track 1 over some stretches: both inputs feed that one stream.
+    int mix_input = -1, spare_input = -1;
+    if (remap_audio && spare_spans && !spare_spans->empty() && spare_track > 0 &&
+        static_cast<size_t>(spare_track) < audio_streams.size() && (*audio_map)[0] == 0) {
+      mix_input = audio_streams[0];
+      spare_input = audio_streams[static_cast<size_t>(spare_track)];
+      const AVCodecParameters* mix = input.format->streams[mix_input]->codecpar;
+      const AVCodecParameters* spare = input.format->streams[spare_input]->codecpar;
+      if (map[static_cast<size_t>(mix_input)] < 0 || map[static_cast<size_t>(spare_input)] >= 0 ||
+          mix->extradata_size != spare->extradata_size ||
+          (mix->extradata_size > 0 && std::memcmp(mix->extradata, spare->extradata, mix->extradata_size) != 0)) {
+        error = "the backup audio track cannot be joined to the main one";
+        break;
+      }
+      map[static_cast<size_t>(spare_input)] = map[static_cast<size_t>(mix_input)];
     }
 
     if (!header_written) {
@@ -708,18 +1023,29 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
       }
       header_written = true;
       last_dts.assign(output->nb_streams, INT64_MIN);
+      written_end.assign(output->nb_streams, INT64_MIN);
     }
 
     const bool last_file = file_index + 1 == files.size();
     const double cut = file_index == 0 ? std::max(start_in_first, 0.0) : 0.0;
     if (cut > 0.0) av_seek_frame(input.format, -1, static_cast<int64_t>(cut * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
     const int video = av_find_best_stream(input.format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    // The nominal frame interval, used only for a video packet whose container duration is
+    // missing: that packet's presentation end is still its pts plus one interval.
+    double video_frame_seconds = 0.0;
+    if (video >= 0) {
+      const AVRational rate = input.format->streams[video]->avg_frame_rate.num > 0
+                                  ? input.format->streams[video]->avg_frame_rate
+                                  : input.format->streams[video]->r_frame_rate;
+      if (rate.num > 0 && rate.den > 0) video_frame_seconds = static_cast<double>(rate.den) / rate.num;
+    }
 
     // `origin` is the file time that lands at `cursor`: the first video keyframe read, so the joined
     // file starts, and continues at every seam, on a frame that decodes by itself.
     bool have_origin = false;
     double origin = 0.0;
     double file_end = 0.0;
+    double video_end = 0.0;
     while (av_read_frame(input.format, packet) >= 0) {
       const int target_index = map[packet->stream_index];
       AVStream* source = input.format->streams[packet->stream_index];
@@ -741,7 +1067,11 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
         continue;
       }
       const double packet_seconds = packet->duration > 0 ? packet->duration * av_q2d(source->time_base) : 0.0;
-      if (last_file && at >= end_in_last) {
+      // Video arrives in decode order: a reference frame past the out point is still needed by an
+      // in-range B frame written after it, so cut on decode time and keep every chosen frame.
+      const double decode_seconds = packet->dts != AV_NOPTS_VALUE ? packet->dts * av_q2d(source->time_base)
+                                                                  : std::numeric_limits<double>::quiet_NaN();
+      if (last_file && copy_packet_past_end(is_video && mp4, at, decode_seconds, end_in_last)) {
         av_packet_unref(packet);
         if (is_video || video < 0) break;
         continue;
@@ -760,13 +1090,28 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
         av_packet_unref(packet);
         continue;
       }
+      const bool spliced = spare_input >= 0 && (packet->stream_index == mix_input || packet->stream_index == spare_input);
+      if (spliced && in_spare_spans(*spare_spans, static_cast<int64_t>((at - origin) * 1000.0)) !=
+                         (packet->stream_index == spare_input)) {
+        av_packet_unref(packet);
+        continue;
+      }
       file_end = std::max(file_end, at - origin + packet_seconds);
+      if (is_video) {
+        const double span = packet_seconds > 0.0 ? packet_seconds : video_frame_seconds;
+        video_end = std::max(video_end, at - origin + span);
+      }
       const int64_t shift = static_cast<int64_t>(std::llround((cursor - origin) / av_q2d(source->time_base)));
       if (packet->pts != AV_NOPTS_VALUE) packet->pts += shift;
       if (packet->dts != AV_NOPTS_VALUE) packet->dts += shift;
       AVStream* target = output->streams[target_index];
       packet->stream_index = target_index;
       av_packet_rescale_ts(packet, source->time_base, target->time_base);
+      if ((video_aligned_seams || spliced) && !is_video && packet->pts != AV_NOPTS_VALUE &&
+          join_audio_overlapped(packet->pts, packet->duration, written_end[static_cast<size_t>(target_index)])) {
+        av_packet_unref(packet);
+        continue;
+      }
       // Matroska stores no decode times, so a chunk's first keyframe comes back without one; and rounding
       // at a seam must never make a stream step backwards. Either way the packet gets a decode time just
       // after the stream's previous one, and never after its own presentation time.
@@ -778,6 +1123,7 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
       if (packet->pts != AV_NOPTS_VALUE && packet->pts < packet->dts) packet->pts = packet->dts;
       previous = packet->dts;
       if (packet->duration < 0) packet->duration = 0;
+      written_end[static_cast<size_t>(target_index)] = packet->dts + packet->duration;
       packet->pos = -1;
       const int written = av_interleaved_write_frame(output, packet);
       av_packet_unref(packet);
@@ -786,7 +1132,15 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
         break;
       }
     }
-    cursor += file_end;
+    // Decode references can outlive the selected range. Include earlier chunks in the output clock.
+    if (mp4 && last_file && have_origin && file_end > end_in_last - origin)
+      presentation_limit = cursor + (end_in_last - origin);
+    // A video-aligned seam (a Timeline save) advances by this file's video end: the longest
+    // stream end is its container end, and an audio tail packetized past the last frame would
+    // leave that much of a hole before the next file's first frame. Every stream still shifts
+    // by the same cursor, so a tail packet is kept and A/V sync inside the file is untouched;
+    // the next file's first audio packet lands just after it under the monotonic-DTS rule below.
+    cursor += join_cursor_advance(video_end, file_end, video_aligned_seams);
   }
 
   bool ok = false;
@@ -800,6 +1154,8 @@ bool concat_files(const std::vector<std::string>& requested_files, const std::st
   if (packet) av_packet_free(&packet);
   if (output->pb) avio_closep(&output->pb);
   avformat_free_context(output);
+  if (ok && presentation_limit > 0.0)
+    ok = mp4_head_trim(output_path, 0.0, error, presentation_limit);
   if (!ok) std::remove(output_path.c_str());
   return ok;
 }
@@ -1015,6 +1371,8 @@ int run_media_join(const std::string& spec_path) {
     return 3;
   };
   JoinAudioLayout joined;
+  std::vector<AudioLayout> run_layouts;
+  size_t run_from = 0;
   if (request.carry_audio_labels) {
     // The files the copy will really join: media_concat keeps the run that shares the last file's stream
     // and drops what came before a settings change (trailing_compatible_run). The labels describe that
@@ -1039,35 +1397,60 @@ int run_media_join(const std::string& spec_path) {
       signatures.push_back(signature);
       audio_streams.push_back(streams);
     }
-    const size_t from = trailing_compatible_run(signatures, true);
-    std::vector<AudioLayout> layouts;
-    layouts.reserve(request.files.size() - from);
-    for (size_t i = from; i < request.files.size(); ++i) {
-      layouts.push_back(read_audio_layout(request.files[i], audio_streams[i]));
+    run_from = trailing_compatible_run(signatures, true);
+    run_layouts.reserve(request.files.size() - run_from);
+    for (size_t i = run_from; i < request.files.size(); ++i) {
+      run_layouts.push_back(read_audio_layout(request.files[i], audio_streams[i]));
     }
-    joined = join_audio_layout(layouts);
+    joined = join_audio_layout(run_layouts);
     // Refused before anything is written: a file already at the output belongs to someone else and stays.
     if (!joined.error.empty()) return refuse(joined.error);
   }
 
+  // The join's own spare decision: the spare copy in the joined layout is used only when the run recorded
+  // a leak inside the range copied and nothing forbids it (audio_layout.h: decide_join_spare). A non-empty
+  // request audio map (a recording remux) is used as given and nothing is decided here.
+  SpareDecision join_spare;
+  const bool join_has_spare =
+      request.carry_audio_labels && joined.carries && request.audio_map.empty() &&
+      join_spare_decision(joined.layout, run_layouts, run_from, request.start_in_first_seconds,
+                          request.end_in_last_seconds, join_spare);
+
   double first_keyframe = -1.0;
   size_t dropped_head = 0;
+  const std::vector<int>* audio_map = nullptr;
+  if (!request.audio_map.empty()) audio_map = &request.audio_map;
+  else if (join_has_spare && !join_spare.map.empty()) audio_map = &join_spare.map;
+  std::vector<std::string> own_first;
+  for (size_t i = 0; join_has_spare && i < join_spare.keep_own.size(); ++i) {
+    if (join_spare.keep_own[i]) own_first.push_back(request.files[run_from + i]);
+  }
   // A frame-rate change (the encoder controller's divisor, a person's own setting) is joined, rescaled, as a replay save across
   // a swap is; only a change the copy cannot carry (codec, size, sound) keeps the part that holds the range's end.
   const bool ok = media_concat(request.files, request.output, request.start_in_first_seconds,
-                               request.end_in_last_seconds, error, &first_keyframe, &dropped_head, true);
+                               request.end_in_last_seconds, error, &first_keyframe, &dropped_head, true, audio_map,
+                               request.video_aligned_seams, &own_first, request.spare_track, &request.spare_spans);
   result.set("ok", Json(ok));
   result.set("error", Json(ok ? std::string() : error));
   result.set("first_keyframe", Json(first_keyframe));
   result.set("dropped_head", Json(static_cast<int64_t>(dropped_head)));
+  if (join_has_spare && !join_spare.missed.empty()) {
+    Json missed = Json::array();
+    for (const std::string& name : join_spare.missed) missed.push(Json(name));
+    result.set("missed", std::move(missed));
+  }
   // A finished join the caller publishes carries the layout decided above, and only now that the writer
   // has let go: identical layouts are carried, aggregates with different lanes get one honest positional
   // layout, and an import join carries none.
   if (ok && request.carry_audio_labels) {
     if (!joined.carries) {
       remove_audio_layout(request.output);
-    } else if (!write_audio_layout(request.output, joined.layout)) {
-      BX_LOG_WARN("the audio track labels for the joined file %s were not written", request.output.c_str());
+    } else {
+      const AudioLayout labeled =
+          join_has_spare ? layout_after_spare(joined.layout, join_spare) : joined.layout;
+      if (!write_audio_layout(request.output, labeled)) {
+        BX_LOG_WARN("the audio track labels for the joined file %s were not written", request.output.c_str());
+      }
     }
   }
 

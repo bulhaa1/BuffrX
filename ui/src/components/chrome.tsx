@@ -39,12 +39,12 @@ export function WindowKeys({ maximise = true, onClose = close }: { maximise?: bo
   return (
     <>
       <div className="mx-1.5 h-4 w-px bg-line" />
-      <IconButton icon="minus" label="Minimise" className={window.__BUFFRX_EMBEDDED ? '!h-8 !w-9' : undefined} onPress={() => void minimise()} />
-      {maximise && <IconButton icon="square" label="Maximise" size={13} onPress={() => void toggleMaximise()} />}
+      <IconButton icon="minus" label="Minimise" className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} onPress={() => void minimise()} />
+      {maximise && <IconButton icon="square" label="Maximise" className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} size={13} onPress={() => void toggleMaximise()} />}
       {window.__BUFFRX_EMBEDDED ? (
         <Tip label="Back">
           <AriaButton aria-label="Back" onPress={onClose} className="flex h-8 min-w-16 items-center justify-center px-3 text-[14px] font-bold text-muted outline-none data-[hovered]:bg-raised data-[hovered]:text-ink data-[focus-visible]:outline data-[focus-visible]:outline-2 data-[focus-visible]:outline-accent">
-            BACK
+            <Icon name="chevronLeft" size={14} />BACK
           </AriaButton>
         </Tip>
       ) : (

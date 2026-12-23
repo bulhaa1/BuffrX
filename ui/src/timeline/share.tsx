@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { ClipThumb } from '../components/thumb'
 import { call, mediaUrl, onEngine } from '../lib/bridge'
 import { fromEngine } from '../lib/convert'
 import { bytes, duration, stem } from '../lib/format'
+import './share.css'
 
 interface Job {
   id: string; state: string; progress: number; error?: string; destination?: string; sourceBytes: number; bytes: number
@@ -30,6 +32,8 @@ function ShareSheet({ file, close, pending }: { file: string; close: () => void;
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  // This browser cannot draw the clip (HEVC): it loads with no picture size, or not at all.
+  const [still, setStill] = useState(false)
   const dialog = useRef<HTMLDivElement>(null)
   const mounted = useRef(true)
   const jobId = useRef('')
@@ -146,22 +150,25 @@ function ShareSheet({ file, close, pending }: { file: string; close: () => void;
   })
   return <div className="timeline-share-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close() }}>
     <div ref={dialog} className="timeline-share" role="dialog" aria-modal="true" aria-labelledby="timeline-share-title" tabIndex={-1}>
-      <header><strong id="timeline-share-title">Share {image ? 'image' : 'clip'}</strong><button onClick={close}>Close</button></header>
-      <div className="timeline-share-picture">{image ? <img src={mediaUrl(file)} alt="" /> : <video src={mediaUrl(file)} muted autoPlay loop playsInline />}</div>
-      <div className="timeline-share-name" title={stem(file)}>{stem(file)}</div>
-      {job && <div className="timeline-share-meta">{job.duration > 0 ? `${duration(job.duration)} · ` : ''}{bytes(job.sourceBytes)}</div>}
-      <div className="timeline-share-tabs"><button aria-pressed={tab === 'link'} onClick={() => setTab('link')}>BuffrX link</button><button aria-pressed={tab === 'discord'} onClick={() => setTab('discord')}>Discord</button></div>
+      <strong id="timeline-share-title">Share {image ? 'image' : 'clip'} //</strong>
+      <div className="timeline-share-picture">
+        {image ? <img src={mediaUrl(file)} alt="" /> : still ? <ClipThumb file={file} className="timeline-share-still" /> : <video src={mediaUrl(file)} muted autoPlay loop playsInline onError={() => setStill(true)} onLoadedMetadata={(event) => { if (!event.currentTarget.videoWidth) setStill(true) }} />}
+        {job && job.duration > 0 && <span>{duration(job.duration)}</span>}
+      </div>
+      <div className="timeline-share-name"><strong title={stem(file)}>{stem(file)}</strong><span>{job ? bytes(job.sourceBytes) : ''}</span></div>
+      <div className="timeline-share-seg"><button aria-pressed={tab === 'link'} onClick={() => setTab('link')}>BuffrX link</button><button aria-pressed={tab === 'discord'} onClick={() => setTab('discord')}>Copy / Discord</button></div>
       {tab === 'link' ? <div className="timeline-share-content">
-        {link ? <><strong>Live · {link.watching ? `${link.watching} watching` : `${link.viewers} downloads`}</strong><span>Expires {new Date(link.expires * 1000).toLocaleString()}</span><input aria-label="BuffrX link" readOnly value={link.url} onFocus={(event) => event.currentTarget.select()} /></> : <><label>Link lasts <select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))}><option value={60}>1 hour</option><option value={240}>4 hours</option><option value={720}>12 hours</option><option value={1440}>24 hours</option></select></label><p>Your friend opens it in BuffrX. Full quality, sent from this PC.</p></>}
+        {link
+          ? <><strong>Live · {link.watching ? `${link.watching} watching` : `${link.viewers} downloads`}</strong><p>Expires {new Date(link.expires * 1000).toLocaleString()}</p><input aria-label="BuffrX link" readOnly value={link.url} onFocus={(event) => event.currentTarget.select()} /></>
+          : <><span className="timeline-share-head">Link lasts</span><div className="timeline-share-seg">{[[60, '1 h'], [240, '4 h'], [720, '12 h'], [1440, '24 h']].map(([value, text]) => <button key={value} aria-pressed={minutes === value} onClick={() => setMinutes(Number(value))}>{text}</button>)}</div><p>Your friend needs BuffrX installed to open it.</p></>}
       </div> : <div className="timeline-share-content">
-        <label><input type="checkbox" checked={fit} disabled={busy || job?.state === 'posting'} onChange={(event) => setFit(event.target.checked)} /> Shrink for Discord</label>
-        <label>Upload limit <select value={limit ?? 20} disabled={!fit || busy || job?.state === 'posting'} onChange={(event) => setLimit(Number(event.target.value))}>{[20, 50, 100, 500, ...(limit && ![20, 50, 100, 500].includes(limit) ? [limit] : [])].map((size) => <option key={size} value={size}>{size} MB</option>)}</select></label>
-        <p role="status">{!job ? 'Checking the file…' : job.state === 'fitting' ? `Preparing ${Math.round(job.progress * 100)}%` : job.state === 'posting' ? job.progress >= 1 ? 'Upload sent. Waiting for Discord to confirm.' : `Uploading to ${job.destination}: ${Math.round(job.progress * 100)}%` : job.state === 'posted' ? `Posted to ${job.destination}. Discord confirmed the post.` : job.error ? `Post: ${job.error}` : job.state === 'failed' ? 'Could not prepare this file.' : fit && !job.planCopy ? `Prepared to fit ${limit} MB.` : 'The file will be sent as it is.'}</p>
+        <label><input type="checkbox" checked={fit} disabled={busy || job?.state === 'posting'} onChange={(event) => setFit(event.target.checked)} /> Shrink for Discord<select aria-label="Upload limit" value={limit ?? 20} disabled={!fit || busy || job?.state === 'posting'} onChange={(event) => setLimit(Number(event.target.value))}>{[20, 50, 100, 500, ...(limit && ![20, 50, 100, 500].includes(limit) ? [limit] : [])].map((size) => <option key={size} value={size}>{size} MB</option>)}</select></label>
+        <p role="status">{!job ? 'Checking the file…' : job.state === 'fitting' ? `Preparing ${Math.round(job.progress * 100)}%` : job.state === 'posting' ? job.progress >= 1 ? 'Upload sent. Waiting for Discord to confirm.' : `Uploading to ${job.destination}: ${Math.round(job.progress * 100)}%` : job.state === 'posted' ? `Posted to ${job.destination}. Discord confirmed the post.` : job.error ? `Post: ${job.error}` : job.state === 'failed' ? 'Could not prepare this file.' : fit && !job.planCopy ? `Made to fit ${limit} MB.` : 'It goes as it is.'}</p>
         {hooks.length > 0 && <><label>Server <select value={webhookId} disabled={job?.state === 'posting'} onChange={(event) => setWebhookId(event.target.value)}>{hooks.map((hook) => <option key={hook.id} value={hook.id}>{hook.name}</option>)}</select></label><input aria-label="Discord message" placeholder="Message (optional)" value={message} maxLength={300} onChange={(event) => setMessage(event.target.value)} /></>}
-        {!hooks.length && <p>Set a Discord webhook in Settings to post directly. You can still copy the file.</p>}
+        {!hooks.length && <p>Set a Discord webhook in Settings to post directly.</p>}
       </div>}
-      {error && <p className="timeline-share-error" role="alert">{error}</p>}{notice && <p className="timeline-share-notice" role="status">{notice}</p>}
-      <footer>{tab === 'link' ? <>{link && <button disabled={busy} onClick={stop}>Stop link</button>}<button className="primary" disabled={busy} onClick={copyLink}>{busy ? 'Making…' : 'Copy link'}</button></> : <><button disabled={busy || (job?.state !== 'ready' && job?.state !== 'posted')} onClick={copyFile}>Copy {image ? 'image' : 'clip'}</button>{hooks.length > 0 && <button className="primary" disabled={busy || (job?.state !== 'ready' && job?.state !== 'posted') || !job.fitsLimit} onClick={post}>{job?.state === 'posting' ? 'Posting…' : job?.state === 'posted' ? 'Post again' : 'Post to Discord'}</button>}</>}</footer>
+      {error && <p className="timeline-share-error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
+      <footer><button onClick={close}>Close</button>{tab === 'link' ? <>{link && <button disabled={busy} onClick={stop}>Stop link</button>}<button className="primary" disabled={busy} onClick={copyLink}>{busy ? 'Making…' : 'Copy link'}</button></> : <><button className={hooks.length ? undefined : 'primary'} disabled={busy || (job?.state !== 'ready' && job?.state !== 'posted')} onClick={copyFile}>Copy {image ? 'image' : 'clip'}</button>{hooks.length > 0 && <button className="primary" disabled={busy || (job?.state !== 'ready' && job?.state !== 'posted') || !job.fitsLimit} onClick={post}>{job?.state === 'posting' ? 'Posting…' : job?.state === 'posted' ? 'Post again' : 'Post to Discord'}</button>}</>}</footer>
     </div>
   </div>
 }

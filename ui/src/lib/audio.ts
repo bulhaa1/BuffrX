@@ -13,14 +13,23 @@
 // the preview then monitors the sources alone (never the mix as well, which would double every sound),
 // and the export rebuilds track 1 so an ordinary player hears the edit.
 
-export type AudioRole = 'mix' | 'desktop' | 'microphone' | 'application' | 'combined' | 'empty' | 'track' | ''
+export type AudioRole = 'mix' | 'desktop' | 'microphone' | 'application' | 'isolated' | 'combined' | 'empty' | 'track' | ''
+
+const AUDIO_ROLES: ReadonlySet<string> = new Set<AudioRole>([
+  'mix', 'desktop', 'microphone', 'application', 'isolated', 'combined', 'empty', 'track', '',
+])
+
+/** Preserve the engine's known audio roles, including separate-only tracks; anything else is an import track. */
+export function audioRoleFromEngine(raw: unknown): AudioRole {
+  return typeof raw === 'string' && AUDIO_ROLES.has(raw) ? (raw as AudioRole) : 'track'
+}
 
 /** One audio track of a source, as the engine reports it and the editor holds it. */
 export interface AudioTrack {
   index: number
   channels: number
   title: string
-  role: string
+  role: AudioRole
   sources: string[]
 }
 
@@ -31,22 +40,47 @@ export interface AudioLayout {
   aggregate: boolean
   /** Every source of the mix is exactly one of the tracks after it. */
   complete: boolean
+  /** Track 1 was made from the backup copy: it also holds sound no track has. Kept as recorded until a
+   *  level is edited; an edit rebuilds it from the tracks, which leaves that sound out. */
+  backup: boolean
 }
+
+/** The marker a mix made from the backup copy carries among its sources (src/engine/audio_layout.cpp). */
+export const BACKUP_SOURCE = 'spare'
 
 /** What the sidecar says about a file, judged the same way the engine judges it before an export. */
 export function audioLayout(tracks: AudioTrack[]): AudioLayout {
   const aggregate = tracks.length > 1 && tracks[0]?.role === 'mix'
   let complete = false
+  const backup = aggregate && tracks[0].sources.includes(BACKUP_SOURCE)
   if (aggregate) {
-    const mix = tracks[0].sources
+    const mix = tracks[0].sources.filter((source) => source !== BACKUP_SOURCE)
     const rest = tracks.slice(1)
+    const stems = rest.filter((track) => track.role !== 'isolated')
+    const isolated = rest.filter((track) => track.role === 'isolated')
+    // Separate-only tracks must hold their own sources and never claim a source of the mix. They are
+    // excluded from the stem count: the mix is rebuilt from the ordinary stems alone.
+    const isolatedValid = isolated.every((track) =>
+      track.sources.length > 0 && track.sources.every((source) => source.length > 0 && !mix.includes(source)))
     complete =
+      isolatedValid &&
       mix.length > 0 &&
-      rest.every((track) => track.sources.every((source) => mix.includes(source))) &&
+      stems.every((track) => track.sources.every((source) => mix.includes(source))) &&
       // Counted, not just present: one source listed twice on one track is not a decomposition either.
-      mix.every((source) => rest.reduce((n, track) => n + track.sources.filter((one) => one === source).length, 0) === 1)
+      mix.every((source) => stems.reduce((n, track) => n + track.sources.filter((one) => one === source).length, 0) === 1)
   }
-  return { buffrx: tracks.some((track) => track.role !== 'track' && track.role !== ''), aggregate, complete }
+  return { buffrx: tracks.some((track) => track.role !== 'track' && track.role !== ''), aggregate, complete, backup }
+}
+
+/** True while a backup-copy mix should play as recorded: nothing that reaches the file has changed and no
+ *  track is being listened to alone. The first edit switches the preview to the tracks the export rebuilds. */
+export function backupPlaysAsRecorded(layout: AudioLayout, edited: boolean, solo: readonly boolean[]): boolean {
+  return layout.backup && layout.complete && !edited && !solo.some(Boolean)
+}
+
+/** Each track by ordinal: true for a separate-only track that normal playback leaves out. */
+export function isolatedTracks(tracks: AudioTrack[]): boolean[] {
+  return tracks.map((track) => track.role === 'isolated')
 }
 
 /**
@@ -56,12 +90,18 @@ export function audioLayout(tracks: AudioTrack[]): AudioLayout {
  * mix for a BuffrX recording, an independent track for an import. Two clips with the same number of
  * tracks can still disagree there, and the engine refuses that join; saying so here keeps the export
  * from starting (src/engine/audio_layout.h, join_audio_layout).
+ *
+ * Separate-only tracks are positional too: two aggregate clips may only join when their isolated roles
+ * sit at the same ordinals. Otherwise a lane's meaning changes between the clips.
  */
-export function joinSoundProblem(clips: { audio: AudioTrack[] }[]): '' | 'tracks' | 'kinds' {
+export function joinSoundProblem(clips: { audio: AudioTrack[] }[]): '' | 'tracks' | 'kinds' | 'isolated' {
   if (clips.length < 2) return ''
   if (new Set(clips.map((clip) => clip.audio.length)).size > 1) return 'tracks'
   const aggregates = clips.filter((clip) => audioLayout(clip.audio).aggregate).length
-  return aggregates > 0 && aggregates < clips.length ? 'kinds' : ''
+  if (aggregates > 0 && aggregates < clips.length) return 'kinds'
+  const isolatedPlacement = clips.map((clip) => clip.audio.map((track) => (track.role === 'isolated' ? '1' : '0')).join(''))
+  if (new Set(isolatedPlacement).size > 1) return 'isolated'
+  return ''
 }
 
 /** One stored overall level, clamped to the range the engine's own gains accept. */
@@ -84,15 +124,27 @@ export function exportGains(volumes: number[], muted: boolean[], tracks: number,
  *  mute or by solo on every track it does not carry. A mute is an edit and stays the final word, so
  *  soloing a muted track does not quietly play it. Exiting solo restores every track's stored mute and
  *  level unchanged. A derived mix's own row carries the overall level too, because it is what plays
- *  before the source copies are ready. */
-export function monitorGains(volumes: number[], muted: boolean[], solo: boolean[], tracks: number, derivedMix = false, master = 1): number[] {
+ *  before the source copies are ready. Separate-only tracks are heard only while explicitly soloed.
+ */
+export function monitorGains(
+  volumes: number[],
+  muted: boolean[],
+  solo: boolean[],
+  tracks: number,
+  derivedMix = false,
+  master = 1,
+  isolated: readonly boolean[] = [],
+): number[] {
   const anySolo = solo.some(Boolean)
   const level = overallLevel(master)
   return Array.from({ length: tracks }, (_, i) => {
     // A derived mix is an output, not a source to silence when one of its sources is soloed.
     if (derivedMix && i === 0) return level
+    if (muted[i]) return 0
     const gain = Math.min(4, Math.max(0, volumes[i] ?? 1))
-    if (muted[i] || (anySolo && !solo[i])) return 0
+    // A separate-only track stays out of normal playback; solo auditions it in the preview.
+    if (isolated[i]) return solo[i] ? Math.min(4, gain * level) : 0
+    if (anySolo && !solo[i]) return 0
     return Math.min(4, gain * level)
   })
 }
@@ -135,9 +187,9 @@ export type MonitorMode =
   /** An aggregate mix that cannot be rebuilt: the mix alone, so nothing is dropped. */
   | 'mix'
 
-export function monitorMode(layout: AudioLayout, tracks: number): MonitorMode {
+export function monitorMode(layout: AudioLayout, tracks: number, asRecorded = false): MonitorMode {
   if (tracks <= 1) return 'element'
-  if (layout.aggregate) return layout.complete ? 'isolated' : 'mix'
+  if (layout.aggregate) return layout.complete && !asRecorded ? 'isolated' : 'mix'
   return 'streams'
 }
 
@@ -167,13 +219,15 @@ export function extraTracks(mode: MonitorMode, tracks: number): number[] {
 export function trackName(track: AudioTrack | undefined, index: number): string {
   if (!track) return `Track ${index + 1}`
   if (track.role === 'mix') return 'Combined'
+  if (track.sources.length === 1 && track.sources[0] === BACKUP_SOURCE) return 'Backup copy'
   const title = (track.title ?? '').replace(/^BuffrX\s+/i, '').trim()
   // A combined track whose only title is the writer's ordinal placeholder is the combined output, not
   // a source called "Track 3"; a real title on it still wins.
   if (track.role === 'combined' && (!title || /^Track \d+$/i.test(title))) return 'Combined'
-  if (title) return title
+  // The Desktop group is called Sound wherever a person reads it; older clips carry the old title.
+  if (title) return track.role === 'desktop' && /^desktop$/i.test(title) ? 'Sound' : title
   switch (track.role) {
-    case 'desktop': return 'Desktop'
+    case 'desktop': return 'Sound'
     case 'microphone': return 'Microphone'
     case 'application': return 'Application'
     case 'combined': return 'Combined'
@@ -210,8 +264,9 @@ export interface AudioRow {
   index: number
   /** A normal track with its own controls; `derived` is the mix that follows its sources; `locked` is a
    *  track of an aggregate mix that cannot be rebuilt, so no level reaches the export - the mix itself is
-   *  locked too, because the engine refuses a gain change on any track of such a file. */
-  kind: 'source' | 'derived' | 'locked'
+   *  locked too, because the engine refuses a gain change on any track of such a file; `isolated` is a
+   *  separate-only track kept out of Combined and normal playback but still editable and exported. */
+  kind: 'source' | 'derived' | 'locked' | 'isolated'
 }
 
 /** The tracks a file's mixer names, in the file's own order. The derived mix is kept as its own row so
@@ -222,16 +277,18 @@ export function audioRows(tracks: AudioTrack[], layout: AudioLayout): AudioRow[]
     if (track.role === 'empty') return []
     if (index === 0 && mixIsDerived(layout)) return [{ track, index, kind: 'derived' as const }]
     if (trackIsLocked(layout)) return [{ track, index, kind: 'locked' as const }]
+    if (track.role === 'isolated') return [{ track, index, kind: 'isolated' as const }]
     return [{ track, index, kind: 'source' as const }]
   })
 }
 
 /** The rows whose sound is actually heard, so the timeline draws each audible stream once: the sources
- *  when the mix is derived, the mix alone when it cannot be rebuilt, every track otherwise. */
-export function audibleRows(tracks: AudioTrack[], layout: AudioLayout): AudioRow[] {
+ *  when the mix is derived, the mix alone when it cannot be rebuilt, every track otherwise. Isolated
+ *  lanes remain visible so their waveform stays on screen; their preview gain is zero unless soloed. */
+export function audibleRows(tracks: AudioTrack[], layout: AudioLayout, asRecorded = false): AudioRow[] {
   const rows = audioRows(tracks, layout)
-  if (trackIsLocked(layout)) return rows.filter((row) => row.index === 0)
-  return rows.filter((row) => row.kind === 'source')
+  if (trackIsLocked(layout) || asRecorded) return rows.filter((row) => row.index === 0)
+  return rows.filter((row) => row.kind === 'source' || row.kind === 'isolated')
 }
 
 /**
@@ -264,6 +321,7 @@ const LEVEL_WHEEL_STEP = 5
 /** A notch is at most two steps, and no gesture banks more than two notches of scroll. */
 const WHEEL_MAX_NOTCHES = 2
 const WHEEL_CARRY_LIMIT = WHEEL_MAX_NOTCHES * WHEEL_NOTCH
+const WHEEL_SLACK = 0.01
 
 /**
  * What one wheel event does to a level, in the percentages the fader shows. A mouse reports a notch as
@@ -277,10 +335,11 @@ export function wheelLevel(value: number, carried: number, deltaY: number, delta
   const pixels = deltaMode === 1 ? (deltaY * WHEEL_NOTCH) / 3 : deltaMode === 2 ? deltaY * WHEEL_NOTCH : deltaY
   const sum = Math.max(-WHEEL_CARRY_LIMIT, Math.min(WHEEL_CARRY_LIMIT, carried + pixels))
   // A whole notch in one event is not banked: 120 px and 100 px are both one turn of the wheel.
-  const whole = Math.abs(pixels) >= WHEEL_NOTCH
+  // A scaled display reports a notch as 99.99999 px: a hair short of a notch still counts as one.
+  const whole = Math.abs(pixels) >= WHEEL_NOTCH - WHEEL_SLACK
   const notches = whole
     ? Math.max(-WHEEL_MAX_NOTCHES, Math.min(WHEEL_MAX_NOTCHES, Math.round(pixels / WHEEL_NOTCH)))
-    : Math.trunc(sum / WHEEL_NOTCH)
+    : Math.trunc((sum + Math.sign(sum) * WHEEL_SLACK) / WHEEL_NOTCH)
   const next = Math.min(200, Math.max(0, value - notches * LEVEL_WHEEL_STEP))
   // A notch turned against the end of the fader is spent, not banked: the first notch back must answer.
   const rest = whole || (next === value && notches !== 0) ? 0 : sum - notches * WHEEL_NOTCH

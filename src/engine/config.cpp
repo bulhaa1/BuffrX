@@ -1,9 +1,12 @@
 #include "config.h"
+#include "audio_router.h"
 #include "audio_routing.h"
 #include "encoder_settings.h"
 #include "game_watch.h"
+#include "library_layout.h"
 #include "media_math.h"
 #include "performance.h"
+#include "sound_sets.h"
 #include "themes.h"
 
 #include <windows.h>
@@ -11,9 +14,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <set>
 
 #include "../shared/files.h"
 #include "../shared/log.h"
@@ -135,6 +141,8 @@ Json audio_prefs_to_json(const std::map<std::string, AutoAudioPref>& prefs) {
     entry.set("volume", Json(auto_volume(pref.volume)));
     entry.set("muted", Json(pref.muted));
     entry.set("excluded", Json(pref.excluded));
+    entry.set("place", Json(pref.place));
+    entry.set("pinned", Json(pref.pinned));
     out.set(key, entry);
   }
   return out;
@@ -150,6 +158,11 @@ void audio_prefs_from_json(const Json& json, std::map<std::string, AutoAudioPref
     if (value.has("volume")) pref.volume = auto_volume(value["volume"].as_double(pref.volume));
     if (value.has("muted")) pref.muted = value["muted"].as_bool(pref.muted);
     if (value.has("excluded")) pref.excluded = value["excluded"].as_bool(pref.excluded);
+    if (value.has("place")) {
+      const std::string place = value["place"].as_string();
+      pref.place = place == "own" || place == "desktop" || place == "selected" ? place : "";
+    }
+    if (value.has("pinned")) pref.pinned = value["pinned"].as_bool(pref.pinned);
   }
 }
 
@@ -166,10 +179,652 @@ void seed_audio_apps_prefs(const std::vector<AudioApp>& apps, std::map<std::stri
   }
 }
 
+std::string mixer_lower(std::string text) {
+  for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return text;
+}
+
+std::string mixer_trim_lower(std::string text) {
+  size_t first = 0;
+  while (first < text.size() && std::isspace(static_cast<unsigned char>(text[first]))) ++first;
+  size_t last = text.size();
+  while (last > first && std::isspace(static_cast<unsigned char>(text[last - 1]))) --last;
+  return mixer_lower(text.substr(first, last - first));
+}
+
+bool mixer_kind_known(const std::string& raw) {
+  const std::string kind = mixer_trim_lower(raw);
+  return kind == "output" || kind == "input" || kind == "app" || kind == "game" || kind == "auto" ||
+         kind == "desktop";
+}
+
+double mixer_volume_value(double value) {
+  if (!std::isfinite(value)) return 1.0;
+  return std::clamp(value, 0.0, 1.0);
+}
+
+int mixer_threshold_value(double value) {
+  if (!std::isfinite(value)) return -60;
+  const double rounded = std::clamp(std::round(value), -2147483648.0, 2147483647.0);
+  return static_cast<int>(rounded);
+}
+
+int mixer_track_value(double value) {
+  if (!std::isfinite(value)) return -1;
+  const int track = static_cast<int>(std::llround(std::clamp(value, -1000.0, 1000.0)));
+  if (track == -1 || track == 0 || (track >= 2 && track <= 6)) return track;
+  return -1;
+}
+
+std::string unique_mixer_id(const std::set<std::string>& used, const std::string& base) {
+  for (int suffix = 1; suffix < 1000; ++suffix) {
+    const std::string candidate = base + "-" + std::to_string(suffix);
+    if (used.count(candidate) == 0) return candidate;
+  }
+  return base + "-1";
+}
+
+std::vector<MixerSource> default_mixer_sources_impl() {
+  MixerSource desktop;
+  desktop.id = "desktop-1";
+  desktop.kind = "desktop";
+  desktop.name = "Desktop";
+  desktop.enabled = true;
+  desktop.muted = false;
+  desktop.volume = 1.0;
+  desktop.threshold_db = -60;
+  desktop.track = -1;
+  MixerSource input;
+  input.id = "input-1";
+  input.kind = "input";
+  input.device_id = "default";
+  input.name = "Microphone";
+  input.enabled = false;
+  input.muted = false;
+  input.volume = 1.0;
+  input.threshold_db = -60;
+  input.track = -1;
+  return {desktop, input};
+}
+
+// Parses the stored/patched `audio_sources` array defensively. A live patch is validated strictly by
+// valid_mixer_sources before this runs; a hand-edited stored file is clamped and kept usable instead of
+// breaking the engine. Missing fields take the MixerSource defaults.
+void mixer_sources_from_json(const Json& array, std::vector<MixerSource>& out) {
+  if (!array.is_array()) return;
+  std::vector<MixerSource> parsed;
+  std::set<std::string> used_ids;
+  std::set<int> used_device_tracks;
+  for (const Json& item : array.items()) {
+    if (!item.is_object()) continue;
+    MixerSource source;
+    source.kind = mixer_trim_lower(item["kind"].as_string());
+    if (!mixer_kind_known(source.kind)) continue;
+    source.id = item["id"].as_string();
+    if (source.id.empty() || used_ids.count(source.id) != 0) {
+      source.id = unique_mixer_id(used_ids, source.kind);
+    }
+    used_ids.insert(source.id);
+    source.device_id = item["device_id"].as_string();
+    source.exe = item["exe"].as_string();
+    source.window = item["window"].as_string();
+    source.name = item["name"].as_string();
+    source.enabled = item.has("enabled") ? item["enabled"].as_bool(true) : true;
+    source.muted = item.has("muted") ? item["muted"].as_bool(false) : false;
+    source.volume = item.has("volume") ? mixer_volume_value(item["volume"].as_double(1.0)) : 1.0;
+    source.threshold_db =
+        item.has("threshold_db") ? mixer_threshold_value(item["threshold_db"].as_double(-60.0)) : -60;
+    source.track = item.has("track") ? mixer_track_value(item["track"].as_double(-1.0)) : -1;
+    const double device_track = item["device_track"].as_double();
+    const std::string device_key = mixer_trim_lower(source.device_id);
+    if ((source.kind == "input" || (source.kind == "output" && !device_key.empty() && device_key != "default")) &&
+        device_track >= kMixerFirstDeviceTrack && device_track <= kMixerLastDeviceTrack &&
+        std::floor(device_track) == device_track && used_device_tracks.insert(static_cast<int>(device_track)).second) {
+      source.device_track = static_cast<int>(device_track);
+    }
+    if (source.kind == "input") {
+      source.gain_db = item.has("gain_db") ? std::clamp(static_cast<int>(std::lround(item["gain_db"].as_double(0.0))), kMixerGainMinDb, kMixerGainMaxDb) : 0;
+      source.mono = item["mono"].as_bool(false);
+    }
+    if ((source.kind == "app" || source.kind == "game") && !source.exe.empty() &&
+        !audio_target_allowed(source.exe)) {
+      // A blocked route in a stored file is legacy: keep it visible and removable, never active.
+      source.enabled = false;
+      source.legacy_blocked = true;
+    }
+    parsed.push_back(std::move(source));
+  }
+  out = std::move(parsed);
+}
+
+int first_source_of_kind(const std::vector<MixerSource>& sources, const char* kind) {
+  const std::string wanted = mixer_trim_lower(kind ? kind : "");
+  for (size_t i = 0; i < sources.size(); ++i) {
+    if (mixer_trim_lower(sources[i].kind) == wanted) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+// Legacy fields mirror the first output/input and the enabled app/game routes. Called after the source
+// list changes and before it is written, so hotkeys/tray and the universal mixer cannot disagree.
+void sync_legacy_from_sources(Config& config) {
+  if (!config.mixer_enabled) return;
+  const int desktop = first_source_of_kind(config.audio_sources, "desktop");
+  const int output = first_source_of_kind(config.audio_sources, "output");
+  if (desktop >= 0) {
+    const MixerSource& source = config.audio_sources[static_cast<size_t>(desktop)];
+    config.desktop_enabled = source.enabled;
+    config.desktop_volume = mixer_volume_value(source.volume);
+    config.desktop_muted = source.muted;
+    config.desktop_device = source.device_id.empty() ? "default" : source.device_id;
+  } else if (output >= 0) {
+    const MixerSource& source = config.audio_sources[static_cast<size_t>(output)];
+    config.desktop_enabled = source.enabled;
+    config.desktop_volume = mixer_volume_value(source.volume);
+    config.desktop_muted = source.muted;
+    config.desktop_device = source.device_id;
+  } else {
+    config.desktop_enabled = false;
+  }
+  const int input = first_source_of_kind(config.audio_sources, "input");
+  if (input >= 0) {
+    const MixerSource& source = config.audio_sources[static_cast<size_t>(input)];
+    config.mic_enabled = source.enabled;
+    config.mic_volume = mixer_volume_value(source.volume);
+    config.mic_muted = source.muted;
+    config.mic_device = source.device_id;
+    config.mic_gain_db = source.gain_db;
+    config.mic_mono = source.mono;
+  } else {
+    config.mic_enabled = false;
+  }
+  if (desktop >= 0) {
+    config.audio_apps.clear();
+    config.audio_capture_mode = config.audio_sources[static_cast<size_t>(desktop)].enabled ? "auto" : "desktop";
+    return;
+  }
+  config.audio_apps.clear();
+  bool manual = false;
+  bool auto_on = false;
+  for (const MixerSource& source : config.audio_sources) {
+    const std::string kind = mixer_trim_lower(source.kind);
+    if (kind == "auto" && source.enabled) auto_on = true;
+    if (!source.enabled || (kind != "app" && kind != "game")) continue;
+    manual = true;
+    AudioApp app;
+    app.window = source.window;
+    app.exe = source.exe;
+    app.title = source.name;
+    app.kind = kind == "game" ? std::string(kAudioGameKind) : std::string();
+    app.track = source.track;
+    app.volume = mixer_volume_value(source.volume);
+    app.muted = source.muted;
+    config.audio_apps.push_back(std::move(app));
+  }
+  config.audio_capture_mode = auto_on ? "auto" : (manual ? "apps" : "desktop");
+}
+
+// A legacy patch (a hotkey, the tray or an older page) changes desktop_*/mic_*. Keep the first matching
+// source in step; create the default desktop/input source when the list does not carry one yet.
+void sync_legacy_to_sources(Config& config, bool desktop_changed, bool mic_changed) {
+  if (!config.mixer_enabled) return;
+  std::set<std::string> ids;
+  for (const MixerSource& source : config.audio_sources) ids.insert(source.id);
+  if (desktop_changed) {
+    int index = first_source_of_kind(config.audio_sources, "desktop");
+    if (index < 0) {
+      MixerSource source;
+      source.id = unique_mixer_id(ids, "desktop");
+      source.kind = "desktop";
+      source.name = "Desktop";
+      source.threshold_db = -60;
+      source.track = -1;
+      source.enabled = config.desktop_enabled;
+      source.volume = mixer_volume_value(config.desktop_volume);
+      source.muted = config.desktop_muted;
+      ids.insert(source.id);
+      config.audio_sources.push_back(std::move(source));
+      index = static_cast<int>(config.audio_sources.size()) - 1;
+    }
+    MixerSource& source = config.audio_sources[static_cast<size_t>(index)];
+    source.enabled = config.desktop_enabled;
+    source.volume = mixer_volume_value(config.desktop_volume);
+    source.muted = config.desktop_muted;
+  }
+  if (mic_changed) {
+    int index = first_source_of_kind(config.audio_sources, "input");
+    if (index < 0) {
+      MixerSource source;
+      source.id = unique_mixer_id(ids, "input");
+      source.kind = "input";
+      source.name = "Microphone";
+      ids.insert(source.id);
+      config.audio_sources.push_back(std::move(source));
+      index = static_cast<int>(config.audio_sources.size()) - 1;
+    }
+    MixerSource& source = config.audio_sources[static_cast<size_t>(index)];
+    source.enabled = config.mic_enabled;
+    source.device_id = config.mic_device;
+    source.volume = mixer_volume_value(config.mic_volume);
+    source.muted = config.mic_muted;
+    source.gain_db = std::clamp(config.mic_gain_db, kMixerGainMinDb, kMixerGainMaxDb);
+    source.mono = config.mic_mono;
+  }
+}
+
+// Version 14 migration: the legacy fields stay the source of the saved preferences, while only the
+// captures that were active under the old mode become enabled sources. Saved app/game routes stay in
+// the list disabled, so a later switch restores them without widening capture on upgrade.
+std::vector<MixerSource> migrated_mixer_sources(const Config& config) {
+  std::vector<MixerSource> out;
+  std::set<std::string> ids;
+  const std::string mode = config.audio_capture_mode;
+  const auto append = [&out, &ids](MixerSource source) {
+    if (source.id.empty() || ids.count(source.id) != 0) source.id = unique_mixer_id(ids, source.kind);
+    ids.insert(source.id);
+    out.push_back(std::move(source));
+  };
+  MixerSource output;
+  output.id = "output-1";
+  output.kind = "output";
+  output.device_id = config.desktop_device;
+  const std::string endpoint = mixer_trim_lower(output.device_id);
+  output.name = endpoint.empty() || endpoint == "default" ? "Desktop" : "Output device";
+  output.enabled = mode == "desktop" && config.desktop_enabled;
+  output.muted = config.desktop_muted;
+  output.volume = mixer_volume_value(config.desktop_volume);
+  append(output);
+  MixerSource input;
+  input.id = "input-1";
+  input.kind = "input";
+  input.device_id = config.mic_device;
+  input.name = "Microphone";
+  input.enabled = config.mic_enabled;
+  input.muted = config.mic_muted;
+  input.volume = mixer_volume_value(config.mic_volume);
+  input.gain_db = std::clamp(config.mic_gain_db, kMixerGainMinDb, kMixerGainMaxDb);
+  input.mono = config.mic_mono;
+  input.threshold_db = config.mic_noise_gate ? -26 : -60;
+  append(input);
+  if (mode == "auto") {
+    MixerSource automatic;
+    automatic.id = "auto-1";
+    automatic.kind = "auto";
+    automatic.name = "Auto";
+    automatic.enabled = true;
+    append(automatic);
+  }
+  const std::vector<AudioApp> apps = normalize_audio_apps(config.audio_apps);
+  int app_number = 0;
+  int game_number = 0;
+  for (size_t i = 0; i < apps.size(); ++i) {
+    const AudioApp& app = apps[i];
+    MixerSource source;
+    if (audio_app_is_game(app)) {
+      source.kind = "game";
+      source.id = "game-" + std::to_string(++game_number);
+      source.name = "Game";
+    } else {
+      source.kind = "app";
+      source.id = "app-" + std::to_string(++app_number);
+      source.name = auto_display_name(app.exe);
+      source.exe = app.exe;
+      source.window = app.window;
+    }
+    const bool blocked =
+        !audio_app_is_game(app) && (app.exe.empty() || !audio_target_allowed(app.exe));
+    source.enabled = mode == "apps" && i < static_cast<size_t>(kAudioAppMax) && !blocked;
+    source.legacy_blocked = blocked;
+    source.muted = app.muted;
+    source.volume = audio_app_volume(app.volume);
+    append(source);
+  }
+  return out;
+}
+
+// Topology is what routes sound and can require new encoders: the set of sources, their identity,
+// enablement and assigned tracks. Volume, mute, gate threshold, display name and a live device switch
+// are live controls; the device id is deliberately excluded (ObsHost swaps the device in place, as
+// the legacy desktop_device/mic_device fields always did).
+bool mixer_topology_equal(const std::vector<MixerSource>& left, const std::vector<MixerSource>& right) {
+  if (left.size() != right.size()) return false;
+  for (size_t i = 0; i < left.size(); ++i) {
+    const MixerSource& a = left[i];
+    const MixerSource& b = right[i];
+    if (a.id != b.id || mixer_trim_lower(a.kind) != mixer_trim_lower(b.kind) || a.exe != b.exe ||
+        a.window != b.window || a.enabled != b.enabled || a.track != b.track || a.device_track != b.device_track) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
+
+void normalize_group_sources(Config& config) {
+  std::vector<MixerSource>& sources = config.audio_sources;
+  std::set<std::string> ids;
+  for (const MixerSource& source : sources) {
+    if (!source.id.empty()) ids.insert(source.id);
+  }
+  const int existing_desktop = first_source_of_kind(sources, "desktop");
+  if (existing_desktop < 0) {
+    const int output_index = first_source_of_kind(sources, "output");
+    const int auto_index = first_source_of_kind(sources, "auto");
+    const MixerSource* output = output_index >= 0 ? &sources[static_cast<size_t>(output_index)] : nullptr;
+    const MixerSource* automatic = auto_index >= 0 ? &sources[static_cast<size_t>(auto_index)] : nullptr;
+    const std::string endpoint = output ? mixer_trim_lower(output->device_id) : std::string();
+    const bool use_default_output = output && (endpoint.empty() || endpoint == "default");
+    MixerSource desktop;
+    desktop.id = unique_mixer_id(ids, "desktop");
+    desktop.kind = "desktop";
+    desktop.name = "Desktop";
+    desktop.enabled = (use_default_output && output->enabled) || (automatic != nullptr && automatic->enabled);
+    desktop.volume = mixer_volume_value(output ? output->volume : (automatic ? automatic->volume : 1.0));
+    desktop.muted = output ? output->muted : (automatic ? automatic->muted : false);
+    desktop.threshold_db = -60;
+    desktop.track = -1;
+    std::vector<MixerSource> kept;
+    kept.reserve(sources.size());
+    kept.push_back(std::move(desktop));
+    for (size_t i = 0; i < sources.size(); ++i) {
+      if (use_default_output && static_cast<int>(i) == output_index) continue;
+      if (mixer_trim_lower(sources[i].kind) == "auto") continue;
+      kept.push_back(sources[i]);
+    }
+    sources = std::move(kept);
+  } else {
+    std::vector<MixerSource> kept;
+    bool seen_desktop = false;
+    for (const MixerSource& source : sources) {
+      if (mixer_trim_lower(source.kind) == "desktop") {
+        if (seen_desktop) continue;
+        seen_desktop = true;
+      }
+      kept.push_back(source);
+    }
+    sources = std::move(kept);
+  }
+
+  std::map<std::string, AutoAudioPref>& prefs = config.audio_app_prefs;
+  const int desktop_index = first_source_of_kind(sources, "desktop");
+  const bool desktop_enabled =
+      desktop_index >= 0 && sources[static_cast<size_t>(desktop_index)].enabled;
+  bool own_assigned = false;
+  for (const MixerSource& source : sources) {
+    if (mixer_trim_lower(source.kind) != "app") continue;
+    if (!source.enabled || source.legacy_blocked || source.exe.empty()) continue;
+    const std::string key = auto_pref_key(source.exe);
+    if (key.empty()) continue;
+    const bool existed = prefs.count(key) != 0;
+    AutoAudioPref pref = existed ? prefs[key] : AutoAudioPref{};
+    if (!desktop_enabled) {
+      pref.volume = mixer_volume_value(source.volume);
+      pref.muted = source.muted;
+      pref.excluded = false;
+      pref.pinned = true;
+      if (!own_assigned) {
+        own_assigned = true;
+        pref.place = "own";
+      } else {
+        pref.place = "selected";
+      }
+    } else {
+      if (!existed) {
+        pref.volume = mixer_volume_value(source.volume);
+        pref.muted = source.muted;
+      }
+      if (!own_assigned) {
+        own_assigned = true;
+        pref.place = "own";
+        pref.pinned = true;
+      }
+    }
+    prefs[key] = std::move(pref);
+  }
+  sources.erase(std::remove_if(sources.begin(), sources.end(),
+                               [](const MixerSource& source) {
+                                 return mixer_trim_lower(source.kind) == "app";
+                               }),
+                sources.end());
+  sources.erase(std::remove_if(sources.begin(), sources.end(),
+                               [](const MixerSource& source) {
+                                 const std::string kind = mixer_trim_lower(source.kind);
+                                 return kind == "game" || source.legacy_blocked;
+                               }),
+                sources.end());
+
+  std::vector<MixerSource> ordered;
+  for (const MixerSource& source : sources) {
+    if (mixer_trim_lower(source.kind) == "desktop") {
+      ordered.push_back(source);
+      break;
+    }
+  }
+  for (const MixerSource& source : sources) {
+    const std::string kind = mixer_trim_lower(source.kind);
+    if (kind == "desktop") continue;
+    if (kind == "input" || kind == "output") ordered.push_back(source);
+  }
+  sources = std::move(ordered);
+  sync_legacy_from_sources(config);
+}
 
 Json auto_audio_prefs_json(const std::map<std::string, AutoAudioPref>& prefs) {
   return audio_prefs_to_json(prefs);
+}
+
+Json mixer_sources_json(const std::vector<MixerSource>& sources) {
+  Json array = Json::array();
+  for (const MixerSource& source : sources) {
+    Json entry = Json::object();
+    entry.set("id", Json(source.id));
+    entry.set("kind", Json(source.kind));
+    entry.set("device_id", Json(source.device_id));
+    entry.set("exe", Json(source.exe));
+    entry.set("window", Json(source.window));
+    entry.set("name", Json(source.name));
+    entry.set("enabled", Json(source.enabled));
+    entry.set("muted", Json(source.muted));
+    entry.set("volume", Json(mixer_volume_value(source.volume)));
+    entry.set("threshold_db", Json(source.threshold_db));
+    entry.set("track", Json(source.track));
+    if (source.device_track != 0) entry.set("device_track", Json(source.device_track));
+    if (source.gain_db != 0) entry.set("gain_db", Json(source.gain_db));
+    if (source.mono) entry.set("mono", Json(true));
+    const std::string kind = mixer_trim_lower(source.kind);
+    const bool blocked = (kind == "app" || kind == "game") && !source.exe.empty() &&
+                         !audio_target_allowed(source.exe);
+    if (source.legacy_blocked || (blocked && !source.enabled)) entry.set("legacy_blocked", Json(true));
+    array.push(entry);
+  }
+  return array;
+}
+
+std::vector<MixerSource> default_mixer_sources() { return default_mixer_sources_impl(); }
+
+bool valid_mixer_sources(const Json& array, std::string& error, bool group_layout) {
+  error.clear();
+  if (!array.is_array()) {
+    error = "audio_sources must be an array.";
+    return false;
+  }
+  std::set<std::string> ids;
+  std::set<std::string> outputs;
+  std::set<std::string> inputs;
+  std::set<std::string> programs;
+  std::set<int> device_tracks;
+  int devices = 0;
+  int active_manual = 0;
+  int game_sources = 0;
+  int auto_sources = 0;
+  int desktop_sources = 0;
+  for (const Json& item : array.items()) {
+    if (!item.is_object()) {
+      error = "Each audio source must be an object.";
+      return false;
+    }
+    for (const char* field : {"id", "kind", "device_id", "exe", "window", "name"}) {
+      if (item.has(field) && !item[field].is_string()) {
+        error = std::string("audio_sources ") + field + " must be a string.";
+        return false;
+      }
+    }
+    for (const char* field : {"enabled", "muted", "mono"}) {
+      if (item.has(field) && !item[field].is_bool()) {
+        error = std::string("audio_sources ") + field + " must be a boolean.";
+        return false;
+      }
+    }
+    const std::string id = item["id"].as_string();
+    if (id.empty() || id.size() > 128) {
+      error = "Each audio source needs a stable id of 1 to 128 characters.";
+      return false;
+    }
+    for (unsigned char c : id) {
+      if (c < 0x21 || c > 0x7E) {
+        error = "An audio source id contains an invalid character.";
+        return false;
+      }
+    }
+    if (!ids.insert(id).second) {
+      error = "Every audio source needs a unique id.";
+      return false;
+    }
+    const std::string kind = mixer_trim_lower(item["kind"].as_string());
+    if (group_layout && kind != "desktop" && kind != "input" && kind != "output") {
+      error = "audio_sources: kind " + kind + " is no longer supported.";
+      return false;
+    }
+    if (!mixer_kind_known(kind)) {
+      error = "An audio source kind must be output, input, app, game, auto or desktop.";
+      return false;
+    }
+    if (kind == "desktop") ++desktop_sources;
+    const bool enabled = item.has("enabled") ? item["enabled"].as_bool(true) : true;
+    if (item.has("volume")) {
+      if (!item["volume"].is_number() || !std::isfinite(item["volume"].as_double(0.0))) {
+        error = "An audio source volume must be a finite number.";
+        return false;
+      }
+      const double volume = item["volume"].as_double(0.0);
+      if (volume < 0.0 || volume > 1.0) {
+        error = "An audio source volume must be between 0 and 1.";
+        return false;
+      }
+    }
+    if (item.has("threshold_db")) {
+      if (!item["threshold_db"].is_number() || !std::isfinite(item["threshold_db"].as_double(0.0))) {
+        error = "audio_sources threshold_db must be a finite integer.";
+        return false;
+      }
+      const double threshold = item["threshold_db"].as_double(0.0);
+      if (std::floor(threshold) != threshold || threshold < -2147483648.0 || threshold > 2147483647.0) {
+        error = "audio_sources threshold_db must be a finite integer.";
+        return false;
+      }
+    }
+    if (item.has("gain_db")) {
+      const double gain = item["gain_db"].as_double(0.0);
+      if (!item["gain_db"].is_number() || !std::isfinite(gain) || std::floor(gain) != gain ||
+          gain < kMixerGainMinDb || gain > kMixerGainMaxDb) {
+        error = "audio_sources gain_db must be a whole number from -12 to 20.";
+        return false;
+      }
+    }
+    if (item.has("track")) {
+      if (!item["track"].is_number() || !std::isfinite(item["track"].as_double(0.0))) {
+        error = "audio_sources track must be a finite integer.";
+        return false;
+      }
+      const double track = item["track"].as_double(0.0);
+      if (std::floor(track) != track || !(track == -1.0 || track == 0.0 || (track >= 2.0 && track <= 6.0))) {
+        error = "audio_sources track must be -1, 0 or 2 through 6.";
+        return false;
+      }
+    }
+    const std::string device_id = mixer_trim_lower(item["device_id"].as_string());
+    const std::string exe = item["exe"].as_string();
+    if (item.has("device_track")) {
+      const double track = item["device_track"].as_double(-1.0);
+      if (!item["device_track"].is_number() ||
+          !(track == 0 || (track >= kMixerFirstDeviceTrack && track <= kMixerLastDeviceTrack && std::floor(track) == track))) {
+        error = "A device track must be shared or track 4 through 6.";
+        return false;
+      }
+      if (track != 0) {
+        if (kind != "input" && (kind != "output" || device_id.empty() || device_id == "default")) {
+          error = "Only an input or a named output device can have a device track.";
+          return false;
+        }
+        if (!device_tracks.insert(static_cast<int>(track)).second) {
+          error = "Each device track can be assigned to one device.";
+          return false;
+        }
+      }
+    }
+    if (kind == "output" || kind == "input") {
+      ++devices;
+      if (devices > kMixerDeviceSourceMax) {
+        error = "Twelve output and input devices at most can be selected.";
+        return false;
+      }
+      const std::string device_key = device_id.empty() ? "default" : device_id;
+      std::set<std::string>& seen = kind == "output" ? outputs : inputs;
+      if (!seen.insert(device_key).second) {
+        error = kind == "output" ? "Each output device can be selected once."
+                                 : "Each input device can be selected once.";
+        return false;
+      }
+    } else if (kind == "app") {
+      if (mixer_trim_lower(exe).empty()) {
+        error = "Each application source needs an executable.";
+        return false;
+      }
+      if (enabled && ++active_manual > kMixerActiveManualMax) {
+        error = "Four active app and game routes at most can be selected.";
+        return false;
+      }
+      if (!audio_target_allowed(exe)) {
+        const bool kept_legacy = !enabled && item["legacy_blocked"].as_bool(false);
+        if (!kept_legacy) {
+          const std::string reason = audio_target_inactive_reason(exe);
+          error = reason.empty() ? "This process cannot be captured safely." : reason;
+          return false;
+        }
+      } else if (!programs.insert(audio_exe_key(exe)).second) {
+        error = "Each program can be routed once.";
+        return false;
+      }
+    } else if (kind == "game") {
+      if (enabled && ++active_manual > kMixerActiveManualMax) {
+        error = "Four active app and game routes at most can be selected.";
+        return false;
+      }
+      if (++game_sources > 1) {
+        error = "Only one game audio source can be selected.";
+        return false;
+      }
+      if (!exe.empty() && !audio_target_allowed(exe)) {
+        const bool kept_legacy = !enabled && item["legacy_blocked"].as_bool(false);
+        if (!kept_legacy) {
+          const std::string reason = audio_target_inactive_reason(exe);
+          error = reason.empty() ? "This process cannot be captured safely." : reason;
+          return false;
+        }
+      }
+    } else if (kind == "auto") {
+      if (++auto_sources > 1) {
+        error = "Only one automatic audio source can be selected.";
+        return false;
+      }
+    }
+  }
+  if (desktop_sources > 1 || (group_layout && desktop_sources != 1)) {
+    error = "audio_sources must keep exactly one desktop source.";
+    return false;
+  }
+  return true;
 }
 
 bool resolve_data_root(std::string& data_root, bool& portable) {
@@ -228,15 +883,65 @@ std::string recordings_base_dir(const Config& config) {
   return config.recordings_dir.empty() ? config.clips_dir : config.recordings_dir;
 }
 
+std::string long_folder_refusal(const Config& before, const Config& after) {
+  const auto too_long = [](const std::string& was, const std::string& now, size_t limit) {
+    // Windows stops at 259: 110 leaves room for a game folder of 100 characters and the file name inside it.
+    return now != was && utf8_to_wide(now).size() > limit;
+  };
+  // Choosing a clips folder also sets screenshots to "<clips>\Screenshots" (12 more characters), and
+  // screenshot file names are short: the screenshots folder is allowed 122 characters.
+  if (too_long(before.clips_dir, after.clips_dir, 110) || too_long(before.recordings_dir, after.recordings_dir, 110) ||
+      too_long(before.screenshots_dir, after.screenshots_dir, 122))
+    return "That folder path is too long. Choose a shorter one.";
+  return {};
+}
+
 std::string recordings_folder(const Config& config) { return recordings_base_dir(config) + "\\" + kRecordingsFolder; }
 
-std::string sessions_dir(const Config& config) { return recordings_base_dir(config) + "\\sessions"; }
+namespace {
+std::string lower_path(std::string path) {
+  for (char& c : path) c = c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  while (path.size() > 3 && path.back() == '\\') path.pop_back();
+  return path;
+}
+}  // namespace
 
-Json config_to_json(const Config& c) {
+std::string manual_recording_dir(const Config& config, const std::string& game_folder) {
+  // A manual recording is kept apart from clips: always the Recordings folder under the recordings base
+  // (the clips folder by default, or the person's own recordings folder). The game on screen names the
+  // recording's metadata, never its folder.
+  (void)game_folder;
+  const bool same = !config.recordings_dir.empty() && lower_path(config.recordings_dir) == lower_path(config.clips_dir);
+  return config.recordings_dir.empty() || same ? config.clips_dir + "\\" + kRecordingsFolder : recordings_folder(config);
+}
+
+std::string sessions_dir(const Config& config) {
+  const std::string base = recordings_base_dir(config);
+  const std::string timeline = base + "\\" + kTimelineFolder;
+  const std::string legacy = base + "\\" + kLegacySessionsFolder;
+  // Footage the one-time tidy has not renamed yet (or could not: a program held the folder) is used where it is, so none of it
+  // is ever out of sight.
+  if (GetFileAttributesA(timeline.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(legacy.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return legacy;
+  }
+  return timeline;
+}
+
+Json config_to_json(const Config& input) {
+  // A directly built Config with the universal mixer on keeps its legacy mirror truthful in the wire.
+  Config synced;
+  const Config* chosen = &input;
+  if (input.mixer_enabled) {
+    synced = input;
+    sync_legacy_from_sources(synced);
+    chosen = &synced;
+  }
+  const Config& c = *chosen;
   Json json = Json::object();
   json.set("capture_mode", Json(c.capture_mode));
   json.set("display_id", Json(c.display_id));
   json.set("display_name", Json(c.display_name));
+  json.set("capture_all_displays", Json(c.capture_all_displays));
   json.set("window_id", Json(c.window_id));
   json.set("window_name", Json(c.window_name));
   json.set("game_title", Json(c.game_title));
@@ -256,6 +961,7 @@ Json config_to_json(const Config& c) {
   json.set("encoder_mode", Json(c.encoder_mode));
   json.set("display_method", Json(c.display_method));
   json.set("scale_filter", Json(c.scale_filter));
+  json.set("dynamic_range", Json(c.dynamic_range));
   json.set("encoder_options", c.encoder_options);
   json.set("muxer_settings", Json(c.muxer_settings));
   json.set("buffer_seconds", Json(c.buffer_seconds));
@@ -277,11 +983,15 @@ Json config_to_json(const Config& c) {
   json.set("mic_device", Json(c.mic_device));
   json.set("mic_noise_suppress", Json(c.mic_noise_suppress));
   json.set("mic_noise_gate", Json(c.mic_noise_gate));
+  json.set("mic_mono", Json(c.mic_mono));
+  json.set("mic_limiter", Json(c.mic_limiter));
   json.set("separate_tracks", Json(c.separate_tracks));
   json.set("audio_tracks", Json(c.audio_tracks));
   json.set("audio_bitrate_kbps", Json(c.audio_bitrate_kbps));
   json.set("audio_capture_mode", Json(c.audio_capture_mode));
   json.set("audio_capture_legacy_mode", Json(c.audio_capture_legacy_mode));
+  json.set("mixer_enabled", Json(c.mixer_enabled));
+  json.set("audio_sources", mixer_sources_json(c.audio_sources));
   json.set("audio_apps", audio_apps_json(c.audio_apps));
   json.set("audio_apps_chosen", Json(c.audio_apps_chosen));
   json.set("audio_app_prefs", audio_prefs_to_json(c.audio_app_prefs));
@@ -308,6 +1018,7 @@ Json config_to_json(const Config& c) {
   json.set("ui_scale_percent", Json(c.ui_scale_percent));
   json.set("filename_format", Json(c.filename_format));
   json.set("screenshot_format", Json(c.screenshot_format));
+  json.set("screenshot_clipboard", Json(c.screenshot_clipboard));
   json.set("container", Json(c.container));
   json.set("share_limit_mib", Json(c.share_limit_mib));
   json.set("share_link_page", Json(c.share_link_page));
@@ -316,6 +1027,18 @@ Json config_to_json(const Config& c) {
   json.set("notifications", Json(c.notifications));
   json.set("notification_sound", Json(c.notification_sound));
   json.set("notify_sound_while_recording", Json(c.notify_sound_while_recording));
+  json.set("sound_set", Json(c.sound_set));
+  {
+    Json picks = Json::object();
+    for (const auto& [key, id] : c.sound_event_set) picks.set(key, Json(id));
+    json.set("sound_event_set", picks);
+  }
+  {
+    Json custom = Json::object();
+    for (const auto& [key, leaf] : c.sound_custom) custom.set(key, Json(leaf));
+    json.set("sound_custom", custom);
+  }
+  json.set("hide_notification_cards", Json(c.hide_notification_cards));
   json.set("notify_over_fullscreen", Json(c.notify_over_fullscreen));
   json.set("performance_when", Json(performance_when_name(c.performance_when)));
   json.set("performance_games", strings_to_json(c.performance_games));
@@ -333,6 +1056,11 @@ Json config_to_json(const Config& c) {
   json.set("auto_game_capture", Json(c.auto_game_capture));
   json.set("game_only", Json(c.game_only));
   json.set("game_exclusions", strings_to_json(c.game_exclusions));
+  json.set("game_inclusions", strings_to_json(c.game_inclusions));
+  json.set("game_inclusion_labels", c.game_inclusion_labels);
+  json.set("game_auto_remember_ignored", strings_to_json(c.game_auto_remember_ignored));
+  json.set("hook_off_games", strings_to_json(c.hook_off_games));
+  json.set("hook_allowed_games", strings_to_json(c.hook_allowed_games));
   json.set("active_profile", Json(c.active_profile));
   json.set("config_version", Json(c.config_version));
   return json;
@@ -340,6 +1068,11 @@ Json config_to_json(const Config& c) {
 
 void config_apply_audio(const Json& j, Config& c) {
   if (!j.is_object()) return;
+  if (j.has("mixer_enabled")) c.mixer_enabled = j["mixer_enabled"].as_bool(c.mixer_enabled);
+  const bool desktop_touched = j.has("desktop_enabled") || j.has("desktop_volume") ||
+                               j.has("desktop_muted") || j.has("desktop_device");
+  const bool mic_touched = j.has("mic_enabled") || j.has("mic_volume") || j.has("mic_muted") ||
+                           j.has("mic_device") || j.has("mic_gain_db") || j.has("mic_mono");
   if (j.has("desktop_enabled")) c.desktop_enabled = j["desktop_enabled"].as_bool(c.desktop_enabled);
   if (j.has("desktop_volume")) c.desktop_volume = j["desktop_volume"].as_double(c.desktop_volume);
   if (j.has("desktop_muted")) c.desktop_muted = j["desktop_muted"].as_bool(c.desktop_muted);
@@ -353,6 +1086,8 @@ void config_apply_audio(const Json& j, Config& c) {
   if (j.has("audio_tracks")) c.audio_tracks = static_cast<int>(j["audio_tracks"].as_int(c.audio_tracks));
   if (j.has("mic_noise_suppress")) c.mic_noise_suppress = j["mic_noise_suppress"].as_bool(c.mic_noise_suppress);
   if (j.has("mic_noise_gate")) c.mic_noise_gate = j["mic_noise_gate"].as_bool(c.mic_noise_gate);
+  if (j.has("mic_mono")) c.mic_mono = j["mic_mono"].as_bool(c.mic_mono);
+  if (j.has("mic_limiter")) c.mic_limiter = j["mic_limiter"].as_bool(c.mic_limiter);
   if (j.has("audio_bitrate_kbps")) c.audio_bitrate_kbps = static_cast<int>(j["audio_bitrate_kbps"].as_int(c.audio_bitrate_kbps));
   if (j.has("audio_capture_mode")) {
     const std::string mode = j["audio_capture_mode"].as_string(c.audio_capture_mode);
@@ -369,11 +1104,22 @@ void config_apply_audio(const Json& j, Config& c) {
   const bool apps_written = j.has("audio_apps") || j.has("apps");
   if (j.has("audio_apps_chosen")) c.audio_apps_chosen = j["audio_apps_chosen"].as_bool(c.audio_apps_chosen);
   else if (apps_written) c.audio_apps_chosen = true;
+  const bool sources_written = j.has("audio_sources") && j["audio_sources"].is_array();
+  if (sources_written) mixer_sources_from_json(j["audio_sources"], c.audio_sources);
   c.audio_tracks = std::clamp(c.audio_tracks, 1, 6);
   c.desktop_volume = std::clamp(c.desktop_volume, 0.0, 1.0);
   c.mic_volume = std::clamp(c.mic_volume, 0.0, 1.0);
   c.mic_gain_db = std::clamp(c.mic_gain_db, -12, 20);
   c.audio_other_volume = auto_volume(c.audio_other_volume);
+  if (c.mixer_enabled) {
+    if (sources_written) {
+      sync_legacy_from_sources(c);
+    } else {
+      // A hotkey, the tray or an older page patches desktop_*/mic_*; keep its first output/input in step.
+      sync_legacy_to_sources(c, desktop_touched, mic_touched);
+      sync_legacy_from_sources(c);
+    }
+  }
 }
 
 int quick_clip_for_buffer(int chosen_seconds, int buffer_seconds) {
@@ -397,6 +1143,7 @@ void config_from_json(const Json& j, Config& c) {
   }
   if (j.has("display_id")) c.display_id = static_cast<int>(j["display_id"].as_int(c.display_id));
   if (j.has("display_name")) c.display_name = j["display_name"].as_string(c.display_name);
+  if (j.has("capture_all_displays")) c.capture_all_displays = j["capture_all_displays"].as_bool(c.capture_all_displays);
   if (j.has("window_id")) c.window_id = j["window_id"].as_string(c.window_id);
   if (j.has("window_name")) c.window_name = j["window_name"].as_string(c.window_name);
   if (j.has("game_title")) c.game_title = j["game_title"].as_string(c.game_title);
@@ -468,6 +1215,13 @@ void config_from_json(const Json& j, Config& c) {
     const std::string filter = j["scale_filter"].as_string(c.scale_filter);
     if (filter == "bilinear" || filter == "bicubic" || filter == "lanczos") c.scale_filter = filter;
   }
+  if (j.has("dynamic_range")) {
+    // Missing keeps the current value (partial patches). Stored invalid or wrong-typed input is
+    // safe: it becomes SDR. Live patches are rejected before this call (valid_dynamic_range).
+    const Json& range = j["dynamic_range"];
+    const std::string mode = range.is_string() ? range.as_string() : std::string();
+    c.dynamic_range = valid_dynamic_range(mode) ? mode : std::string("sdr");
+  }
   if (j["encoder_options"].is_object()) {
     // A blank value is a key that never worked (an integer list written as text): it is dropped, not kept as
     // a "change" that did nothing.
@@ -534,6 +1288,7 @@ void config_from_json(const Json& j, Config& c) {
   }
   if (j.has("filename_format")) c.filename_format = j["filename_format"].as_string(c.filename_format);
   if (j.has("screenshot_format")) c.screenshot_format = j["screenshot_format"].as_string("png") == "jpg" ? "jpg" : "png";
+  if (j.has("screenshot_clipboard")) c.screenshot_clipboard = j["screenshot_clipboard"].as_bool(c.screenshot_clipboard);
   if (j.has("container")) {
     const std::string container = j["container"].as_string(c.container);
     if (container == "mp4" || container == "mkv" || container == "mov") c.container = container;
@@ -550,6 +1305,32 @@ void config_from_json(const Json& j, Config& c) {
   if (j.has("notifications")) c.notifications = j["notifications"].as_bool(c.notifications);
   if (j.has("notification_sound")) c.notification_sound = j["notification_sound"].as_bool(c.notification_sound);
   if (j.has("notify_sound_while_recording")) c.notify_sound_while_recording = j["notify_sound_while_recording"].as_bool(c.notify_sound_while_recording);
+  if (j.has("sound_set")) c.sound_set = sound_set_or_default(j["sound_set"].as_string(c.sound_set));
+  if (j.has("sound_event_set")) {
+    c.sound_event_set.clear();
+    if (j["sound_event_set"].is_object()) {
+      for (const auto& [key, value] : j["sound_event_set"].fields()) {
+        SoundEvent event = SoundEvent::saved;
+        if (!sound_event_from_key(key, event)) continue;
+        const std::string id = value.as_string();
+        if (!sound_set_known(id)) continue;
+        c.sound_event_set[key] = id;
+      }
+    }
+  }
+  if (j.has("sound_custom")) {
+    c.sound_custom.clear();
+    if (j["sound_custom"].is_object()) {
+      for (const auto& [key, value] : j["sound_custom"].fields()) {
+        SoundEvent event = SoundEvent::saved;
+        if (!sound_event_from_key(key, event)) continue;
+        const std::string leaf = value.as_string();
+        if (!sound_leaf_valid(leaf)) continue;
+        c.sound_custom[key] = leaf;
+      }
+    }
+  }
+  if (j.has("hide_notification_cards")) c.hide_notification_cards = j["hide_notification_cards"].as_bool(c.hide_notification_cards);
   if (j.has("codec_auto_picked")) c.codec_auto_picked = j["codec_auto_picked"].as_bool(c.codec_auto_picked);
   if (j.has("codec_h264_default_migrated")) c.codec_h264_default_migrated = j["codec_h264_default_migrated"].as_bool(c.codec_h264_default_migrated);
   if (j.has("notify_over_fullscreen")) c.notify_over_fullscreen = j["notify_over_fullscreen"].as_bool(c.notify_over_fullscreen);
@@ -585,6 +1366,11 @@ void config_from_json(const Json& j, Config& c) {
   if (j.has("auto_game_capture")) c.auto_game_capture = j["auto_game_capture"].as_bool(c.auto_game_capture);
   if (j.has("game_only")) c.game_only = j["game_only"].as_bool(c.game_only);
   if (j.has("game_exclusions")) strings_from_json(j["game_exclusions"], c.game_exclusions);
+  if (j["game_inclusions"].is_array()) strings_from_json(j["game_inclusions"], c.game_inclusions);
+  if (j["game_inclusion_labels"].is_object()) c.game_inclusion_labels = j["game_inclusion_labels"];
+  if (j["game_auto_remember_ignored"].is_array()) strings_from_json(j["game_auto_remember_ignored"], c.game_auto_remember_ignored);
+  if (j.has("hook_off_games")) strings_from_json(j["hook_off_games"], c.hook_off_games);
+  if (j.has("hook_allowed_games")) strings_from_json(j["hook_allowed_games"], c.hook_allowed_games);
   if (j.has("active_profile")) c.active_profile = static_cast<int>(j["active_profile"].as_int(c.active_profile));
   if (j.has("config_version")) c.config_version = static_cast<int>(j["config_version"].as_int(c.config_version));
   // Kept inside what the engine can do, whoever wrote the value. A buffer of 99999 s or 0 fps is not a
@@ -612,12 +1398,19 @@ void config_from_json(const Json& j, Config& c) {
   c.share_upload_kbps = std::clamp(c.share_upload_kbps, 0, 1000000);
 }
 
+void apply_first_run_audio(Config& config) {
+  config.mixer_enabled = true;
+  config.audio_sources = default_mixer_sources_impl();
+  sync_legacy_from_sources(config);
+}
+
 bool load_config(const std::string& path, Config& config, std::string& error) {
   FILE* file = std::fopen(path.c_str(), "rb");
   if (!file) {
-    // First run: automatic capture is the normal mode. A directly constructed Config keeps the old
-    // desktop default so callers and tests that mean "legacy desktop" still say so.
-    config.audio_capture_mode = "auto";
+    // First run: the universal mixer starts with the desktop output enabled, the default microphone
+    // disabled, no automatic group and no selected app routes. A directly constructed Config keeps the
+    // legacy default (mixer_enabled false) so callers and tests that mean "legacy desktop" still say so.
+    apply_first_run_audio(config);
     return true;
   }  // first run: defaults stand
   std::string text;
@@ -636,14 +1429,22 @@ bool load_config(const std::string& path, Config& config, std::string& error) {
       kept = path + ".unreadable-" + std::to_string(n);
     }
     if (CopyFileA(path.c_str(), kept.c_str(), FALSE)) error += "; the file was kept as " + kept;
+    apply_first_run_audio(config);
     return false;
   }
   config.config_version = 1;  // a file with no version predates versioning
   config_from_json(json, config);
+  // Keep valid saved history across a disk load without touching the active capture mode or
+  // accepting this field from live patches.
+  const std::string legacy_mode = json["audio_capture_legacy_mode"].as_string();
+  if (legacy_mode == "desktop" || legacy_mode == "apps" || legacy_mode == "auto") {
+    config.audio_capture_legacy_mode = legacy_mode;
+  }
   // A file that already carries a valid recording mode already made that choice: hand-edited, written by a
   // newer build then downgraded, or saved by a client. Only an absent or unknown value lets the migration guess.
   const std::string stored_mode = json["audio_capture_mode"].as_string();
-  migrate_config(config, stored_mode == "desktop" || stored_mode == "apps");
+  migrate_config(config, stored_mode == "desktop" || stored_mode == "apps" || stored_mode == "auto");
+  normalize_group_sources(config);
   return true;
 }
 
@@ -687,21 +1488,33 @@ void migrate_config(Config& config, bool mode_stored) {
   if (config.config_version < 12) {
     config.audio_apps_chosen = config.audio_capture_mode == "apps" || !config.audio_apps.empty();
   }
-  // Version 13: automatic capture is the normal mode. The mode the file recorded with is kept for
-  // compatibility, the routes stay untouched, and each route's gain and mute seeds an automatic
-  // preference for the same executable. A file already written by this version keeps the mode it has.
+  // Version 13 made automatic capture the normal mode, but a file from before version 13 upgrading
+  // directly to 14 keeps the mode it actually recorded with: desktop or selected apps must not widen
+  // into automatic capture on upgrade. Its mode is kept as history and its routes seed automatic
+  // preferences; a file already written at version 13 or later keeps its stored mode, including Auto.
   if (config.config_version < 13) {
     if (config.audio_capture_legacy_mode.empty()) {
-      if (mode_stored && (config.audio_capture_mode == "desktop" || config.audio_capture_mode == "apps")) {
-        config.audio_capture_legacy_mode = config.audio_capture_mode;
-      } else if (config.config_version < 10) {
-        config.audio_capture_legacy_mode = config.audio_apps.empty() ? "desktop" : "apps";
-      } else {
-        config.audio_capture_legacy_mode = config.audio_capture_mode;
-      }
+      config.audio_capture_legacy_mode = config.audio_capture_mode;
     }
-    config.audio_capture_mode = "auto";
     seed_audio_apps_prefs(config.audio_apps, config.audio_app_prefs);
+  }
+  // Version 14: the universal mixer. Only the sources the old mode actually captured start enabled;
+  // saved app/game routes remain in the list disabled, and the legacy fields mirror the first
+  // output/input and the enabled app/game routes. A file that already carries the new fields keeps them.
+  if (config.config_version < 14) {
+    if (!config.mixer_enabled && config.audio_sources.empty()) {
+      config.audio_sources = migrated_mixer_sources(config);
+      // The legacy noise gate now lives in the input source's threshold; keeping the old filter flag
+      // would apply a second gate and leave it on after the new threshold is changed.
+      config.mic_noise_gate = false;
+    }
+    config.mixer_enabled = true;
+    sync_legacy_from_sources(config);
+  }
+  // Version 15: the default output (or Auto group) becomes Desktop, named endpoints remain devices,
+  // and saved app routes become preferences.
+  if (config.config_version < 15) {
+    normalize_group_sources(config);
   }
   config.config_version = Config::kConfigVersion;
 }
@@ -709,6 +1522,8 @@ void migrate_config(Config& config, bool mode_stored) {
 bool timeline_idle_minutes_allowed(int minutes) { return minutes == 0 || minutes == 5 || minutes == 15 || minutes == 30 || minutes == 60; }
 
 bool timeline_minutes_allowed(int minutes) { return minutes == 0 || minutes == 30 || minutes == 60 || minutes == 120; }
+
+bool valid_dynamic_range(const std::string& mode) { return mode == "sdr" || mode == "auto" || mode == "hdr"; }
 
 int scale_type_for_filter(const std::string& filter) {
   // obs_scale_type: DISABLE 0, POINT 1, BICUBIC 2, BILINEAR 3, LANCZOS 4, AREA 5.
@@ -753,6 +1568,8 @@ unsigned config_change_bits(const Config& before, const Config& after) {
   note(before.capture_fps != after.capture_fps, kConfigSpeedInput | kConfigRebuilds);
   note(before.output_width != after.output_width, kConfigSpeedInput | kConfigRebuilds);
   note(before.output_height != after.output_height, kConfigSpeedInput | kConfigRebuilds);
+  // Dynamic range changes the pixel format and color contract of the whole video pipeline.
+  note(before.dynamic_range != after.dynamic_range, kConfigSpeedInput | kConfigRebuilds | kConfigVideoReplan);
   note(before.quality != after.quality, kConfigSpeedInput | kConfigRebuilds);
   note(before.keyframe_seconds != after.keyframe_seconds, kConfigSpeedInput | kConfigRebuilds);
   note(before.encoder_mode != after.encoder_mode, kConfigSpeedInput | kConfigRebuilds);
@@ -774,6 +1591,13 @@ unsigned config_change_bits(const Config& before, const Config& after) {
   // an app kept for later must not restart the buffer (or be refused) while desktop audio is what records.
   note(before.audio_capture_mode != after.audio_capture_mode, kConfigRebuilds);
   note(!audio_apps_equal(effective_audio_apps(before), effective_audio_apps(after)), kConfigRebuilds);
+  // The universal mixer follows the same split: faders, mutes, gate thresholds, labels and a live device
+  // swap are controls applied in place; the source set, identities, enablement and track layout are
+  // topology and need new encoders. While mixer_enabled is false the saved list is ignored like saved apps.
+  note(before.mixer_enabled != after.mixer_enabled, kConfigRebuilds);
+  if (before.mixer_enabled || after.mixer_enabled) {
+    note(!mixer_topology_equal(before.audio_sources, after.audio_sources), kConfigRebuilds);
+  }
   return changed;
 }
 
@@ -784,7 +1608,7 @@ Json profile_patch(const Json& patch) {
   static const char* const kProfileKeys[] = {
       "buffer_seconds", "quick_clip_seconds", "capture_fps",   "output_width",  "output_height",
       "stretch_mode",   "codec",              "encoder",       "quality",       "custom_kbps",
-      "peak_mode",      "video_preset",
+      "peak_mode",      "video_preset",      "dynamic_range",
       "keyframe_seconds", "encoder_mode", "scale_filter",
       // Version 3's names, kept so a profile saved before quality levels still applies (config_from_json
       // translates them).

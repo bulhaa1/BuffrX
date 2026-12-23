@@ -2,8 +2,15 @@
 
 #include <WebView2.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -35,6 +42,194 @@ constexpr wchar_t kPageUrl[] = L"https://app.buffrx.local/index.html?view=panel"
 constexpr wchar_t kClipsHost[] = L"clips.buffrx.local";
 constexpr wchar_t kShotsHost[] = L"shots.buffrx.local";
 constexpr wchar_t kRecordingsHost[] = L"recordings.buffrx.local";
+constexpr wchar_t kPreviewsHost[] = L"previews.buffrx.local";  // <data root>\preview: viewing copies of clips
+constexpr UINT_PTR kPreviewTimer = 0xB0F1;
+
+// A preview copy being made: a child engine converts a clip WebView2 cannot decode (HEVC without the codec pack,
+// media_preview.h). The worker only queues frames for the page; the window thread posts them (WebView2 takes calls on it alone).
+struct PreviewJob {
+  std::mutex mutex;
+  HANDLE process = nullptr;
+  bool cancel = false, finished = false;
+  std::vector<std::string> frames;
+};
+
+// The copy's cache name, the one the editor's shell computes (src-tauri media.rs preview_key), so each reuses the other's.
+std::string preview_name(const std::string& input, uint64_t length, uint64_t modified_ns) {
+  std::string lower = input;
+  for (char& c : lower) c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+  uint64_t hash = 0xcbf29ce484222325ull;
+  for (const unsigned char byte : "copy|" + lower + "|" + std::to_string(length) + "|" + std::to_string(modified_ns)) {
+    hash ^= byte;
+    hash *= 0x100000001b3ull;
+  }
+  char name[32];
+  std::snprintf(name, sizeof(name), "%016llx.mp4", static_cast<unsigned long long>(hash));
+  return name;
+}
+
+bool cached_preview(const std::wstring& path) {
+  WIN32_FILE_ATTRIBUTE_DATA attributes{};
+  return GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) &&
+         !(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+         (attributes.nFileSizeLow || attributes.nFileSizeHigh);
+}
+
+// Copies past a week old or past 2 GiB in all go, oldest first, never the one about to be used (as the editor prunes).
+void prune_previews(const std::wstring& folder, const std::wstring& keep) {
+  struct Entry {
+    std::wstring path;
+    uint64_t size, written;
+  };
+  std::vector<Entry> files;
+  WIN32_FIND_DATAW found{};
+  HANDLE find = FindFirstFileW((folder + L"\\*.mp4").c_str(), &found);
+  if (find == INVALID_HANDLE_VALUE) return;
+  do {
+    const std::wstring path = folder + L"\\" + found.cFileName;
+    if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || _wcsicmp(path.c_str(), keep.c_str()) == 0) continue;
+    files.push_back({path, (static_cast<uint64_t>(found.nFileSizeHigh) << 32) | found.nFileSizeLow,
+                     (static_cast<uint64_t>(found.ftLastWriteTime.dwHighDateTime) << 32) | found.ftLastWriteTime.dwLowDateTime});
+  } while (FindNextFileW(find, &found));
+  FindClose(find);
+  std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.written < b.written; });
+  uint64_t total = 0;
+  for (const Entry& entry : files) total += entry.size;
+  FILETIME now_time{};
+  GetSystemTimeAsFileTime(&now_time);
+  const uint64_t now = (static_cast<uint64_t>(now_time.dwHighDateTime) << 32) | now_time.dwLowDateTime;
+  const uint64_t week = 7ull * 24 * 3600 * 10000000ull;  // in FILETIME's 100 ns steps
+  for (const Entry& entry : files) {
+    if ((now > entry.written && now - entry.written > week) || total > (2ull << 30)) {
+      DeleteFileW(entry.path.c_str());
+      DeleteFileW((entry.path + L".buffrx-audio.json").c_str());
+      total -= std::min(total, entry.size);
+    }
+  }
+}
+
+// Runs one child engine to its end, each line it prints to `line`. False when it did not start or was cancelled.
+bool run_child(PreviewJob& job, std::wstring command, const std::function<void(const std::string&)>& line) {
+  SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+  HANDLE read_end = nullptr, write_end = nullptr;
+  if (!CreatePipe(&read_end, &write_end, &inherit, 0)) return false;
+  SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdOutput = write_end;
+  startup.hStdError = write_end;
+  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  PROCESS_INFORMATION process{};
+  // Below normal: a game may be running, and it comes first.
+  const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                                      nullptr, nullptr, &startup, &process);
+  CloseHandle(write_end);
+  if (!started) {
+    CloseHandle(read_end);
+    return false;
+  }
+  CloseHandle(process.hThread);
+  {
+    std::lock_guard<std::mutex> lock(job.mutex);
+    job.process = process.hProcess;
+    if (job.cancel) TerminateProcess(process.hProcess, 1);
+  }
+  std::string pending;
+  char buffer[512];
+  DWORD read = 0;
+  while (ReadFile(read_end, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+    pending.append(buffer, read);
+    size_t newline = 0;
+    while ((newline = pending.find('\n')) != std::string::npos) {
+      std::string text = pending.substr(0, newline);
+      pending.erase(0, newline + 1);
+      if (!text.empty() && text.back() == '\r') text.pop_back();
+      line(text);
+    }
+  }
+  if (!pending.empty()) line(pending);
+  CloseHandle(read_end);
+  WaitForSingleObject(process.hProcess, 5000);
+  bool cancelled = false;
+  {
+    std::lock_guard<std::mutex> lock(job.mutex);
+    job.process = nullptr;
+    cancelled = job.cancel;
+  }
+  CloseHandle(process.hProcess);
+  return !cancelled;
+}
+
+// The worker: export the copy, whose size and codec the engine picks. Frames go to the page as
+// the editor's shell sends them: `media-progress {id, value}` and one `media-done {id, ok, error}`.
+void make_preview(std::shared_ptr<PreviewJob> job, int id, std::string input, std::string output) {
+  auto send = [&](const char* name, Json data) {
+    Json frame = Json::object();
+    frame.set("shell", Json(name));
+    frame.set("data", std::move(data));
+    std::lock_guard<std::mutex> lock(job->mutex);
+    job->frames.push_back(frame.dump());
+  };
+  const std::wstring engine = L"\"" + utf8_to_wide(executable_path()) + L"\"";
+  bool ran = true, ok = false;
+  std::string failure = "the preview copy stopped";
+  // The editor may be building the same cache entry. Keep the export and its part files in a private
+  // job path, then publish the finished copy. Cancelling this job cannot remove the editor's copy.
+  const std::string staging = output.substr(0, output.find_last_of('\\')) + "\\panel-jobs";
+  CreateDirectoryW(utf8_to_wide(staging).c_str(), nullptr);
+  static std::atomic<uint64_t> next_job{0};
+  const std::string temporary = staging + "\\" + std::to_string(GetCurrentProcessId()) + "-" +
+                                std::to_string(++next_job) + ".mp4";
+  const std::string spec_path = temporary + ".job.json";
+  if (ran) {
+    Json spec = Json::object();
+    spec.set("input", Json(input));
+    spec.set("output", Json(temporary));
+    spec.set("preview_copy", Json(true));
+    // For the ordinary export the engine falls back to.
+    spec.set("quality", Json(0.9));
+    spec.set("video_kbps", Json(8000));
+    spec.set("audio_kbps", Json(160));
+    if (!write_file_atomic(spec_path, spec.dump())) {
+      failure = "the preview copy could not be written";
+    } else {
+      double reported = -1.0;
+      ran = run_child(*job, engine + L" --media-export \"" + utf8_to_wide(spec_path) + L"\"", [&](const std::string& text) {
+        if (text.rfind("PROGRESS ", 0) == 0) {
+          const double value = std::atof(text.c_str() + 9);
+          if (value - reported < 0.01) return;
+          reported = value;
+          Json data = Json::object();
+          data.set("id", Json(id));
+          data.set("value", Json(value));
+          send("media-progress", std::move(data));
+        } else if (text.rfind("EXPORT_OK", 0) == 0) {
+          ok = true;
+        } else if (text.rfind("EXPORT_FAIL ", 0) == 0) {
+          failure = text.substr(12);
+        }
+      });
+      DeleteFileW(utf8_to_wide(spec_path).c_str());
+    }
+  }
+  if (ran && ok) {
+    const std::wstring destination = utf8_to_wide(output);
+    ok = cached_preview(destination) ||
+         MoveFileExW(utf8_to_wide(temporary).c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING) ||
+         cached_preview(destination);
+    if (!ok) failure = "the preview copy could not be published";
+  }
+  for (const char* tail : {"", ".part", ".part.mp4", ".buffrx-audio.json"})
+    DeleteFileW(utf8_to_wide(temporary + tail).c_str());
+  Json data = Json::object();
+  data.set("id", Json(id));
+  data.set("ok", Json(ran && ok));
+  if (!(ran && ok)) data.set("error", Json(ran ? failure : std::string("cancelled")));
+  send("media-done", std::move(data));
+  std::lock_guard<std::mutex> lock(job->mutex);
+  job->finished = true;
+}
 
 // Holds one COM reference. A callback argument is owned by its caller: anything kept past the call takes its own
 // reference first (copy), or the object is released as soon as the callback returns, and the browser goes with it.
@@ -182,6 +377,7 @@ bool same_rect(const RECT& a, const RECT& b) {
 struct WebClip::Session {
   Session(WebClip* owner, unsigned generation) : owner(owner), generation(generation) {}
   ~Session() {
+    stop_preview();
     // A browser that has gone takes no more calls: its references are only let go.
     if (!dead && web) {
       if (message_on) web->remove_WebMessageReceived(message_token);
@@ -219,6 +415,7 @@ struct WebClip::Session {
   std::vector<std::string> roots;  // the clips folder, the screenshots folder, then the recordings base
   std::string theme;               // the panel's theme id, which the page wears
   bool covered = false, visible = false, window_visible = false, suspended = false, ready = false, page_ran = false, failed = false, dead = false;
+  bool fullscreen = false, told_fullscreen = false;  // the page draws the full screen key, so it is told which way it points
   bool file_failed = false;  // the page refused this file, not the browser: the next file may play
 
   // The browser, released in the reverse order of these declarations.
@@ -230,7 +427,16 @@ struct WebClip::Session {
   EventRegistrationToken message_token{}, process_token{};
   bool message_on = false, process_on = false;
 
+  // The one preview copy being made, and its id as the page knows it.
+  std::shared_ptr<PreviewJob> preview;
+  std::thread preview_worker;
+  int preview_id = 0;
+
   void start();
+  void start_preview(const Json& args, const std::function<void(bool, const Json&, const std::string&)>& reply);
+  void stop_preview();
+  void flush_preview();
+  static void CALLBACK preview_tick(HWND window, UINT, UINT_PTR, DWORD);
   void on_environment(HRESULT result, ICoreWebView2Environment* created);
   void on_controller(HRESULT result, ICoreWebView2Controller* created);
   void on_message(ICoreWebView2WebMessageReceivedEventArgs* args);
@@ -238,6 +444,7 @@ struct WebClip::Session {
   void map_roots();
   void post(const std::string& text);
   void tell_file();
+  void tell_fullscreen();
   void apply();
   void fail(const std::string& why);
 };
@@ -397,6 +604,7 @@ void WebClip::Session::on_message(ICoreWebView2WebMessageReceivedEventArgs* args
   };
   if (command == "get_launch") {
     page_ran = true;
+    told_fullscreen = false;  // a page that has just started is not full screen until told
     Json launch = Json::object();
     launch.set("view", Json("panel"));
     launch.set("theme", Json(theme));
@@ -412,6 +620,12 @@ void WebClip::Session::on_message(ICoreWebView2WebMessageReceivedEventArgs* args
       entry.set("folder", Json(roots[i]));
       media.push(entry);
     }
+    if (!owner->data_root_.empty()) {
+      Json entry = Json::object();
+      entry.set("host", Json("previews.buffrx.local"));
+      entry.set("folder", Json(owner->data_root_ + "\\preview"));
+      media.push(entry);
+    }
     launch.set("media", media);
     told = file;
     reply(true, launch, "");
@@ -422,6 +636,13 @@ void WebClip::Session::on_message(ICoreWebView2WebMessageReceivedEventArgs* args
     reply(true, Json::object(), "");
     if (owner->change_) owner->change_();
   } else if (command == "clip_failed") {
+    const std::string about = message["args"]["path"].as_string();
+    if (!about.empty() && about != file) {
+      reply(true, Json::object(), "");  // about the clip before this one
+      return;
+    }
+    Log::instance().write(LogLevel::Warn, "clip picture: could not play %s: %s", file.c_str(),
+                          message["args"]["reason"].as_string().c_str());
     failed = true;
     file_failed = true;
     apply();
@@ -430,6 +651,14 @@ void WebClip::Session::on_message(ICoreWebView2WebMessageReceivedEventArgs* args
   } else if (command == "panel_close") {
     reply(true, Json::object(), "");
     if (owner->close_) owner->close_();
+  } else if (command == "preview_fullscreen_toggle") {
+    reply(true, Json::object(), "");
+    if (owner->fullscreen_) owner->fullscreen_();
+  } else if (command == "preview_proxy") {
+    start_preview(message["args"], reply);
+  } else if (command == "media_cancel") {
+    if (preview && message["args"]["id"].as_int() == preview_id) stop_preview();
+    reply(true, Json::object(), "");
   } else {
     reply(false, Json(), "the panel does not play " + command);
   }
@@ -440,6 +669,12 @@ void WebClip::Session::on_process_failed(ICoreWebView2ProcessFailedEventArgs* ar
   args->get_ProcessFailedKind(&kind);
   if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE) {
     Log::instance().write(LogLevel::Warn, "clip picture: the page stopped answering");
+    return;
+  }
+  // Only the browser or the page's own process takes the picture with it. WebView2 restarts its GPU, utility and other
+  // helpers by itself.
+  if (kind != COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED && kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+    Log::instance().write(LogLevel::Warn, "clip picture: a browser helper process exited (kind %d)", static_cast<int>(kind));
     return;
   }
   // A browser that has gone takes no more calls: the picture says so, and closing the clip lets its references go.
@@ -453,6 +688,99 @@ void WebClip::Session::map_roots() {
   for (size_t i = 0; i < roots.size() && i < 3; ++i) {
     web3->SetVirtualHostNameToFolderMapping(hosts[i], utf8_to_wide(roots[i]).c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
   }
+  if (!owner->data_root_.empty()) {
+    const std::wstring previews = utf8_to_wide(owner->data_root_ + "\\preview");
+    CreateDirectoryW(previews.c_str(), nullptr);
+    web3->SetVirtualHostNameToFolderMapping(kPreviewsHost, previews.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+  }
+}
+
+void WebClip::Session::start_preview(const Json& args, const std::function<void(bool, const Json&, const std::string&)>& reply) {
+  const std::string input = args["input"].as_string();
+  // The page may copy only the clip the panel gave it: nothing else on disk is read through this.
+  if (input.empty() || input != file || owner->data_root_.empty()) {
+    reply(false, Json(), "that file is not the clip in the panel");
+    return;
+  }
+  WIN32_FILE_ATTRIBUTE_DATA attributes{};
+  if (!GetFileAttributesExW(utf8_to_wide(input).c_str(), GetFileExInfoStandard, &attributes) ||
+      (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    reply(false, Json(), "the file is missing");
+    return;
+  }
+  const uint64_t length = (static_cast<uint64_t>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+  if (length == 0) {
+    reply(false, Json(), "the file is empty");
+    return;
+  }
+  // Nanoseconds since 1970, as Rust's SystemTime gives them, so the cache name matches the editor's.
+  const uint64_t written = (static_cast<uint64_t>(attributes.ftLastWriteTime.dwHighDateTime) << 32) | attributes.ftLastWriteTime.dwLowDateTime;
+  const uint64_t modified_ns = written > 116444736000000000ull ? (written - 116444736000000000ull) * 100ull : 0;
+  const std::string folder = owner->data_root_ + "\\preview";
+  CreateDirectoryW(utf8_to_wide(folder).c_str(), nullptr);
+  const std::string output = folder + "\\" + preview_name(input, length, modified_ns);
+  const std::wstring wide_output = utf8_to_wide(output);
+  prune_previews(utf8_to_wide(folder), wide_output);
+  Json result = Json::object();
+  result.set("output", Json(output));
+  if (cached_preview(wide_output)) {
+    result.set("cached", Json(true));
+    reply(true, result, "");
+    return;
+  }
+  stop_preview();
+  if (!picture_window) {
+    reply(false, Json(), "the picture is not open");
+    return;
+  }
+  preview = std::make_shared<PreviewJob>();
+  preview_id += 1;
+  preview_worker = std::thread(make_preview, preview, preview_id, input, output);
+  // The worker cannot call the browser; this timer carries its frames over on the window thread, and only while it runs.
+  SetWindowLongPtrW(picture_window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+  if (!SetTimer(picture_window, kPreviewTimer, 100, &Session::preview_tick)) {
+    stop_preview();
+    reply(false, Json(), "the preview could not start");
+    return;
+  }
+  result.set("id", Json(preview_id));
+  result.set("cached", Json(false));
+  reply(true, result, "");
+  Log::instance().write(LogLevel::Info, "clip picture: making a preview copy of %s", input.c_str());
+}
+
+void WebClip::Session::stop_preview() {
+  if (!preview) return;
+  {
+    std::lock_guard<std::mutex> lock(preview->mutex);
+    preview->cancel = true;
+    if (preview->process) TerminateProcess(preview->process, 1);
+  }
+  if (preview_worker.joinable()) preview_worker.join();
+  if (picture_window) KillTimer(picture_window, kPreviewTimer);
+  preview.reset();
+}
+
+void WebClip::Session::flush_preview() {
+  if (!preview) return;
+  std::vector<std::string> frames;
+  bool finished = false;
+  {
+    std::lock_guard<std::mutex> lock(preview->mutex);
+    frames.swap(preview->frames);
+    finished = preview->finished;
+  }
+  for (const std::string& frame : frames) post(frame);
+  if (finished) {
+    if (preview_worker.joinable()) preview_worker.join();
+    if (picture_window) KillTimer(picture_window, kPreviewTimer);
+    preview.reset();
+  }
+}
+
+void CALLBACK WebClip::Session::preview_tick(HWND window, UINT, UINT_PTR, DWORD) {
+  // The picture window lives exactly as long as its session, so the pointer it holds is that session.
+  if (auto* session = reinterpret_cast<Session*>(GetWindowLongPtrW(window, GWLP_USERDATA))) session->flush_preview();
 }
 
 void WebClip::Session::post(const std::string& text) {
@@ -467,6 +795,15 @@ void WebClip::Session::tell_file() {
   Json files = Json::array();
   files.push(Json(file));
   event.set("data", files);
+  post(event.dump());
+}
+
+void WebClip::Session::tell_fullscreen() {
+  if (!web || dead || !page_ran || fullscreen == told_fullscreen) return;
+  told_fullscreen = fullscreen;
+  Json event = Json::object();
+  event.set("shell", Json("preview-fullscreen"));
+  event.set("data", Json(fullscreen));
   post(event.dump());
 }
 
@@ -508,13 +845,14 @@ WebClip::WebClip() = default;
 
 WebClip::~WebClip() { release(); }
 
-void WebClip::configure(std::string web_root, std::string profile_dir) {
+void WebClip::configure(std::string web_root, std::string profile_dir, std::string data_root) {
   web_root_ = std::move(web_root);
   profile_dir_ = std::move(profile_dir);
+  data_root_ = std::move(data_root);
 }
 
 ClipPicture WebClip::show(HWND parent, const std::string& file, const RECT& rect, bool covered, const std::vector<std::string>& roots,
-                          const std::string& theme) {
+                          const std::string& theme, bool fullscreen) {
   if (!session_) {
     session_ = std::make_unique<Session>(this, ++generations_);
     session_->parent = parent;
@@ -524,6 +862,12 @@ ClipPicture WebClip::show(HWND parent, const std::string& file, const RECT& rect
     session_->theme = theme;
     session_->covered = covered;
     session_->start();
+  }
+  // The browser died under the clip: start it once more before saying so.
+  if (session_->dead && !revived_) {
+    revived_ = true;
+    session_.reset();
+    return ClipPicture::loading;
   }
   Session& s = *session_;
   // A picture that failed takes no more calls until the clip closes, unless the page refused the file and another
@@ -552,6 +896,8 @@ ClipPicture WebClip::show(HWND parent, const std::string& file, const RECT& rect
     }
   }
   s.theme = theme;
+  s.fullscreen = fullscreen;
+  s.tell_fullscreen();
   if (s.file != file) {
     s.file = file;
     s.ready = false;
@@ -577,6 +923,7 @@ ClipPicture WebClip::show(HWND parent, const std::string& file, const RECT& rect
 void WebClip::release() {
   // The session's destructor closes the page and lets go of the browser, which then exits.
   session_.reset();
+  revived_ = false;
 }
 
 }  // namespace bx::ui

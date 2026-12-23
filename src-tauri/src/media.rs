@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 /// The folders the page may read from and the editor may write into.
@@ -140,6 +140,11 @@ pub fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("mp4") | Some("m4v") => "video/mp4",
         Some("m4a") => "audio/mp4",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("aac") => "audio/aac",
         Some("mkv") => "video/x-matroska",
         Some("webm") => "video/webm",
         Some("mov") => "video/quicktime",
@@ -185,11 +190,19 @@ fn still_being_written(path: &Path) -> bool {
     }
 }
 
-/// `<store>\sessions\<id>\media\<chunk>`: a file of the Timeline's own store, which the Live view reads while it is written.
+/// `<store>\Timeline\<id>\media\<chunk>` (`sessions` in a folder not yet tidied): a file of the Timeline's own store, which the Live
+/// view reads while it is written.
 fn is_timeline_chunk(path: &Path) -> bool {
     let name = |p: Option<&Path>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_ascii_lowercase());
     let media = path.parent();
-    name(media).as_deref() == Some("media") && name(media.and_then(|m| m.parent()).and_then(|s| s.parent())).as_deref() == Some("sessions")
+    name(media).as_deref() == Some("media")
+        && matches!(name(media.and_then(|m| m.parent()).and_then(|s| s.parent())).as_deref(), Some("sessions") | Some("timeline"))
+}
+
+/// `<data root>\preview\live-…mp4`: the copy of that chunk, read the same way.
+fn is_live_copy(data_root: &Path, path: &Path) -> bool {
+    path.parent().map_or(false, |parent| lexical(parent).is_some() && lexical(parent) == lexical(&data_root.join("preview")))
+        && path.file_name().map_or(false, |name| name.to_string_lossy().starts_with("live-"))
 }
 
 /// `http://media.localhost/<percent-encoded absolute path>`: the file, honouring a byte range so a
@@ -206,7 +219,7 @@ pub fn serve(data_root: &Path, request: &tauri::http::Request<Vec<u8>>) -> tauri
     }
     // A Timeline chunk is read while its writer still holds it: Live tails it and trims to whole fragments itself
     // (player.ts completePrefix). Everything else a writer holds stays refused.
-    if !is_timeline_chunk(&path) && still_being_written(&path) {
+    if !is_timeline_chunk(&path) && !is_live_copy(data_root, &path) && still_being_written(&path) {
         return respond(409);
     }
     let Ok(mut file) = std::fs::File::open(&path) else { return respond(404) };
@@ -384,6 +397,17 @@ pub fn run(data_root: &Path, exports: &Exports, args: Vec<String>, id: Option<St
     }
 }
 
+/// `name.ext`, then `name-2.ext`, `name-3.ext`… for a numbered copy.
+fn numbered_path(path: &Path, n: u32) -> PathBuf {
+    if n <= 1 {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("edit");
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    let parent = path.parent().unwrap_or(Path::new("."));
+    parent.join(format!("{stem}-{n}{ext}"))
+}
+
 /// A path in the allowed folders that does not exist yet: `name.mp4`, else `name-2.mp4`, `name-3.mp4`…
 pub fn unique_path(data_root: &Path, path: &Path) -> Result<PathBuf, String> {
     if !is_allowed(data_root, path) {
@@ -392,11 +416,8 @@ pub fn unique_path(data_root: &Path, path: &Path) -> Result<PathBuf, String> {
     if !path.exists() {
         return Ok(path.to_path_buf());
     }
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("edit");
-    let ext = path.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
-    let parent = path.parent().unwrap_or(Path::new("."));
     for n in 2..10_000 {
-        let candidate = parent.join(format!("{stem}-{n}{ext}"));
+        let candidate = numbered_path(path, n);
         if !candidate.exists() {
             return Ok(candidate);
         }
@@ -427,6 +448,94 @@ pub(crate) fn move_over(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Writes an image through a same-directory `.part` staging file. A copy never replaces an existing
+/// file: `replace` chooses the one atomic move over the original instead.
+pub fn publish_image(target: &Path, bytes: &[u8], replace: bool) -> Result<PathBuf, String> {
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let stage = stage_image(parent, target, bytes)?;
+    let result = if replace {
+        move_over(&stage, target).map(|()| target.to_path_buf()).map_err(|e| e.to_string())
+    } else {
+        let mut result: Result<PathBuf, String> = Err("no free name".into());
+        for n in 1..10_000 {
+            let candidate = numbered_path(target, n);
+            match move_new(&stage, &candidate) {
+                Ok(()) => {
+                    result = Ok(candidate);
+                    break;
+                }
+                Err(error) if name_taken(&error) => continue,
+                Err(error) => {
+                    result = Err(error.to_string());
+                    break;
+                }
+            }
+        }
+        result
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&stage);
+    }
+    result
+}
+
+/// Creates this call's own `.part` file beside `target` and writes all its bytes before closing it.
+fn stage_image(parent: &Path, target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+    let pid = std::process::id();
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|age| age.as_nanos()).unwrap_or(0);
+    for counter in 0..100 {
+        let stage = parent.join(format!("{name}.{pid}-{stamp}-{counter}.part"));
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&stage) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Err(error) = file.write_all(bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&stage);
+            return Err(error.to_string());
+        }
+        drop(file);
+        return Ok(stage);
+    }
+    Err("no free staging name".into())
+}
+
+/// Moves `from` to `to` only when `to` does not exist. Existing destinations fail with AlreadyExists.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        }
+        let wide = |path: &Path| path.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (from, to) = (wide(from), wide(to));
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)
+    }
+}
+
+#[cfg(windows)]
+fn name_taken(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || matches!(error.raw_os_error(), Some(80) | Some(183))
+}
+
+#[cfg(not(windows))]
+fn name_taken(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+}
+
 /// The children the editor has running: its exports by id, and its media reads by name, so a cancel
 /// can find any of them.
 #[derive(Default)]
@@ -443,7 +552,21 @@ pub struct Exports {
     cancelled: Mutex<VecDeque<String>>,
     timeline_files: Mutex<Vec<PathBuf>>,
     timeline_root: Mutex<Option<PathBuf>>,
+    /// The one Timeline viewing copy allowed at a time in this process. A newer request
+    /// cancels it instead of stacking conversions beside a game.
+    timeline_proxy: Mutex<Option<u64>>,
+    /// The child that copies the chunk being written while Live is on screen.
+    live_copy: Mutex<Option<LiveCopy>>,
     closing: std::sync::atomic::AtomicBool,
+}
+
+/// One `--media-live` child. It ends and deletes its copies when its stdin closes, so letting go of this is
+/// enough, and a shell that dies leaves nothing running.
+struct LiveCopy {
+    child: std::process::Child,
+    answers: std::sync::mpsc::Receiver<String>,
+    input: String,
+    output: String,
 }
 
 /// No page needs more reads at once than it has places for (two keyframe reads and one peaks read).
@@ -549,6 +672,22 @@ fn is_timeline_cache_name(name: &str) -> bool {
         [pid, id, stamp].iter().all(|part| part.bytes().all(|b| b.is_ascii_digit())) &&
         ["mp4", "join-spec.json", "mp4.join.json", "export.log", "mp4.part", "mp4.part.mp4",
          "mp4.buffrx-audio.json"].contains(&suffix)
+}
+
+/// Deletes a merged copy the editor no longer names. Only a name `merge_timeline` made, directly inside the cache: a
+/// session of one file is answered with that original chunk, which this must never touch. A running export may still
+/// be reading the copy, and a player may still hold it: both leave it to the cleanup at close.
+pub fn forget_timeline_merge(data_root: &Path, exports: &Exports, file: &str) -> bool {
+    let path = Path::new(file);
+    let generated = path.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".mp4") && is_timeline_cache_name(name));
+    if !generated || path.parent() != Some(data_root.join("editor-cache").as_path())
+        || !exports.running.lock().unwrap().is_empty() || std::fs::remove_file(path).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(format!("{file}.buffrx-audio.json"));
+    exports.timeline_files.lock().unwrap().retain(|kept| kept != path);
+    true
 }
 
 /// The editor is single-instance. At startup no older editor can still use these private copies.
@@ -725,6 +864,32 @@ pub fn merge_timeline(data_root: &Path, exports: &Exports, files: Vec<String>) -
     Ok(output_text)
 }
 
+/// Spawns an export child while holding the running lock, checking `closing` under that same lock
+/// and registering the child before letting go. On refusal or spawn failure the private job file goes.
+fn spawn_export(
+    exports: &Exports,
+    id: u64,
+    output: String,
+    job_path: &Path,
+    spawn: impl FnOnce() -> std::io::Result<std::process::Child>,
+) -> Result<Option<std::process::ChildStdout>, String> {
+    let mut running = exports.running.lock().unwrap();
+    if exports.closing.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = std::fs::remove_file(job_path);
+        return Err("cancelled".into());
+    }
+    let mut child = match spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_file(job_path);
+            return Err(error.to_string());
+        }
+    };
+    let stdout = child.stdout.take();
+    running.insert(id, (child, output));
+    Ok(stdout)
+}
+
 /// Starts an export in its own engine process. Progress arrives as `media-progress {id, value}`, the
 /// end as `media-done {id, ok, output, encoder, error}`.
 pub fn start_export(app: AppHandle, data_root: &Path, exports: Arc<Exports>, job: Value) -> Result<u64, String> {
@@ -743,6 +908,10 @@ pub fn start_export(app: AppHandle, data_root: &Path, exports: Arc<Exports>, job
                 .collect()
         })
         .unwrap_or_default();
+    let music = job.get("music").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if !music.is_empty() && !is_allowed_to_read(data_root, Path::new(&music)) {
+        return Err("choose the music file again".into());
+    }
     if output.is_empty() || (input.is_empty() && inputs.is_empty()) {
         return Err("an export needs an input and an output".into());
     }
@@ -780,20 +949,13 @@ pub fn start_export(app: AppHandle, data_root: &Path, exports: Arc<Exports>, job
         return Err(error.to_string());
     }
     drop(job_file);
-    let mut child = match engine_command()
-        .arg("--media-export")
-        .arg(&job_path)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = std::fs::remove_file(&job_path);
-            return Err(error.to_string());
-        }
-    };
-    let stdout = child.stdout.take();
-    exports.running.lock().unwrap().insert(id, (child, output.clone()));
+    let stdout = spawn_export(&exports, id, output.clone(), &job_path, || {
+        engine_command()
+            .arg("--media-export")
+            .arg(&job_path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+    })?;
     let exports_done = exports.clone();
     std::thread::spawn(move || {
         let mut last = String::new();
@@ -823,17 +985,14 @@ pub fn start_export(app: AppHandle, data_root: &Path, exports: Arc<Exports>, job
     Ok(id)
 }
 
-/// A preview copy for a file Windows cannot decode in the page: H.264 High, yuv420p, AAC stereo,
-/// MP4, long side at most 1920, cached beside the engine's data so the next open is instant. One
-/// process, only when direct playback failed.
+/// A preview copy for a file Windows cannot decode in the page, cached beside the engine's data so the
+/// next open is instant. The engine picks its size and codec (media_preview.h). One process, only when
+/// direct playback failed.
 pub fn preview_proxy(
     app: AppHandle,
     data_root: &Path,
     exports: Arc<Exports>,
     input: &str,
-    width: u32,
-    height: u32,
-    sar: f64,
 ) -> Result<Value, String> {
     let source = Path::new(input);
     if !is_allowed_to_read(data_root, source) {
@@ -849,7 +1008,7 @@ pub fn preview_proxy(
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|age| age.as_nanos())
         .unwrap_or(0);
-    let key = fnv1a(format!("{}|{}|{}", input.to_ascii_lowercase(), metadata.len(), modified).as_bytes());
+    let key = preview_key("copy", input, metadata.len(), modified);
     let directory = data_root.join("preview");
     std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let output = directory.join(format!("{key:016x}.mp4"));
@@ -857,36 +1016,181 @@ pub fn preview_proxy(
     if output.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         return Ok(serde_json::json!({"output": output.to_string_lossy(), "cached": true}));
     }
-    let (out_width, out_height) = preview_size(width, height, sar);
-    let job = serde_json::json!({
-        "input": input,
-        "output": output.to_string_lossy(),
-        "quality": 0.9,
-        "video_kbps": 8000,
-        "audio_kbps": 160,
-        "out_width": out_width,
-        "out_height": out_height,
-        "square_pixels": true
-    });
+    let job = preview_job(input, &output, 0.0, false);
     let id = start_export(app, data_root, exports, job)?;
     Ok(serde_json::json!({"output": output.to_string_lossy(), "id": id, "cached": false}))
 }
 
-/// The proxy's frame: the source's displayed aspect at no more than 1920 on its long side, both
-/// halves even, written with square pixels.
-fn preview_size(width: u32, height: u32, sar: f64) -> (u32, u32) {
-    let sar = if sar.is_finite() && sar > 0.01 && sar < 100.0 { sar } else { 1.0 };
-    let (mut width, mut height) = if width == 0 || height == 0 {
-        (1920, 1080)
-    } else {
-        (((width as f64 * sar).round() as u32).max(2), height)
-    };
-    let longest = width.max(height) as f64;
-    if longest > 1920.0 {
-        width = ((width as f64 * 1920.0 / longest).round() as u32).max(2);
-        height = ((height as f64 * 1920.0 / longest).round() as u32).max(2);
+/// A fragmented viewing copy of one finalized Timeline chunk for MediaSource fallback. The
+/// original chunk stays untouched; only this local cache file is written, one conversion at a time.
+pub fn timeline_preview_proxy(
+    app: AppHandle,
+    data_root: &Path,
+    exports: Arc<Exports>,
+    input: &str,
+    duration_ms: f64,
+) -> Result<Value, String> {
+    let source = Path::new(input);
+    if exports.closing.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("cancelled".into());
     }
-    ((width & !1).max(2), (height & !1).max(2))
+    if !is_timeline_chunk(source) {
+        return Err("that file is not a Timeline chunk".into());
+    }
+    if !is_allowed_to_read(data_root, source) {
+        return Err("that file is outside the BuffrX folders".into());
+    }
+    // Published chunks are finalized; Live's open writer chunk is not convertible. The media
+    // server lets Live read that chunk, so this conversion needs its own refusal.
+    if still_being_written(source) {
+        return Err("that Timeline chunk is still being written".into());
+    }
+    let metadata = std::fs::metadata(source).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err("the file is empty".into());
+    }
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|age| age.as_nanos())
+        .unwrap_or(0);
+    // A newer preview request replaces any conversion still running, including when this request
+    // turns out to be a cache hit: a seek or a closed session leaves no old export behind.
+    {
+        let mut slot = exports.timeline_proxy.lock().unwrap();
+        if let Some(previous) = slot.take() {
+            cancel_export(&exports, previous);
+        }
+    }
+    let key = preview_key("timeline-copy", input, metadata.len(), modified);
+    let directory = data_root.join("preview");
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let output = directory.join(format!("{key:016x}.mp4"));
+    prune_preview_cache(&directory, &output);
+    if output.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(serde_json::json!({"output": output.to_string_lossy(), "cached": true}));
+    }
+    let job = preview_job(input, &output, duration_ms, true);
+    let mut slot = exports.timeline_proxy.lock().unwrap();
+    // Another request may have started meanwhile; only one may run.
+    if let Some(previous) = slot.take() {
+        cancel_export(&exports, previous);
+    }
+    // The overlay or editor may have closed meanwhile. Closing sets this before it
+    // cancels running exports, and a new export must never start after that point.
+    if exports.closing.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
+    let id = start_export(app, data_root, exports.clone(), job)?;
+    *slot = Some(id);
+    Ok(serde_json::json!({"output": output.to_string_lossy(), "id": id, "cached": false}))
+}
+
+/// The preview job shared by clip and Timeline proxy copies. The Timeline copy adds the internal
+/// fragmented option and the chunk's own duration, which is also the muxer clock when a fragmented
+/// source carries no container duration.
+fn preview_job(input: &str, output: &Path, duration_ms: f64, fragmented: bool) -> Value {
+    // Quality and rates are for the ordinary export the engine falls back to.
+    let mut job = serde_json::json!({
+        "input": input,
+        "output": output.to_string_lossy(),
+        "preview_copy": true,
+        "quality": 0.9,
+        "video_kbps": 8000,
+        "audio_kbps": 160
+    });
+    if fragmented {
+        job["fragmented_preview"] = serde_json::json!(true);
+    }
+    if duration_ms.is_finite() && duration_ms > 0.0 {
+        job["end"] = serde_json::json!(duration_ms / 1000.0);
+    }
+    job
+}
+
+fn preview_key(tag: &str, input: &str, length: u64, modified: u128) -> u64 {
+    fnv1a(format!("{}|{}|{}|{}", tag, input.to_ascii_lowercase(), length, modified).as_bytes())
+}
+
+/// A copy of the chunk the Timeline is writing now, for a page that cannot decode the chunk itself. Returns
+/// once the page can read the copy; asking again for the same chunk keeps the copy going (the child ends
+/// when it is not asked for a few seconds), and a new chunk goes to the same child, which is ready sooner.
+pub fn timeline_live_copy(data_root: &Path, exports: &Exports, input: &str) -> Result<String, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let source = Path::new(input);
+    if !is_timeline_chunk(source) || input.contains(['\t', '\r', '\n']) {
+        return Err("that file is not a Timeline chunk".into());
+    }
+    if !is_allowed_to_read(data_root, source) {
+        return Err("that file is outside the BuffrX folders".into());
+    }
+    let closing = || exports.closing.load(std::sync::atomic::Ordering::Acquire);
+    let mut slot = exports.live_copy.lock().unwrap();
+    if let Some(live) = slot.as_mut().filter(|live| live.input == input) {
+        let heard = live.child.stdin.as_mut().map_or(false, |stdin| stdin.write_all(b"\n").and_then(|_| stdin.flush()).is_ok());
+        if heard && matches!(live.child.try_wait(), Ok(None)) {
+            return Ok(live.output.clone());
+        }
+        *slot = None;
+    }
+    let directory = data_root.join("preview");
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|age| age.as_nanos()).unwrap_or(0);
+    let output = directory.join(format!("live-{}-{stamp}.mp4", std::process::id())).to_string_lossy().into_owned();
+    let line = format!("{input}\t{output}\n");
+    let asked = |live: &mut LiveCopy| {
+        live.child.stdin.as_mut().map_or(false, |stdin| stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_ok())
+    };
+    if !slot.as_mut().map_or(false, |live| matches!(live.child.try_wait(), Ok(None)) && asked(live)) {
+        if closing() {
+            return Err("cancelled".into());
+        }
+        let mut child = engine_command()
+            .arg("--media-live")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdout = child.stdout.take();
+        let (send, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.into_iter().flat_map(|out| std::io::BufReader::new(out).lines().map_while(Result::ok)) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let live = slot.insert(LiveCopy { child, answers, input: String::new(), output: String::new() });
+        if !asked(live) {
+            *slot = None;
+            return Err("the live copy did not start".into());
+        }
+    }
+    let live = slot.as_mut().unwrap();
+    live.input = input.to_string();
+    live.output = output.clone();
+    let started = Instant::now();
+    let failure = loop {
+        match live.answers.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if line.strip_prefix("LIVE_READY ") == Some(output.as_str()) => return Ok(output),
+            Ok(line) => {
+                if let Some(reason) = line.strip_prefix("LIVE_FAIL ").and_then(|rest| rest.strip_prefix(output.as_str())) {
+                    break reason.trim().to_string();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break "the live copy stopped".to_string(),
+            Err(RecvTimeoutError::Timeout) if closing() => break "cancelled".to_string(),
+            Err(RecvTimeoutError::Timeout) if started.elapsed() > Duration::from_secs(10) => {
+                let _ = live.child.kill();
+                break "the live copy took too long".to_string()
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    };
+    *slot = None;
+    Err(failure)
 }
 
 /// FNV-1a, enough for a cache name: the input's identity is not a security boundary.
@@ -924,13 +1228,15 @@ fn prune_preview_cache(directory: &Path, keep: &Path) {
         let old = now.duration_since(modified).map(|age| age.as_secs() > 7 * 24 * 60 * 60).unwrap_or(false);
         if old || total > 2 * 1024 * 1024 * 1024 {
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{}.buffrx-audio.json", path.to_string_lossy()));
             total = total.saturating_sub(size);
         }
     }
 }
 
 /// A replace that was cancelled between the two renames leaves the original at `<output>.old-<engine pid>`
-/// and no output. Put the original back; with a new output already in place, the old one is let go.
+/// and no output. Put the original back. With a new output already in place both stay, as the engine leaves them when the
+/// Recycle Bin refuses: the original is never deleted for good.
 fn restore_cancelled_replace(output: &str, engine_pid: u32) {
     let base = Path::new(output);
     // shortcut: a stale lower-numbered aside (a reused pid) makes the choice below restore the wrong
@@ -947,12 +1253,50 @@ fn restore_cancelled_replace(output: &str, engine_pid: u32) {
             // aside.
             continue;
         }
-        if base.exists() {
-            let _ = std::fs::remove_file(aside);
-        } else {
+        if !base.exists() {
             let _ = std::fs::rename(aside, base);
         }
         return;
+    }
+}
+
+/// Removes temporary files and work folders a killed export process left beside its output.
+fn remove_export_leftovers(output: &str, engine_pid: u32) {
+    let mut names = vec![
+        format!("{output}.part"),
+        format!("{output}.part.mp4"),
+        format!("{output}.cube"),
+        format!("{output}.title.png"),
+    ];
+    if let Some(ext) = Path::new(output).extension().and_then(|e| e.to_str()) {
+        names.push(format!("{output}.part.{ext}"));
+    }
+    for music in [
+        format!("{output}.nomusic.part.mp4"),
+        format!("{output}.music.part.mp4"),
+    ] {
+        names.push(music.clone());
+        names.push(format!("{music}.part"));
+        names.push(format!("{music}.part.mp4"));
+        names.push(format!("{music}.cube"));
+        names.push(format!("{music}.title.png"));
+        names.push(format!("{music}.buffrx-audio.json"));
+    }
+    for name in names {
+        let _ = std::fs::remove_file(name);
+    }
+    if let Some(parent) = Path::new(output).parent() {
+        let stitch = parent.join(".buffrx").join("stitch");
+        let prefix = format!("{engine_pid}-");
+        if let Ok(entries) = std::fs::read_dir(stitch) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&prefix) && entry.path().is_dir() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
     }
 }
 
@@ -963,10 +1307,7 @@ pub fn cancel_export(exports: &Exports, id: u64) {
         let _ = child.kill();
         let _ = child.wait();
         restore_cancelled_replace(&output, engine_pid);
-        let _ = std::fs::remove_file(format!("{output}.part"));
-        if let Some(ext) = Path::new(&output).extension().and_then(|e| e.to_str()) {
-            let _ = std::fs::remove_file(format!("{output}.part.{ext}"));
-        }
+        remove_export_leftovers(&output, engine_pid);
     }
 }
 
@@ -980,17 +1321,97 @@ pub fn cancel_all(exports: &Exports) {
         cancel_export(exports, id);
     }
     cancel_reads(exports);
+    *exports.live_copy.lock().unwrap() = None;
     for path in exports.timeline_files.lock().unwrap().drain(..) {
         let _ = std::fs::remove_file(&path);
         // The session's track labels went beside the merged copy: they go with it.
         let _ = std::fs::remove_file(format!("{}.buffrx-audio.json", path.to_string_lossy()));
     }
     if let Some(root) = exports.timeline_root.lock().unwrap().take() { cleanup_timeline_cache(&root); }
+    // A Timeline conversion that started while the close raced the worker loop is caught here:
+    // timeline_preview_proxy holds this slot lock across its closing check and start.
+    if let Some(id) = exports.timeline_proxy.lock().unwrap().take() {
+        cancel_export(exports, id);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_export_leftovers_are_removed_without_touching_output_or_other_pid() {
+        let root = std::env::temp_dir().join(format!("buffrx-media-leftovers-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let output = root.join("clip.mp4");
+        let out = output.to_string_lossy().into_owned();
+        let output_json = root.join("clip.mp4.buffrx-audio.json");
+        std::fs::write(&output, b"output").unwrap();
+        std::fs::write(&output_json, b"json").unwrap();
+
+        let mut leftovers = vec![
+            format!("{out}.part"),
+            format!("{out}.part.mp4"),
+            format!("{out}.cube"),
+            format!("{out}.title.png"),
+        ];
+        for music in [
+            format!("{out}.nomusic.part.mp4"),
+            format!("{out}.music.part.mp4"),
+        ] {
+            leftovers.push(music.clone());
+            leftovers.push(format!("{music}.part"));
+            leftovers.push(format!("{music}.part.mp4"));
+            leftovers.push(format!("{music}.cube"));
+            leftovers.push(format!("{music}.title.png"));
+            leftovers.push(format!("{music}.buffrx-audio.json"));
+        }
+        for name in &leftovers {
+            std::fs::write(name, b"leftover").unwrap();
+        }
+        let pid = 4242u32;
+        let stitch = root.join(".buffrx").join("stitch");
+        let ours = stitch.join(format!("{pid}-123"));
+        let theirs = stitch.join("9999-456");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(ours.join("part-0.mp4"), b"work").unwrap();
+        std::fs::write(theirs.join("part-0.mp4"), b"keep").unwrap();
+
+        remove_export_leftovers(&out, pid);
+
+        assert_eq!(std::fs::read(&output).unwrap(), b"output", "output itself remains");
+        assert_eq!(std::fs::read(&output_json).unwrap(), b"json", "output's layout remains");
+        for name in &leftovers {
+            assert!(!Path::new(name).exists(), "leftover remains: {name}");
+        }
+        assert!(!ours.exists(), "work folder for the killed pid remains");
+        assert!(theirs.is_dir(), "another pid's work folder must remain");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_export_refused_by_a_close_never_spawns_and_removes_its_job_file() {
+        let exports = Exports::default();
+        exports.closing.store(true, std::sync::atomic::Ordering::Release);
+        let root = std::env::temp_dir().join(format!("buffrx-media-closing-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let job = root.join("job.json");
+        std::fs::write(&job, b"{}").unwrap();
+        let called = std::cell::Cell::new(false);
+        let result = spawn_export(&exports, 1, root.join("out.mp4").to_string_lossy().into_owned(), &job, || {
+            called.set(true);
+            panic!("spawn must not be called for a closed editor");
+        });
+        assert!(matches!(&result, Err(error) if error.as_str() == "cancelled"), "{result:?}");
+        assert!(!called.get(), "the spawn closure was never called");
+        assert!(!job.exists(), "the private job file was removed");
+        assert!(exports.running.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn timeline_cache_cleanup_only_matches_generated_names() {
@@ -1001,6 +1422,24 @@ mod tests {
         assert!(!is_timeline_cache_name("timeline-123-4-567.mp4.backup"));
         assert!(!is_timeline_cache_name("timeline-user-4-567.mp4"));
         assert!(!is_timeline_cache_name("other.mp4"));
+    }
+
+    #[test]
+    fn a_dropped_session_deletes_only_its_generated_copy() {
+        let root = std::env::temp_dir().join(format!("buffrx-forget-test-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let cache = root.join("editor-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let merged = cache.join("timeline-123-4-567.mp4");
+        let original = root.join("timeline-123-4-567.mp4");
+        let other = cache.join("important.mp4");
+        for file in [&merged, &original, &other] { std::fs::write(file, b"x").unwrap(); }
+        let exports = Exports::default();
+        assert!(!forget_timeline_merge(&root, &exports, &original.to_string_lossy()));
+        assert!(!forget_timeline_merge(&root, &exports, &other.to_string_lossy()));
+        assert!(forget_timeline_merge(&root, &exports, &merged.to_string_lossy()));
+        assert!(original.exists() && other.exists() && !merged.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1148,6 +1587,21 @@ mod tests {
         restore_cancelled_replace(&output.to_string_lossy(), 77);
         assert_eq!(std::fs::read(&output).unwrap(), b"original");
         assert!(!aside.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_replace_cancelled_after_the_new_file_landed_keeps_the_original() {
+        let root = std::env::temp_dir().join(format!("buffrx-media-restore-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let output = root.join("clip.mp4");
+        let aside = PathBuf::from(format!("{}.old-77", output.to_string_lossy()));
+        std::fs::write(&output, b"edited").unwrap();
+        std::fs::write(&aside, b"original").unwrap();
+        restore_cancelled_replace(&output.to_string_lossy(), 77);
+        assert_eq!(std::fs::read(&output).unwrap(), b"edited");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"original");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1357,6 +1811,56 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_image_copies_keep_both_outputs() {
+        let root = std::env::temp_dir().join(format!("buffrx-media-copy-race-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("shot.png");
+        let start = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                start.wait();
+                publish_image(&target, b"first", false).unwrap()
+            });
+            let two = scope.spawn(|| {
+                start.wait();
+                publish_image(&target, b"second", false).unwrap()
+            });
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_ne!(first, second, "both copies are kept under their own names");
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(second.extension().and_then(|e| e.to_str()), Some("png"));
+        let mut names: Vec<String> = std::fs::read_dir(&root).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.iter().any(|name| name == "shot.png"), "{names:?}");
+        assert!(names.iter().all(|name| !name.contains(".part")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_image_replace_keeps_the_selected_path() {
+        let root = std::env::temp_dir().join(format!("buffrx-media-replace-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("shot.png");
+        std::fs::write(&target, b"old").unwrap();
+        let saved = publish_image(&target, b"new", true).unwrap();
+        assert_eq!(saved, target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let names: Vec<String> = std::fs::read_dir(&root).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["shot.png".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_file_a_writer_holds_is_not_served() {
         let root = std::env::temp_dir().join(format!("buffrx-media-writing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1377,20 +1881,52 @@ mod tests {
         assert!(is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\sessions\BuffrX 2026-11-11 12-33-35\media\2026-11-11 12-37-11.mp4")));
         assert!(!is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\Recordings\Recording 1.mp4")));
         assert!(!is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\sessions\x\Recording 1.mp4")));
+        assert!(is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\Timeline\BuffrX 2026-11-11 12-33-35\media\2026-11-11 12-37-11.mp4")));
+        assert!(!is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\Timeline\x\Recording 1.mp4")));
         assert!(!is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\other\x\media\a.mp4")));
     }
 
     #[test]
-    fn a_preview_copy_keeps_the_picture_shape_and_even_halves() {
-        assert_eq!(preview_size(1920, 1080, 1.0), (1920, 1080));
-        assert_eq!(preview_size(3840, 2160, 1.0), (1920, 1080));
-        assert_eq!(preview_size(3440, 1440, 1.0), (1920, 804));
-        assert_eq!(preview_size(1080, 1920, 1.0), (1080, 1920));
-        assert_eq!(preview_size(1441, 1081, 1.0), (1440, 1080));
-        assert_eq!(preview_size(0, 0, 1.0), (1920, 1080));
-        assert_eq!(preview_size(1, 1, 1.0), (2, 2));
-        // A 4:3 anamorphic frame is a 16:9 picture: the copy is square-pixel 1920x1080.
-        assert_eq!(preview_size(1440, 1080, 4.0 / 3.0), (1920, 1080));
-        assert_eq!(preview_size(720, 540, 4.0 / 3.0), (960, 540));
+    fn a_preview_job_lets_the_engine_pick_the_copy() {
+        let output = Path::new("preview.mp4");
+        let input = "C:\\Videos\\BuffrX\\Timeline\\session\\media\\chunk.mp4";
+        let normal = preview_job(input, output, 0.0, false);
+        assert_eq!(normal["preview_copy"], true);
+        assert!(normal.get("fragmented_preview").is_none(), "normal clip previews keep their MP4 job");
+        assert!(normal.get("end").is_none());
+        assert!(normal.get("dynamic_range").is_none() && normal.get("out_width").is_none(), "HDR and size are the engine's to keep");
+
+        let timeline = preview_job(input, output, 5000.0, true);
+        assert_eq!(timeline["preview_copy"], true);
+        assert_eq!(timeline["fragmented_preview"], true, "Timeline fallback asks for fragmented output");
+        assert_eq!(timeline["end"], 5.0, "the chunk's own duration bounds a fragmented source");
+        assert!(timeline.get("mix_only").is_none(), "the preview keeps the normal export audio behavior");
+    }
+
+    #[test]
+    fn only_the_live_copy_is_read_while_it_is_written() {
+        let root = Path::new(r"C:\Users\user\AppData\Local\BuffrX");
+        assert!(is_live_copy(root, &root.join("preview").join("live-12-34.mp4")));
+        assert!(!is_live_copy(root, &root.join("preview").join("00ff.mp4")));
+        assert!(!is_live_copy(root, &root.join("live-12-34.mp4")));
+        assert!(!is_live_copy(root, Path::new(r"C:\Videos\BuffrX\preview\live-12-34.mp4")));
+    }
+
+    #[test]
+    fn a_live_copy_is_only_made_of_a_timeline_chunk() {
+        let root = std::env::temp_dir();
+        let exports = Exports::default();
+        assert!(timeline_live_copy(&root, &exports, r"C:\Videos\BuffrX\Recordings\Recording 1.mp4").is_err());
+        assert!(timeline_live_copy(&root, &exports, "C:\\Videos\\Timeline\\s\\media\\a\tb.mp4").is_err(), "a tab would split the request");
+        assert!(exports.live_copy.lock().unwrap().is_none(), "nothing was started");
+    }
+
+    #[test]
+    fn timeline_preview_cache_keys_never_reuse_a_normal_clip_preview() {
+        let normal = preview_key("copy", "C:\\Videos\\BuffrX\\clip.mp4", 2048, 77);
+        let timeline = preview_key("timeline-copy", "C:\\Videos\\BuffrX\\clip.mp4", 2048, 77);
+        assert_ne!(normal, timeline);
+        assert_eq!(timeline, preview_key("timeline-copy", "c:\\videos\\buffrx\\CLIP.mp4", 2048, 77));
+        assert_ne!(timeline, preview_key("timeline-copy", "C:\\Videos\\BuffrX\\clip.mp4", 2049, 77));
     }
 }

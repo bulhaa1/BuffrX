@@ -15,7 +15,10 @@ const INTERACTIVE = 'button, a, input, select, textarea, [role="button"], [role=
 export async function titlebarMouseDown(event: React.MouseEvent, maximise = true) {
   if (event.button !== 0) return
   if ((event.target as HTMLElement).closest(INTERACTIVE)) return
-  if (globalThis.window.__BUFFRX_EMBEDDED) { await shell('parent_drag'); return }
+  if (globalThis.window.__BUFFRX_EMBEDDED) {
+    await shell(event.detail === 2 && maximise ? 'parent_expand' : 'parent_drag')
+    return
+  }
   const window = await current()
   if (!window) return
   if (event.detail === 2 && maximise) await window.toggleMaximize()
@@ -28,6 +31,7 @@ export async function minimise() {
 }
 
 export async function toggleMaximise() {
+  if (window.__BUFFRX_EMBEDDED) { await shell('parent_expand'); return }
   await (await current())?.toggleMaximize()
 }
 

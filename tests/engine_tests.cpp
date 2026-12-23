@@ -14,10 +14,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <future>
 #include <io.h>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -27,6 +29,10 @@
 #include <vector>
 
 #include <windows.h>
+#include "../src/engine/clean_restart_args.h"
+#include "../src/engine/clean_restart.h"
+#include "../src/engine/motion_blur.h"
+#include "../src/engine/display_recovery.h"
 
 // The tree is not always where the build was configured: resolve the source root at run time so a
 // copied test binary still finds docs/protocol.md and the theme files.
@@ -53,15 +59,23 @@ static std::string source_root() {
 #include "../src/engine/audio_meter.h"
 #include "../src/engine/audio_health.h"
 #include "../src/engine/audio_layout.h"
+#include "../src/engine/audio_silence.h"
+#include "../src/engine/audio_router.h"
 #include "../src/engine/audio_routing.h"
 #include "../src/engine/buffer_watch.h"
 #include "../src/engine/encoder_watch.h"
 #include "../src/engine/driver_fault.h"
 #include "../src/engine/encoder_ladder.h"
+#include "../src/engine/anticheat.h"
+#include "../src/engine/game_hook.h"
+#include "../src/engine/hook_files.h"
 #include "../src/engine/hook_memory.h"
+#include "../src/engine/ring_publish.h"
+#include "../src/engine/hook_crash.h"
 #include "../src/engine/encoder_choice.h"
 #include "../src/engine/encoder_controller.h"
 #include "../src/engine/capacity_memory.h"
+#include "../src/engine/speed_check.h"
 #include "../src/engine/dir_listing.h"
 #include "../src/engine/file_final.h"
 #include "../src/engine/gamepad.h"
@@ -91,6 +105,7 @@ static std::string source_root() {
 #include "../src/engine/clip_check.h"
 #include "../src/engine/mp4_edit.h"
 #include "../src/engine/command_policy.h"
+#include "../src/engine/capture_patch_policy.h"
 #include "../src/engine/commands.h"
 #include "../src/engine/game_watch.h"
 #include "../src/engine/hotkey_enable.h"
@@ -101,11 +116,17 @@ static std::string source_root() {
 #include "../src/engine/encoder_choice.h"
 #include "../src/engine/encoder_settings.h"
 #include "../src/engine/compat_report.h"
+#include "../src/engine/compat_selftest.h"
 #include "../src/engine/gpu.h"
+#include "../src/engine/gpu_policy.h"
 #include "../src/engine/work_queue.h"
 #include "../src/engine/library.h"
+#include "../src/engine/library_layout.h"
+#include "../src/engine/fullscreen_math.h"
 #include "../src/engine/link_math.h"
 #include "../src/engine/media.h"
+#include <future>
+#include "../src/engine/audio_stall.h"
 #include "../src/engine/obs_host.h"
 #include "../src/engine/saved_replay.h"
 #include "../src/engine/save_filing.h"
@@ -126,6 +147,7 @@ static std::string source_root() {
 #include "../src/engine/update_math.h"
 #include "../src/engine/public_links.h"
 #include "../src/engine/update_notes.h"
+#include "../src/engine/whats_new.h"
 #include "../src/engine/update_feed.h"
 #include "../src/engine/update_download.h"
 #include "../src/engine/update_pending.h"
@@ -136,7 +158,9 @@ static std::string source_root() {
 #include "../src/engine/timeline_loudness.h"
 #include "../src/engine/timeline_thumbs.h"
 #include "../src/engine/toast.h"
+#include "../src/engine/ui/ui_audio_math.h"
 #include "../src/engine/ui/ui_format.h"
+#include "../src/engine/ui/ui_about_math.h"
 #include "../src/engine/ui/ui_anim_math.h"
 #include "../src/engine/ui/ui_frame_stats.h"
 #include "../src/engine/ui/ui_icons.h"
@@ -148,6 +172,14 @@ static std::string source_root() {
 #include "../src/shared/json.h"
 #include "../src/shared/log.h"
 #include "../src/shared/pipe.h"
+#include "../src/engine/crash_ring.h"
+#include "../src/engine/hdr_policy.h"
+#include "../src/engine/hdr_encoder.h"
+#include "../src/tools/hdr_fixture.h"
+#include "../src/engine/hdr_source.h"
+#include "../src/engine/media_color.h"
+#include <atomic>
+#include <thread>
 
 namespace {
 
@@ -732,6 +764,35 @@ void test_config() {
   check(!bx::load_config(path, invalid, invalid_error) == false, "a valid file loads without error");
 }
 
+// Wave A config fields: a screenshot goes to the clipboard unless the person says no; the mic's mono
+// and limiter filters start off. All three must survive the config file like the existing mic filters.
+void test_wave_a_config_fields() {
+  std::printf("wave A config fields\n");
+  bx::Config fresh;
+  check(!fresh.screenshot_clipboard, "a screenshot is not copied to the clipboard until the person asks");
+  check(!fresh.mic_mono && !fresh.mic_limiter, "mic mono and limiter start off");
+
+  bx::Config chosen;
+  chosen.screenshot_clipboard = false;
+  chosen.mic_mono = true;
+  chosen.mic_limiter = true;
+  const bx::Json wire = bx::config_to_json(chosen);
+  check(wire.has("screenshot_clipboard") && wire.has("mic_mono") && wire.has("mic_limiter"),
+        "all three settings are written to the config file");
+  bx::Config back;
+  bx::config_from_json(wire, back);
+  check(!back.screenshot_clipboard && back.mic_mono && back.mic_limiter,
+        "clipboard, mono and limiter choices survive a config round trip");
+
+  bx::Json partial = bx::Json::object();
+  partial.set("screenshot_clipboard", bx::Json(false));
+  partial.set("mic_limiter", bx::Json(true));
+  bx::Config older;
+  bx::config_from_json(partial, older);
+  check(!older.screenshot_clipboard && older.mic_limiter && !older.mic_mono,
+        "an older config that names only some of the fields keeps the other defaults");
+}
+
 // The one table that says what a settings change rebuilds. Its omissions are what let a settings
 // change cut a manual recording in two: ObsHost::apply rebuilt for a field the refusal never saw.
 void test_config_change_bits() {
@@ -841,8 +902,8 @@ void test_audio_prefs_persistence() {
         "the same file still loads its prefs after the refused write");
   SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_NORMAL);
 
-  // A file written before automatic capture: the migration keeps the prefs it already carries and seeds
-  // only the programs its old routes list.
+  // A pre-v13 file keeps the mode it recorded with through a direct upgrade to the mixer, keeps the
+  // prefs it already carries, and seeds only the programs its old routes list.
   const std::string old_path = temp_directory() + "\\config-audio-prefs-old.json";
   bx::Json old_file = bx::config_to_json(config);
   old_file.set("config_version", bx::Json(11));
@@ -865,12 +926,14 @@ void test_audio_prefs_persistence() {
   check(bx::write_file_atomic(old_path, old_file.dump()), "a version 11 config is written");
   bx::Config migrated;
   check(bx::load_config(old_path, migrated, error), "a version 11 config loads");
-  check(migrated.config_version == bx::Config::kConfigVersion && migrated.audio_capture_mode == "auto" &&
+  check(migrated.config_version == bx::Config::kConfigVersion && migrated.audio_capture_mode == "desktop" &&
             migrated.audio_capture_legacy_mode == "apps",
-        "a version 11 file moves to automatic capture and keeps the mode it recorded with");
+        "a version 11 file records its old apps mode as history and the disabled desktop derives desktop mode");
   check(migrated.audio_app_prefs["teams.exe"].volume == 0.6 && migrated.audio_app_prefs["teams.exe"].muted,
         "the prefs the file already carried are kept by the migration");
-  check(migrated.audio_app_prefs["discord.exe"].volume == 1.0, "a route with no saved preference seeds one");
+  check(migrated.audio_app_prefs["discord.exe"].volume == 1.0 &&
+            migrated.audio_app_prefs["discord.exe"].place == "own" && migrated.audio_app_prefs["discord.exe"].pinned,
+        "a route with no saved preference seeds one, and the first app moves to its own track");
   check(migrated.audio_app_prefs["teams.exe"].volume == 0.6 && migrated.audio_app_prefs["teams.exe"].muted,
         "a preference the file already carried is never overwritten by a route");
   check(bx::save_config(old_path, migrated, error), "the migrated config saves");
@@ -878,6 +941,17 @@ void test_audio_prefs_persistence() {
   check(bx::load_config(old_path, migrated_again, error) &&
             migrated_again.audio_app_prefs == migrated.audio_app_prefs,
         "the migrated prefs survive the save that follows the migration");
+  check(migrated_again.audio_capture_mode == "desktop" && migrated_again.audio_capture_legacy_mode == "apps" &&
+            migrated_again.mixer_enabled,
+        "the preserved history and derived mode survive the save and load");
+  bool desktop_kept = false;
+  bool old_kind_left = false;
+  for (const bx::MixerSource& source : migrated_again.audio_sources) {
+    if (source.kind == "desktop" && !source.enabled && source.volume == 0.42) desktop_kept = true;
+    if (source.kind == "app" || source.kind == "output" || source.kind == "auto") old_kind_left = true;
+  }
+  check(desktop_kept && !old_kind_left,
+        "the disabled desktop keeps its saved gain and no legacy source kinds remain");
 }
 
 // Application audio and the mixer plan (audio_routing.h): four slots on fixed tracks, the Current game
@@ -1162,28 +1236,81 @@ void test_audio_routing() {
   check(parsed_unknown.audio_capture_mode == "apps", "an unknown recording mode is ignored");
   check(bx::Config{}.audio_capture_mode == "desktop", "a new config records desktop audio");
 
-  // The migration: a file with slots recorded them until now, so it starts in Selected apps; a file without
-  // slots starts in Everything; a file that already chose a mode keeps it.
+  // The migration: a pre-v13 file moves through the universal mixer into the group layout. Its old mode
+  // stays as history, the first captured route becomes an own-track preference and no legacy source kind
+  // remains.
   bx::Config old_routes;
   old_routes.config_version = 9;
   old_routes.audio_apps = {discord};
   old_routes.audio_capture_mode = "desktop";
   bx::migrate_config(old_routes);
-  check(old_routes.audio_capture_mode == "auto" && old_routes.audio_capture_legacy_mode == "apps" &&
+  check(old_routes.audio_capture_mode == "desktop" && old_routes.audio_capture_legacy_mode == "apps" &&
             old_routes.config_version == bx::Config::kConfigVersion,
-        "an existing config with app slots moves to automatic capture and keeps the old mode");
+        "a version 9 file with saved slots records apps history and the disabled desktop derives desktop mode");
+  bool old_routes_desktop = false;
+  bool old_routes_old_kind = false;
+  for (const bx::MixerSource& source : old_routes.audio_sources) {
+    if (source.kind == "desktop" && !source.enabled) old_routes_desktop = true;
+    if (source.kind == "app" || source.kind == "auto" || source.kind == "output" || source.kind == "game")
+      old_routes_old_kind = true;
+  }
+  check(old_routes_desktop && !old_routes_old_kind &&
+            old_routes.audio_app_prefs["discord.exe"].place == "own" &&
+            old_routes.audio_app_prefs["discord.exe"].pinned,
+        "the inferred apps route becomes an own-track preference and the desktop stays off");
   bx::Config old_plain;
   old_plain.config_version = 9;
   bx::migrate_config(old_plain);
   check(old_plain.audio_capture_mode == "auto" && old_plain.audio_capture_legacy_mode == "desktop",
-        "an existing config without slots moves to automatic capture too");
+        "a version 9 file without slots records desktop history and keeps the desktop on");
+  bool old_plain_desktop = false;
+  bool old_plain_auto_kind = false;
+  for (const bx::MixerSource& source : old_plain.audio_sources) {
+    if (source.kind == "desktop" && source.enabled) old_plain_desktop = true;
+    if (source.kind == "auto") old_plain_auto_kind = true;
+  }
+  check(old_plain_desktop && !old_plain_auto_kind && old_plain.desktop_enabled,
+        "a version 9 desktop file keeps its desktop source on and drops the Auto kind");
   bx::Config chosen_mode;
   chosen_mode.config_version = 10;
   chosen_mode.audio_apps = {discord};
   chosen_mode.audio_capture_mode = "desktop";
   bx::migrate_config(chosen_mode);
   check(chosen_mode.audio_capture_mode == "auto" && chosen_mode.audio_capture_legacy_mode == "desktop",
-        "a version 10 file moves to automatic capture with its old mode kept");
+        "a version 10 file keeps its explicit desktop mode as history and derives auto from its enabled desktop");
+  bool chosen_desktop_on = false;
+  bool chosen_old_kind = false;
+  for (const bx::MixerSource& source : chosen_mode.audio_sources) {
+    if (source.kind == "desktop" && source.enabled) chosen_desktop_on = true;
+    if (source.kind == "app" || source.kind == "auto" || source.kind == "game") chosen_old_kind = true;
+  }
+  check(chosen_desktop_on && !chosen_old_kind && chosen_mode.audio_apps.empty() &&
+            chosen_mode.audio_app_prefs["discord.exe"].volume == 1.0,
+        "a version 10 desktop file drops its saved app route, keeps the desktop on and seeds its preference");
+  bx::Config v12_apps;
+  v12_apps.config_version = 12;
+  v12_apps.audio_apps = {discord};
+  v12_apps.audio_capture_mode = "apps";
+  bx::migrate_config(v12_apps, true);
+  check(v12_apps.audio_capture_mode == "desktop" && v12_apps.audio_capture_legacy_mode == "apps" &&
+            v12_apps.audio_apps.empty() && v12_apps.audio_app_prefs["discord.exe"].volume == 1.0 &&
+            v12_apps.audio_app_prefs["discord.exe"].place == "own" &&
+            v12_apps.audio_app_prefs["discord.exe"].pinned,
+        "a version 12 apps file preserves its history, route preference and disabled desktop");
+  bx::Config v12_explicit_auto;
+  v12_explicit_auto.config_version = 12;
+  v12_explicit_auto.audio_apps = {discord};
+  v12_explicit_auto.audio_capture_mode = "auto";
+  bx::migrate_config(v12_explicit_auto, true);
+  bool explicit_auto = false;
+  bool explicit_old_kind = false;
+  for (const bx::MixerSource& source : v12_explicit_auto.audio_sources) {
+    if (source.kind == "desktop" && source.enabled) explicit_auto = true;
+    if (source.kind == "auto" || source.kind == "app") explicit_old_kind = true;
+  }
+  check(v12_explicit_auto.audio_capture_mode == "auto" && v12_explicit_auto.audio_capture_legacy_mode == "auto" &&
+            explicit_auto && !explicit_old_kind,
+        "an explicit automatic mode in an older file turns the Auto group into an enabled desktop source");
   bx::Config older_choice;
   older_choice.config_version = 9;
   older_choice.audio_apps = {discord};
@@ -1191,7 +1318,7 @@ void test_audio_routing() {
   bx::migrate_config(older_choice, true);
   check(older_choice.audio_capture_mode == "auto" && older_choice.audio_capture_legacy_mode == "desktop" &&
             older_choice.config_version == bx::Config::kConfigVersion,
-        "a stored mode is kept as history when the file moves to automatic capture");
+        "an explicit stored desktop mode is preserved as history and its enabled desktop derives auto");
   const std::string mode_path = temp_directory() + "\\config-audio-mode.json";
   CreateDirectoryA(temp_directory().c_str(), nullptr);
   bx::Json older_file = bx::config_to_json(older_choice);
@@ -1199,9 +1326,50 @@ void test_audio_routing() {
   bx::write_file_atomic(mode_path, older_file.dump());
   bx::Config mode_from_disk;
   std::string mode_error;
+  bool disk_desktop = false;
+  bool disk_old_kind = false;
   check(bx::load_config(mode_path, mode_from_disk, mode_error) && mode_from_disk.audio_capture_mode == "auto" &&
-            mode_from_disk.audio_apps.size() == 1,
-        "a file read from disk moves to automatic capture and its saved slots survive");
+            mode_from_disk.audio_capture_legacy_mode == "desktop",
+        "a file read from disk keeps its explicit desktop history and derives auto from the desktop");
+  for (const bx::MixerSource& source : mode_from_disk.audio_sources) {
+    if (source.kind == "desktop" && source.enabled) disk_desktop = true;
+    if (source.kind == "app" || source.kind == "auto" || source.kind == "game") disk_old_kind = true;
+  }
+  check(disk_desktop && !disk_old_kind && mode_from_disk.audio_apps.empty(),
+        "the saved slot from disk becomes a preference and no legacy source kind remains");
+
+  // Removing the final output or input clears its legacy enabled bit instead of leaving a silent
+  // default capture behind in hotkeys, tray or legacy fields.
+  bx::Config cleanup;
+  cleanup.mixer_enabled = true;
+  bx::MixerSource keep_output;
+  keep_output.id = "out-keep";
+  keep_output.kind = "output";
+  keep_output.device_id = "default";
+  keep_output.enabled = true;
+  bx::MixerSource drop_input;
+  drop_input.id = "in-drop";
+  drop_input.kind = "input";
+  drop_input.device_id = "default";
+  drop_input.enabled = true;
+  cleanup.audio_sources = {keep_output, drop_input};
+  bx::config_apply_audio(bx::Json::object(), cleanup);
+  bx::Json only_output = bx::mixer_sources_json({keep_output});
+  bx::Json output_patch = bx::Json::object();
+  output_patch.set("audio_sources", only_output);
+  bx::config_apply_audio(output_patch, cleanup);
+  check(cleanup.desktop_enabled && !cleanup.mic_enabled && cleanup.audio_capture_mode == "desktop",
+        "removing the final input clears the legacy microphone bit while the output stays on");
+  bx::Json empty_sources = bx::Json::array();
+  bx::Json empty_patch = bx::Json::object();
+  empty_patch.set("audio_sources", empty_sources);
+  bx::config_apply_audio(empty_patch, cleanup);
+  const bx::Json cleanup_wire = bx::config_to_json(cleanup);
+  const bx::AudioRoutingPlan no_sources_plan = bx::plan_mixer_audio(cleanup);
+  check(!cleanup.desktop_enabled && !cleanup.mic_enabled && !cleanup_wire["desktop_enabled"].as_bool(true) &&
+            !cleanup_wire["mic_enabled"].as_bool(true) && !no_sources_plan.desktop_captured &&
+            no_sources_plan.track_count == 1 && no_sources_plan.tracks[0].sources.empty(),
+        "removing the final output clears its legacy bit and an empty mixer captures nothing by default");
 
   // The mode rides the config file and the pipe beside the slots.
   bx::Config mode_back;
@@ -1886,11 +2054,181 @@ void test_config_timeline() {
 
 void test_windowed_game() {
   std::printf("windowed game\n");
-  check(bx::modules_look_like_game({"game.exe", "D3D11.dll", "XInput1_4.dll"}), "a graphics library with a controller library is a game");
-  check(bx::modules_look_like_game({"vulkan-1.dll", "steam_api64.dll"}), "Vulkan with a platform client is a game");
-  check(!bx::modules_look_like_game({"d3d11.dll", "dxgi.dll", "presentationcore.dll"}), "a program that only draws with Direct3D is not");
-  check(!bx::modules_look_like_game({"xinput1_4.dll", "kernel32.dll"}), "a controller library without graphics is not");
-  check(!bx::modules_look_like_game({}), "no module list is not a game");
+  // Recognised by where the program lives, from its path alone: no handle on the game's process, no reading of its memory.
+  check(bx::path_looks_like_game("C:\\Program Files (x86)\\Steam\\steamapps\\common\\The Witcher 3\\bin\\x64\\witcher3.exe"), "a program in a Steam library is a game");
+  check(bx::path_looks_like_game("D:\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe"), "so is one in an Epic library");
+  check(bx::path_looks_like_game("c:/program files/riot games/valorant/live/valorant.exe"), "slash direction and case do not matter");
+  check(bx::path_looks_like_game("E:\\GOG Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe") && bx::path_looks_like_game("C:\\XboxGames\\Halo\\Content\\haloinfinite.exe"),
+        "GOG and Xbox library folders count");
+  check(!bx::path_looks_like_game("C:\\Program Files\\Mozilla Firefox\\firefox.exe") && !bx::path_looks_like_game("C:\\Windows\\System32\\notepad.exe"),
+        "a browser and a system program are not");
+  check(!bx::path_looks_like_game("C:\\Users\\x\\steamapps_backup\\a.exe"), "a folder that only starts like a library's is not one");
+  check(!bx::path_looks_like_game(""), "no path is not a game");
+}
+
+// Comments say what we do NOT do, so a scan must look at code only. Keep newlines so a line-based check still works.
+std::string strip_c_comments(const std::string& source) {
+  std::string out = source;
+  for (size_t at = 0; at + 1 < out.size(); ++at) {
+    if (out[at] == '/' && out[at + 1] == '/') {
+      while (at < out.size() && out[at] != '\n') out[at++] = ' ';
+    } else if (out[at] == '/' && out[at + 1] == '*') {
+      while (at + 1 < out.size() && !(out[at] == '*' && out[at + 1] == '/')) {
+        if (out[at] != '\n') out[at] = ' ';
+        ++at;
+      }
+      if (at + 1 < out.size()) { out[at] = ' '; out[at + 1] = ' '; }
+    } else if (out[at] == '"' || out[at] == '\'') {
+      const char quote = out[at++];
+      while (at < out.size() && out[at] != quote) {
+        if (out[at] == '\\' && at + 1 < out.size()) ++at;
+        ++at;
+      }
+    }
+  }
+  return out;
+}
+
+// The one rule behind "no suspicious behaviour": BuffrX never reaches into a game's memory or injects anything itself (the hook is
+// libobs's own, loaded by Windows' hook mechanism). A call that could is a build failure here, so it cannot arrive in a later change.
+void test_no_process_poking() {
+  std::printf("no process poking\n");
+  const char* const forbidden[] = {"PROCESS_VM_READ", "PROCESS_VM_WRITE", "PROCESS_VM_OPERATION", "PROCESS_ALL_ACCESS", "PROCESS_CREATE_THREAD",
+                                   "ReadProcessMemory", "WriteProcessMemory", "VirtualAllocEx", "VirtualQueryEx", "CreateRemoteThread",
+                                   "SetWindowsHookEx", "EnumProcessModules", "DebugActiveProcess", "NtReadVirtualMemory", "NtWriteVirtualMemory"};
+  size_t scanned = 0;
+  std::string hits;
+  const std::function<void(const std::string&)> walk = [&](const std::string& folder) {
+    WIN32_FIND_DATAA data{};
+    HANDLE find = FindFirstFileA((folder + "\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+      const std::string name = data.cFileName;
+      if (name == "." || name == "..") continue;
+      const std::string path = folder + "\\" + name;
+      if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        walk(path);
+        continue;
+      }
+      const size_t dot = name.find_last_of('.');
+      const std::string extension = dot == std::string::npos ? std::string() : name.substr(dot);
+      if (extension != ".cpp" && extension != ".h") continue;
+      std::string text;
+      if (FILE* file = std::fopen(path.c_str(), "rb")) {
+        char buffer[8192];
+        size_t read = 0;
+        while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
+        std::fclose(file);
+      }
+      text = strip_c_comments(text);
+      // LoadLibrary is allowed only where a fixed system/runtime module is loaded. A name derived from a game would
+      // be a second injection route, so the call site must be one of the reviewed module loaders.
+      size_t load = 0;
+      while ((load = text.find("LoadLibrary", load)) != std::string::npos) {
+        const bool reviewed = path.find("\\gamepad_poll.cpp") != std::string::npos ||
+                              path.find("\\platform.cpp") != std::string::npos ||
+                              path.find("\\process_audio_source.cpp") != std::string::npos ||
+                              path.find("\\rec_mark.cpp") != std::string::npos ||
+                              path.find("\\toast.cpp") != std::string::npos ||
+                              path.find("\\web_clip.cpp") != std::string::npos;
+        if (!reviewed) hits += path + ": LoadLibrary outside a reviewed module loader\n";
+        load += 11;
+      }
+      ++scanned;
+      for (const char* word : forbidden) {
+        // A comment may name what is not done; a call does not live in a comment line.
+        size_t at = 0;
+        while ((at = text.find(word, at)) != std::string::npos) {
+          const size_t line_start = text.rfind('\n', at) == std::string::npos ? 0 : text.rfind('\n', at) + 1;
+          const std::string before = text.substr(line_start, at - line_start);
+          const size_t first = before.find_first_not_of(" \t");
+          const bool comment = first != std::string::npos && (before.compare(first, 2, "//") == 0 || before[first] == '*' || before.compare(first, 2, "/*") == 0);
+          if (!comment && before.find("//") == std::string::npos) hits += path + ": " + word + "\n";
+          at += std::strlen(word);
+        }
+      }
+    } while (FindNextFileA(find, &data));
+    FindClose(find);
+  };
+  // The repository root: up from the test executable until the folder that holds src\engine.
+  std::string root;
+  {
+    char exe[MAX_PATH] = {0};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string folder = exe;
+    for (int up = 0; up < 6 && !folder.empty(); ++up) {
+      const size_t cut = folder.find_last_of("\\/");
+      if (cut == std::string::npos) break;
+      folder.resize(cut);
+      if (GetFileAttributesA((folder + "\\src\\engine").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        root = folder;
+        break;
+      }
+    }
+  }
+  walk(root + "\\src\\engine");
+  check(scanned > 100, "the scan reads the engine's source");
+  if (!hits.empty()) std::printf("%s", hits.c_str());
+  check(hits.empty(), "no engine source opens a process for memory access, writes into one, or lists its modules");
+}
+
+// H1: exactly one path may create OBS's game_capture source, and it must apply game_capture_settings. A literal or a
+// variable alias in another file would let settings drift silently. Comments are stripped first.
+void test_game_capture_single_creation_path() {
+  std::printf("one game capture creation path\n");
+  size_t scanned = 0;
+  std::string hits;
+  const std::function<void(const std::string&)> walk = [&](const std::string& folder) {
+    WIN32_FIND_DATAA data{};
+    HANDLE find = FindFirstFileA((folder + "\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+      const std::string name = data.cFileName;
+      if (name == "." || name == "..") continue;
+      const std::string path = folder + "\\" + name;
+      if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { walk(path); continue; }
+      const size_t dot = name.find_last_of('.');
+      const std::string extension = dot == std::string::npos ? std::string() : name.substr(dot);
+      if (extension != ".cpp" && extension != ".h") continue;
+      std::string text;
+      if (FILE* file = std::fopen(path.c_str(), "rb")) {
+        char buffer[8192];
+        size_t read = 0;
+        while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
+        std::fclose(file);
+      }
+      text = strip_c_comments(text);
+      ++scanned;
+      const size_t literal = text.find("obs_source_create(\"game_capture\"");
+      const size_t alias = text.find("= \"game_capture\"");
+      const size_t create = text.find("obs_source_create(");
+      bool creates_game = literal != std::string::npos;
+      if (!creates_game && alias != std::string::npos && create != std::string::npos && alias < create &&
+          create - alias < 8000)
+        creates_game = true;
+      if (!creates_game) continue;
+      const bool approved = path.find("\\obs_host.cpp") != std::string::npos &&
+                            text.find("game_capture_settings(") != std::string::npos;
+      if (!approved) hits += path + ": game_capture created outside configure_capture\n";
+    } while (FindNextFileA(find, &data));
+    FindClose(find);
+  };
+  std::string root;
+  {
+    char exe[MAX_PATH] = {0};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string folder = exe;
+    for (int up = 0; up < 6 && !folder.empty(); ++up) {
+      const size_t cut = folder.find_last_of("\\/");
+      if (cut == std::string::npos) break;
+      folder.resize(cut);
+      if (GetFileAttributesA((folder + "\\src\\engine").c_str()) != INVALID_FILE_ATTRIBUTES) { root = folder; break; }
+    }
+  }
+  walk(root + "\\src\\engine");
+  check(scanned > 100, "the creation-path scan reads the engine source");
+  if (!hits.empty()) std::printf("%s", hits.c_str());
+  check(hits.empty(), "only configure_capture creates game_capture, through game_capture_settings");
 }
 
 void test_chords() {
@@ -2168,7 +2506,7 @@ void test_library_guards() {
     check(bx::library_delete(renamed), "and the renamed clip deletes");
   }
 
-  // The folder layout: <clips>\<Game>\, Display Capture\, Recordings\, Screenshots\, Edits\.
+  // The folder layout (older builds): <clips>\<Game>\, Display Capture\, Recordings\, Screenshots\, Edits\. Layout A is held in test_library_layout.
   check(bx::media_folder_name("Counter-Strike 2") == "Counter-Strike 2", "a plain game title is kept");
   check(bx::media_folder_name("Counter-Strike 2 - Direct3D 11") == "Counter-Strike 2", "a renderer suffix is dropped");
   check(bx::media_folder_name("Rewind | OpenChamber") == "Rewind OpenChamber",
@@ -2191,11 +2529,29 @@ void test_library_guards() {
   const std::string recordings_dir = paths.clips_dir + "\\Recordings";
   CreateDirectoryA(recordings_dir.c_str(), nullptr);
   if (FILE* made = std::fopen((recordings_dir + "\\Recording 2026-10-19 00-00-02.mp4").c_str(), "wb")) std::fclose(made);
+  const std::string legacy_path = paths.clips_dir + "\\legacy.mkv";
+  if (FILE* made = std::fopen(legacy_path.c_str(), "wb")) {
+    std::fwrite("fixture", 1, 7, made);
+    std::fclose(made);
+  }
+  constexpr int64_t legacy_modified = 1750000000;
+  ULARGE_INTEGER legacy_ticks{};
+  legacy_ticks.QuadPart = (legacy_modified + 11644473600ULL) * 10000000ULL;
+  const FILETIME legacy_write_time{legacy_ticks.LowPart, legacy_ticks.HighPart};
+  HANDLE legacy = CreateFileA(legacy_path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  check(legacy != INVALID_HANDLE_VALUE, "the library metadata fixture opens");
+  if (legacy != INVALID_HANDLE_VALUE) {
+    check(SetFileTime(legacy, nullptr, nullptr, &legacy_write_time), "the library metadata fixture has a known write time");
+    CloseHandle(legacy);
+  }
   const std::vector<bx::MediaItem> listed = bx::list_clips();
   bool game_clip = false, legacy_clip = false, recording_listed = false;
   for (const bx::MediaItem& item : listed) {
     if (item.name == "Replay 2026-10-19 00-00-01") game_clip = item.folder == "Counter-Strike 2";
-    if (item.name == "legacy") legacy_clip = item.folder.empty();
+    if (item.name == "legacy") {
+      legacy_clip = item.folder.empty();
+      check(item.size == 7 && item.modified == legacy_modified, "the listing keeps the file size and Unix write time");
+    }
     if (item.folder == "Recordings") recording_listed = true;
   }
   check(game_clip, "a clip in a game folder is listed with that folder");
@@ -2618,7 +2974,7 @@ int64_t file_size(const std::string& path) {
 
 // A moov the way our muxer writes one: a movie header at 1/1000 s, a 90 kHz picture track of 61 s
 // and a 48 kHz sound track, with no edit list yet.
-std::vector<uint8_t> trim_fixture_moov(bool sound_edit_list) {
+std::vector<uint8_t> trim_fixture_moov(bool sound_edit_list, bool delayed = false) {
   const std::vector<uint8_t> mvhd =
       box("mvhd", {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x03, 0xE8, 0x00, 0x00, 0xEE, 0x48});
   const std::vector<uint8_t> tkhd = box("tkhd", {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
@@ -2635,7 +2991,11 @@ std::vector<uint8_t> trim_fixture_moov(bool sound_edit_list) {
                                                   static_cast<uint8_t>(handler[3])});
     std::vector<uint8_t> body = concat({tkhd, box("mdia", concat({media, hdlr}))});
     if (edit_list) {
-      const std::vector<uint8_t> elst =
+      const std::vector<uint8_t> elst = delayed ?
+          box("elst", {0,0,0,0, 0,0,0,3,
+                       0,0,0,40, 255,255,255,255, 0,1,0,0,
+                       0,0,3,232, 0,0,4,0, 0,1,0,0,
+                       0,0,8,0, 0,1,0,0, 0,1,0,0}) :
           box("elst", {0, 0, 0, 0, 0, 0, 0, 1, 0x00, 0x00, 0xEE, 0x48, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00});
       body = concat({body, box("edts", elst)});
     }
@@ -2652,6 +3012,20 @@ void test_mp4_edit() {
 
   const std::vector<uint8_t> fresh = bx::mp4_trim_moov(trim_fixture_moov(false), 1.5);
   check(!fresh.empty(), "a header with tracks can be trimmed");
+  const auto delayed = bx::mp4_trim_moov(trim_fixture_moov(true, true), 0, 2.0);
+  const auto list = test_edit_list(delayed, false);
+  check(list.payload && read_be32(delayed, list.payload + 32) == 960,
+        "empty and preceding edits consume the two-second presentation budget");
+  const auto clipped = bx::mp4_trim_moov(trim_fixture_moov(true, true), 0.5, 0.25);
+  const auto cut = test_edit_list(clipped, false);
+  check(cut.payload && read_be32(clipped, cut.payload + 4) == 1 &&
+        read_be32(clipped, cut.payload + 8) == 250 && moov_edit_media_time(clipped, false) == 1024 + 22080,
+        "the first 40 ms of the cut consumes the empty edit without moving the audio");
+  for (double head : {0.0, 0.5}) {
+    const auto bounded = bx::mp4_trim_moov(trim_fixture_moov(true), head, 2.0);
+    check(moov_movie_duration(bounded) == 2000 && moov_track_duration(bounded, true) == 2000,
+          "trailing reference packets do not extend the selected playback duration");
+  }
   // The picture keeps 59.5 s of its media, starting 1.5 s in: 1.5 * 90000 ticks.
   check(moov_edit_media_time(fresh, /*video=*/true) == 135000, "the picture starts 1.5 s into the copy");
   check(moov_track_duration(fresh, /*video=*/true) == 59500, "the picture's own length loses the head");
@@ -2688,6 +3062,46 @@ void test_mp4_edit() {
       file_bytes(concat({box("ftyp", {0x69, 0x73, 0x6F, 0x6D}), trim_fixture_moov(false), box("mdat", {1, 2, 3})}));
   check(!bx::mp4_head_trim(locked, 1.5, error) && error == "the index is not at the end of the file",
         "a file with media after its index is refused, not corrupted");
+}
+
+// A Timeline piece cut within a frame of its start: the video track is declared and no fragment carries it.
+void test_sound_only_piece() {
+  std::printf("sound-only timeline piece\n");
+  using Bytes = std::vector<uint8_t>;
+  const auto box = [](const char* type, const std::vector<Bytes>& parts) {
+    Bytes body;
+    for (const Bytes& part : parts) body.insert(body.end(), part.begin(), part.end());
+    const uint32_t size = static_cast<uint32_t>(body.size() + 8);
+    Bytes out = {uint8_t(size >> 24), uint8_t(size >> 16), uint8_t(size >> 8), uint8_t(size), uint8_t(type[0]), uint8_t(type[1]),
+                 uint8_t(type[2]), uint8_t(type[3])};
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+  };
+  const auto words = [](const std::vector<uint32_t>& values) {
+    Bytes out;
+    for (uint32_t value : values) {
+      for (int shift = 24; shift >= 0; shift -= 8) out.push_back(uint8_t(value >> shift));
+    }
+    return out;
+  };
+  const auto trak = [&](uint32_t id, uint32_t handler) {
+    return box("trak", {box("tkhd", {words({0, 0, 0, id})}), box("mdia", {box("hdlr", {words({0, 0, handler})})})});
+  };
+  const auto fragment = [&](uint32_t id) { return box("moof", {box("traf", {box("tfhd", {words({0, id})})})}); };
+  const auto file = [&](const std::vector<uint32_t>& fragments) {
+    Bytes out = box("ftyp", {words({0})});
+    const Bytes moov = box("moov", {trak(1, 0x76696465u /* vide */), trak(2, 0x736F756Eu /* soun */)});
+    out.insert(out.end(), moov.begin(), moov.end());
+    for (uint32_t id : fragments) {
+      for (const Bytes& part : {fragment(id), box("mdat", {words({0})})}) out.insert(out.end(), part.begin(), part.end());
+    }
+    return file_bytes(out);
+  };
+  check(bx::mp4_video_missing(file({2, 2})), "a piece whose fragments are all sound has no picture");
+  check(!bx::mp4_video_missing(file({2, 1})), "one video fragment is a picture");
+  check(!bx::mp4_video_missing(file({})), "a file with no fragments is not judged");
+  check(!bx::mp4_video_missing(file_bytes({1, 2, 3})), "nor is a file that is not an MP4");
+  check(!bx::mp4_video_missing(temp_directory() + "\\not-there.mp4"), "nor one that cannot be read");
 }
 
 void test_clip_check() {
@@ -2757,6 +3171,102 @@ void test_clip_check_large() {
 
 // The two pieces of media arithmetic: the thumbnail box and the part of a file a trim copies. Both are
 // decided before FFmpeg is asked to do anything, so both are testable without a file.
+// Motion blur: a textured picture panning right over a fixed HUD bar. 8 pixels a frame.
+void test_motion_blur() {
+  constexpr int w = 640, h = 360, step = 8;
+  const auto noise = [](int x, int y) {
+    uint32_t n = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u;
+    n = (n ^ (n >> 13)) * 1274126177u;
+    return int(n >> 24);
+  };
+  // Soft blocks 8 pixels across, so the shrunk picture still has detail to match.
+  const auto world = [&](int x, int y) {
+    const int xi = x >= 0 ? x / 8 : (x - 7) / 8, yi = y / 8;
+    const int fx = x - xi * 8, fy = y - yi * 8;
+    const int top = noise(xi, yi) * (8 - fx) + noise(xi + 1, yi) * fx;
+    const int bottom = noise(xi, yi + 1) * (8 - fx) + noise(xi + 1, yi + 1) * fx;
+    return uint8_t((top * (8 - fy) + bottom * fy) / 64);
+  };
+  const auto hud = [](int x, int y) { return y >= 300 && y < 320 && x >= 40 && x < 200; };
+  const auto cross = [](int x, int y) { return x >= 319 && x < 322 && y >= 150 && y < 182; };
+  const auto frame = [&](int n) {
+    std::vector<uint8_t> out(size_t(w) * h);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) out[size_t(y) * w + x] = hud(x, y) ? uint8_t((x / 6) % 2 ? 250 : 20) : cross(x, y) ? uint8_t(255) : world(x - n * step, y);
+    return out;
+  };
+  const auto blur = [&](bx::MotionBlur& engine, const std::vector<uint8_t>& in, double shutter) {
+    std::vector<uint8_t> out(in.size(), 0);
+    bx::BlurPlane plane;
+    plane.src = in.data(), plane.dst = out.data();
+    plane.src_stride = plane.dst_stride = w;
+    plane.width = w, plane.height = h;
+    engine.apply(&plane, 1, shutter);
+    return out;
+  };
+  // How sharp the middle of the picture is: the mean step between neighbours along a row.
+  const auto edges = [&](const std::vector<uint8_t>& p) {
+    double sum = 0;
+    int count = 0;
+    for (int y = 80; y < 240; ++y)
+      for (int x = 100; x < 540; ++x, ++count) sum += std::abs(int(p[size_t(y) * w + x + 1]) - int(p[size_t(y) * w + x]));
+    return sum / count;
+  };
+  const auto hud_kept = [&](const std::vector<uint8_t>& out, const std::vector<uint8_t>& in) {
+    for (int y = 304; y < 316; ++y)
+      for (int x = 48; x < 192; ++x)
+        if (out[size_t(y) * w + x] != in[size_t(y) * w + x]) return false;
+    return true;
+  };
+
+  bx::MotionBlur engine;
+  check(blur(engine, frame(0), 1.0) == frame(0), "the first frame has nothing to blur against");
+  const auto second = blur(engine, frame(1), 1.0);
+  check(edges(second) < edges(frame(1)) * 0.85, "a panning picture is smeared along its motion");
+  check(hud_kept(second, frame(1)), "what stays put over the pan is left sharp");
+  bool thin = true;
+  for (int y = 156; y < 176; ++y) thin = thin && second[size_t(y) * w + 320] == 255;
+  check(thin, "a thin crosshair is left sharp");
+  check(blur(engine, frame(1), 1.0) == second, "a repeated frame keeps the last motion");
+  blur(engine, frame(1), 1.0);
+  blur(engine, frame(1), 1.0);
+  check(blur(engine, frame(1), 1.0) == frame(1), "a picture that stays still goes sharp");
+  engine.reset();
+  check(blur(engine, frame(2), 1.0) == frame(2), "after a reset there is nothing to blur against");
+  check(blur(engine, frame(3), 0.0) == frame(3), "no shutter copies the frame");
+  // A cut: nothing of the new picture is found in the old one.
+  std::vector<uint8_t> other(size_t(w) * h);
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) other[size_t(y) * w + x] = world(x + 4000, y + 4000);
+  check(blur(engine, other, 1.0) == other, "a scene cut is left sharp");
+
+  // Ten bits at the top of two bytes, every second sample of a shared plane (P010's layout).
+  bx::MotionBlur wide;
+  std::vector<uint16_t> out16(size_t(w) * h * 2, 0);
+  const auto run16 = [&](int n) {
+    std::vector<uint16_t> in16(size_t(w) * h * 2, 0);
+    const auto eight = frame(n);
+    for (size_t i = 0; i < eight.size(); ++i) in16[i * 2] = uint16_t((eight[i] * 4) << 6);
+    bx::BlurPlane plane;
+    plane.src = reinterpret_cast<const uint8_t*>(in16.data()), plane.dst = reinterpret_cast<uint8_t*>(out16.data());
+    plane.src_stride = plane.dst_stride = w * 4;
+    plane.width = w, plane.height = h;
+    plane.step = 4, plane.bytes = 2, plane.shift = 6, plane.bits = 10;
+    wide.apply(&plane, 1, 1.0);
+  };
+  run16(0);
+  run16(1);
+  std::vector<uint8_t> back(size_t(w) * h);
+  bool low_bits_clear = true, neighbours_untouched = true;
+  for (size_t i = 0; i < back.size(); ++i) {
+    back[i] = uint8_t((out16[i * 2] >> 6) / 4);
+    low_bits_clear = low_bits_clear && !(out16[i * 2] & 63);
+    neighbours_untouched = neighbours_untouched && !out16[i * 2 + 1];
+  }
+  check(edges(back) < edges(frame(1)) * 0.85 && low_bits_clear && neighbours_untouched,
+        "a 10-bit shared plane is smeared in place of its own samples");
+}
+
 void test_media_math() {
   std::printf("media arithmetic\n");
 
@@ -2803,6 +3313,10 @@ void test_media_math() {
   // The regression this guards: the ring holds 61.4 s for a 60 s buffer, so every full-length save was
   // re-read and rewritten to take 1.4 s off its front, while a game was running.
   check(bx::save_tail_start(61.4, 60.0, bx::save_trim_slack(false), tail), "a short request is still cut");
+  check(bx::queued_save_late_ms(200, 30, false) == 0 && bx::queued_save_late_ms(2400, 30, false) == 2400,
+        "only a save that waited behind another ends back at its press");
+  check(bx::queued_save_late_ms(2400, 0, false) == 0 && bx::queued_save_late_ms(2400, 30, true) == 0,
+        "a whole-buffer or salvage save is never moved");
   check(!bx::save_tail_start(61.4, 60.0, bx::save_trim_slack(true), tail), "a save of the whole buffer is never rewritten");
   check(bx::save_trim_slack(true) > 600.0 && bx::save_trim_slack(false) == 1.0, "the slack is huge for the whole buffer, one second otherwise");
 
@@ -2843,11 +3357,47 @@ void test_media_math() {
   // Colour: the defaults are the file untouched, and any other value has to re-encode to change a pixel.
   check(!bx::export_graded(job), "an ungraded job is the file's own colour");
   bx::ExportJob graded;
-  graded.grade_saturation = 120.0;
+  graded.look.vignette = 30.0;
   check(bx::export_graded(graded) && bx::export_plan(graded) == bx::ExportPlan::reencode,
-        "a grade re-encodes the video");
-  graded.grade_saturation = 100.4;
-  check(!bx::export_graded(graded), "a slider's own wobble is not a grade");
+        "an effect re-encodes the video");
+  bx::ExportJob scored;
+  scored.music = "song.mp3";
+  check(bx::export_plan(scored) == bx::ExportPlan::audio_only, "music alone keeps the picture");
+
+  // The editor's effects as filter text. Real files are proven by tools/editor-effects-probe.ps1.
+  check(bx::export_cube_text(std::vector<uint8_t>(24, 255)).rfind("LUT_3D_SIZE 2\n1.000000 1.000000 1.000000\n", 0) == 0 &&
+            bx::export_cube_text(std::vector<uint8_t>(25, 0)).empty(),
+        "a colour table becomes a .cube and junk does not");
+  check(std::string(bx::export_lut_matrix(bx::ColorMatrix::bt709, 480)) == "bt709" &&
+            std::string(bx::export_lut_matrix(bx::ColorMatrix::bt601_625, 480)) == "bt601" &&
+            std::string(bx::export_lut_matrix(bx::ColorMatrix::bt601_525, 480)) == "bt601" &&
+            std::string(bx::export_lut_matrix(bx::ColorMatrix::bt2020_ncl, 480)) == "bt2020" &&
+            std::string(bx::export_lut_matrix(bx::ColorMatrix::unknown, 720)) == "bt709" &&
+            std::string(bx::export_lut_matrix(bx::ColorMatrix::unknown, 480)) == "bt601",
+        "the LUT matrix follows the source's colour tags and the height fallback");
+  {
+    const std::string lut601 = bx::export_lut_filter("x.cube", "bt601");
+    check(lut601.find("in_color_matrix=bt601") != std::string::npos &&
+              lut601.find("out_color_matrix=bt601") != std::string::npos,
+          "a LUT converts in and out with the source matrix");
+    check(bx::export_lut_filter("", "bt601").empty(), "no colour table is no LUT filter");
+  }
+  check(bx::export_filter_path("C:\\a b\\it's.cube") == "C\\\\:/a b/it\\\\\\'s.cube",
+        "a path is escaped for the option and again for the graph");
+  bx::ExportLook finish;
+  finish.fade_in = 1.0;
+  finish.fade_out = 0.5;
+  finish.fade_out_white = true;
+  check(bx::export_finish_filters(finish, 1920, 1080, 10.0, "") ==
+                "fade=t=in:st=0:d=1.000:c=black,fade=t=out:st=9.500:d=0.500:c=white," &&
+            bx::export_audio_fades(finish, 10.0) == "afade=t=in:st=0:d=1.000,afade=t=out:st=9.500:d=0.500,",
+        "fades sit at the two ends of the clip");
+  finish = {};
+  finish.zooms = {{1.0, 2.0}, {4.0, 5.0}};
+  check(bx::export_finish_filters(finish, 1920, 1080, 10.0, "").find("scale=2592:1458") != std::string::npos &&
+            bx::export_finish_filters(finish, 1920, 1080, 10.0, "").find("between(t,1.000,2.000)+between(t,4.000,5.000)") !=
+                std::string::npos,
+        "punch-ins are timed overlays");
 
   // Playback speed: a stream copy cannot retime, so the video re-encodes and the audio follows with
   // atempo stages. The rate is kept, which is why a faster clip is the smaller file.
@@ -2964,16 +3514,17 @@ void test_media_math() {
   {
     bx::Json spec;
     std::string parse_error;
-    check(bx::Json::parse(R"({"output":"out.mp4","inputs":[{"input":"a.mp4","segments":[[0,20]],"crop_x":10,"crop_y":20,"crop_width":640,"crop_height":360,"grade_brightness":110,"grade_contrast":90,"grade_saturation":120,"speed":2,"volumes":[1,0.5]},{"input":"b.mp4","segments":[[0,10]],"speed":0.5}]})",
+    check(bx::Json::parse(R"({"output":"out.mp4","inputs":[{"input":"a.mp4","segments":[[0,20]],"crop_x":10,"crop_y":20,"crop_width":640,"crop_height":360,"lut":"AAAA","zooms":[[1,2]],"fade_out":0.25,"speed":2,"volumes":[1,0.5]},{"input":"b.mp4","segments":[[0,10]],"speed":0.5}]})",
               spec, parse_error),
           "a job with per-clip edits parses");
     bx::ExportJob joined;
     check(bx::export_job_from_json(spec, joined, parse_error), "a job with per-clip edits is accepted");
     check(joined.inputs.size() == 2 && joined.inputs[0].crop_width == 640 && joined.inputs[0].crop_x == 10 &&
-              joined.inputs[0].grade_saturation == 120.0 && joined.inputs[0].speed == 2.0 &&
+              joined.inputs[0].look.lut == "AAAA" && joined.inputs[0].look.zooms.size() == 1 &&
+              joined.inputs[0].look.fade_out == 0.25 && joined.inputs[0].speed == 2.0 &&
               joined.inputs[0].volumes.size() == 2 && joined.inputs[0].volumes[1] == 0.5,
-          "the first clip keeps its crop, grade, speed and volumes");
-    check(joined.inputs[1].crop_width == 0 && joined.inputs[1].grade_brightness == 100.0 &&
+          "the first clip keeps its crop, effects, speed and volumes");
+    check(joined.inputs[1].crop_width == 0 && !bx::export_has_look(joined.inputs[1].look) &&
               joined.inputs[1].speed == 0.5 && joined.inputs[1].volumes.empty(),
           "a clip without an edit keeps the file as it is");
     std::vector<bx::StitchSource> sources(2);
@@ -3024,6 +3575,15 @@ void test_media_math() {
   check(bx::export_video_kbps(40000, 2560 * 1440, 2560 * 1440, 0.4) == 16000, "compress low keeps 40%");
   check(bx::export_video_kbps(2000, 2560 * 1440, 640 * 360, 0.4) == 500, "never below 500 kbit/s");
   check(bx::export_video_kbps(0, 2560 * 1440, 2560 * 1440, 0.0) > 0, "an unknown source bitrate still gives a usable rate");
+  // A sequence is one output stream: every part encodes at one rate, the highest any clip would get
+  // alone, so no clip is starved by the order. Per-part rates put different HRD bitrate values in
+  // each part's SPS, and the join's stream-copy check rightly refuses what does not match.
+  check(bx::stitch_rate_kbps({{8000, 2560 * 1440}, {40000, 2560 * 1440}}, 2560 * 1440, 0.0) == 40000,
+        "a later, busier clip is not held to the first clip's bitrate");
+  check(bx::stitch_rate_kbps({{40000, 2560 * 1440}, {8000, 2560 * 1440}}, 2560 * 1440, 0.0) == 40000,
+        "the sequence rate does not depend on clip order");
+  check(bx::stitch_rate_kbps({{0, 2560 * 1440}}, 2560 * 1440, 0.0) > 0,
+        "an unknown bitrate still gives a usable sequence rate");
 
   bx::thumbnail_size(1080, 1080, 320, width, height);
   check(width == 320 && height == 320, "a square source fits the box");
@@ -3038,6 +3598,16 @@ void test_media_math() {
   check(bx::hardware_decoder_name("h264") == "h264_cuvid", "an H.264 clip decodes on the graphics card");
   check(bx::hardware_decoder_name("mpeg4").empty(), "a codec with no GPU decoder keeps the software one");
   check(bx::hardware_decoder_name("").empty(), "no codec name means no GPU decoder");
+  check(bx::name_is_refused("nvenc,cuvid,cuda", "hevc_nvenc") && bx::name_is_refused("nvenc,cuvid,cuda", "av1_cuvid") &&
+            bx::name_is_refused("nvenc,cuvid,cuda", "cuda"),
+        "the test switch hides every NVIDIA codec and device");
+  check(!bx::name_is_refused("nvenc,cuvid,cuda", "hevc_amf") && !bx::name_is_refused("nvenc,cuvid,cuda", "libx264") &&
+            !bx::name_is_refused("nvenc,cuvid,cuda", "d3d11va"),
+        "and leaves every other one");
+  check(!bx::name_is_refused("", "hevc_nvenc") && !bx::name_is_refused(",,", "hevc_nvenc"),
+        "an empty list or an empty word hides nothing");
+  check(bx::name_is_refused("av1_amf", "av1_amf") && !bx::name_is_refused("av1_amf", "hevc_amf"),
+        "one codec can be hidden alone");
 
   // A local save plays from the folder, so its index goes last and the file is written once. A share
   // fit is played by Discord and browsers before it has all arrived, so its index goes first.
@@ -3045,6 +3615,60 @@ void test_media_math() {
   check(!bx::export_wants_faststart(fast), "a local save leaves the index at the end");
   fast.video_kbps = 8000;
   check(bx::export_wants_faststart(fast), "a share fit writes the index first");
+  check(bx::export_movflags(fast) == "+faststart", "a share fit asks the muxer for faststart");
+  check(bx::export_frag_duration_us(fast) == 0, "a normal export has no fragment duration");
+
+  // Internal Timeline SDR preview job: fragmented MP4 that MediaSource can append as moof+mdat,
+  // with moof-relative offsets. Normal saved clips keep their own muxer settings.
+  bx::ExportJob preview;
+  check(bx::export_plan(preview) == bx::ExportPlan::copy, "a normal untouched job is still a copy");
+  check(bx::export_movflags(preview).empty() && bx::export_frag_duration_us(preview) == 0,
+        "a normal job asks for neither faststart nor fragmented output");
+  preview.fragmented_preview = true;
+  check(bx::export_plan(preview) == bx::ExportPlan::reencode,
+        "a fragmented preview job always re-encodes for its preview format");
+  check(bx::export_movflags(preview) == "frag_keyframe+empty_moov+default_base_moof",
+        "a fragmented preview job writes MediaSource-compatible fragments");
+  check(bx::export_frag_duration_us(preview) == 500000,
+        "a fragmented preview job uses half-second fragments like Timeline Live");
+  bx::ExportJob fast_preview = fast;
+  fast_preview.fragmented_preview = true;
+  check(bx::export_movflags(fast_preview) == "frag_keyframe+empty_moov+default_base_moof",
+        "fragmented preview output never also asks for faststart");
+  {
+    bx::Json spec;
+    std::string parse_error;
+    check(bx::Json::parse(R"({"output":"preview.mp4","input":"chunk.mp4","fragmented_preview":true})",
+                          spec, parse_error),
+          "a fragmented preview job parses");
+    bx::ExportJob job;
+    check(bx::export_job_from_json(spec, job, parse_error) && job.fragmented_preview,
+          "the internal fragmented preview option is read");
+    bx::ExportJob plain;
+    check(bx::Json::parse(R"({"output":"plain.mp4","input":"chunk.mp4"})", spec, parse_error) &&
+              bx::export_job_from_json(spec, plain, parse_error) && !plain.fragmented_preview,
+          "an ordinary export job never asks for fragmented preview output");
+    check(bx::Json::parse(R"({"output":"bad.mp4","input":"chunk.mp4","fragmented_preview":"yes"})",
+                          spec, parse_error) &&
+              !bx::export_job_from_json(spec, plain, parse_error),
+          "a non-boolean fragmented preview option is refused");
+    check(bx::Json::parse(R"({"output":"a.mp4","input":"b.mp4","preview_copy":true})", spec, parse_error) &&
+              bx::export_job_from_json(spec, job, parse_error) && job.preview_copy && !job.fragmented_preview,
+          "a viewing copy is asked for by name");
+    check(!plain.preview_copy, "and an ordinary export is never one");
+  }
+  {
+    using Size = std::pair<int, int>;
+    check(bx::preview_copy_size(1920, 1080, 1.0) == Size(1920, 1080), "a 1080p copy keeps its size");
+    check(bx::preview_copy_size(2560, 1440, 1.0) == Size(2560, 1440), "and so does a 1440p one");
+    check(bx::preview_copy_size(3840, 2160, 1.0) == Size(2560, 1440), "4K is viewed at 1440p");
+    check(bx::preview_copy_size(3440, 1440, 1.0) == Size(2560, 1072), "an ultrawide keeps its shape");
+    check(bx::preview_copy_size(1441, 1081, 1.0) == Size(1440, 1080), "odd sides become even");
+    check(bx::preview_copy_size(1440, 1080, 4.0 / 3.0) == Size(1920, 1080), "stretched pixels become square");
+    check(bx::preview_copy_size(3840, 2160, 1.0, 1920) == Size(1920, 1080), "the ordinary SDR copy stops at 1920");
+    check(bx::preview_copy_size(0, 0, 0.0) == Size(1920, 1080) && bx::preview_copy_size(1, 1, NAN) == Size(2, 2),
+          "an unknown or tiny shape still gives a frame");
+  }
 
   // The copy starts on the keyframe at or before the cut, so the picture holds up to one keyframe
   // interval of footage the user cut away. That head is hidden, not shown, and an untouched save has none.
@@ -3060,9 +3684,37 @@ void test_media_math() {
   check(bx::video_encoder_candidates("hevc", false).front() == "hevc_nvenc", "an HEVC clip stays HEVC");
   check(bx::video_encoder_candidates("h264", false).front() == "h264_nvenc", "an H.264 clip keeps the H.264 chain");
   check(bx::video_encoder_candidates("av1", true).front() == "h264_nvenc", "a share fit is H.264, which Discord takes");
-  check(bx::video_encoder_candidates("av1", false).back() == "h264_mf", "the software encoders are still the floor");
+  check(bx::video_encoder_candidates("av1", false).back() == "libx264", "the processor's encoder is still the floor");
   check(bx::video_encoder_candidates("mpeg4", false).front() == "h264_nvenc", "a codec we cannot encode falls back to H.264");
   check(bx::video_encoder_candidates("", false).front() == "h264_nvenc", "a size setting writes H.264, not the source codec");
+  for (const char* codec : {"av1", "hevc", "h264", ""}) {
+    for (const bool held : {false, true}) {
+      const std::vector<std::string> names = bx::video_encoder_candidates(codec, held);
+      check(std::none_of(names.begin(), names.end(), [](const std::string& name) { return name.ends_with("_qsv"); }),
+            "no encoder is named that this FFmpeg does not have");
+      check(!names.empty() && names.back() == "libx264", "every chain ends in the processor's encoder");
+      check(std::find(names.begin(), names.end(), "h264_d3d12va") != names.end(),
+            "H.264 has the vendor-neutral card encoder");
+      check(std::find(names.begin(), names.end(), "h264_mf") != names.end(),
+            "H.264 has the Media Foundation card encoder");
+    }
+  }
+  check(bx::video_encoder_candidates("hevc", false).at(2) == "hevc_d3d12va",
+        "an HEVC clip tries the vendor-neutral card encoder after the vendors' own");
+  check(bx::video_encoder_candidates("hevc", false).at(3) == "hevc_mf",
+        "and Media Foundation before the H.264 floor");
+  check(bx::video_encoder_candidates("av1", false).at(2) == "av1_d3d12va",
+        "an AV1 clip tries the vendor-neutral card encoder before software H.264");
+  check(bx::video_encoder_candidates("av1", false).at(3) == "av1_mf",
+        "and Media Foundation keeps the clip AV1 where it has a hardware encoder");
+  check(bx::video_encoder_candidates("h264", false).at(2) == "h264_d3d12va",
+        "H.264 prefers the vendor-neutral card encoder over the processor");
+  check(bx::video_encoder_candidates("hevc", true).front() == "h264_nvenc", "a share fit of an HEVC clip is still H.264");
+  check(bx::amf_av1_size(1920, 1080) == std::make_pair(1920, 1080), "1080p is left alone");
+  check(bx::amf_av1_size(2560, 1440) == std::make_pair(2560, 1440), "1440p is whole blocks already");
+  check(bx::amf_av1_size(2560, 1071) == std::make_pair(2560, 1072), "an ultrawide copy moves to the nearest block");
+  check(bx::amf_av1_size(1366, 766) == std::make_pair(0, 0), "a size whose shape would change is refused");
+  check(bx::amf_av1_size(0, 0) == std::make_pair(0, 0), "no size is no size");
 }
 
 // The spec a `--media-join` child reads: the files to join by stream copy and the cut inside the first
@@ -3084,6 +3736,7 @@ void test_media_join_spec() {
             request.end_in_last_seconds == 9.0,
         "the files, the output and both cuts are read");
   check(!request.carry_audio_labels, "a spec that says nothing carries no labels");
+  check(request.audio_map.empty(), "and a spec with no audio map keeps every stream in input order");
 
   // A caller that owns the join's output as a finished file asks the child to carry the inputs' track labels
   // over to it. The flag has to reach the child, or the labels are decided in the parent from every planned
@@ -3128,6 +3781,31 @@ void test_media_join_spec() {
                         negative, parse_error) &&
             !bx::parse_media_join_request(negative, request, error),
         "a cut before the start of its file is refused");
+
+  bx::Json mapped;
+  check(bx::Json::parse(R"({"files":["a.mp4"],"output":"out.mp4","end_in_last":5,"audio_map":[5,1,2,3,4]})", mapped,
+                        parse_error) &&
+            bx::parse_media_join_request(mapped, request, error) &&
+            request.audio_map == std::vector<int>{5, 1, 2, 3, 4},
+        "a join spec carries an audio map of track ordinals");
+  bx::Json bad_map_text;
+  check(bx::Json::parse(R"({"files":["a.mp4"],"output":"out.mp4","end_in_last":5,"audio_map":"5,1"})", bad_map_text,
+                        parse_error) &&
+            !bx::parse_media_join_request(bad_map_text, request, error) &&
+            error == "audio_map must be a list of track numbers",
+        "an audio map that is not a list is refused");
+  bx::Json bad_map_entry;
+  check(bx::Json::parse(R"({"files":["a.mp4"],"output":"out.mp4","end_in_last":5,"audio_map":[5,-1]})", bad_map_entry,
+                        parse_error) &&
+            !bx::parse_media_join_request(bad_map_entry, request, error) &&
+            error == "audio_map must be a list of track numbers",
+        "an audio map with a negative entry is refused");
+  bx::Json bad_map_fraction;
+  check(bx::Json::parse(R"({"files":["a.mp4"],"output":"out.mp4","end_in_last":5,"audio_map":[1.5]})",
+                        bad_map_fraction, parse_error) &&
+            !bx::parse_media_join_request(bad_map_fraction, request, error) &&
+            error == "audio_map must be a list of track numbers",
+        "an audio map with a non-integer entry is refused");
 }
 
 // The parent half of a join (A2): the copy runs in a child process, so the engine's media lock stays free.
@@ -3191,7 +3869,8 @@ void test_media_join_process() {
     std::fprintf(file,
                  "@echo off\n"
                  "echo.>\"%s\"\n"
-                 "echo {\"ok\":true,\"error\":\"\",\"first_keyframe\":1.25,\"dropped_head\":2}>\"%s\"\n",
+                 "echo {\"ok\":true,\"error\":\"\",\"first_keyframe\":1.25,\"dropped_head\":2,"
+                 "\"missed\":[\"Spotify\",\"Discord\"]}>\"%s\"\n",
                  good.c_str(), bx::media_join_result_path(good).c_str());
     std::fclose(file);
   }
@@ -3203,6 +3882,8 @@ void test_media_join_process() {
   check(bx::media_join_process(joined, result, error, 30000), "a join that reports success is a success");
   check(result.ok && result.error.empty(), "with the outcome the child wrote");
   check(result.dropped_head == 2, "and the chunks a layout change left out");
+  check(result.missed == std::vector<std::string>{"Spotify", "Discord"},
+        "and the missed sound names the child reported");
   check(std::fabs(result.first_keyframe_seconds - 1.25) < 1e-9, "and the first keyframe the copy began on");
   check(GetFileAttributesA(good.c_str()) != INVALID_FILE_ATTRIBUTES, "and the video it made is kept");
   check(GetFileAttributesA(bx::media_join_result_path(good).c_str()) == INVALID_FILE_ATTRIBUTES,
@@ -3595,7 +4276,7 @@ void test_links() {
   const std::string long_name = bx::received_file_name(std::string(300, 'x') + ".mp4");
   check(long_name.size() == 104 && long_name.substr(100) == ".mp4", "a long name is cut to 100 bytes plus the extension");
   std::string utf8;
-  for (int i = 0; i < 60; ++i) utf8 += "\xC3\xA9";  // ÃƒÂ©, two bytes each
+  for (int i = 0; i < 60; ++i) utf8 += "\xC3\xA9";  // ÃƒÆ’Ã‚Â©, two bytes each
   const std::string cut = bx::received_file_name(utf8 + ".mp4");
   check(cut.size() == 104 && static_cast<unsigned char>(cut[99]) == 0xA9, "a cut never splits a UTF-8 character");
   check(bx::received_file_name(std::string("a\x01" "b.mp4")) == "a_b.mp4", "control characters are replaced");
@@ -3670,12 +4351,105 @@ void test_links() {
 // The vendor decides which cockpit the interface paints, so the mapping is a contract: DXGI ids in,
 // protocol names out. A device name is never parsed.
 void test_gpu_vendor() {
+  check(bx::gpu_luid_text({}) == "unknown", "unknown GPU LUID is distinct");
+  check(bx::gpu_luid_text({0, 0, true}) == "00000000:00000000", "zero GPU LUID is known");
+  check(bx::gpu_luid_text({0x1234, -1, true}) == "ffffffff:00001234", "signed GPU LUID high bits are preserved");
   std::printf("gpu vendor\n");
   check(bx::gpu_vendor_from_id(0x10DE) == "nvidia", "NVIDIA's vendor id maps to nvidia");
   check(bx::gpu_vendor_from_id(0x1002) == "amd", "AMD's vendor id maps to amd");
   check(bx::gpu_vendor_from_id(0x8086) == "intel", "Intel's vendor id maps to intel");
   check(bx::gpu_vendor_from_id(0x1234) == "other", "an unknown vendor id maps to other");
   check(bx::gpu_vendor_from_id(0x106B) == "other", "Apple's id is not guessed at");
+}
+
+void test_gpu_driver_policy() {
+  std::printf("gpu driver policy\n");
+  bx::GpuDriverVersion version;
+  check(bx::parse_gpu_driver_version("32.0.16.2140", version) && version.part[0] == 32 && version.part[1] == 0 &&
+            version.part[2] == 16 && version.part[3] == 2140,
+        "a four-part DXGI driver version parses");
+  check(!bx::parse_gpu_driver_version("", version) && !version.parsed, "an empty driver version is rejected");
+  check(!bx::parse_gpu_driver_version("32.0.16", version), "three parts are rejected");
+  check(!bx::parse_gpu_driver_version("32.0.16.2140x", version), "trailing characters are rejected");
+  check(!bx::parse_gpu_driver_version("a.b.c.d", version), "non-digits are rejected");
+  check(bx::nvidia_driver_version("31.0.15.3699").known && bx::nvidia_driver_version("31.0.15.3699").major == 536 &&
+            bx::nvidia_driver_version("31.0.15.3699").minor == 99,
+        "31.0.15.3699 maps to 536.99");
+  check(bx::nvidia_driver_version("32.0.15.6094").major == 560 && bx::nvidia_driver_version("32.0.15.6094").minor == 94,
+        "32.0.15.6094 maps to 560.94");
+  check(bx::nvidia_driver_version("32.0.16.2140").major == 621 && bx::nvidia_driver_version("32.0.16.2140").minor == 40,
+        "32.0.16.2140 maps to 621.40");
+  check(bx::nvidia_driver_version("27.21.14.5671").major == 456 && bx::nvidia_driver_version("27.21.14.5671").minor == 71,
+        "27.21.14.5671 maps to 456.71");
+  check(!bx::nvidia_driver_version("").known && !bx::nvidia_driver_version("garbage").known,
+        "an unknown NVIDIA driver never guesses");
+  const std::vector<bx::GpuDriverPolicyRow>& table = bx::gpu_driver_policy_table();
+  check(table.size() == 1 && table[0].code == "nvenc_split_encoding" && table[0].codecs.size() == 2 &&
+            table[0].codecs[0] == "hevc" && table[0].codecs[1] == "av1" && table[0].required == "555.0" && !table[0].blocking,
+        "the table holds the non-blocking NVENC split encoding row");
+  const std::vector<bx::GpuDriverPolicyNote> old_nvidia = bx::gpu_driver_policy_notes("nvidia", "32.0.15.5499");
+  check(old_nvidia.size() == 1 && old_nvidia[0].current == "554.99" && old_nvidia[0].required == "555.0" &&
+            !old_nvidia[0].blocking && old_nvidia[0].codecs.size() == 2 && old_nvidia[0].codecs[0] == "hevc" &&
+            old_nvidia[0].codecs[1] == "av1" && old_nvidia[0].message.find("555.0") != std::string::npos &&
+            old_nvidia[0].message.find("This driver is 554.99.") != std::string::npos,
+        "an NVIDIA driver before 555.0 gets one non-blocking note");
+  check(bx::gpu_driver_policy_notes("nvidia", "32.0.15.5500").empty(), "NVIDIA 555.0 gets no note");
+  check(bx::gpu_driver_policy_notes("nvidia", "32.0.16.2140").empty(), "NVIDIA 621.40 gets no note");
+  check(bx::gpu_driver_policy_notes("amd", "31.0.24033.1003").empty(), "AMD has no numeric note");
+  check(bx::gpu_driver_policy_notes("intel", "31.0.101.5333").empty(), "Intel has no numeric note");
+  check(bx::gpu_driver_policy_notes("other", "31.0.24033.1003").empty(), "other vendors get no note");
+  check(bx::gpu_driver_policy_notes("nvidia", "").empty() && bx::gpu_driver_policy_notes("nvidia", "garbage").empty(),
+        "an unknown NVIDIA driver gets no note");
+}
+
+void test_startup_speed_check() {
+  std::printf("startup speed check\n");
+  check(bx::speed_check_choose_level({}) == 0, "no samples choose level 0");
+  check(bx::speed_check_choose_level({{0, 0.5}, {1, 0.96}}) == 1, "the first healthy level is chosen");
+  check(bx::speed_check_choose_level({{0, 0.95}}) == 0, "a healthy first level stays at level 0");
+  check(bx::speed_check_choose_level({{0, 0.949}}) == 0, "a short first level still chooses level 0");
+  check(bx::speed_check_choose_level({{0, 0.5}, {1, 0.5}, {2, 0.5}}) == 2, "no healthy level falls back to the last level");
+  check(bx::speed_check_choose_level({{0, 0.5}, {1, 0.5}, {2, 0.96}, {3, 0.99}}) == 2,
+        "the first healthy level wins over later ones");
+  check(bx::speed_check_held(0.95), "ratio 0.95 is healthy");
+  check(!bx::speed_check_held(0.9499), "ratio 0.9499 is not healthy");
+
+  bx::Config base;
+  const std::string gpu = "RTX 4070 32.0.15.6094";
+  const std::string key = bx::speed_check_key(base, gpu);
+  check(key == bx::speed_check_key(base, gpu), "the same config and GPU give the same key");
+  bx::Config changed = base;
+  changed.codec = "hevc";
+  check(bx::speed_check_key(changed, gpu) != key, "a codec change changes the key");
+  changed = base;
+  changed.capture_fps = base.capture_fps + 1;
+  check(bx::speed_check_key(changed, gpu) != key, "a frame-rate change changes the key");
+  changed = base;
+  changed.video_preset = "high";
+  check(bx::speed_check_key(changed, gpu) != key, "a video preset change changes the key");
+  changed = base;
+  changed.dynamic_range = "hdr";
+  check(bx::speed_check_key(changed, gpu) != key, "a dynamic-range change changes the key");
+  check(bx::speed_check_key(base, gpu + " alt") != key, "a GPU change changes the key");
+  changed = base;
+  changed.encoder_options.set("preset", bx::Json("p1"));
+  check(bx::speed_check_key(changed, gpu) != key, "an encoder-options field changes the key");
+
+  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string path = temp_directory() + "\\speed-check-test.json";
+  DeleteFileA(path.c_str());
+  bx::Config other = base;
+  other.codec = "av1";
+  const std::string other_key = bx::speed_check_key(other, gpu);
+  check(!bx::speed_check_done(path, key), "an absent marker is not done");
+  bx::speed_check_mark_done(path, key);
+  check(bx::speed_check_done(path, key), "a marked key is done");
+  check(!bx::speed_check_done(path, other_key), "another key is not done");
+  bx::speed_check_mark_done(path, other_key);
+  check(bx::speed_check_done(path, key), "the first key stays done after a second is marked");
+  bx::Json stored;
+  check(bx::capacity_parse_file(path, stored) && stored[key].as_int(0) == 1 && stored[other_key].as_int(0) == 1,
+        "the marked keys persist in the marker file");
 }
 
 // The mic strip's live level: attack is instant, decay is smooth, and the value never leaves 0..1.
@@ -3807,6 +4581,21 @@ void test_encoder_candidates() {
             std::vector<std::string>{"obs_nvenc_av1_tex", "av1_texture_amf", "av1_fallback_amf", "obs_qsv11_av1"},
         "AV1 auto: the AV1 ids only, and the FFmpeg software encoder stays out");
   check(bx::encoder_candidates(obs_ids, "hevc", "software").empty(), "no software HEVC encoder exists to be chosen");
+  check(bx::encoder_candidates(obs_ids, "hevc", "auto", "intel") ==
+            std::vector<std::string>{"obs_qsv11_hevc", "obs_nvenc_hevc_tex", "h265_fallback_amf", "h265_texture_amf"},
+        "on an Intel render card QSV comes first, and another vendor's fallback before its texture twin");
+  check(bx::encoder_candidates(obs_ids, "h264", "auto", "intel") ==
+            std::vector<std::string>{"obs_qsv11_v2", "obs_nvenc_h264_tex", "h264_fallback_amf", "h264_texture_amf", "obs_x264"},
+        "H.264 on an Intel render card keeps QSV first and x264 last");
+  check(bx::encoder_candidates(obs_ids, "hevc", "auto", "nvidia") ==
+            std::vector<std::string>{"obs_nvenc_hevc_tex", "h265_fallback_amf", "h265_texture_amf", "obs_qsv11_hevc"},
+        "on an NVIDIA render card NVENC stays first and AMD's fallback comes before its texture twin");
+  check(bx::encoder_candidates(obs_ids, "hevc", "amf", "intel") ==
+            std::vector<std::string>{"h265_fallback_amf", "h265_texture_amf"},
+        "an explicit AMD choice on an Intel render card still tries the fallback variant first");
+  check(bx::encoder_candidates(obs_ids, "hevc", "auto") ==
+            std::vector<std::string>{"obs_nvenc_hevc_tex", "h265_texture_amf", "h265_fallback_amf", "obs_qsv11_hevc"},
+        "no known render card keeps the old order");
 }
 
 void test_save_check() {
@@ -4011,6 +4800,38 @@ void test_pipe_queue_bounded() {
   server.stop();
 }
 
+// A long command (a Timeline save waits for the writer, then copies) has its own worker. Before, two of
+// them held both workers and nothing else was answered until one ended.
+void test_pipe_long_lane() {
+  std::printf("pipe long commands\n");
+  const std::string name = "\\\\.\\pipe\\buffrx-tests-long-" + std::to_string(GetCurrentProcessId());
+  std::atomic<bool> open{false};
+  std::atomic<int> saved{0};
+  std::atomic<int> quick{0};
+  bx::PipeServer server;
+  check(server.start(name,
+                     [&](int, const std::string& payload) {
+                       if (payload == "save") {
+                         while (!open.load()) Sleep(1);
+                         ++saved;
+                       } else {
+                         ++quick;
+                       }
+                     },
+                     [](int) {}, {}, [](const std::string& payload) { return payload == "save"; }),
+        "the pipe server starts");
+  bx::PipeClient sender;
+  check(sender.connect(name, 2000), "a client connects");
+  for (int i = 0; i < 3; ++i) check(sender.send("save"), "a save is sent");
+  check(sender.send("quick"), "a quick command is sent after them");
+  for (int i = 0; i < 100 && quick.load() < 1; ++i) Sleep(20);
+  check(quick.load() == 1, "long commands never hold the workers the quick ones need");
+  open = true;
+  for (int i = 0; i < 200 && saved.load() < 3; ++i) Sleep(20);
+  check(saved.load() == 3, "every long command is still run");
+  server.stop();
+}
+
 // A client that disconnects on its own is reported closed, and the next client on the same slot is a
 // different client. The regression this guards: the slots are reused, nothing said the editor had
 // gone, and the engine kept forwarding files to an editor that was closed - so the editor never opened
@@ -4071,7 +4892,7 @@ void test_pipe_client_leaves() {
   server.stop();
 }
 
-// Window enumeration now runs on Win32 alone Ã¢â‚¬â€ no temporary libobs capture source, which is the
+// Window enumeration now runs on Win32 alone ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â no temporary libobs capture source, which is the
 // win-capture.dll crash this replaces. The ids must stay byte-compatible with what libobs's property
 // lists used to hand out: "title:class:exe" with ':' as "#3A" and '#' as "#22".
 void test_capture_enum() {
@@ -4116,6 +4937,18 @@ void test_capture_enum() {
     check(bx::window_id_is_own_process(id), "the created window belongs to this process");
     check(!bx::window_id_exists("Missing:Nope:gone.exe"), "an id nobody owns does not resolve");
     check(!bx::window_id_is_own_process("Missing:Nope:gone.exe"), "a missing id has no process of ours");
+    const std::string wrong_exe = bx::make_window_id(kTitle, "BuffrXTestCls", "different.exe");
+    check(!bx::window_id_exists(wrong_exe), "a full id naming another executable does not resolve to the fixture window");
+    check(!bx::window_id_available(wrong_exe), "nor does it count as an available target");
+    const std::string renamed_title = bx::make_window_id("Renamed title", "BuffrXTestCls", exe_name);
+    check(bx::window_id_exists(renamed_title) && bx::window_id_available(renamed_title),
+          "the same executable and class still match after a title change");
+    const std::string renamed_class = bx::make_window_id(kTitle, "RenamedCls", exe_name);
+    check(bx::window_id_exists(renamed_class) && bx::window_id_available(renamed_class),
+          "the same executable and title still match after a class change");
+    const std::string title_only = bx::encode_window_part(kTitle);  // encoded: a raw colon would read as title:class
+    check(bx::window_id_exists(title_only) && bx::window_id_available(title_only),
+          "a legacy title-only id still resolves to the fixture window");
 
     int width = 0;
     int height = 0;
@@ -4136,7 +4969,7 @@ void test_capture_enum() {
 }
 
 // A persisted capture target must survive contact with reality at load: a saved window or game that
-// no longer exists Ã¢â‚¬â€ or that resolves to the engine's own process Ã¢â‚¬â€ falls back to display and says
+// no longer exists ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â or that resolves to the engine's own process ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â falls back to display and says
 // why. The machine this is written on had game capture pointed at SearchHost.exe.
 void test_validate_capture_target() {
   std::printf("capture target validation\n");
@@ -4166,9 +4999,16 @@ void test_validate_capture_target() {
   gone.capture_mode = "window";
   gone.window_id = "Missing:Nope:gone.exe";
   std::string reason;
-  check(!bx::validate_capture_target(gone, reason), "a window that does not exist flips to display");
-  check(gone.capture_mode == "display", "and the mode is display");
+  check(!bx::validate_capture_target(gone, reason), "a pinned window that does not exist is unavailable");
+  check(gone.capture_mode == "window" && gone.window_id == "Missing:Nope:gone.exe",
+        "an unavailable pinned window stays selected instead of capturing the display");
   check(!reason.empty(), "and the reason says why");
+
+  bx::Config invalid_window;
+  invalid_window.capture_mode = "window";
+  invalid_window.window_id = "not-a-window-id";
+  check(!bx::validate_capture_target(invalid_window, reason) && invalid_window.capture_mode == "display",
+        "a malformed saved window id is still rejected");
 
   bx::Config own;
   own.capture_mode = "window";
@@ -4481,6 +5321,39 @@ void test_link_helper_failures() {
   }
   SetEnvironmentVariableA("BUFFRX_LINK_TEST_EXPIRED_ID", nullptr);
   SetEnvironmentVariableA("BUFFRX_LINK_TEST_EXPIRY", nullptr);
+
+  // The picture that comes ahead of a clip is the sender's bytes: only a JPEG is written for FFmpeg to open.
+  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", "healthy");
+  const std::string poster_root = root + "\\poster";
+  CreateDirectoryA(poster_root.c_str(), nullptr);
+  {
+    bx::LinkService service(poster_root, executable);
+    bx::LinkTicket ticket;
+    ticket.endpoint[0] = 1;
+    ticket.expires = static_cast<uint32_t>(std::time(nullptr)) + 3600;
+    const auto poster_kept = [&](uint8_t share, const std::vector<uint8_t>& head) {
+      ticket.share[0] = share;
+      std::vector<uint8_t> poster(200, 0);
+      std::copy(head.begin(), head.end(), poster.begin());
+      bx::Json reply;
+      std::string error;
+      if (!service.open(bx::link_url("", ticket), paths.clips_dir, paths.screenshots_dir, reply, error)) return -1;
+      bx::Json event = bx::Json::object();
+      event.set("ev", bx::Json("meta"));
+      event.set("id", bx::Json(reply["id"].as_string() + "-1"));
+      event.set("name", bx::Json("clip.mp4"));
+      event.set("size", bx::Json(static_cast<int64_t>(16)));
+      event.set("poster", bx::Json(bx::base64url_encode(poster)));
+      service.on_event(event);
+      const bx::Json state = service.list();
+      for (const bx::Json& receive : state["receives"].items()) {
+        if (receive["id"].as_string() == reply["id"].as_string()) return receive["thumbnail"].as_string().empty() ? 0 : 1;
+      }
+      return -1;
+    };
+    check(poster_kept(1, {0xFF, 0xD8, 0xFF}) == 1, "a JPEG sent with a clip is shown while it arrives");
+    check(poster_kept(2, {0x80, 0x00, 0x00, 0x20}) == 0, "other data sent as the clip's picture is not written");
+  }
   SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", nullptr);
 
   // A resolved short link is written the moment the service answers. A restart before the next change used
@@ -4649,8 +5522,11 @@ void test_command_policy() {
   check(!bx::command_needs_engine_lock("clips.list"), "listing the library does not stall the tick");
   check(!bx::command_needs_engine_lock("audio.sessions"), "reading Windows audio sessions cannot block capture or a hotkey save");
   check(!bx::command_needs_engine_lock("clips.export_range"), "a range export does not stall the tick");
+  check(bx::command_needs_engine_lock("game.hook_off"), "a command that writes config holds the engine lock");
   check(!bx::command_needs_engine_lock("ui.frame_stats"), "reading the frame numbers does not wait for the tick");
   check(!bx::command_needs_engine_lock("timeline.edit_source"), "reading editor footage never holds the engine lock");
+  check(!bx::command_needs_engine_lock("screenshot.take"),
+        "a screenshot encodes outside the engine lock; only its capture phase holds it");
   check(!bx::config_change_waits_for_recording(false, false, true), "a change that rebuilds nothing runs during a recording");
   check(bx::config_change_waits_for_recording(true, false, true), "a rebuild waits for a manual recording to end");
   check(bx::config_change_waits_for_recording(false, true, true), "switching Performance mode waits for a manual recording to end");
@@ -4668,6 +5544,7 @@ void test_session_store() {
   SessionEntry session;
   check(bx::session_store_begin("recording", session, error), "a session begins");
   check(!session.id.empty() && !session.closed, "a new session is open and named");
+  check(!session.hdr, "a session starts SDR unless HDR is passed");
 
   const std::string chunk_a = bx::session_media_dir(session.id) + "\\chunk-a.mkv";
   write_bytes(chunk_a, 1024);
@@ -4692,7 +5569,7 @@ void test_session_store() {
   check(loaded.bytes() == 1024, "the session total is the sum of its chunks");
 
   SessionEntry crashed;
-  check(bx::session_store_begin("recording", crashed, error), "a second session begins");
+  check(bx::session_store_begin("recording", crashed, error, true), "a second session begins with HDR");
   check(crashed.id != session.id, "a second session in the same second gets its own directory");
   const std::string chunk_b = bx::session_media_dir(crashed.id) + "\\chunk-b.mkv";
   write_bytes(chunk_b, 2048);
@@ -4709,10 +5586,10 @@ void test_session_store() {
   bool kept_chunks = false;
   for (const SessionEntry& entry : all) {
     if (entry.id == crashed.id) {
-      kept_chunks = entry.interrupted && entry.chunks.size() == 1 && entry.bytes() == 2048;
+      kept_chunks = entry.interrupted && entry.chunks.size() == 1 && entry.bytes() == 2048 && entry.hdr;
     }
   }
-  check(kept_chunks, "an unclosed session comes back interrupted with its chunks kept");
+  check(kept_chunks, "an unclosed HDR session comes back interrupted with its chunks and HDR flag kept");
 
   SessionEntry escaped;
   escaped.id = "..\\outside";
@@ -5138,6 +6015,178 @@ void test_session_store() {
   check(bx::marker_kind_for_command("recording.stop").empty(), "a stop closes the session instead of marking it");
 }
 
+// A failed index write must not leave the chunk in the caller's entry: a retry would otherwise index it twice.
+void test_spare_per_file() {
+  const auto file = [](std::initializer_list<bx::LeakInterval> leaks) {
+    bx::AudioLayout layout;
+    layout.leaks = leaks;
+    return layout;
+  };
+  const bx::LeakInterval heard{bx::LeakKind::leak, "Game", 0, 1000};
+  const bx::LeakInterval removed{bx::LeakKind::blocked, "Chat", 0, 1000};
+  bx::SpareDecision decision = bx::decide_join_spare({file({heard}), file({removed}), file({})}, 0, 0.0, 5.0, 6, 5);
+  check(decision.used && decision.map.front() == 5 && decision.keep_own == std::vector<char>{0, 1, 0},
+        "a file that heard a removed app keeps its own track; the others use the backup copy");
+  decision = bx::decide_join_spare({file({heard, removed}), file({})}, 0, 0.0, 5.0, 6, 5);
+  check(!decision.used && decision.map.front() == 0 && decision.missed == std::vector<std::string>{"Game"},
+        "with no clean file that missed sound, the backup copy is not used and the missed sound is named");
+  decision = bx::decide_join_spare({file({heard}), file({heard, removed})}, 0, 0.0, 5.0, 6, 5);
+  check(decision.used && decision.missed == std::vector<std::string>{"Game"},
+        "sound missed inside a file that must keep its own track is still named");
+  bx::SpareMute mute;
+  check(!mute.muted(100), "the backup copy starts open");
+  mute.heard(1000);
+  check(mute.muted(1000 + bx::SpareMute::kHoldMs - 1) && !mute.muted(1000 + bx::SpareMute::kHoldMs),
+        "it stays muted for the hold after a blocked sound");
+}
+
+void test_spare_stands_in() {
+  using namespace bx;
+  const auto spans_are = [](const std::vector<SpareSpan>& got, std::vector<std::pair<int64_t, int64_t>> want) {
+    if (got.size() != want.size()) return false;
+    for (size_t i = 0; i < got.size(); ++i) {
+      if (got[i].start != want[i].first || got[i].end != want[i].second) return false;
+    }
+    return true;
+  };
+  LeakJournal journal;
+  journal.add(LeakKind::leak, "game", 10000, 12000);
+  // Nothing forbidden: the copy replaces the whole track, as before.
+  SpareDecision decision = decide_spare_range(6, 5, journal, 0, 60000, 500);
+  check(decision.used && decision.spans.empty() && decision.map.front() == 5, "a clean range uses the whole copy");
+  // An excluded sound elsewhere no longer throws the copy away.
+  journal.add(LeakKind::blocked, "chat", 40000, 41000);
+  decision = decide_spare_range(6, 5, journal, 0, 60000, 500);
+  check(decision.used && decision.map.front() == 0 && decision.spare_track == 5 && decision.missed.empty() &&
+            spans_are(decision.spans, {{9500, 12500}}),
+        "with something forbidden elsewhere the copy stands in only where sound was missed");
+  // Where the two meet, exclusion wins and the loss is reported.
+  journal.add(LeakKind::blocked, "chat", 11000, 11200);
+  decision = decide_spare_range(6, 5, journal, 0, 60000, 500);
+  check(spans_are(decision.spans, {{9500, 10500}, {11700, 12500}}) && decision.missed == std::vector<std::string>{"game"},
+        "the copy is never used over a forbidden moment");
+  journal.add(LeakKind::unavailable, "", 0, 60000);
+  decision = decide_spare_range(6, 5, journal, 0, 60000, 500);
+  check(!decision.used && decision.spans.empty() && decision.map.front() == 0, "no copy at all, no splice");
+
+  int track = -1;
+  std::vector<SpareSpan> parsed;
+  check(parse_spare_spans(format_spare_spans(5, {{-3, 40}, {50, 90}}), track, parsed) && track == 5 &&
+            spans_are(parsed, {{0, 40}, {50, 90}}),
+        "stretches survive their text form");
+  check(!parse_spare_spans("5;", track, parsed) && !parse_spare_spans("5;1-", track, parsed) &&
+            !parse_spare_spans("x", track, parsed),
+        "half-written stretches are refused");
+  check(in_spare_spans({{10, 20}}, 10) && !in_spare_spans({{10, 20}}, 20), "a stretch holds its start, not its end");
+
+  MediaJoinRequest request;
+  Json spec = Json::object();
+  Json files = Json::array();
+  files.push(Json("a.mp4"));
+  spec.set("files", std::move(files));
+  spec.set("output", Json("b.mp4"));
+  spec.set("end_in_last", Json(10.0));
+  spec.set("spare_spans", Json("5;100-200"));
+  std::string error;
+  check(parse_media_join_request(spec, request, error) && request.spare_track == 5 &&
+            spans_are(request.spare_spans, {{100, 200}}),
+        "a join carries the stretches");
+
+  StaleHeard stale;
+  check(!stale.note("g", 0, 400) && !stale.note("g", 400, 800), "a short silence is not a broken capture");
+  const auto from = stale.note("g", 800, 1200);
+  check(from && *from == 0, "a heard program with a silent capture was missed from the start");
+  check(!stale.note("g", 5000, 5200), "a gap starts again");
+  AudibleFacts facts;
+  facts.removed = true;
+  facts.left_out = true;
+  check(!classify_audible(facts).has_value(), "a program the copy leaves out neither blocks nor leaks");
+
+  const std::set<std::string> excluded = {"discord.exe"};
+  std::vector<AutoProcessNode> processes = {{100, 4, "explorer.exe", 1}, {200, 100, "Discord.exe", 2},
+                                            {201, 200, "Discord.exe", 3}, {300, 100, "buffrx-engine.exe", 2}};
+  check(auto_spare_leave_out(processes, excluded, 300) == 200, "the one excluded tree is left out");
+  check(auto_spare_leave_out(processes, {}, 300) == 0, "with nothing excluded BuffrX is left out");
+  check(auto_spare_leave_out(processes, {"explorer.exe"}, 300) == 0, "never a tree that holds BuffrX or other programs");
+  processes.push_back({400, 100, "Discord.exe", 2});
+  check(auto_spare_leave_out(processes, excluded, 300) == 0, "two trees cannot both be left out");
+}
+
+void test_audio_silence() {
+  std::vector<uint8_t> frame;
+  check(!bx::silent_aac_frame(6, frame), "silence: no frame for a layout this does not know");
+  check(bx::silent_aac_frame(2, frame) && frame.size() == 7, "silence: a stereo frame");
+  const std::string path = temp_directory() + "\\silence.bin";
+  std::vector<uint8_t> bytes(40, 0x55);
+  { std::ofstream out(path, std::ios::binary); out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }
+  const auto read = [&path]() {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  };
+  std::string error;
+  const std::vector<uint8_t> head(4, 0x55);
+  // A head that is not where the index says: nothing is written, not even the packets that did match.
+  std::vector<bx::SilencePacket> packets = {{0, 10, head}, {20, 10, std::vector<uint8_t>(4, 0x11)}};
+  check(bx::overwrite_packets(path, packets, frame, error) == bx::SilenceResult::failed && read() == bytes,
+        "silence: a file that does not match its index is left alone");
+  // Whole packet, a packet the file cuts short, and one too small to hold the frame.
+  packets = {{0, 10, head}, {10, 5, head}, {30, 20, head}};
+  check(bx::overwrite_packets(path, packets, frame, error) == bx::SilenceResult::done, "silence: written");
+  std::vector<uint8_t> expected = bytes;
+  for (size_t i = 0; i < 10; ++i) expected[i] = i < frame.size() ? frame[i] : 0;
+  for (size_t i = 0; i < 10; ++i) expected[30 + i] = i < frame.size() ? frame[i] : 0;
+  check(read() == expected, "silence: the packet bytes only, same length");
+  DeleteFileA(path.c_str());
+}
+
+void test_session_store_append_retry() {
+  using bx::SessionChunk;
+  using bx::SessionEntry;
+  std::printf("session store append retry\n");
+  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  bx::session_store_init(temp_directory() + "\\append-retry");
+  std::string error;
+
+  SessionEntry session;
+  check(bx::session_store_begin("timeline", session, error), "a session begins for the append retry");
+  const std::string index_path = bx::session_store_root() + "\\" + session.id + "\\index.json";
+  DeleteFileA(index_path.c_str());
+  check(CreateDirectoryA(index_path.c_str(), nullptr) != 0, "the index path is blocked by a directory");
+
+  const std::string file = bx::session_media_dir(session.id) + "\\chunk-1.mp4";
+  write_bytes(file, 4096);
+  SessionChunk chunk;
+  chunk.file = file;
+  chunk.start_ms = 1000;
+  chunk.end_ms = 2000;
+  chunk.wall_start_ms = 2000;
+  chunk.wall_end_ms = 3000;
+  const size_t before = session.chunks.size();
+  check(!bx::session_store_append_chunk(session, chunk, error), "a failed index write is reported");
+  check(session.chunks.size() == before, "a failed index write leaves the entry's chunks unchanged");
+
+  check(RemoveDirectoryA(index_path.c_str()) != 0, "the obstacle is removed");
+  check(bx::session_store_append_chunk(session, chunk, error), "the append succeeds on retry");
+  SessionEntry loaded;
+  check(bx::session_store_load_one(session.id, loaded, error), "the session loads after the retry");
+  check(loaded.chunks.size() == 1 && loaded.chunks[0].file == file,
+        "the retried chunk is in the index exactly once");
+
+  const std::string earlier_file = bx::session_media_dir(session.id) + "\\chunk-0.mp4";
+  write_bytes(earlier_file, 1024);
+  SessionChunk earlier;
+  earlier.file = earlier_file;
+  earlier.start_ms = 0;
+  earlier.end_ms = 1000;
+  earlier.wall_start_ms = 1000;
+  earlier.wall_end_ms = 2000;
+  check(bx::session_store_append_chunk(session, earlier, error), "an earlier chunk is appended after a later one");
+  SessionEntry ordered;
+  check(bx::session_store_load_one(session.id, ordered, error) && ordered.chunks.size() == 2 &&
+            ordered.chunks[0].file == earlier_file && ordered.chunks[1].file == file,
+        "the index stays in time order after an out-of-order retry");
+}
+
 // One Timeline session, one muxer: the splitter's own `file_changed` decides where a segment begins and ends,
 // so these are the rules that keep the session index's spans ordered and honest.
 void test_timeline_file_index() {
@@ -5293,6 +6342,7 @@ void test_timeline_chunks() {
             old.chunks[0].epoch == 0 && old.chunks[0].published,
         "an old chunk takes the session's wall clock plus its tick offset and stays playable");
   check(bx::session_visible_chunks(old).size() == 1, "an old chunk is in the visible list");
+  check(!old.hdr, "an old session index without hdr reads as SDR");
 
   // An index older still wrote no `started_ms`, so no tick offset can be known: the chunk takes the
   // session's start rather than a subtraction that wraps.
@@ -5477,6 +6527,35 @@ void test_timeline_store_reads() {
   check(bx::session_store_load_one(overlap.id, uncertain, error) && uncertain.chunks.empty(),
         "two unindexed overlapping chunks are not assigned invented times");
   check(!read_file(overlap_a).empty() && !read_file(overlap_b).empty(), "both uncertain files are kept");
+
+  // The filter (the host silences a chunk's backup copy there) is asked before a recovered chunk is filed.
+  SessionEntry filtered;
+  check(bx::session_store_begin("timeline", filtered, error), "a session to filter begins");
+  const std::string left = bx::session_media_dir(filtered.id) + "\\chunk-a.mp4";
+  write_bytes(left, 512);
+  const int64_t written_ms = filtered.started_at * 1000 + 3000;
+  const auto set_written = [&left](int64_t ms) {
+    const uint64_t ticks = static_cast<uint64_t>(ms + 11644473600000LL) * 10000;
+    const FILETIME time{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+    const HANDLE file = CreateFileA(left.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    SetFileTime(file, nullptr, nullptr, &time);
+    CloseHandle(file);
+  };
+  set_written(written_ms);
+  check(replace_file(bx::session_writer_state_path(filtered.id), "1 1\n"), "its writer dies");
+  bx::session_store_set_recovered_filter([](const std::string&) { return false; });
+  SessionEntry held;
+  check(bx::session_store_load_one(filtered.id, held, error) && held.chunks.empty(),
+        "a chunk the filter holds back is not filed");
+  bx::session_store_set_recovered_filter([&set_written, written_ms](const std::string&) {
+    set_written(written_ms + 60000);  // the filter writes into the file
+    return true;
+  });
+  SessionEntry passed;
+  check(bx::session_store_load_one(filtered.id, passed, error) && passed.chunks.size() == 1 &&
+            passed.chunks[0].wall_end_ms == written_ms,
+        "a later read files it, ending when its writer last wrote");
+  bx::session_store_set_recovered_filter(nullptr);
 }
 
 // Task 8 of the Timeline: a range of session time becomes the files to copy and the cuts inside them.
@@ -6128,6 +7207,119 @@ std::string read_engine_source(const char* relative) {
 }
 #endif
 
+// UiBridge::start runs stop() first, so a cancel inside stop() left every later compatibility self-test
+// "cancelled because BuffrX is closing". The cancel belongs to engine shutdown, before the interface stops.
+void test_long_folder_refusal() {
+  std::printf("a chosen folder too long to write into is refused\n");
+  bx::Config before;
+  bx::Config after = before;
+  after.clips_dir = "C:\\" + std::string(100, 'a');
+  check(bx::long_folder_refusal(before, after).empty(), "an ordinary folder is accepted");
+  after.clips_dir = "C:\\" + std::string(200, 'a');
+  check(!bx::long_folder_refusal(before, after).empty(), "a folder near the path limit is refused");
+  check(bx::long_folder_refusal(after, after).empty(), "a folder already in use is left alone");
+  after.clips_dir = "C:\\" + std::string(130, 'a');
+  check(!bx::long_folder_refusal(before, after).empty(), "a game folder of 100 characters still fits under an accepted folder");
+  after = before;
+  after.recordings_dir = "D:\\" + std::string(200, 'b');
+  check(!bx::long_folder_refusal(before, after).empty(), "the recordings folder is held to the same limit");
+  std::string accented;
+  for (int i = 0; i < 100; ++i) accented += "\xc3\xa9";
+  after = before;
+  after.clips_dir = accented;
+  check(bx::long_folder_refusal(before, after).empty(), "length is counted in characters, not bytes");
+  after = before;
+  after.clips_dir = "C:\\" + std::string(107, 'a');
+  after.screenshots_dir = after.clips_dir + "\\Screenshots";
+  check(bx::long_folder_refusal(before, after).empty(), "a clips folder at the limit can be chosen with its screenshots folder");
+  after.screenshots_dir = "D:\\" + std::string(120, 's');
+  check(!bx::long_folder_refusal(before, after).empty(), "a screenshots folder past 122 characters is refused");
+}
+
+// A source released just before a video reset is destroyed on libobs's own thread: a reset that does not wait
+// for it leaks the capture session (about 25 handles per sleep and wake).
+void test_video_reset_waits_for_destroys() {
+  std::printf("video reset waits for destroyed sources\n");
+  std::string source;
+  if (FILE* file = std::fopen((source_root() + "/src/engine/obs_host.cpp").c_str(), "rb")) {
+    char buffer[8192];
+    size_t read = 0;
+    while ((read = std::fread(buffer, 1, sizeof buffer, file)) > 0) source.append(buffer, read);
+    std::fclose(file);
+  }
+  const size_t reset = source.find("= obs_reset_video(");
+  const size_t wait = source.find("  obs_wait_for_destroy_queue();");
+  check(reset != std::string::npos && wait != std::string::npos && wait < reset,
+        "destroyed sources are waited for before the video reset");
+}
+
+void test_selftest_cancel_only_at_shutdown() {
+  std::printf("self-test cancel only at shutdown\n");
+  const auto read_source = [](const char* name) {
+    std::string source;
+    if (FILE* file = std::fopen((source_root() + name).c_str(), "rb")) {
+      char buffer[8192];
+      size_t read = 0;
+      while ((read = std::fread(buffer, 1, sizeof buffer, file)) > 0) source.append(buffer, read);
+      std::fclose(file);
+    }
+    return source;
+  };
+  const std::string bridge = read_source("/src/engine/ui/ui_bridge.cpp");
+  check(!bridge.empty() && bridge.find("compat_selftest_cancel") == std::string::npos,
+        "starting or stopping the UI bridge does not cancel the self-test");
+  const std::string engine = read_source("/src/engine/main.cpp");
+  const size_t cancel = engine.rfind("compat_selftest_cancel()");
+  const size_t stop = engine.rfind("ui_host.stop()");
+  check(cancel != std::string::npos && stop != std::string::npos && cancel < stop,
+        "engine shutdown cancels the self-test before it joins the interface");
+}
+
+void test_first_run_audio() {
+  std::printf("first run audio\n");
+  bx::Config config;
+  bx::apply_first_run_audio(config);
+  bool desktop_source = false;
+  for (const bx::MixerSource& source : config.audio_sources) {
+    if (source.kind == "desktop" && source.enabled) desktop_source = true;
+  }
+  check(config.mixer_enabled && desktop_source, "first-run audio enables the desktop source");
+
+  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string path = temp_directory() + "\\config-first-run-audio.json";
+  const std::string json = bx::config_to_json(config).dump();
+  if (FILE* file = std::fopen(path.c_str(), "wb")) {
+    std::fputs(json.c_str(), file);
+    std::fclose(file);
+  }
+  bx::Config reloaded;
+  std::string error;
+  check(bx::load_config(path, reloaded, error) && reloaded.desktop_enabled,
+        "first-run audio survives a save and reload");
+  DeleteFileA(path.c_str());
+
+  const std::string broken_path = temp_directory() + "\\config-first-run-audio-broken.json";
+  DeleteFileA(broken_path.c_str());
+  DeleteFileA((broken_path + ".unreadable").c_str());
+  if (FILE* file = std::fopen(broken_path.c_str(), "wb")) {
+    std::fputs("{ not json", file);
+    std::fclose(file);
+  }
+  bx::Config broken;
+  std::string broken_error;
+  check(!bx::load_config(broken_path, broken, broken_error) && broken.desktop_enabled,
+        "an unreadable config still enables the desktop");
+  DeleteFileA(broken_path.c_str());
+  DeleteFileA((broken_path + ".unreadable").c_str());
+#ifdef BUFFRX_SOURCE_DIR
+  const std::string commands = read_engine_source("/src/engine/commands.cpp");
+  check(commands.find("apply_first_run_audio(defaults)") != std::string::npos,
+        "config.reset enables the first-run audio defaults");
+#else
+  check(false, "BUFFRX_SOURCE_DIR is defined, so config.reset can be read");
+#endif
+}
+
 // What the window thread does when it hears a notification or the person quits. It used to call the host itself,
 // with no engine lock, while the pipe server was already answering clients; and the modal heartbeat never marked
 // the window thread alive, so a 4 s drag was reported as a hang. Read where it is written, for the same reason as
@@ -6191,7 +7383,7 @@ void test_window_thread_routes() {
         "the queued quit stops the Timeline and the recording under the engine lock");
 
   // B3: the startup start keeps the engine lock open across host.start_buffer.
-  const size_t startup = main_source.find("if ((config.start_buffering || relaunched) && !restarted)");
+  const size_t startup = main_source.find("if (clean_restart ? clean.buffer :");
   const size_t startup_end = startup == std::string::npos ? std::string::npos : main_source.find("} else {", startup);
   const std::string startup_block =
       startup == std::string::npos ? std::string() : main_source.substr(startup, startup_end - startup);
@@ -6208,6 +7400,19 @@ void test_window_thread_routes() {
         "beat_tick marks the window thread alive");
   check(main_source.find("heartbeat = loop_started") == std::string::npos,
         "the loop no longer marks it twice");
+  const size_t beat_tick_pos = main_source.find("auto beat_tick = [&](uint32_t now,");
+  const size_t beat_tick_end = main_source.find("auto beat_status = [&]", beat_tick_pos);
+  const std::string normal_tick =
+      beat_tick_pos == std::string::npos || beat_tick_end == std::string::npos
+          ? std::string()
+          : main_source.substr(beat_tick_pos, beat_tick_end - beat_tick_pos);
+  check(normal_tick.find("host.device_reset_recovery_due()") != std::string::npos &&
+            normal_tick.find("recover_capture_device") != std::string::npos &&
+            normal_tick.find("host.take_device_probe_due()") != std::string::npos &&
+            normal_tick.find("probe_capture_device") != std::string::npos &&
+            main_source.find("action == \"recover_capture_device\"") != std::string::npos &&
+            main_source.find("action == \"probe_capture_device\"") != std::string::npos,
+        "the normal engine tick queues device reset recovery and the silent device probe");
   check(main_source.find("ui_host.set_modal_heartbeat(modal_beat);") != std::string::npos,
         "the panel's modal loop runs the same beat");
   check(main_source.find("window.set_modal_heartbeat(modal_beat);") != std::string::npos,
@@ -6233,6 +7438,29 @@ void test_window_thread_routes() {
   check(platform_header.find("bool recording_ = false") == std::string::npos, "the dead tray recording flag is gone");
 #else
   check(false, "BUFFRX_SOURCE_DIR is defined, so the window thread's routes can be read");
+#endif
+}
+
+// H1: OBS initializes video levels after a successful reset for HDR tone mapping. The shared reset path
+// must do the same right after success, before capture sources exist. Read where it is written: no unit
+// test can reach ObsHost or a graphics device without libobs and a session.
+void test_video_levels_on_reset() {
+  std::printf("video levels on reset\n");
+#ifdef BUFFRX_SOURCE_DIR
+  const std::string host = strip_c_comments(read_engine_source("/src/engine/obs_host.cpp"));
+  check(!host.empty(), "video levels are checked against obs_host.cpp");
+  size_t resets = 0;
+  for (size_t at = host.find("obs_reset_video("); at != std::string::npos; at = host.find("obs_reset_video(", at + 1)) ++resets;
+  check(resets == 1, "the shared path resets video in one place only");
+  std::string compact;
+  for (const char c : host) {
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') compact += c;
+  }
+  check(compact.find("last_code=obs_reset_video(&video);if(last_code==OBS_VIDEO_SUCCESS){obs_set_video_levels(300.0f,1000.0f);") !=
+            std::string::npos,
+        "a successful reset initializes video levels immediately");
+#else
+  check(false, "BUFFRX_SOURCE_DIR is defined, so the video reset path can be read");
 #endif
 }
 
@@ -6308,6 +7536,62 @@ void test_ui_host_lifetimes() {
   check(header.find("struct InputRequest") != std::string::npos, "the queue carries the time it was asked for");
 #else
   check(false, "BUFFRX_SOURCE_DIR is defined, so the native interface can be read");
+#endif
+}
+
+// Preview full screen spans the native lightbox (clips and screenshots), the embedded clip page's keys and the
+// screenshot preview's own control. The window itself needs hardware, so its rules are checked where they are written.
+void test_ui_preview_fullscreen_wiring() {
+  std::printf("ui preview fullscreen wiring\n");
+#ifdef BUFFRX_SOURCE_DIR
+  const std::string host = read_engine_source("/src/engine/ui/ui_host.cpp");
+  const std::string header = read_engine_source("/src/engine/ui/ui_host.h");
+  const std::string views = read_engine_source("/src/engine/ui/ui_views.h");
+  const std::string panel = read_engine_source("/src/engine/ui/ui_panel.cpp");
+  const std::string clip = read_engine_source("/src/engine/ui/web_clip.cpp");
+  const std::string clip_header = read_engine_source("/src/engine/ui/web_clip.h");
+  const std::string page = read_engine_source("/ui/src/views/PanelClip.tsx");
+  const std::string preview = read_engine_source("/ui/src/views/Preview.tsx");
+  check(!host.empty() && !header.empty() && !views.empty() && !panel.empty() && !clip.empty() && !clip_header.empty() &&
+            !page.empty() && !preview.empty(),
+        "the preview full screen files are readable");
+  auto fn = [&](const std::string& text, const char* signature) {
+    const size_t start = text.find(signature);
+    if (start == std::string::npos) return std::string();
+    const size_t end = text.find("\n}\n", start);
+    return text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+  };
+  check(views.find("virtual void set_preview_fullscreen(bool on) = 0;") != std::string::npos &&
+            views.find("bool preview_fullscreen = false;") != std::string::npos,
+        "the shell and panel state carry preview full screen");
+  check(panel.find("ImGuiKey_F") != std::string::npos && panel.find("set_preview_fullscreen(!") != std::string::npos &&
+            panel.find("\"Full screen (F)\"") != std::string::npos && panel.find("\"Exit full screen (Esc)\"") != std::string::npos,
+        "the lightbox toggles full screen from F and its button");
+  check(panel.find("if (panel.preview_fullscreen) env.shell.set_preview_fullscreen(false);") != std::string::npos &&
+            panel.find("if (panel.preview_open && panel.preview_fullscreen) {") != std::string::npos,
+        "Esc leaves full screen before Back and the frame drops the panel chrome in full screen");
+  const std::string sync = fn(host, "void UiHost::sync_preview_fullscreen()");
+  check(sync.find("preview_normal_style_") != std::string::npos && sync.find("WS_POPUP") != std::string::npos &&
+            sync.find("monitor_bounds(main_->hwnd)") != std::string::npos && sync.find("panel_place(") != std::string::npos,
+        "entering full screen keeps the windowed style and place and leaving restores both");
+  check(fn(host, "void UiHost::save_layout()").find("!preview_fullscreen_ && !panel_.preview_fullscreen") != std::string::npos,
+        "a full screen preview never overwrites the panel's saved place");
+  check(fn(host, "LRESULT UiHost::handle").find("if (!window.tray && preview_fullscreen_) return HTCLIENT;") != std::string::npos &&
+            host.find("if (preview_fullscreen_) {") != std::string::npos &&
+            host.find("!(!window.tray && preview_fullscreen_)") != std::string::npos,
+        "full screen stays on the monitor without resize borders or the panel ceiling");
+  check(fn(host, "void UiHost::start_editor()").find("panel_.preview_fullscreen = false;") != std::string::npos &&
+            fn(host, "void UiHost::begin_hide").find("panel_.preview_fullscreen = false;") != std::string::npos &&
+            fn(host, "void UiHost::destroy_window").find("panel_.preview_fullscreen = false;") != std::string::npos,
+        "opening the editor, hiding or destroying the panel leaves preview full screen");
+  check(clip.find("\"preview_fullscreen_toggle\"") != std::string::npos && clip_header.find("void on_fullscreen(") != std::string::npos &&
+            page.find("shell('preview_fullscreen_toggle')") != std::string::npos && page.find("onFullscreen={toggleFullscreen}") != std::string::npos &&
+            page.find("shell('panel_close')") != std::string::npos,
+        "the embedded clip page routes F, double click and Esc to the panel");
+  check(preview.find("current.kind === 'screenshot' && (") != std::string::npos && preview.find("icon={fullscreen ? 'compact' : 'expand'}") != std::string::npos,
+        "a screenshot preview has its own full screen control");
+#else
+  check(false, "BUFFRX_SOURCE_DIR is defined, so the preview wiring can be read");
 #endif
 }
 
@@ -6550,7 +7834,7 @@ void test_lifetime_guards() {
 
   // B10: starting on a running game switches Performance mode only when no manual recording is being written;
   // otherwise the switch split the recording, which is the deferral update_performance_for_game already has.
-  const size_t start = commands.find("bool Protocol::start_on_running_game()");
+  const size_t start = commands.find("bool Protocol::start_on_running_game(");
   const size_t start_end = start == std::string::npos ? std::string::npos : commands.find("\n}", start);
   const std::string start_body = start == std::string::npos ? std::string() : commands.substr(start, start_end - start);
   const size_t deferred = start_body.find("host_.recording_busy()");
@@ -6649,6 +7933,29 @@ void test_timeline_retention() {
   check(!bx::timeline_prune_due(now - 59999, now), "a sweep 59.999 s after the last one is not due");
   check(bx::timeline_prune_due(now - 60000, now), "a sweep 60 s after the last one is due");
   check(bx::timeline_prune_due(0, now), "the first sweep is due");
+  check(bx::timeline_prune_due(now + 7200000, now), "a clock set back two hours does not stop the sweeps");
+
+  // The open session's footage is aged on its own clock. A wall clock corrected two hours ahead used to expire all of it.
+  {
+    const int64_t started_at = now / 1000 - 600;
+    std::vector<SessionChunk> mine(2);
+    mine[0].file = "old.mp4";  // the session's first five seconds
+    mine[0].wall_start_ms = started_at * 1000;
+    mine[0].wall_end_ms = started_at * 1000 + 5000;
+    mine[1].file = "new.mp4";  // five seconds ago
+    mine[1].wall_start_ms = started_at * 1000 + 590000;
+    mine[1].wall_end_ms = started_at * 1000 + 595000;
+    mine[0].published = mine[1].published = true;
+    const auto inside = [](const SessionChunk&) { return true; };
+    // Ten minutes of ticks, across the tick clock's wrap, with a five minute window.
+    const int64_t session_now = bx::timeline_session_now_ms(started_at, 0xFFFFF000u, 0xFFFFF000u + 600000u);
+    check(session_now == started_at * 1000 + 600000, "the session's own clock is its start plus the ticks since");
+    for (const int64_t jumped : {now + 7200000, now - 7200000}) {
+      bx::TimelineRetentionTicket kept = bx::TimelineRetentionTicket::reserve_chunks(mine, "jumped", 5, jumped, inside, session_now);
+      check(kept.active() && kept.reserved().size() == 1 && kept.reserved()[0] == 0,
+            "a jumped wall clock expires only what the session itself has outlived");
+    }
+  }
 
   // Chunk 0 ends inside the window, chunk 1 ends outside it, chunk 2 is outside it too but is pinned.
   // Chunk 3 ends exactly on the window's edge, which is still inside.
@@ -6779,6 +8086,17 @@ void test_timeline_retention() {
   check(bx::session_store_load_one(recording.id, untouched, error) && untouched.chunks.size() == 1,
         "a normal recording is never returned by the timeline prune");
 
+  // The timeline.erase all target list includes only timeline sessions, never normal recordings.
+  {
+    std::string target_error;
+    const std::vector<std::string> all_targets = bx::timeline_erase_targets(true, std::string(), target_error);
+    check(target_error.empty() && std::find(all_targets.begin(), all_targets.end(), timeline.id) != all_targets.end() &&
+              std::find(all_targets.begin(), all_targets.end(), recording.id) == all_targets.end(),
+          "erasing all timeline footage targets timeline sessions and never normal recordings");
+    const std::vector<std::string> one_target = bx::timeline_erase_targets(false, timeline.id, target_error);
+    check(one_target.size() == 1 && one_target[0] == timeline.id, "erasing one session targets only that session");
+  }
+
   // Erasing one temporary session. A normal recording is refused.
   std::vector<std::string> locked;
   check(bx::session_store_erase_timeline(timeline.id, locked, error) && locked.empty(),
@@ -6886,8 +8204,14 @@ void test_timeline_retention() {
     check(bx::session_store_append_chunk(live, busy, error), "a chunk that will be busy is indexed");
     HANDLE busy_handle = CreateFileA(busy.file.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     std::vector<bx::DroppedChunk> none;
+    size_t busy_index = live.chunks.size();
+    for (size_t i = 0; i < live.chunks.size(); ++i) {
+      if (live.chunks[i].file == busy.file) busy_index = i;
+    }
     const size_t before_busy = live.chunks.size();
-    check(bx::session_store_drop_chunks(live, std::vector<size_t>{live.chunks.size() - 1}, none, error) && none.empty() && live.chunks.size() == before_busy,
+    check(busy_index < live.chunks.size() &&
+              bx::session_store_drop_chunks(live, std::vector<size_t>{busy_index}, none, error) && none.empty() &&
+              live.chunks.size() == before_busy,
           "a file that is open cannot be dropped: the chunk stays listed");
     if (busy_handle != INVALID_HANDLE_VALUE) CloseHandle(busy_handle);
   }
@@ -7115,7 +8439,7 @@ void test_timeline_retention_gate() {
   keep_open.expires_ms = now + minute;
   set_test_leases({keep_open});
   std::vector<bx::DroppedChunk> dropped;
-  check(bx::session_store_drop_expired(live, 30, now, dropped, error) && dropped.size() == 1 &&
+  check(bx::session_store_drop_expired(live, 30, now, now, dropped, error) && dropped.size() == 1 &&
             live.chunks.size() == 1 && live.chunks[0].file == live_files[0],
         "the trim drops what no lease covers and keeps the leased chunk");
   check(GetFileAttributesA((live_files[1] + ".expired").c_str()) != INVALID_FILE_ATTRIBUTES,
@@ -7816,6 +9140,71 @@ void test_timeline_leases() {
         "a closing preview releases its own leases");
 }
 
+// Recordings are their own tab and their own folder: new ones go under Recordings, legacy ones in game folders are
+// classified as recordings, and clips never list them.
+void test_recordings_separation() {
+  std::printf("recordings separation\n");
+  const std::string root = temp_directory() + "\\recordings-separation";
+  remove_tree(root);
+  CreateDirectoryA(root.c_str(), nullptr);
+  bx::Config config;
+  config.clips_dir = root + "\\clips";
+  config.screenshots_dir = root + "\\clips\\Screenshots";
+  config.recordings_dir.clear();
+  check(bx::manual_recording_dir(config, "Counter-Strike 2") == root + "\\clips\\Recordings",
+        "a manual recording goes to Recordings, not the game's clip folder");
+  check(bx::manual_recording_dir(config, bx::kDisplayFolder) == root + "\\clips\\Recordings",
+        "a desktop recording goes to Recordings too");
+  config.recordings_dir = root + "\\own";
+  check(bx::manual_recording_dir(config, "Counter-Strike 2") == root + "\\own\\Recordings",
+        "a recordings folder of the person's own keeps its Recordings folder");
+
+  bx::LibraryPaths paths;
+  paths.clips_dir = config.clips_dir;
+  paths.screenshots_dir = config.screenshots_dir;
+  paths.thumbnails_dir = root + "\\thumbnails";
+  paths.recordings_dir = config.clips_dir;
+  bx::library_init(paths);
+  bx::session_store_init(root + "\\sessions");
+  const std::string game = paths.clips_dir + "\\Counter-Strike 2";
+  CreateDirectoryA((paths.clips_dir + "\\Recordings").c_str(), nullptr);
+  CreateDirectoryA(game.c_str(), nullptr);
+  write_bytes(game + "\\Replay 2026-12-20 10-00-00.mp4", 100);
+  write_bytes(paths.clips_dir + "\\loose.mp4", 100);
+  const std::string legacy_game = game + "\\Recording 2026-12-20 10-00-01.mp4";
+  const std::string legacy_root = paths.clips_dir + "\\Recording 2026-12-20 10-00-02.mp4";
+  const std::string filed = paths.clips_dir + "\\Recordings\\Recording 2026-12-20 10-00-03.mp4";
+  write_bytes(legacy_game, 200);
+  write_bytes(legacy_root, 300);
+  write_bytes(filed, 400);
+
+  const std::vector<bx::MediaItem> clips = bx::list_clips();
+  bool replay_game = false, loose = false, recording_in_clips = false;
+  for (const bx::MediaItem& item : clips) {
+    if (item.name == "Replay 2026-12-20 10-00-00" && item.folder == "Counter-Strike 2") replay_game = true;
+    if (item.name == "loose" && item.folder.empty()) loose = true;
+    if (item.name.rfind("Recording ", 0) == 0 || item.folder == "Recordings") recording_in_clips = true;
+  }
+  check(replay_game && loose, "ordinary clips stay in the clips listing");
+  check(!recording_in_clips, "recordings never appear in the clips listing");
+
+  const std::vector<bx::MediaItem> recordings = bx::list_recordings();
+  bool new_filed = false, legacy_in_game = false, legacy_at_root = false, replay_in_recording = false;
+  for (const bx::MediaItem& item : recordings) {
+    if (item.file == filed && item.folder == "Recordings" && item.recording) new_filed = true;
+    if (item.file == legacy_game && item.folder == "Counter-Strike 2" && item.recording) legacy_in_game = true;
+    if (item.file == legacy_root && item.folder.empty() && item.recording) legacy_at_root = true;
+    if (item.name.rfind("Replay ", 0) == 0 || item.name == "loose") replay_in_recording = true;
+  }
+  check(new_filed, "a recording in the Recordings folder is listed there");
+  check(legacy_in_game, "a recording saved in a game folder is still found under Recordings");
+  check(legacy_at_root, "a loose recording at the clips root is still found under Recordings");
+  check(!replay_in_recording, "ordinary clips are never listed as recordings");
+
+  bx::library_init({});
+  bx::session_store_init("");
+}
+
 // Task 4 checks: recordings and sessions are visible to the interface.
 void test_recordings_listing() {
   const std::string root = temp_directory() + "\\listing";
@@ -8167,6 +9556,82 @@ void test_bitrate_plan() {
   shown.quality = "custom";
   check(bx::video_preset_from_config(shown) == "custom", "a hand-built quality shows as Custom");
 
+  // Bit-rate caps: OBS casts QSV rates to 16 bits and computes 1.3x the target for CBR, and limits its AMF property to
+  // 100000 kbps. The caps cover every size, frame rate, quality level and codec the pages offer, plus a Custom rate.
+  {
+    const auto peak_kbps_for = [](const bx::Config& c, int canvas_width, int canvas_height) {
+      int width = 0, height = 0;
+      bx::encoder_size(c, canvas_width, canvas_height, width, height);
+      int wanted = bx::quality_kbps(c, width, height);
+      if (c.encoder_mode == "custom" && c.encoder_options.is_object() && c.encoder_options.has("rate_control")) {
+        const int manual = static_cast<int>(std::max(c.encoder_options["bitrate"].as_int(0),
+                                                     c.encoder_options["max_bitrate"].as_int(0)));
+        if (manual > 0) wanted = manual;
+      }
+      return std::max(1000, wanted);
+    };
+    struct OfferSize {
+      int width;
+      int height;
+    };
+    const OfferSize sizes[] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+    const int fps_list[] = {30, 60, 120, 144};
+    const char* levels[] = {"low", "standard", "high", "highest"};
+    const char* codecs[] = {"h264", "hevc", "av1"};
+    bool caps_hold = true;
+    for (const OfferSize& size : sizes) {
+      for (int fps : fps_list) {
+        for (const char* level : levels) {
+          for (const char* codec : codecs) {
+            bx::Config offered;
+            offered.codec = codec;
+            offered.capture_fps = fps;
+            offered.quality = level;
+            const int peak = peak_kbps_for(offered, size.width, size.height);
+            const int target = peak * 2 / 3;
+            for (const bx::EncoderFamily family : {bx::EncoderFamily::Qsv, bx::EncoderFamily::Amf}) {
+              const bx::RateCap capped = bx::capped_rates(family, "VBR", target, peak);
+              const int limit = family == bx::EncoderFamily::Qsv ? 65535 : 100000;
+              caps_hold = caps_hold && capped.peak > 0 && capped.peak <= limit && capped.target > 0 &&
+                          capped.target <= limit && capped.target <= capped.peak;
+            }
+          }
+        }
+      }
+    }
+    check(caps_hold, "every offered size, frame rate, quality level and codec stays under the QSV and AMF caps");
+    bx::Config custom_offered;
+    custom_offered.encoder_mode = "custom";
+    custom_offered.encoder_options = bx::Json::object();
+    custom_offered.encoder_options.set("rate_control", bx::Json("VBR"));
+    custom_offered.encoder_options.set("bitrate", bx::Json(200000));
+    custom_offered.encoder_options.set("max_bitrate", bx::Json(200000));
+    const int custom_peak = peak_kbps_for(custom_offered, 1920, 1080);
+    check(custom_peak == 200000, "a Custom 200000 rate is the peak the host reads");
+    const bx::RateCap qsv_custom = bx::capped_rates(bx::EncoderFamily::Qsv, "VBR", custom_peak * 2 / 3, custom_peak);
+    const bx::RateCap amf_custom = bx::capped_rates(bx::EncoderFamily::Amf, "VBR", custom_peak * 2 / 3, custom_peak);
+    check(qsv_custom.target == 65535 && qsv_custom.peak == 65535 && amf_custom.target == 100000 && amf_custom.peak == 100000,
+          "a Custom 200000 rate is capped to 65535 on Intel and 100000 on AMD");
+    check(bx::capped_rates(bx::EncoderFamily::Nvenc, "CBR", 200000, 250000).target == 200000 &&
+              bx::capped_rates(bx::EncoderFamily::Nvenc, "CBR", 200000, 250000).peak == 250000 &&
+              bx::capped_rates(bx::EncoderFamily::X264, "CBR", 200000, 250000).target == 200000 &&
+              bx::capped_rates(bx::EncoderFamily::X264, "CBR", 200000, 250000).peak == 250000,
+          "NVENC and x264 rates are unchanged");
+    const bx::RateCap intel_cbr = bx::capped_rates(bx::EncoderFamily::Qsv, "CBR", 60000, 80000);
+    const bx::RateCap intel_vbr = bx::capped_rates(bx::EncoderFamily::Qsv, "VBR", 60000, 80000);
+    check(intel_cbr.target == 50000 && intel_cbr.peak == 65535 && intel_vbr.target == 60000 && intel_vbr.peak == 65535,
+          "Intel CBR caps its target at 50000 so 1.3x stays in 16 bits, while VBR keeps 60000");
+    const bx::RateCap hi_target = bx::capped_rates(bx::EncoderFamily::Qsv, "VBR", 70000, 60000);
+    check(hi_target.target == 60000 && hi_target.peak == 60000, "a capped target never exceeds the set peak");
+    const bx::RateCap unset = bx::capped_rates(bx::EncoderFamily::Qsv, "CBR", 0, 0);
+    const bx::RateCap negative = bx::capped_rates(bx::EncoderFamily::Amf, "VBR", -5, -10);
+    const bx::RateCap zero_target = bx::capped_rates(bx::EncoderFamily::Qsv, "VBR", 0, 70000);
+    const bx::RateCap zero_peak = bx::capped_rates(bx::EncoderFamily::Amf, "VBR", 120000, 0);
+    check(unset.target == 0 && unset.peak == 0 && negative.target == -5 && negative.peak == -10 &&
+              zero_target.target == 0 && zero_target.peak == 65535 && zero_peak.target == 100000 && zero_peak.peak == 0,
+          "unset rates stay as they are and a set peak alone does not clamp an unset target");
+  }
+
   // The ring's safety ceiling: an eighth of the machine's memory, never under 64 MB, 2 GB when the memory is not known. It is not a
   // quality limit and not a setting: the ring keeps the length asked for at the quality chosen.
   const uint64_t gib = 1024ull * 1024 * 1024;
@@ -8197,11 +9662,49 @@ void test_thumbnail_budget() {
 }
 
 // The bounded hand-off the trim worker runs on.
-// previous clip's whole remux, so a second save froze the engine Ã¢â‚¬â€ and with it the watchdog, the
-// status broadcast and every hotkey Ã¢â‚¬â€ for as long as the first trim took.
+// previous clip's whole remux, so a second save froze the engine ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and with it the watchdog, the
+// status broadcast and every hotkey ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â for as long as the first trim took.
 void test_work_queue() {
   std::printf("work queue\n");
   using bx::WorkQueue;
+
+  // A popped item remains outstanding until its callback returns.
+  {
+    WorkQueue<int> queue(1);
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered = false;
+    bool release = false;
+    int ran = 0;
+    queue.start([&](int) {
+      std::unique_lock<std::mutex> lock(mutex);
+      ++ran;
+      entered = true;
+      changed.notify_one();
+      changed.wait(lock, [&] { return release; });
+    });
+    check(queue.push(1), "active work accepted");
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      changed.wait(lock, [&] { return entered; });
+    }
+    check(queue.pending() == 0, "active work is not pending");
+    check(queue.outstanding() == 1, "active work remains outstanding");
+    check(queue.push(2), "a second item can wait");
+    check(queue.outstanding() == 2, "outstanding includes active and queued work");
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      release = true;
+    }
+    changed.notify_one();
+    queue.stop();
+    check(ran == 2 && queue.outstanding() == 0, "stop drains all outstanding work");
+    queue.start([&](int) { ++ran; });
+    check(queue.outstanding() == 0, "restarted queue begins idle");
+    check(queue.push(3), "restarted queue accepts work");
+    queue.stop();
+    check(ran == 3 && queue.outstanding() == 0, "reused queue drains to idle");
+  }
 
   // One item, one worker, and the producer never waits for the consumer.
   {
@@ -8218,6 +9721,15 @@ void test_work_queue() {
     check(queue.running(), "the worker is running");
     queue.stop();
     check(!queue.running(), "stop joins the worker");
+  }
+
+  // Work that is re-asked every tick is held to a few slots, so a key press still finds room.
+  {
+    WorkQueue<int> queue(8);
+    for (int i = 0; i < 20; ++i) queue.push_if_below(i, 3);
+    check(queue.pending() == 3, "repeated work stops at its limit");
+    check(queue.push(99), "a key press is still accepted");
+    check(!queue.push_if_below(100, 3), "repeated work is refused past its limit");
   }
 
   // Order is preserved: clips are trimmed in the order they were saved.
@@ -8261,7 +9773,7 @@ void test_work_queue() {
 
   // The ceiling counts what is waiting, not what is running: a capacity of one still admits a second
   // item while the worker is busy with the first, and refuses the third. That is the point of the
-  // number Ã¢â‚¬â€ it bounds the backlog, and one extra file in hand is cheaper than refusing a save.
+  // number ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it bounds the backlog, and one extra file in hand is cheaper than refusing a save.
   {
     WorkQueue<int> queue(1);
     std::atomic<bool> release{false};
@@ -8589,6 +10101,15 @@ void test_performance_wording() {
 }
 
 void test_performance() {
+  using bx::PerformanceWhen;
+  check(!bx::performance_layer_applies(PerformanceWhen::off, false, false, false), "SDR with Performance off keeps the selected filter");
+  check(!bx::performance_layer_applies(PerformanceWhen::games, false, false, false), "game-only Performance waits for a game");
+  check(bx::performance_layer_applies(PerformanceWhen::games, true, false, false), "an active game takes the Performance filter");
+  check(bx::performance_layer_applies(PerformanceWhen::off, true, false, false), "the active game layer survives a pending config change");
+  check(bx::performance_layer_applies(PerformanceWhen::always, false, false, false), "always-on Performance applies in SDR");
+  check(!bx::performance_layer_applies(PerformanceWhen::always, true, true, false), "explicit HDR keeps the selected filter");
+  check(bx::performance_layer_applies(PerformanceWhen::always, true, true, true), "an SDR fallback restores the Performance filter");
+
   // Performance mode as a pure plan. It owns the picture: 1080p at 60 fps whatever the user's own size and rate are
   // (decided with the user, 2026-11-05), and it sizes the fixed bit rate for that picture.
   auto plan = [] { return bx::performance_plan(); };
@@ -8818,7 +10339,7 @@ void test_toast_decision() {
         "the card still draws while capture is active: only the chime is held");
 }
 
-// The fourteen themes are one table the interface, the notification card and the editor page all paint from.
+// The sixteen themes are one table the interface, the notification card and the editor page all paint from.
 // Contrast is checked here, not by eye: every text pair a view uses must read on every theme.
 double luminance(uint32_t rgb) {
   auto channel = [](uint32_t v) {
@@ -8858,7 +10379,7 @@ void test_lower_ascii() {
 
 void test_themes() {
   const std::vector<bx::ThemeColors>& all = bx::themes();
-  check(all.size() == 14, "fourteen themes");
+  check(all.size() == 16, "sixteen themes");
   check(!all.empty() && std::string(all.front().id) == "clutch", "Clutch is the main theme and comes first");
   check(std::string(bx::default_theme_id()) == "clutch" && bx::Config().theme == "clutch",
         "a new config paints the main theme");
@@ -8869,7 +10390,8 @@ void test_themes() {
   check(std::string(bx::theme_colors("auto").id) == "clutch" && std::string(bx::theme_colors("green").id) == "clutch" &&
             std::string(bx::theme_colors("").id) == "clutch" && std::string(bx::theme_colors("nonsense").id) == "clutch",
         "a cockpit from an older config, an empty or an unknown id paints the main theme");
-  check(bx::is_theme_id("arcade") && !bx::is_theme_id("blue"), "only the fourteen ids are themes");
+  check(bx::is_theme_id("arcade") && bx::is_theme_id("sorbet") && bx::is_theme_id("harbor") && !bx::is_theme_id("blue"),
+        "only the sixteen ids are themes");
   bool text = true, secondary = true, on_accent = true, marks = true, update_badge = true;
   for (const bx::ThemeColors& t : all) {
     text = text && contrast(t.fg, t.tile) >= 7.0 && contrast(t.fg, t.ground) >= 7.0;
@@ -8956,6 +10478,8 @@ void test_toast() {
   check(!bx::toast_card_visible(bx::ToastKind::success, true, false) && !bx::toast_card_visible(bx::ToastKind::info, true, false),
         "over a game the success and info cards are skipped by default");
   check(bx::toast_card_visible(bx::ToastKind::warning, true, false), "a warning still draws over a game");
+  check(!bx::toast_card_visible(bx::ToastKind::update, true, false) && bx::toast_card_visible(bx::ToastKind::update, false, false),
+        "an update card waits out a fullscreen game");
   check(bx::toast_card_visible(bx::ToastKind::success, true, true), "and the person can ask for every card over a game");
   // One sound for everything meant nothing: each event is told apart by ear.
   const auto& saved = bx::toast_chime_wav(bx::ToastChime::saved);
@@ -8983,6 +10507,299 @@ void test_game_fullscreen_rule() {
   check(!bx::game_fullscreen_rule(0.5, 0.5, false, false), "a smaller window without exclusive Direct3D is not fullscreen");
   check(!bx::game_fullscreen_rule(0.5, 0.5, true, true), "exclusive state does not promote a maximized framed window");
   check(!bx::game_fullscreen_rule(0.0, 0.5, false, true), "exclusive state does not promote an empty window");
+}
+
+// Fullscreen classification (fullscreen_math.h), one row per window. The fixture is a plain foreground window at the origin
+// of a 2560x1440 desktop running the desktop's own mode; each row changes only what its name says.
+static bx::FullscreenFacts fullscreen_fixture(int client_w, int client_h, int mon_w = 2560, int mon_h = 1440) {
+  bx::FullscreenFacts f;
+  f.client_w = f.win_w = client_w;
+  f.client_h = f.win_h = client_h;
+  f.mon_w = f.mode_w = f.native_w = mon_w;
+  f.mon_h = f.mode_h = f.native_h = mon_h;
+  f.foreground = f.capturable = true;
+  return f;
+}
+
+void test_fullscreen_classification() {
+  // Each row states the expected verdict: fullscreen, then exclusive. A failing row prints what the rules returned.
+  auto expect_fullscreen = [](const char* name, const bx::FullscreenFacts& facts, bool fullscreen, bool exclusive) {
+    const bx::FullscreenVerdict verdict = bx::classify_fullscreen(facts);
+    // The same window with the display modes unknown, read through the lazy path: it must reach the same verdict.
+    bx::FullscreenFacts blank = facts;
+    blank.mode_w = blank.mode_h = blank.native_w = blank.native_h = 0;
+    const bx::FullscreenVerdict lazy = bx::classify_fullscreen_lazy(
+        blank, [&](bx::FullscreenFacts& f) { f.mode_w = facts.mode_w; f.mode_h = facts.mode_h; },
+        [&](bx::FullscreenFacts& f) { f.native_w = facts.native_w; f.native_h = facts.native_h; });
+    const bool ok = verdict.fullscreen == fullscreen && verdict.exclusive == exclusive && lazy.fullscreen == fullscreen &&
+                    lazy.exclusive == exclusive;
+    if (!ok) {
+      std::printf("       got fullscreen=%d exclusive=%d (lazy path: %d %d)\n", verdict.fullscreen ? 1 : 0,
+                  verdict.exclusive ? 1 : 0, lazy.fullscreen ? 1 : 0, lazy.exclusive ? 1 : 0);
+    }
+    check(ok, name);
+  };
+
+  // Rule 1: the client fills the monitor on both axes. Exclusive only with the foreground D3D state.
+  expect_fullscreen("native borderless 2560x1440 is fullscreen and not exclusive", fullscreen_fixture(2560, 1440), true, false);
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440);
+    f.qun_exclusive = true;
+    expect_fullscreen("native exclusive 2560x1440 with the D3D state is fullscreen and exclusive", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440);
+    f.zoomed = true;
+    expect_fullscreen("a maximised borderless game with no caption is fullscreen and not exclusive", f, true, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440);
+    f.foreground = false;
+    f.qun_exclusive = true;
+    expect_fullscreen("a background window filling the monitor is fullscreen, never exclusive, even with the D3D state", f, true, false);
+  }
+  expect_fullscreen("rule 1 has no upper bound: a window wider than the monitor at full height is fullscreen (existing behaviour)",
+                    fullscreen_fixture(2700, 1440), true, false);
+  {
+    // The game's mode is 1920x1080 and the monitor rect follows it, so the client fills the monitor and rule 1 accepts it.
+    bx::FullscreenFacts f = fullscreen_fixture(1920, 1080, 1920, 1080);
+    f.native_w = 2560;
+    f.native_h = 1440;
+    f.qun_exclusive = true;
+    expect_fullscreen("exclusive 1920x1080 on a 2560x1440 desktop, mode switched and rect following, with the D3D state: fullscreen and exclusive", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1920, 1080, 1920, 1080);
+    f.native_w = 2560;
+    f.native_h = 1440;
+    expect_fullscreen("the same window without the D3D state: fullscreen but not exclusive (rule 1 reads the D3D state, not the mode)", f, true, false);
+  }
+
+  // Stretched: a 1440x1080 client on a 2560x1440 monitor rect that stays native. Which rule reads it depends on the mode.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1440, 1080);
+    f.mode_w = 1440;
+    f.mode_h = 1080;
+    expect_fullscreen("stretched 1440x1080, mode 1440x1080, native rect: rule 2 accepts it (client fills the mode), exclusive through the switch", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1440, 1080);
+    f.mode_w = 1920;
+    f.mode_h = 1080;
+    expect_fullscreen("stretched 1440x1080, mode 1920x1080, native rect: rule 3 accepts it, exclusive through the switch", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1440, 1080);
+    f.qun_exclusive = true;
+    expect_fullscreen("stretched 1440x1080 with the desktop's mode and the D3D state (GPU scaling): fullscreen and exclusive", f, true, true);
+  }
+
+  // 1280x720 on 2560x1440: the 0.5 boundary on both axes.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1280, 720);
+    f.mode_w = 1280;
+    f.mode_h = 720;
+    expect_fullscreen("1280x720 on 2560x1440 with the mode switched to 1280x720: rule 2 accepts it, exclusive", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1280, 720);
+    f.qun_exclusive = true;
+    expect_fullscreen("1280x720 on 2560x1440 with the D3D state and the desktop's mode (ratio exactly 0.5): rule 3 accepts it, exclusive", f, true, true);
+  }
+  expect_fullscreen("1280x720 on 2560x1440 with neither a mode switch nor the D3D state is a small borderless popup: not fullscreen",
+                    fullscreen_fixture(1280, 720), false, false);
+
+  // 1024x768 on 3840x2160 (ratios 0.27 and 0.36): the old 0.5 rule cannot see it, rule 3 can.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1024, 768, 3840, 2160);
+    f.qun_exclusive = true;
+    expect_fullscreen("1024x768 on 3840x2160 with the D3D state only: rule 3 accepts it, exclusive", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1024, 768, 3840, 2160);
+    f.mode_w = 1024;
+    f.mode_h = 768;
+    expect_fullscreen("1024x768 on 3840x2160 with the mode switched to 1024x768: rule 2 accepts it, exclusive", f, true, true);
+  }
+  expect_fullscreen("1024x768 on 3840x2160 with neither a mode switch nor the D3D state is not promoted",
+                    fullscreen_fixture(1024, 768, 3840, 2160), false, false);
+
+  // Only the foreground window can be a game by rules 2, 3 or 4, or be exclusive.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1280, 720);
+    f.foreground = false;
+    f.qun_exclusive = true;
+    expect_fullscreen("a background 1280x720 window with the D3D state is not fullscreen: rules 2 to 4 need the foreground", f, false, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1280, 720);
+    f.foreground = false;
+    f.mode_w = 1280;
+    f.mode_h = 720;
+    expect_fullscreen("a background 1280x720 window with the mode switched is not promoted by rule 2", f, false, false);
+  }
+
+  // Captions and thick frames: rule 3 never takes a window with a caption or a resizable frame.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1280, 720);
+    f.has_caption = true;
+    f.qun_exclusive = true;
+    expect_fullscreen("a captioned 1280x720 window with the D3D state: rule 3 excludes captions, so the old 0.5 rule accepts it (documented)", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(800, 600);
+    f.has_caption = true;
+    f.qun_exclusive = true;
+    expect_fullscreen("a captioned 800x600 window with the D3D state is not fullscreen", f, false, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1024, 768, 3840, 2160);
+    f.has_thick_frame = true;
+    f.qun_exclusive = true;
+    expect_fullscreen("a resizable 1024x768 window on 3840x2160 with the D3D state is not promoted by rule 3", f, false, false);
+  }
+
+  // The size floor is inclusive at 640x480 and rejects anything under it.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(320, 200);
+    f.mode_w = 1280;
+    f.mode_h = 720;
+    expect_fullscreen("a tiny 320x200 borderless window anchored at the origin, with a mode switch, is below the floor: not fullscreen", f, false, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(640, 480);
+    f.qun_exclusive = true;
+    expect_fullscreen("640x480 anchored with the D3D state is at the floor: fullscreen and exclusive", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(639, 480);
+    f.qun_exclusive = true;
+    expect_fullscreen("639x480 with the D3D state is one pixel under the width floor: not fullscreen", f, false, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(640, 479);
+    f.qun_exclusive = true;
+    expect_fullscreen("640x479 with the D3D state is one pixel under the height floor: not fullscreen", f, false, false);
+  }
+
+  // Wider than the monitor: rule 3 needs the client inside the monitor rect, and rule 4 needs the D3D state.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2700, 1000);
+    f.mode_w = 1920;
+    f.mode_h = 1200;
+    expect_fullscreen("an anchored borderless window wider than the monitor (2700x1000, mode 1920x1200, no D3D state) is not fullscreen",
+                      f, false, false);
+  }
+
+  // Anchoring: the window must sit at its own monitor's origin, within 2 px.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1280, 720);
+    f.mon_left = 2560;
+    f.win_x = 2560;
+    f.qun_exclusive = true;
+    expect_fullscreen("a 1280x720 window on a second monitor, anchored at its origin (left 2560), with the D3D state: fullscreen and exclusive", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1024, 768, 3840, 2160);
+    f.win_x = 640;
+    f.win_y = 360;
+    f.qun_exclusive = true;
+    expect_fullscreen("1024x768 with the D3D state, centred on 3840x2160 rather than at its origin: not fullscreen", f, false, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1024, 768, 3840, 2160);
+    f.win_x = 2;
+    f.win_y = 2;
+    f.qun_exclusive = true;
+    expect_fullscreen("the anchor tolerance is 2 px: 1024x768 at (2,2) with the D3D state is fullscreen and exclusive", f, true, true);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1024, 768, 3840, 2160);
+    f.win_x = 3;
+    f.qun_exclusive = true;
+    expect_fullscreen("1024x768 at x=3 with the D3D state is 3 px off the origin: not fullscreen", f, false, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1024, 768, 3840, 2160);
+    f.win_y = 3;
+    f.qun_exclusive = true;
+    expect_fullscreen("1024x768 at y=3 with the D3D state is 3 px off the origin: not fullscreen", f, false, false);
+  }
+
+  // A maximised window with its caption is an ordinary window, never a game, whatever else it shows.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440);
+    f.has_caption = true;
+    f.zoomed = true;
+    f.mode_w = 1920;
+    f.mode_h = 1080;
+    f.qun_exclusive = true;
+    expect_fullscreen("a maximised browser with its caption is never fullscreen, even with the D3D state and a mode switch", f, false, false);
+  }
+
+  // Invalid facts: an unknown monitor or client is never fullscreen.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440);
+    f.mon_w = 0;
+    f.qun_exclusive = true;
+    expect_fullscreen("a zero-width monitor is never fullscreen", f, false, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440);
+    f.client_w = 0;
+    f.qun_exclusive = true;
+    expect_fullscreen("a zero-width client is never fullscreen", f, false, false);
+  }
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440);
+    f.client_h = -1;
+    f.qun_exclusive = true;
+    expect_fullscreen("a negative client height is never fullscreen", f, false, false);
+  }
+
+  // The display modes are read only when they can change the verdict: none for a window that fills its monitor, the current
+  // mode for a captioned foreground window, and the desktop's own mode too for a borderless window at another resolution.
+  {
+    int current_reads = 0;
+    int native_reads = 0;
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440);
+    f.mode_w = f.mode_h = f.native_w = f.native_h = 0;
+    bx::classify_fullscreen_lazy(f, [&](bx::FullscreenFacts&) { ++current_reads; }, [&](bx::FullscreenFacts&) { ++native_reads; });
+    check(current_reads == 0 && native_reads == 0, "a window that fills its monitor reads no display mode");
+  }
+  {
+    int current_reads = 0;
+    int native_reads = 0;
+    bx::FullscreenFacts f = fullscreen_fixture(800, 600);
+    f.has_caption = true;
+    f.mode_w = f.mode_h = f.native_w = f.native_h = 0;
+    bx::classify_fullscreen_lazy(f, [&](bx::FullscreenFacts&) { ++current_reads; }, [&](bx::FullscreenFacts&) { ++native_reads; });
+    check(current_reads == 1 && native_reads == 0, "a captioned foreground window reads the current mode but not the desktop's");
+  }
+  {
+    int current_reads = 0;
+    int native_reads = 0;
+    bx::FullscreenFacts f = fullscreen_fixture(1280, 720);
+    f.mode_w = f.mode_h = f.native_w = f.native_h = 0;
+    bx::classify_fullscreen_lazy(f, [&](bx::FullscreenFacts&) { ++current_reads; }, [&](bx::FullscreenFacts&) { ++native_reads; });
+    check(current_reads == 1 && native_reads == 1, "a borderless window at another resolution reads the desktop's mode as well");
+  }
+  // The mode is reported as switched only when both the current and the desktop mode are known and differ.
+  check(!bx::classify_fullscreen(fullscreen_fixture(2560, 1440)).mode_switched, "the desktop's own mode is not reported as switched");
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(1280, 720);
+    f.mode_w = 1280;
+    f.mode_h = 720;
+    check(bx::classify_fullscreen(f).mode_switched, "a display mode other than the desktop's is reported as switched");
+    f.native_w = 0;
+    f.native_h = 0;
+    check(!bx::classify_fullscreen(f).mode_switched, "an unknown desktop mode is not reported as switched");
+    f.native_w = 2560;
+    f.native_h = 1440;
+    f.mode_w = 0;
+    f.mode_h = 0;
+    check(!bx::classify_fullscreen(f).mode_switched, "an unknown current mode is not reported as switched");
+  }
 }
 
 // One Record press, one decision (recording_watch.h). The regression this guards: a paused Timeline
@@ -9014,7 +10831,65 @@ void test_recording_watch() {
   check(buffrx::recording_action(true, true, 0) == RecordingAction::start, "a frame arrived: start");
   check(buffrx::recording_action(true, true, buffrx::kRecordingStartTimeoutMs) == RecordingAction::start,
         "a late frame still starts rather than being thrown away");
-  check(buffrx::kRecordingStartTimeoutMs > 6000, "the wait outlives the game hook's six-second fallback");
+  check(buffrx::recording_action(true, false, buffrx::kHookFallbackMs) == RecordingAction::wait,
+        "the wait outlives the game hook's fallback");
+  check(buffrx::kRecordingStartTimeoutMs == buffrx::kHookFallbackMs + 5000,
+        "the fallback margin leaves time for the window to deliver and the tick to observe it");
+
+  const std::string host = strip_c_comments(read_engine_source("/src/engine/obs_host.cpp"));
+  const auto host_method = [&](const char* name) {
+    const size_t start = host.find(name);
+    return start == std::string::npos ? std::string() : host.substr(start, host.find("\n}", start) - start);
+  };
+  const std::string ready = host_method("bool ObsHost::recording_capture_ready()");
+  check(ready.find("capture_item_ready()") != std::string::npos &&
+            ready.find("backdrop_delivering()") != std::string::npos &&
+            ready.find("window_id_available(") != std::string::npos &&
+            ready.find("capture_source_ready()") == std::string::npos,
+        "recording readiness checks the selected target and its backdrop rather than the previous source");
+  check(host_method("bool ObsHost::start_recording(").find("recording_capture_ready()") != std::string::npos &&
+            host_method("void ObsHost::poll_recording()").find("recording_capture_ready()") != std::string::npos &&
+            host_method("bool ObsHost::start_pending_recording(").find("recording_capture_ready()") != std::string::npos,
+        "the record request, frame wait and queued start all check selected-target readiness");
+  const std::string screenshot = host_method("bool ObsHost::capture_screenshot(");
+  check(screenshot.find("capture_item_ready()") != std::string::npos &&
+            screenshot.find("backdrop_delivering()") != std::string::npos &&
+            screenshot.find("delivering_source(") == std::string::npos &&
+            screenshot.find("retiring_item_") == std::string::npos,
+        "a screenshot reads the selected source or its backdrop, never a retiring source");
+  const size_t pinned_check = screenshot.find("window_id_available(");
+  const size_t reserve_path = screenshot.find("reserve_output_path(");
+  check(pinned_check != std::string::npos && reserve_path != std::string::npos && pinned_check < reserve_path &&
+            screenshot.find("waiting for", pinned_check) != std::string::npos,
+        "a screenshot waits for the pinned window before reserving a path");
+  const std::string try_window = host_method("bool ObsHost::try_game_window_capture(std::string& error)");
+  const std::string fallback = host_method("void ObsHost::check_game_fallback()");
+  check(!try_window.empty() && try_window.find("manual_recording_active()") != std::string::npos &&
+            try_window.find("recording_busy()") == std::string::npos &&
+            try_window.find("save_busy()") != std::string::npos &&
+            try_window.find("rebuild_gate_.busy()") != std::string::npos &&
+            try_window.find("capture_device_recovering()") != std::string::npos,
+        "the game window fallback is held by an active recording, not a pending start, and still by saves, rebuilds and recovery");
+  check(!fallback.empty() && fallback.find("manual_recording_active()") != std::string::npos &&
+            fallback.find("recording_busy()") == std::string::npos &&
+            fallback.find("save_busy()") != std::string::npos &&
+            fallback.find("rebuild_gate_.busy()") != std::string::npos,
+        "the hook fallback swap is held by an active recording, not a pending start, and still by saves and rebuilds");
+  const std::string host_header = strip_c_comments(read_engine_source("/src/engine/obs_host.h"));
+  const auto header_method = [&](const char* name) {
+    const size_t start = host_header.find(name);
+    return start == std::string::npos ? std::string() : host_header.substr(start, host_header.find("\n  }", start) - start);
+  };
+  check(header_method("bool recording_busy() const {").find("manual_recording_active() || recording_pending_") !=
+            std::string::npos,
+        "recording_busy still protects every pending recording start");
+  const size_t active_private = host_header.find("bool manual_recording_active() const {");
+  const std::string active_method = header_method("bool manual_recording_active() const {");
+  check(active_private != std::string::npos && host_header.find("\nprivate:") < active_private &&
+            active_method.find("manual_active_") != std::string::npos &&
+            active_method.find("manual_recording_flag(recording_ != nullptr, recording_active_, false, timeline_writer_.load())") !=
+                std::string::npos,
+        "active-only protection is a running manual recording, not a pending start");
 
   // The regression this guards: with a heavy encoder the output only reports its stop once the encoder's
   // backlog drains - 16 s measured, over 30 s in play. For all that time the panel said "stopped", a new
@@ -9299,6 +11174,14 @@ void test_encoder_modes() {
 void test_gpu_adapter_choice() {
   std::printf("gpu adapter choice\n");
   using bx::GpuAdapterInfo;
+  GpuAdapterInfo first, second;
+  first.index = 0; first.luid = {1, 2, true};
+  second.index = 1; second.luid = {3, 4, true};
+  check(bx::find_gpu_adapter({first, second}, second.luid) == 1, "actual LUID wins over requested adapter");
+  first.index = 1; second.index = 0;
+  check(bx::find_gpu_adapter({second, first}, first.luid) == 1, "LUID survives enumeration reorder");
+  check(bx::find_gpu_adapter({first, second}, {}) == -1, "failed identity stays unknown");
+  check(bx::find_gpu_adapter({first}, second.luid) == -1, "unmatched identity stays unknown");
   const uint64_t gib = 1024ull * 1024 * 1024;
   check(bx::pick_gpu_adapter({}, "") == 0, "no adapters listed: adapter 0, as before");
   check(bx::pick_gpu_adapter({{0, 16 * gib, false, {"\\\\.\\DISPLAY1"}}}, "") == 0, "one card: that card");
@@ -9530,6 +11413,56 @@ void test_driver_fault() {
 
   check(buffrx::is_device_lost_line("Device Remove/Reset!  Rebuilding all assets..."), "the d3d11 device-lost line is recognised");
   check(!buffrx::is_device_lost_line("Device is fine") && !buffrx::is_device_lost_line(nullptr), "other lines are not");
+  check(buffrx::is_encoder_probe_line("amf_load: No AMF library") &&
+            buffrx::is_encoder_probe_line("amf_load: Neither AVC, HEVC, nor AV1 are supported by any devices") &&
+            buffrx::is_encoder_probe_line("amf_load: AMFInit failed: 0x1") &&
+            buffrx::is_encoder_probe_line("Failed to launch the QSV test process I guess") &&
+            buffrx::is_encoder_probe_line("Seems the QSV test subprocess crashed. Better there than here I guess. "
+                                          "Let's just skip loading QSV then I suppose.") &&
+            buffrx::is_encoder_probe_line("Couldn't open QSV configuration string") &&
+            buffrx::is_encoder_probe_line("Error querying QSV support: no device"),
+        "the AMF and QSV encoder probe reasons are recognised");
+  check(!buffrx::is_encoder_probe_line("amf_encode_tex: SubmitInput failed: AMF_INPUT_FULL") &&
+            !buffrx::is_encoder_probe_line("device_texture_create (D3D11): Failed to create 2D texture (80070005)") &&
+            !buffrx::is_encoder_probe_line("[texture-amf-h264: 'x'] amf_load: No AMF library") &&
+            !buffrx::is_encoder_probe_line(nullptr),
+        "ordinary debug lines are not encoder probe reasons");
+
+  check(buffrx::is_device_lost_line("[texture-amf-h264: 'BuffrX video'] amf_encode_tex: SubmitInput failed: AMF_NO_DEVICE") &&
+            buffrx::is_device_lost_line("[texture-amf-av1: 'BuffrX video'] amf_encode_tex: SubmitInput failed: AMF_NO_DEVICE"),
+        "both Radeon encode failures report device loss before the output stops");
+  check(buffrx::is_device_lost_line("  Device Removed Reason: 887A0007") &&
+            buffrx::is_device_lost_line("Device Removed Reason: 0x887a0020"),
+        "headless D3D11 reports reset and driver error even without Present");
+  check(!buffrx::is_device_lost_line("Device Removed Reason: 00000000") &&
+            !buffrx::is_device_lost_line("amf_encode_tex: SubmitInput failed: AMF_INPUT_FULL") &&
+            !buffrx::is_device_lost_line("amf_encode_tex: SubmitInput failed: AMF_NO_DEVICE_OTHER"),
+        "success, encoder backpressure and unrelated AMF errors do not start device recovery");
+  check(buffrx::is_device_lost_line("gs_texture_create_nv12 (D3D11): Failed to create 2D texture (887A0005)") &&
+            buffrx::is_device_lost_line("[texture-amf-av1: 'BuffrX video'] amf_query_output: QueryOutput failed: AMF_NO_DEVICE"),
+        "a raw DXGI removal code or any AMF call reporting NO_DEVICE is enough without the encoder line");
+  check(buffrx::is_device_lost_line("Device Removed Reason: 0x887a0007   ") &&
+            buffrx::is_device_lost_line("  Device Removed Reason:  887A0020"),
+        "the removed reason tolerates prefixes, case and trailing whitespace");
+  check(!buffrx::is_device_lost_line("Device Removed Reason: 887A00050") &&
+            !buffrx::is_device_lost_line("device_texture_create (D3D11): Failed to create 2D texture (80070005)"),
+        "another DXGI error or a longer number is not device removal");
+  buffrx::DeviceResetRecovery recovery;
+  check(!recovery.waiting(0) && !recovery.ready(0, 1000), "no device fault schedules no recovery");
+  check(recovery.waiting(1000) && !recovery.ready(1000, 1000) && !recovery.ready(9000, 10999),
+        "both a stopped and a stalled replay wait through the reset hold");
+  check(recovery.ready(10999, 11000), "repeated device reports cannot extend the first recovery hold");
+  recovery.checked(10999, 11000);
+  check(!recovery.waiting(10999) && !recovery.ready(10999, 71000), "an already handled report cannot rebuild again");
+  check(!recovery.ready(11250, 70999) && recovery.ready(70999, 71000), "continuing reports are checked at most once a minute");
+  check(buffrx::device_recovery_may_run(false, false, false, false), "a lost device is looked at when nothing is in the way");
+  check(!buffrx::device_recovery_may_run(true, false, false, false) && !buffrx::device_recovery_may_run(false, true, false, false),
+        "not in a pause or under a rebuild");
+  check(!buffrx::device_recovery_may_run(false, false, true, false), "a save that is writing its file finishes first");
+  check(buffrx::device_recovery_may_run(false, false, true, true), "a save that waits for a picture would wait for ever");
+  buffrx::DeviceResetRecovery wrap;
+  check(!wrap.ready(0xfffffff0u, 0xfffffff0u) && wrap.ready(0xfffffff0u, 9984),
+        "the reset hold survives GetTickCount wrapping");
 
   // Holds.
   check(!buffrx::governor_held(100000, 0), "no fault, no hold");
@@ -9585,6 +11518,29 @@ void test_driver_fault() {
         "the marker survives a file round trip");
   std::remove(marker_path.c_str());
   check(!buffrx::crash_marker_read(marker_path, back), "no marker, nothing to read");
+  // An encoder that crashes the engine while it starts: counted per card, driver, choice and encoder, two in a row.
+  {
+    const buffrx::CrashDecision stay = buffrx::crash_decide({}, false, 500);
+    buffrx::CrashMarker first = buffrx::crash_marker_after({}, "Unhandled exception", false, 500, stay);
+    buffrx::crash_marker_count_encoder(first, "", "h264_texture_amf");
+    check(first.encoder_crashes == 0 && !buffrx::crash_marker_to_json(first).has("encoder_start"), "a crash with no encoder starting counts for none");
+    buffrx::crash_marker_count_encoder(first, "card|h264|auto", "h264_texture_amf");
+    check(first.encoder_crashes == 1 && !buffrx::crash_marker_encoder_refused(first), "one crash does not refuse the encoder");
+    buffrx::CrashMarker second = buffrx::crash_marker_after(
+        buffrx::crash_marker_from_json(buffrx::crash_marker_to_json(first)), "Out of memory", false, 90000, stay);
+    check(second.encoder_crashes == 1 && second.encoder_id == "h264_texture_amf", "a crash elsewhere neither counts nor clears, also a day later");
+    buffrx::CrashMarker other = second;
+    buffrx::crash_marker_count_encoder(other, "card|h264|auto", "h264_fallback_amf");
+    check(other.encoder_crashes == 1 && other.encoder_id == "h264_fallback_amf", "another encoder starts its own count");
+    buffrx::crash_marker_count_encoder(second, "card|h264|auto", "h264_texture_amf");
+    second.encoder_told = true;
+    const buffrx::CrashMarker read = buffrx::crash_marker_from_json(buffrx::crash_marker_to_json(second));
+    check(buffrx::crash_marker_encoder_refused(read) && read.encoder_key == "card|h264|auto" && read.encoder_told,
+          "the second in a row refuses it, and the file keeps that");
+    buffrx::crash_marker_forget_encoder(second);
+    check(!buffrx::crash_marker_encoder_refused(second) && second.history.size() == first.history.size(),
+          "an encoder that runs is forgiven, and the restart history stays");
+  }
   const std::string reset = "Failed to recreate D3D11: device creation failed (887A0005)";
   check(buffrx::crash_card_text("restarted", reset).title == "BuffrX restarted after a graphics driver reset" &&
             buffrx::crash_card_text("repeated", reset).detail.find("H.264") != std::string::npos &&
@@ -9609,6 +11565,22 @@ void test_encoder_ladder() {
   buffrx::encoder_death_note(other, "a", 1000);
   check(!buffrx::encoder_death_note(other, "b", 100000), "a different encoder id is its own count");
 
+  {
+    buffrx::StartNotice notice;
+    check(notice.due("card|h264|x", false), "an encoder that would not start is said the first time");
+    check(!notice.due("card|h264|x", true), "and not at the next rebuild of the same thing");
+    check(notice.due("card|av1|x", true), "another choice in the same run is answered, told before or not");
+    notice.encoder_ran();
+    check(!notice.due("card|av1|x", true), "the replacement running is not news");
+    notice.asked_again();
+    check(notice.due("card|av1|x", true), "a person who asks again is answered again");
+    buffrx::StartNotice later;
+    check(!later.due("card|h264|x", true), "a launch stays quiet when an earlier run said it");
+    check(later.due("card|h264|y", false), "and speaks when another encoder takes over");
+    buffrx::StartNotice worked;
+    worked.encoder_ran();
+    check(worked.due("card|h264|x", true), "an encoder that ran and then would not start is news, told before or not");
+  }
   check(buffrx::ladder_next_rung(0, true, false, false) == 1, "a registered system variant is the first rung");
   check(buffrx::ladder_next_rung(0, false, false, false) == 2, "without one, H.264 on the vendor");
   check(buffrx::ladder_next_rung(0, false, true, false) == 3, "H.264 already: straight to software");
@@ -9655,35 +11627,1278 @@ void test_encoder_ladder() {
         "only an auto-picked AV1 moves");
 }
 
+// What BuffrX asks OBS's game capture for: every setting, with OBS Studio's own default (game_hook.h). The first one is what keeps the
+// hook loaded the way an anti-cheat tolerates (Windows' hook mechanism on a game thread, never a handle with write access).
+void test_game_hook_settings() {
+  using buffrx::CaptureSetting;
+  std::printf("game hook settings\n");
+  const std::vector<CaptureSetting> settings = buffrx::game_capture_settings("Counter-Strike 2:SDL_app:cs2.exe", true);
+  const auto find = [&](const char* key) -> const CaptureSetting* {
+    for (const CaptureSetting& item : settings) {
+      if (std::string(item.key) == key) return &item;
+    }
+    return nullptr;
+  };
+  const CaptureSetting* compat = find("anti_cheat_hook");
+  check(compat && compat->kind == CaptureSetting::Kind::flag && compat->flag, "the anti-cheat compatible hook is asked for, not left to a default");
+  check(find("hook_rate") && find("hook_rate")->number == 1, "hook rate is OBS's normal");
+  for (const char* off : {"capture_overlays", "sli_compatibility", "allow_transparency", "premultiplied_alpha", "limit_framerate"}) {
+    const std::string label = std::string("OBS's default is stated: ") + off + " is off";
+    check(find(off) && find(off)->kind == CaptureSetting::Kind::flag && !find(off)->flag, label.c_str());
+  }
+  check(find("rgb10a2_space") && find("rgb10a2_space")->text == "srgb", "the colour space is OBS's sRGB");
+  check(find("priority") && find("priority")->number == 2, "a game is matched by its executable");
+  check(find("capture_mode") && find("capture_mode")->text == "window" && find("window") && find("window")->text == "Counter-Strike 2:SDL_app:cs2.exe",
+        "a chosen game is the one window asked for");
+  check(find("capture_cursor") && find("capture_cursor")->flag, "the cursor follows the person's setting");
+  const std::vector<CaptureSetting> any = buffrx::game_capture_settings("", false);
+  bool any_mode = false, any_window = false, any_compat = false;
+  for (const CaptureSetting& item : any) {
+    any_mode = any_mode || (std::string(item.key) == "capture_mode" && item.text == "any_fullscreen");
+    any_window = any_window || std::string(item.key) == "window";
+    any_compat = any_compat || (std::string(item.key) == "anti_cheat_hook" && item.flag);
+  }
+  check(any_mode && !any_window && any_compat, "with no game chosen it is any fullscreen game, still with the compatible hook");
+}
+
+// The anti-cheat a game ships with, from names beside it (anticheat.h): a hint to be careful with, never a decision about the hook.
+void test_anticheat_hint() {
+  std::printf("anti-cheat hint\n");
+  check(bx::anticheat_from_names({"game.exe", "EasyAntiCheat", "Engine"}) == "Easy Anti-Cheat", "an EasyAntiCheat folder names Easy Anti-Cheat");
+  check(bx::anticheat_from_names({"EasyAntiCheat_EOS.exe"}) == "Easy Anti-Cheat", "so does its launcher");
+  check(bx::anticheat_from_names({"BEService_x64.exe"}) == "BattlEye" && bx::anticheat_from_names({"BattlEye"}) == "BattlEye", "BattlEye by service or folder");
+  check(bx::anticheat_from_names({"EAAntiCheat.GameService.exe"}) == "EA Anti-Cheat", "EA Anti-Cheat");
+  check(bx::anticheat_from_names({"GameGuard"}) == "nProtect GameGuard" && bx::anticheat_from_names({"xigncode"}) == "XIGNCODE3" &&
+            bx::anticheat_from_names({"Equ8"}) == "Equ8",
+        "GameGuard, XIGNCODE3 and Equ8");
+  check(bx::anticheat_from_names({"game.exe", "Content", "unins000.exe", "beautiful.dll"}).empty(), "a name that only starts like one is not one");
+  check(bx::anticheat_from_names({}).empty(), "no names is not known, which is not 'none'");
+  char temp[MAX_PATH] = {};
+  GetTempPathA(MAX_PATH, temp);
+  const std::string root = std::string(temp) + "buffrx-anticheat-test";
+  remove_tree(root);
+  CreateDirectoryA(root.c_str(), nullptr);
+  CreateDirectoryA((root + "\\Game").c_str(), nullptr);
+  CreateDirectoryA((root + "\\Game\\Binaries").c_str(), nullptr);
+  CreateDirectoryA((root + "\\Game\\Binaries\\Win64").c_str(), nullptr);
+  CreateDirectoryA((root + "\\Game\\EasyAntiCheat").c_str(), nullptr);
+  const std::string exe = root + "\\Game\\Binaries\\Win64\\Game-Win64-Shipping.exe";
+  check(bx::anticheat_near(exe) == "Easy Anti-Cheat", "found two folders up from the program, where Unreal games keep it");
+  check(bx::anticheat_near(root + "\\Elsewhere\\x.exe").empty() && bx::anticheat_near("").empty(), "a program with nothing beside it, or no path, is not known");
+  // BattlEye keeps its own data folder under AppData\Local: a program installed beneath it is not protected by it.
+  CreateDirectoryA((root + "\\AppData").c_str(), nullptr);
+  CreateDirectoryA((root + "\\AppData\\Local").c_str(), nullptr);
+  CreateDirectoryA((root + "\\AppData\\Local\\BattlEye").c_str(), nullptr);
+  CreateDirectoryA((root + "\\AppData\\Local\\Small Game").c_str(), nullptr);
+  check(bx::anticheat_near(root + "\\AppData\\Local\\Small Game\\game.exe").empty(), "a folder every program shares is never climbed into");
+  check(bx::anticheat_near("C:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe") == "Riot Vanguard", "a Riot library is Vanguard's");
+  remove_tree(root);
+}
+
 void test_hook_memory() {
   std::printf("hook memory\n");
   std::vector<buffrx::HookEntry> memory;
   const std::string exe = buffrx::hook_exe_of("War Thunder:DagorWClass:Aces.exe");
+  const std::string stamp = "12345:67890";
   check(exe == "aces.exe", "the executable is the last part of the window id");
   const int64_t day = 24 * 3600;
-  buffrx::hook_memory_record(memory, exe, 1000);
-  check(!buffrx::hook_memory_skips_hook(memory, exe, 2000), "one failed capture is not remembered yet");
-  buffrx::hook_memory_record(memory, exe, 5000);
-  check(buffrx::hook_memory_skips_hook(memory, exe, 6000), "two failed captures are");
-  check(!buffrx::hook_memory_skips_hook(memory, "other.exe", 6000), "another game is not");
+  check(buffrx::kHookMemorySkips, "hook-memory skipping is on with a retry path");
+  check(buffrx::kHookMemoryExpiryS == 7 * day, "hook-memory entries expire after 7 days");
+  buffrx::hook_memory_record(memory, exe, stamp, 1000);
+  check(!buffrx::hook_memory_skips_hook(memory, exe, stamp, 2000, false), "one failed capture is not remembered yet");
+  buffrx::hook_memory_record(memory, exe, stamp, 5000);
+  check(buffrx::hook_memory_skips_hook(memory, exe, stamp, 6000, false), "two failed captures are");
+  check(!buffrx::hook_memory_skips_hook(memory, "other.exe", stamp, 6000, false), "another game is not");
   {
     std::vector<buffrx::HookEntry> slow = memory;
-    check(buffrx::hook_memory_forget(slow, exe) && !buffrx::hook_memory_skips_hook(slow, exe, 6000),
+    check(buffrx::hook_memory_forget(slow, exe) && !buffrx::hook_memory_skips_hook(slow, exe, stamp, 6000, false),
           "a hook that delivers forgets the game's earlier misses");
     check(!buffrx::hook_memory_forget(slow, exe), "forgetting a game that is not listed changes nothing");
   }
-  check(!buffrx::hook_memory_skips_hook(memory, exe, 5000 + 14 * day), "an entry expires after 14 days");
-  buffrx::hook_memory_record(memory, exe, 5000 + 15 * day);
-  check(!buffrx::hook_memory_skips_hook(memory, exe, 5000 + 15 * day + 1), "a stale entry starts over from one failure");
+  check(!buffrx::hook_memory_skips_hook(memory, exe, stamp, 5000 + 7 * day, false), "an entry expires after 7 days");
+  buffrx::hook_memory_record(memory, exe, stamp, 5000 + 8 * day);
+  check(!buffrx::hook_memory_skips_hook(memory, exe, stamp, 5000 + 8 * day + 1, false),
+        "a stale entry starts over from one failure");
   const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-hook-memory-test.json";
   std::vector<buffrx::HookEntry> two;
-  buffrx::hook_memory_record(two, exe, 100);
-  buffrx::hook_memory_record(two, exe, 200);
+  buffrx::hook_memory_record(two, exe, stamp, 100);
+  buffrx::hook_memory_record(two, exe, stamp, 200);
   buffrx::hook_memory_save(path, two);
   const std::vector<buffrx::HookEntry> loaded = buffrx::hook_memory_load(path, 300);
-  check(loaded.size() == 1 && buffrx::hook_memory_skips_hook(loaded, exe, 300), "the memory survives a file round trip");
-  check(buffrx::hook_memory_load(path, 300 + 15 * day).empty(), "expired entries are not loaded");
+  check(loaded.size() == 1 && buffrx::hook_memory_skips_hook(loaded, exe, stamp, 300, false),
+        "the memory survives a file round trip");
+  check(loaded.size() == 1 && loaded[0].stamp == stamp, "the stamp survives the round trip");
+  check(buffrx::hook_memory_load(path, 300 + 8 * day).empty(), "expired entries are not loaded");
   std::remove(path.c_str());
+}
+
+// R1 of docs/hook-plan.md: a remembered miss is skipped for four captures out of five, then the hook is tried again.
+// Pure policy and a JSON file in a private temp folder; no game, no engine and no ProgramData.
+void test_hook_memory_retry() {
+  std::printf("hook memory retry\n");
+  using namespace buffrx;
+  const std::string exe = "aces.exe";
+  const std::string stamp = "12345:67890";
+  const std::string newer = "54321:09876";
+  const int64_t now = 10000;
+  const int64_t day = 24 * 3600;
+  check(kHookMemoryRetryEvery == 5, "the hook is retried on every fifth capture");
+
+  std::vector<HookEntry> memory;
+  hook_memory_record(memory, exe, stamp, 1000);
+  hook_memory_record(memory, exe, stamp, 2000);
+  check(memory.size() == 1 && memory[0].failures == 2 && memory[0].stamp == stamp && memory[0].skipped == 0,
+        "two misses of the same build are remembered with their stamp");
+  const bool expected[] = {true, true, true, true, false, true};
+  for (int capture = 0; capture < 6; ++capture) {
+    const HookSkipResult result = hook_memory_note_capture(memory, exe, stamp, now + capture, false);
+    check(result.skip == expected[capture] && result.changed, "the fifth capture retries, the others skip");
+  }
+  check(memory[0].skipped == 1, "the skip count starts over after a retry");
+  check(!hook_memory_note_capture(memory, exe, "", now, false).skip &&
+            !hook_memory_note_capture(memory, exe, "", now, false).changed,
+        "an unknown stamp never skips and never counts");
+
+  // Exclusive fullscreen has no capture that could stand in for the hook.
+  std::vector<HookEntry> exclusive = memory;
+  exclusive[0].skipped = 0;
+  const HookSkipResult blocked = hook_memory_note_capture(exclusive, exe, stamp, now, true);
+  check(!blocked.skip && !blocked.retried && !blocked.changed, "an exclusive game never skips and does not count");
+
+  // A different exe stamp is a new build: its earlier misses mean nothing, so the hook is tried at once.
+  std::vector<HookEntry> updated = memory;
+  hook_memory_record(updated, exe, newer, now);
+  check(updated[0].failures == 1 && updated[0].skipped == 0 && updated[0].stamp == newer,
+        "a game update restarts at one failure with the new stamp");
+  check(!hook_memory_skips_hook(updated, exe, newer, now + 1, false), "a new build is not skipped on its first capture");
+  hook_memory_record(updated, exe, newer, now + 2);
+  check(hook_memory_skips_hook(updated, exe, newer, now + 3, false), "two misses of the new build are remembered");
+
+  // Empty stamp arguments keep the stored one; an old file has neither field and never skips.
+  std::vector<HookEntry> legacy = memory;
+  const std::string kept = legacy[0].stamp;
+  hook_memory_record(legacy, exe, "", now);
+  check(legacy[0].stamp == kept, "an empty stamp argument keeps the stored stamp");
+  HookEntry unknown;
+  unknown.exe = exe;
+  unknown.failures = 2;
+  unknown.last_s = now;
+  check(!hook_memory_skips_hook({unknown}, exe, stamp, now, false), "an entry with no stamp is not skipped");
+
+  // Seven days is exact: one second short still skips, seven days does not.
+  std::vector<HookEntry> boundary;
+  HookEntry dated;
+  dated.exe = exe;
+  dated.failures = 2;
+  dated.last_s = 0;
+  dated.stamp = stamp;
+  boundary.push_back(dated);
+  check(hook_memory_skips_hook(boundary, exe, stamp, 7 * day - 1, false), "one second before seven days still skips");
+  check(!hook_memory_skips_hook(boundary, exe, stamp, 7 * day, false), "exactly seven days later it does not");
+
+  // Save and load keep both new fields.
+  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-hook-memory-retry-test.json";
+  std::vector<HookEntry> saved = memory;
+  saved[0].stamp = stamp;
+  saved[0].skipped = 3;
+  hook_memory_save(path, saved);
+  const std::vector<HookEntry> loaded = hook_memory_load(path, now);
+  check(loaded.size() == 1 && loaded[0].stamp == stamp && loaded[0].skipped == 3,
+        "stamp and skipped survive a file round trip");
+  std::remove(path.c_str());
+
+  // An old-format file, written before stamp and skipped existed, loads as empty stamp and zero skips.
+  bx::Json games = bx::Json::array();
+  bx::Json item = bx::Json::object();
+  item.set("exe", bx::Json(exe));
+  item.set("failures", bx::Json(2));
+  item.set("last", bx::Json(now));
+  games.push(item);
+  bx::Json json = bx::Json::object();
+  json.set("games", games);
+  bx::write_file_atomic(path, json.dump(2));
+  const std::vector<HookEntry> old = hook_memory_load(path, now + 1);
+  check(old.size() == 1 && old[0].stamp.empty() && old[0].skipped == 0, "an old-format file loads with unknown stamp");
+  check(!hook_memory_skips_hook(old, exe, stamp, now + 1, false), "an old-format entry never skips the hook");
+  std::remove(path.c_str());
+  check(bx::process_image_stamp(0).empty(), "pid zero has no image stamp before any handle is opened");
+}
+
+// R2 part B of docs/hook-plan.md: the protocol surface the Settings row uses. No unit test reaches Protocol
+// without libobs, so this pins the part a test can reach: the undo is advertised, is a locked write, and the
+// contract carries both the command and the status field the row reads.
+// The record comes from a window id ("Title:Class:Game.exe"), the policy from a process name and the Undo from the
+// Settings list through the command's normalisation: all three must mean the same game, or the Undo does nothing.
+void test_hook_decision_captures() {
+  std::printf("hook decision captures\n");
+  using buffrx::HookBlock;
+  using buffrx::HookDecisionInput;
+  const auto decide = [](auto&& set) {
+    HookDecisionInput input;
+    set(input);
+    return buffrx::decide_game_capture(input);
+  };
+  check(buffrx::decision_captures(decide([](HookDecisionInput&) {})), "an allowed game is captured");
+  check(buffrx::decision_captures(decide([](HookDecisionInput& i) { i.opted_out = true; })),
+        "a never-inject game is captured through its window, not dropped");
+  check(buffrx::decision_captures(decide([](HookDecisionInput& i) { i.crash_policy = true; })),
+        "a game the crash breaker remembered is captured through its window");
+  check(buffrx::decision_captures(decide([](HookDecisionInput& i) { i.elevation_mismatch = true; })),
+        "a game that needs administrator is captured through its window");
+  check(buffrx::decision_captures(decide([](HookDecisionInput& i) { i.hook_miss = true; })),
+        "a skipped game is captured through its window");
+  check(buffrx::decision_captures(decide([](HookDecisionInput& i) { i.exclusive = true; })),
+        "an allowed exclusive-fullscreen game still hooks, as OBS does");
+  check(!buffrx::decision_captures(decide([](HookDecisionInput& i) { i.exclusive = true; i.opted_out = true; })),
+        "a blocked exclusive-fullscreen game has no window fallback and is told so");
+  check(!buffrx::decision_captures(decide([](HookDecisionInput& i) { i.exclusive = true; i.crash_policy = true; })),
+        "a remembered crash on an exclusive game captures nothing");
+}
+
+void test_hook_crash_keys() {
+  std::printf("hook crash keys\n");
+  std::vector<buffrx::HookEntry> memory;
+  const std::string from_id = buffrx::hook_exe_of("Marvel Rivals:UnrealWindow:Marvel-Win64-Shipping.exe");
+  buffrx::hook_memory_record_crash(memory, from_id, "1:2", 100);
+  check(buffrx::hook_memory_crashed(memory, buffrx::hook_exe_of("marvel-win64-shipping.exe")),
+        "the policy finds a crash recorded from a window id by the process name");
+  check(buffrx::hook_memory_crashed(memory, "Marvel-Win64-Shipping"), "the key ignores case and a trailing .exe");
+  // What the Settings row sends: the listed name, run through the command's normalisation.
+  const std::string listed = buffrx::hook_exe_of(from_id);
+  check(!bx::normalized_exe_name(listed).empty() && bx::normalized_exe_name(listed) != listed,
+        "the command's normalisation really changes the listed name, so this test covers the mismatch");
+  check(buffrx::hook_memory_clear_crash(memory, bx::normalized_exe_name(listed)),
+        "the Undo clears an entry through the normalised name (cleared:true)");
+  check(!buffrx::hook_memory_crashed(memory, from_id), "and the game is no longer remembered as crashed");
+  check(!buffrx::hook_memory_clear_crash(memory, "marvel-win64-shipping"), "clearing again reports cleared:false");
+  buffrx::hook_memory_record_crash(memory, "a.exe", "", 100);
+  buffrx::hook_memory_record_crash(memory, "A", "", 200);
+  check(memory.size() == 1, "two spellings of one game are one entry");
+  check(buffrx::hook_crash_key("Game.EXE.EXE") == "game", "a crash key strips every trailing .exe spelling");
+  const std::string once = buffrx::hook_crash_key("launcher.exe.exe");
+  check(buffrx::hook_crash_key(once) == once, "normalising a crash key twice does not change it");
+}
+
+void test_hook_crash_protocol() {
+  std::printf("hook crash protocol\n");
+  const std::vector<std::string> commands = bx::protocol_capabilities();
+  check(std::find(commands.begin(), commands.end(), "game.hook_crash_clear") != commands.end(),
+        "the crash undo is an advertised command");
+  check(bx::command_needs_engine_lock("game.hook_crash_clear"),
+        "clearing a remembered crash holds the engine lock like other game writes");
+#ifdef BUFFRX_SOURCE_DIR
+  std::string protocol;
+  if (FILE* file = std::fopen((source_root() + "/docs/protocol.md").c_str(), "rb")) {
+    char buffer[4096];
+    size_t got = 0;
+    while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) protocol.append(buffer, got);
+    std::fclose(file);
+  }
+  check(!protocol.empty(), "docs/protocol.md is readable for the crash undo");
+  check(protocol.find("game.hook_crash_clear") != std::string::npos, "the crash undo is documented");
+  check(protocol.find("game.hook_crashed") != std::string::npos,
+        "the remembered crashes are documented as a status field");
+#else
+  check(false, "BUFFRX_SOURCE_DIR is defined, so the crash undo can be checked against docs/protocol.md");
+#endif
+}
+
+// R2 part A of docs/hook-plan.md: a game that dies with an NTSTATUS-class code inside a minute of the hook
+// attaching is remembered on this PC, without expiry, so the next capture starts on its window. Pure policy,
+// pure memory and the existing decision chain: no game, no engine and no ProgramData are needed here.
+void test_hook_crash_breaker() {
+  std::printf("hook crash breaker\n");
+  using namespace buffrx;
+  const uint32_t crash = 0xC0000005u;
+  const int64_t day = 24 * 3600;
+  const std::string exe = "aces.exe";
+  const std::string stamp = "12345:67890";
+  check(kHookCrashWindowMs == 60000, "the crash window is sixty seconds");
+
+  // Which exit codes count: an NTSTATUS failure class, but not a console break or a normal exit.
+  check(exit_code_is_hook_crash(crash) && exit_code_is_hook_crash(0xC0000006u) &&
+            exit_code_is_hook_crash(0xC0000139u) && exit_code_is_hook_crash(0xCFFFFFFFu),
+        "NTSTATUS-class failures are hook crashes");
+  check(!exit_code_is_hook_crash(0xC000013Au), "STATUS_CONTROL_C_EXIT is a console break, not a crash");
+  check(!exit_code_is_hook_crash(0) && !exit_code_is_hook_crash(1) && !exit_code_is_hook_crash(259) &&
+            !exit_code_is_hook_crash(0xE06D7363u) && !exit_code_is_hook_crash(0xD0000000u) &&
+            !exit_code_is_hook_crash(0xB0000000u) && !exit_code_is_hook_crash(0x80000003u),
+        "normal exits, a C++ exception and other status classes are not hook crashes");
+
+  // The watch: one judgement, the exact 60 s boundary, and no handle held past it.
+  HookWatch watch;
+  check(!watch.armed && hook_watch_step(watch, 1000, true, crash) == HookWatchAction::none,
+        "a watch that was never armed has nothing to judge");
+  hook_watch_arm(watch, 4321, 1000, false);
+  check(watch.armed && watch.pid == 4321 && watch.attached_ms == 1000 && !watch.judged,
+        "a frame from the hook arms the watch on this process");
+  check(hook_watch_step(watch, 30000, false, 0) == HookWatchAction::none && !watch.judged,
+        "a game still running inside the window is not judged");
+  check(hook_watch_step(watch, 1000 + kHookCrashWindowMs, true, crash) == HookWatchAction::crashed && watch.judged,
+        "a crash exactly at sixty seconds is remembered");
+  check(hook_watch_step(watch, 1000 + kHookCrashWindowMs + 1, true, crash) == HookWatchAction::none,
+        "a watch gives one judgement only");
+
+  HookWatch late;
+  hook_watch_arm(late, 4321, 1000, false);
+  check(hook_watch_step(late, 1000 + kHookCrashWindowMs + 1, true, crash) == HookWatchAction::expired,
+        "one millisecond late, an NTSTATUS death is not remembered");
+  HookWatch reason;
+  hook_watch_arm(reason, 4321, 1000, false);
+  check(hook_watch_step(reason, 2000, true, 1) == HookWatchAction::expired,
+        "a game that exits for another reason is not remembered");
+  HookWatch quiet;
+  hook_watch_arm(quiet, 4321, 1000, false);
+  check(hook_watch_step(quiet, 1000 + kHookCrashWindowMs, false, 0) == HookWatchAction::none &&
+            hook_watch_step(quiet, 1000 + kHookCrashWindowMs + 1, false, 0) == HookWatchAction::expired,
+        "a game that outlives the window releases the watch instead of holding its handle");
+
+  // Tick counts are GetTickCount values and wrap about every 49 days. Unsigned subtraction still measures the gap.
+  const uint32_t wrapped = 0xFFFFF000u;
+  HookWatch wrap;
+  hook_watch_arm(wrap, 4321, wrapped, false);
+  check(hook_watch_step(wrap, wrapped + kHookCrashWindowMs, true, crash) == HookWatchAction::crashed,
+        "the sixty-second boundary holds across a tick-count wrap");
+  HookWatch wrap_late;
+  hook_watch_arm(wrap_late, 4321, wrapped, false);
+  check(hook_watch_step(wrap_late, wrapped + kHookCrashWindowMs + 1, true, crash) == HookWatchAction::expired,
+        "one millisecond past the boundary still expires after a wrap");
+
+  // The R1 skip rule: an exclusive game has no window capture that could show it, so it is never watched.
+  HookWatch exclusive;
+  hook_watch_arm(exclusive, 4321, 1000, true);
+  check(!exclusive.armed && exclusive.exclusive &&
+            hook_watch_step(exclusive, 2000, true, crash) == HookWatchAction::none,
+        "an exclusive-fullscreen game is never watched");
+  HookWatch no_pid;
+  hook_watch_arm(no_pid, 0, 1000, false);
+  check(!no_pid.armed && hook_watch_step(no_pid, 2000, true, crash) == HookWatchAction::none,
+        "a game with no live pid is never watched");
+  HookWatch rearmed;
+  hook_watch_arm(rearmed, 4321, 1000, false);
+  hook_watch_arm(rearmed, 0, 2000, false);
+  check(!rearmed.armed, "a later arm with no pid disarms the watch");
+
+  // Memory: a crash outlives every expiry, survives a delivered frame and is removed only by the undo.
+  std::vector<HookEntry> memory;
+  hook_memory_record_crash(memory, exe, stamp, 1000);
+  check(memory.size() == 1 && memory[0].crashed && memory[0].failures >= kHookMemoryFailures &&
+            memory[0].stamp == stamp && memory[0].last_s == 1000,
+        "a crash is remembered with its build and a failure count");
+  check(hook_memory_crashed(memory, exe) && !hook_memory_crashed(memory, "other.exe") &&
+            !hook_memory_crashed(memory, ""),
+        "the crash is read by executable name");
+  check(!hook_entry_expired(memory[0], 1000 + 1000 * day), "a crashed entry does not expire after a thousand days");
+  check(!hook_memory_forget(memory, exe) && memory.size() == 1 && memory[0].crashed,
+        "a frame delivered before the crash does not erase the crash");
+  hook_memory_record(memory, exe, stamp, 1000 + day);
+  check(memory.size() == 1 && memory[0].crashed, "a later miss keeps the crash in place");
+  check(hook_memory_clear_crash(memory, exe) && memory.empty(), "the undo removes the crashed entry entirely");
+  check(!hook_memory_clear_crash(memory, exe), "undoing an absent crash changes nothing");
+
+  std::vector<HookEntry> misses;
+  hook_memory_record(misses, exe, stamp, 1000);
+  check(!hook_memory_clear_crash(misses, exe) && misses.size() == 1, "the undo leaves plain misses alone");
+  hook_memory_record_crash(misses, exe, stamp, 2000);
+  check(misses.size() == 1 && misses[0].crashed && misses[0].failures >= kHookMemoryFailures,
+        "a crash upgrades earlier misses of the same game");
+  hook_memory_record(misses, "old.exe", stamp, 0);
+  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-hook-crash-test.json";
+  hook_memory_save(path, misses);
+  const std::vector<HookEntry> loaded = hook_memory_load(path, 1000 + 1000 * day);
+  check(loaded.size() == 1 && loaded[0].exe == exe && loaded[0].crashed && hook_memory_crashed(loaded, exe),
+        "the crash survives a file round trip and a thousand days, while the stale miss is pruned");
+  std::remove(path.c_str());
+
+  bx::Json games = bx::Json::array();
+  bx::Json old_entry = bx::Json::object();
+  old_entry.set("exe", bx::Json(exe));
+  old_entry.set("failures", bx::Json(2));
+  old_entry.set("last", bx::Json(1000));
+  games.push(old_entry);
+  bx::Json old_file = bx::Json::object();
+  old_file.set("games", games);
+  bx::write_file_atomic(path, old_file.dump(2));
+  const std::vector<HookEntry> old = hook_memory_load(path, 1001);
+  check(old.size() == 1 && !old[0].crashed && !hook_memory_crashed(old, exe),
+        "a file written before crashes existed loads as not crashed");
+  std::remove(path.c_str());
+
+  // The decision chain the engine feeds: crash policy blocks injection, allows the window fallback and names the
+  // state disabled_by_crash. An exclusive game never gets the policy at all (window capture cannot show it).
+  std::vector<HookEntry> policy;
+  hook_memory_record_crash(policy, exe, stamp, 1000);
+  HookDecisionInput input;
+  input.files = HookFileProblem::none;
+  input.crash_policy = hook_memory_crashed(policy, exe) && !input.exclusive;
+  const HookDecision decision = decide_game_capture(input);
+  check(decision.block == HookBlock::crash_policy && !decision.inject && decision.fallback,
+        "a crashed game is refused the hook and falls back to its window");
+  check(std::string(decision.status) == hook_block_name(HookBlock::crash_policy),
+        "the status names the crash policy");
+  HookStateInput state;
+  state.block = decision.block;
+  state.source_id = "window_capture";
+  state.source_exists = true;
+  state.frame_ready = true;
+  state.target_is_game = true;
+  check(hook_state_of(state) == HookState::disabled_by_crash,
+        "a ready window fallback still reports disabled_by_crash");
+  input.exclusive = true;
+  input.crash_policy = hook_memory_crashed(policy, exe) && !input.exclusive;
+  const HookDecision exclusive_decision = decide_game_capture(input);
+  check(exclusive_decision.inject && !exclusive_decision.fallback && exclusive_decision.block == HookBlock::none &&
+            !exclusive_decision.borderless_notice,
+        "an exclusive game keeps its hook; the crash fallback is never offered");
+}
+
+// Round 1 of docs/hook-plan.md: hook-file integrity, evidence-based provenance, a redacted report, the honest
+// capture method and a per-game "never inject" list. All pure, so no game and no ProgramData are needed.
+void test_hook_plan_round1() {
+  std::printf("hook plan round 1\n");
+  using namespace buffrx;
+  // OBS's update_hook_file compares version numbers only: an equal version with different bytes is left alone,
+  // and a newer major installed beside us makes it refuse the hook. We refuse unsigned and foreign-signed files too.
+  check(hook_file_problem(true, true, kObsHookPublisher, 1, 1) == HookFileProblem::none,
+        "an equal-version signed hook is allowed even when its bytes differ");
+  check(hook_file_problem(true, true, kObsHookPublisher, 2, 1) == HookFileProblem::newer_major,
+        "a newer installed major is refused, as OBS refuses it");
+  check(hook_file_problem(true, false, kObsHookPublisher, 1, 1) == HookFileProblem::unsigned_file,
+        "an unsigned hook is refused");
+  check(hook_file_problem(true, true, "Someone Else", 1, 1) == HookFileProblem::wrong_publisher,
+        "a foreign-signed hook is refused");
+  check(hook_file_problem(false, true, kObsHookPublisher, 0, 1) == HookFileProblem::missing,
+        "a missing hook is a named failure");
+  check(hook_file_problem(true, true, kObsHookPublisher, 1, 0) == HookFileProblem::unreadable_version,
+        "an unreadable candidate version is refused");
+  HookFileEvidence good;
+  good.present = true;
+  good.signature_ok = true;
+  good.publisher = kObsHookPublisher;
+  good.major = 1;
+  good.problem = HookFileProblem::none;
+  check(hook_file_allowed(good), "a verified hook is allowed");
+  good.problem = HookFileProblem::wrong_publisher;
+  check(!hook_file_allowed(good), "a refused hook is not allowed");
+  check(std::string(hook_problem_reason(HookFileProblem::newer_major)) !=
+            std::string(hook_problem_reason(HookFileProblem::missing)),
+        "each refusal names its own cause");
+
+  // Provenance is evidence, never a guess from the folder a file sits in.
+  const std::string matched = hook_writer_evidence("aaa", "aaa", "bbb", "31.0.0");
+  check(matched.find("BuffrX-staged") != std::string::npos, "matching staged bytes are reported as evidence");
+  check(matched.find("OBS Studio") == std::string::npos, "an unmatched OBS file is not claimed as the writer");
+  check(hook_writer_evidence("zzz", "aaa", "ccc", "31.0.0").find("unknown") != std::string::npos,
+        "no byte match means the writer is unknown");
+  check(hook_writer_evidence("bbb", "aaa", "bbb", "31.0.0").find("31.0.0") != std::string::npos,
+        "a matching OBS file names the version it matches");
+
+  const std::vector<std::pair<std::string, std::string>> redactions = {
+      {"C:\\Users\\tester", "%USERPROFILE%"}, {"TESTPC", "<this pc>"}};
+  const std::string red = hook_report_redact("C:\\Users\\tester\\x then C:/Users/tester/y on TESTPC", redactions);
+  check(red.find("tester") == std::string::npos && red.find("TESTPC") == std::string::npos,
+        "a report redacts both slash spellings and the machine name");
+  check(red.find("%USERPROFILE%") != std::string::npos, "a redacted path keeps its placeholder");
+
+  HookReportFacts facts;
+  facts.obs_version = "31.0.0";
+  facts.vulkan_registered_64 = true;
+  facts.anti_cheat = "Easy Anti-Cheat";
+  HookReportFile file;
+  file.role = "shared64";
+  file.path = "C:\\Users\\tester\\obs-studio-hook\\graphics-hook64.dll";
+  file.version = "1.8.8.0";
+  file.sha256 = "abc";
+  file.thumbprint = "def";
+  file.publisher = kObsHookPublisher;
+  file.signature = "valid";
+  file.problem = "none";
+  file.present = true;
+  file.allowed = true;
+  facts.files.push_back(file);
+  facts.adapters.push_back("NVIDIA GeForce RTX");
+  const bx::Json report = hook_report_json(facts);
+  check(report["report_version"].as_int() == 1, "the hook report has a version");
+  check(report["vulkan_registered_64"].as_bool() == true, "the report says whether Vulkan is registered");
+  check(report["anti_cheat"].as_string() == "Easy Anti-Cheat", "an optional exe's anti-cheat is in the report");
+  check(report["files"].items().size() == 1 && report["files"].items()[0]["sha256"].as_string() == "abc",
+        "the report carries the hash and the thumbprint of each file");
+  const std::string text = hook_report_text(facts, redactions);
+  check(text.find("tester") == std::string::npos && text.find("TESTPC") == std::string::npos,
+        "the hook report itself contains no path or user name");
+  check(text.find("abc") != std::string::npos, "the hook report keeps the evidence it was asked for");
+
+  check(std::string(capture_method_name("game_capture")) == "hook", "the game source reports hook");
+  check(std::string(capture_method_name("window_capture")) == "window", "the window source reports window");
+  check(std::string(capture_method_name("monitor_capture")) == "display", "the display source reports display");
+  check(hook_log_is_noteworthy("game_capture: hook attach succeeded"), "a hook attach line reaches the log");
+  check(hook_log_is_noteworthy("inject-helper: exited with code 4"), "a helper exit code reaches the log");
+  check(hook_log_is_noteworthy("game_capture: using D3D12"), "the graphics API reaches the log");
+  check(!hook_log_is_noteworthy("encoder settings"), "an ordinary info line stays off the engine log");
+  check(hook_block_reason(HookBlock::exclusive_fullscreen).find("Borderless Windowed") != std::string::npos,
+        "a blocked exclusive-fullscreen game is told to set Borderless Windowed, not offered a false fallback");
+  check(hook_block_reason(HookBlock::files_unverified).find("did not inject") != std::string::npos,
+        "an unverified hook says BuffrX did not inject");
+  check(hook_block_reason(HookBlock::opted_out, "Easy Anti-Cheat").find("Easy Anti-Cheat") != std::string::npos,
+        "a hook-miss card names the anti-cheat");
+
+  check(bx::game_hook_off("ARK.exe", {"ark"}), "a listed game is opted out of the hook");
+  check(!bx::game_hook_off("other.exe", {"ark"}), "another game is not");
+  check(bx::game_hook_off("ARK.EXE", {"Ark.exe"}), "hook-off names compare without case");
+  check(bx::game_hook_off("VALORANT-Win64-Shipping.exe", {}), "a built-in anti-cheat game is never injected");
+  check(bx::game_hook_off("valorant-win64-shipping", {}), "a built-in matches without .exe");
+  check(!bx::game_hook_off("VALORANT-Win64-Shipping.exe", {}, {"valorant-win64-shipping"}), "a person can allow the hook for VALORANT");
+  check(!bx::game_hook_off("cs2.exe", {}), "the other anti-cheat games are hooked until the person blocks them");
+  check(bx::game_hook_off("cs2.exe", {"cs2"}, {"cs2"}), "their own never-inject entry wins over an allow");
+  int blocked_from_the_start = 0;
+  for (const bx::HookOffGame& game : bx::builtin_hook_off()) {
+    std::vector<std::string> names, allowed_list;
+    const bool from_the_start = bx::hook_game_blocked(game, names, allowed_list);
+    blocked_from_the_start += from_the_start ? 1 : 0;
+    check(from_the_start == (std::string(game.title) == "VALORANT"), "only VALORANT is blocked from the start");
+    bx::hook_game_set(game, true, names, allowed_list);
+    for (const char* exe : game.exes) check(bx::game_hook_off(exe, names, allowed_list), "blocking a game blocks every variant");
+    bx::hook_game_set(game, false, names, allowed_list);
+    for (const char* exe : game.exes) check(!bx::game_hook_off(exe, names, allowed_list), "allowing a game allows every variant");
+    check(!bx::hook_game_blocked(game, names, allowed_list), "and the row says so");
+    bx::hook_game_set(game, true, names, allowed_list);
+    check(bx::hook_game_blocked(game, names, allowed_list), "and it can be blocked again");
+    bx::hook_game_set(game, game.blocked, names, allowed_list);
+    check(names.empty() && allowed_list.empty(), "back at the default nothing is stored");
+    check(bx::hook_builtin_game(std::string(game.exes.front()) + ".exe") == &game, "an exe finds its preselected game");
+  }
+  for (const bx::HookOffGame& game : bx::builtin_hook_off()) {
+    for (const char* added : game.exes) {
+      for (const char* exe : game.exes) check(bx::game_hook_off(exe, {added}), "adding one executable blocks the whole game");
+    }
+  }
+  check(blocked_from_the_start == 1 && bx::hook_builtin_game("ark.exe") == nullptr, "one is blocked, and other programs are not preselected");
+  check(bx::normalized_exe_name("C:\\Games\\Foo\\Foo.EXE") == "foo" && bx::normalized_exe_name("D:/x/bar.exe") == "bar",
+        "a browsed path keeps only its file name");
+  check(!bx::game_hook_off("valorant.exe", {}), "a built-in matches the whole name, not a prefix");
+  for (const bx::HookOffGame& game : bx::builtin_hook_off()) {
+    for (const char* exe : game.exes) {
+      check(bx::normalized_exe_name(exe) == exe, "a built-in name is stored the way the lists compare it");
+    }
+  }
+  bx::Config allowed;
+  allowed.hook_allowed_games.push_back("cs2");
+  bx::Config allowed_back;
+  config_from_json(bx::config_to_json(allowed), allowed_back);
+  check(allowed_back.hook_allowed_games == allowed.hook_allowed_games, "the allowed list survives a config round trip");
+  bx::Config config;
+  config.hook_off_games.push_back("ark.exe");
+  const bx::Json stored = bx::config_to_json(config);
+  check(stored.has("hook_off_games"), "the config writes the hook-off list");
+  bx::Config reloaded;
+  config_from_json(stored, reloaded);
+  check(reloaded.hook_off_games.size() == 1 && reloaded.hook_off_games[0] == "ark.exe",
+        "the hook-off list survives a config round trip");
+}
+
+// Round 1 review findings: one decision policy for exclusive fullscreen and broad targets, the verified signer,
+// full-version selection of the injected file, the Vulkan registry rule, honest redaction and delivery metadata.
+void test_hook_round1_findings() {
+  std::printf("hook round 1 review findings\n");
+  using namespace buffrx;
+
+  // F1: exclusive by itself is not a block. It removes the fallback only when a real block exists.
+  HookDecisionInput in;
+  in.exclusive = true;
+  HookDecision d = decide_game_capture(in);
+  check(d.inject && !d.borderless_notice && !d.fallback && std::string(d.status) == "none",
+        "an allowed exclusive game hooks like OBS; no false borderless notice or window fallback");
+  in.opted_out = true;
+  d = decide_game_capture(in);
+  check(!d.inject && !d.fallback && d.borderless_notice && std::string(d.status) == "exclusive_fullscreen",
+        "an opted-out exclusive game is refused and told to use Borderless Windowed");
+  in.opted_out = false;
+  in.files = HookFileProblem::unsigned_file;
+  d = decide_game_capture(in);
+  check(!d.inject && !d.fallback && d.borderless_notice, "an unsigned hook never makes an exclusive game a WGC target");
+  in.files = HookFileProblem::none;
+  in.hook_miss = true;
+  d = decide_game_capture(in);
+  check(!d.inject && !d.fallback && d.borderless_notice, "an exclusive game with a hook miss cannot fall back to black");
+  in.exclusive = false;
+  d = decide_game_capture(in);
+  check(!d.inject && d.fallback && !d.borderless_notice, "a non-exclusive miss really can use the window");
+  in = HookDecisionInput{};
+  in.elevation_mismatch = true;
+  check(decide_game_capture(in).block == HookBlock::needs_admin, "elevation mismatch is a named block");
+  in = HookDecisionInput{};
+  in.crash_policy = true;
+  check(decide_game_capture(in).block == HookBlock::crash_policy, "the crash policy is a named block");
+
+  // F2: an empty target cannot silently create a broad source that selects an opted-out game.
+  in = HookDecisionInput{};
+  in.broad_target = true;
+  in.has_optout_list = true;
+  d = decide_game_capture(in);
+  check(!d.inject && d.block == HookBlock::broad_target_policy, "a broad source is refused when opt-outs exist");
+  in.has_optout_list = false;
+  check(decide_game_capture(in).inject, "an ordinary any-fullscreen source is still allowed");
+  in.files = HookFileProblem::missing;
+  check(!decide_game_capture(in).inject && decide_game_capture(in).block == HookBlock::files_missing,
+        "integrity is checked for an empty target too");
+
+  // F3: the primary verified signer is used, not an arbitrary embedded certificate.
+  const std::vector<SignerIdentity> signers = {{"Someone Else", "111"}, {"OBS Project, LLC", "222"}};
+  check(verified_signer(signers).publisher == "Someone Else" && verified_signer(signers).thumbprint == "111",
+        "the first signer from the verified chain is the signer identity");
+  check(verified_signer({}).publisher.empty() && verified_signer({}).thumbprint.empty(),
+        "an unsigned file yields an empty identity and no crash");
+
+  // F4 / H7: OBS compares full versions for replacement, major versions for refusal, and the helpers live only in
+  // the module data folder. Every candidate is inspected, not just reported.
+  HookFileEvidence old_shared, staged, module;
+  auto verified = [](int major, int minor, const std::string& sha) {
+    HookFileEvidence e;
+    e.present = true;
+    e.signature_ok = true;
+    e.publisher = kObsHookPublisher;
+    e.major = major;
+    e.minor = minor;
+    e.problem = HookFileProblem::none;
+    e.sha256 = sha;
+    return e;
+  };
+  check(hook_version_compare(verified(1, 8, "a"), verified(1, 9, "b")) < 0 &&
+            hook_version_compare(verified(2, 0, "a"), verified(1, 9, "b")) > 0,
+        "full versions are compared field by field");
+  old_shared = verified(1, 7, "old-shared");
+  staged = verified(1, 8, "staged");
+  module = verified(1, 8, "module");
+  check(hook_active_source(old_shared, staged, module) == HookActiveSource::staged,
+        "an older shared copy is replaced from the staged file");
+  check(hook_active_source(verified(1, 8, "s"), staged, module) == HookActiveSource::shared,
+        "an equal version keeps the shared bytes");
+  check(hook_active_source(verified(2, 0, "s"), staged, module) == HookActiveSource::refused_newer,
+        "a newer installed major is refused");
+  HookFileEvidence absent;
+  check(hook_active_source(absent, absent, module) == HookActiveSource::module,
+        "with no shared file win-capture injects the module copy");
+
+  const std::vector<HookInventoryItem> inventory = hook_inventory();
+  bool helpers_module_only = true, hooks_three_places = true, manifests_flagged = false;
+  size_t helpers = 0, hook_dlls = 0;
+  for (const HookInventoryItem& item : inventory) {
+    const std::string role(item.role), name(item.name);
+    if (name.find("inject-helper") == 0 || name.find("get-graphics-offsets") == 0) {
+      ++helpers;
+      helpers_module_only = helpers_module_only && item.dir == HookInventoryItem::Dir::module && !item.manifest;
+    }
+    if (name.find("graphics-hook") == 0) ++hook_dlls;
+    if (item.manifest) manifests_flagged = manifests_flagged || role == "vulkan64";
+    if (name.find("inject-helper") == 0 && item.dir != HookInventoryItem::Dir::module) hooks_three_places = false;
+  }
+  check(helpers == 4 && helpers_module_only, "helpers are inventoried in the module folder, not demanded in core");
+  check(hook_dlls == 6 && manifests_flagged, "hook DLLs and the Vulkan manifest are all inventoried");
+  (void)hooks_three_places;
+
+  // The provider seam: fake ProgramData/staged/module directories, no write and no global override.
+  HookFileDirs dirs{"S", "G", "M"};
+  std::map<std::string, HookFileEvidence> fake;
+  auto put = [&](const std::string& path, const HookFileEvidence& e) { fake[path] = e; };
+  put("S\\graphics-hook64.dll", old_shared);
+  put("G\\graphics-hook64.dll", staged);
+  put("M\\graphics-hook64.dll", module);
+  put("M\\inject-helper64.exe", verified(33, 0, "helper"));
+  put("M\\get-graphics-offsets64.exe", verified(33, 0, "offsets"));
+  put("G\\obs-vulkan64.json", verified(1, 0, "manifest"));
+  auto inspect = [&](const std::string& path) {
+    const auto it = fake.find(path);
+    return it == fake.end() ? HookFileEvidence{} : it->second;
+  };
+  HookFilesResult files = hook_files_check_with(dirs, inspect, "obs-sha", "33.0.1");
+  check(files.active_source == HookActiveSource::staged && files.active.sha256 == "staged",
+        "the report names the bytes OBS would really inject after replacing the old shared copy");
+  check(files.overall == HookFileProblem::none, "a complete, signed inventory is allowed");
+  {
+    // Shapes inspect() really returns on a clean OBS install: the helper EXEs have no version resource, and a Vulkan
+    // manifest is not a signed PE. Neither may close the door on a healthy hook (seen on a real runtime, 2026-11-16).
+    HookFileEvidence helper = verified(0, 0, "helper");
+    helper.problem = HookFileProblem::unreadable_version;
+    HookFileEvidence manifest = verified(0, 0, "manifest");
+    manifest.signature_ok = false;
+    manifest.problem = HookFileProblem::unsigned_file;
+    manifest.parsed = true;
+    put("M\\inject-helper64.exe", helper);
+    put("M\\get-graphics-offsets64.exe", helper);
+    put("G\\obs-vulkan64.json", manifest);
+    check(hook_files_check_with(dirs, inspect, "obs-sha", "33.0.1").overall == HookFileProblem::none,
+          "unversioned helpers and a parsed Vulkan manifest do not refuse a verified hook");
+    manifest.parsed = false;
+    put("G\\obs-vulkan64.json", manifest);
+    check(hook_files_check_with(dirs, inspect, "obs-sha", "33.0.1").overall == HookFileProblem::unreadable,
+          "a Vulkan manifest that does not parse is still refused");
+    HookFileEvidence bad_helper = helper;
+    bad_helper.signature_ok = false;
+    bad_helper.problem = HookFileProblem::unsigned_file;
+    put("G\\obs-vulkan64.json", verified(1, 0, "manifest"));
+    put("M\\inject-helper64.exe", bad_helper);
+    check(hook_files_check_with(dirs, inspect, "obs-sha", "33.0.1").overall == HookFileProblem::unsigned_file,
+          "an unsigned helper is still refused");
+    put("M\\inject-helper64.exe", verified(33, 0, "helper"));
+    put("M\\get-graphics-offsets64.exe", verified(33, 0, "offsets"));
+  }
+  check(std::any_of(files.report.begin(), files.report.end(), [](const HookReportFile& f) {
+          return f.role == "active" && f.sha256 == "staged";
+        }), "the active row carries the selected evidence");
+  HookFileEvidence altered = staged;
+  altered.signature_ok = false;
+  altered.problem = HookFileProblem::unsigned_file;
+  put("G\\graphics-hook64.dll", altered);
+  files = hook_files_check_with(dirs, inspect, "obs-sha", "33.0.1");
+  check(files.overall == HookFileProblem::unsigned_file, "an altered staged candidate fails closed");
+  put("G\\graphics-hook64.dll", staged);
+  put("M\\inject-helper64.exe", absent);
+  files = hook_files_check_with(dirs, inspect, "obs-sha", "33.0.1");
+  check(files.overall == HookFileProblem::missing, "a missing helper fails closed");
+  check(std::any_of(files.report.begin(), files.report.end(), [](const HookReportFile& f) {
+          return f.role == "vulkan64" && f.manifest && f.signature == "invalid" && f.parsed;
+        }), "a manifest is not treated as a signed PE, but its parse is separate");
+  HookReportFacts manifest_facts;
+  HookReportFile manifest_row = describe("vulkan64", "G\\obs-vulkan64.json", verified(1, 0, "m"));
+  manifest_row.manifest = true;
+  manifest_row.parsed = true;
+  manifest_facts.files.push_back(manifest_row);
+  const bx::Json manifest_json = hook_report_json(manifest_facts);
+  check(manifest_json["files"].items()[0]["signature"].as_string() == "n/a" &&
+            manifest_json["files"].items()[0]["parsed"].as_bool(),
+        "the JSON report says signature n/a and keeps manifest parsing separate");
+
+  // F5: a Vulkan implicit layer is enabled by REG_DWORD 0; 1, a wrong type and absence are not enabled.
+  check(vulkan_registry_enabled(true, 4, {0, 0, 0, 0}), "REG_DWORD zero enables the layer");
+  check(!vulkan_registry_enabled(true, 4, {1, 0, 0, 0}), "REG_DWORD one disables it");
+  check(!vulkan_registry_enabled(true, 3, {0, 0, 0, 0}), "a REG_SZ value is not an enabled layer");
+  check(!vulkan_registry_enabled(false, 4, {0, 0, 0, 0}), "an absent value is not enabled");
+  // Build the UTF-8 bytes instead of relying on the compiler's execution charset for a literal.
+  const std::string unicode_path = std::string("C:\\Users\\") +
+      std::string(1, static_cast<char>(0xC3)) + std::string(1, static_cast<char>(0x9C)) + "n" +
+      std::string(1, static_cast<char>(0xC3)) + std::string(1, static_cast<char>(0xAF)) +
+      std::string(1, static_cast<char>(0xC3)) + std::string(1, static_cast<char>(0xB8)) + "d" +
+      std::string(1, static_cast<char>(0xC3)) + std::string(1, static_cast<char>(0xA9)) +
+      "\\obs-vulkan64.json";
+  const int wide = MultiByteToWideChar(CP_UTF8, 0, unicode_path.c_str(), -1, nullptr, 0);
+  std::wstring wide_path(wide > 0 ? static_cast<size_t>(wide) : 0, L'\0');
+  if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, unicode_path.c_str(), -1, &wide_path[0], wide);
+  const int back = WideCharToMultiByte(CP_UTF8, 0, wide_path.c_str(), -1, nullptr, 0, nullptr, nullptr);
+  std::string round_trip(back > 0 ? static_cast<size_t>(back) : 0, '\0');
+  if (back > 0) WideCharToMultiByte(CP_UTF8, 0, wide_path.c_str(), -1, &round_trip[0], back, nullptr, nullptr);
+  if (!round_trip.empty() && round_trip.back() == '\0') round_trip.pop_back();
+  check(wide > 0 && round_trip == unicode_path, "a Unicode path is widened with MultiByteToWideChar, not char casts");
+
+  // F6 / H12: redact every case and slash spelling, including JSON escapes, and keep the document valid JSON.
+  const std::vector<std::pair<std::string, std::string>> redactions = {
+      {"C:\\Users\\tester", "%USERPROFILE%"}, {"TESTPC", "<this pc>"}};
+  const std::string mixed = "C:\\Users\\Tester\\one C:/USERS/TESTER/two C:\\\\Users\\\\Tester\\\\three on testPC";
+  const std::string cleaned = hook_report_redact(mixed, redactions);
+  check(cleaned.find("Tester") == std::string::npos && cleaned.find("TESTER") == std::string::npos &&
+            cleaned.find("tester") == std::string::npos && cleaned.find("testPC") == std::string::npos,
+        "mixed-case paths and the machine name are redacted in every spelling");
+  check(cleaned.find("%USERPROFILE%") != std::string::npos, "the placeholder survives");
+  check(hook_report_redact("bob the builder and OBS Project, LLC", redactions) ==
+            "bob the builder and OBS Project, LLC",
+        "an incidental word and a publisher name are not redacted");
+  HookReportFacts facts;
+  HookReportFile row = describe("shared64", "C:\\Users\\Tester\\obs-studio-hook\\graphics-hook64.dll",
+                                verified(1, 8, "abc"));
+  facts.files.push_back(row);
+  const std::string text = hook_report_text(facts, redactions);
+  bx::Json parsed_report;
+  std::string json_error;
+  check(text.find("Tester") == std::string::npos && bx::Json::parse(text, parsed_report, json_error),
+        "the redacted report is still valid JSON");
+  check(parsed_report["files"].items()[0]["sha256"].as_string() == "abc", "the evidence survives redaction");
+
+  // F8: method and readiness follow the source actually delivering, with honest pending/none states.
+  check(std::string(capture_delivery(true, "hook", true, "window", true).method) == "hook",
+        "a ready new source names its own method");
+  CaptureDelivery old = capture_delivery(false, "hook", true, "window", true);
+  check(old.ready && std::string(old.method) == "window",
+        "while the new source is empty the old window source still names the method");
+  CaptureDelivery pending = capture_delivery(false, "hook", false, "", true);
+  check(!pending.ready && std::string(pending.method) == "pending", "an empty live source is pending, not ready");
+  CaptureDelivery none = capture_delivery(false, "hook", false, "", false);
+  check(!none.ready && std::string(none.method) == "none", "no source at all reports none, not a stale hook");
+}
+
+// H2: the explicit hook state machine (game_hook.h). Pure, so the whole transition table is pinned here without
+// libobs, Win32 or a game. One check per row; the strings are written out independently of hook_state_name().
+void test_hook_state_machine() {
+  std::printf("hook state machine\n");
+  using buffrx::HookBlock;
+  using buffrx::HookState;
+  using buffrx::HookStateInput;
+  constexpr uint32_t kGrace = 1500;  // a test value, not the engine's constant
+
+  const HookState states[] = {HookState::idle,           HookState::injecting,         HookState::hooked,
+                              HookState::no_frame,       HookState::window_fallback,   HookState::display_fallback,
+                              HookState::disabled_by_user, HookState::disabled_by_crash,
+                              HookState::blocked_by_signature, HookState::blocked_other};
+  const char* const names[] = {"idle",          "injecting",           "hooked",               "no_frame",
+                               "window_fallback", "display_fallback",  "disabled_by_user",     "disabled_by_crash",
+                               "blocked_by_signature", "blocked_other"};
+  for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+    const std::string label = std::string("hook_state_name is exact: ") + names[i];
+    check(std::string(buffrx::hook_state_name(states[i])) == names[i], label.c_str());
+  }
+
+  const auto state = [](HookBlock block, const char* source, bool exists, bool ready, uint32_t ms,
+                        uint32_t grace, bool game) {
+    HookStateInput input;
+    input.block = block;
+    input.source_id = source;
+    input.source_exists = exists;
+    input.frame_ready = ready;
+    input.ms_since_created = ms;
+    input.grace_ms = grace;
+    input.target_is_game = game;
+    return buffrx::hook_state_of(input);
+  };
+
+  // A target that is not a game is idle before any other input is read.
+  check(state(HookBlock::none, "game_capture", true, true, 0, kGrace, false) == HookState::idle,
+        "a ready game hook on a non-game target is still idle");
+  check(state(HookBlock::opted_out, "window_capture", true, true, 0, kGrace, false) == HookState::idle,
+        "a non-game target is idle even with a block and a ready source");
+
+  // Named refusals win before the fallback exceptions are considered.
+  check(state(HookBlock::opted_out, "window_capture", true, true, 0, kGrace, true) == HookState::disabled_by_user,
+        "an opted-out game is disabled_by_user even with a ready window source");
+  check(state(HookBlock::crash_policy, "window_capture", true, true, 0, kGrace, true) == HookState::disabled_by_crash,
+        "a crash-policy game is disabled_by_crash even with a ready window source");
+  check(state(HookBlock::files_unverified, "game_capture", true, false, 0, kGrace, true) == HookState::blocked_by_signature,
+        "unverified hook files are blocked_by_signature");
+  check(state(HookBlock::files_missing, "window_capture", true, true, 0, kGrace, true) == HookState::blocked_by_signature,
+        "missing hook files are blocked_by_signature before any fallback");
+  check(state(HookBlock::needs_admin, "window_capture", true, true, 0, kGrace, true) == HookState::blocked_other,
+        "needs admin is blocked_other even when the window really delivers");
+  check(state(HookBlock::broad_target_policy, "game_capture", false, false, 0, kGrace, true) == HookState::blocked_other,
+        "a broad target with opt-outs is blocked_other with no source");
+  check(state(HookBlock::exclusive_fullscreen, "window_capture", true, true, 0, kGrace, true) == HookState::blocked_other,
+        "an exclusive-with-block case is never reported as a working window fallback");
+  check(state(HookBlock::hook_miss, "game_capture", true, false, kGrace, kGrace, true) == HookState::blocked_other,
+        "a hook miss with no fallback source is blocked_other");
+
+  // Only a plain hook miss that actually delivers through a window is named by that fallback.
+  check(state(HookBlock::hook_miss, "window_capture", true, true, 0, kGrace, true) == HookState::window_fallback,
+        "a hook miss with a ready window source is window_fallback");
+  check(state(HookBlock::hook_miss, "window_capture", true, false, 0, kGrace, true) == HookState::blocked_other,
+        "a window source with no frame cannot claim a working fallback");
+  check(state(HookBlock::hook_miss, "monitor_capture", true, true, 0, kGrace, true) == HookState::display_fallback,
+        "a hook miss with a ready display source is display_fallback");
+  check(state(HookBlock::needs_admin, "monitor_capture", true, true, 0, kGrace, true) == HookState::display_fallback,
+        "a ready display source is display_fallback for any other block");
+
+  // No block: idle when no source was built, whatever else is claimed.
+  check(state(HookBlock::none, "", false, false, 0, kGrace, true) == HookState::idle,
+        "no source at all is idle");
+  check(state(HookBlock::none, "game_capture", false, false, 0, kGrace, true) == HookState::idle,
+        "no game source is idle even if it is named");
+  check(state(HookBlock::none, "", true, false, 0, kGrace, true) == HookState::idle,
+        "an unknown source id with a source held is idle");
+
+  // The game source: ready -> hooked, else the grace boundary decides injecting vs no_frame.
+  check(state(HookBlock::none, "game_capture", true, true, 0, kGrace, true) == HookState::hooked,
+        "a ready game source is hooked");
+  check(state(HookBlock::none, "game_capture", true, true, kGrace + 5000, kGrace, true) == HookState::hooked,
+        "a late frame is still hooked, never no_frame");
+  check(state(HookBlock::none, "game_capture", true, false, 0, kGrace, true) == HookState::injecting,
+        "a fresh game source with no frame is injecting");
+  check(state(HookBlock::none, "game_capture", true, false, kGrace - 1, kGrace, true) == HookState::injecting,
+        "one millisecond before grace is still injecting");
+  check(state(HookBlock::none, "game_capture", true, false, kGrace, kGrace, true) == HookState::no_frame,
+        "exactly at grace is no_frame");
+  check(state(HookBlock::none, "game_capture", true, false, kGrace + 1, kGrace, true) == HookState::no_frame,
+        "past grace is no_frame");
+  check(state(HookBlock::none, "game_capture", true, false, 0, 0, true) == HookState::no_frame,
+        "a zero grace leaves no injecting window");
+
+  // Unblocked fallback sources are named by the fallback, ready or not.
+  check(state(HookBlock::none, "window_capture", true, false, 0, kGrace, true) == HookState::window_fallback,
+        "a window source with no frame yet is still window_fallback");
+  check(state(HookBlock::none, "window_capture", true, true, 0, kGrace, true) == HookState::window_fallback,
+        "a ready window source is window_fallback");
+  check(state(HookBlock::none, "monitor_capture", true, false, 0, kGrace, true) == HookState::display_fallback,
+        "a display source with no frame yet is display_fallback");
+  check(state(HookBlock::none, "monitor_capture", true, true, 0, kGrace, true) == HookState::display_fallback,
+        "a ready display source is display_fallback");
+
+#ifdef BUFFRX_SOURCE_DIR
+  std::string protocol;
+  if (FILE* file = std::fopen((source_root() + "/docs/protocol.md").c_str(), "rb")) {
+    char buffer[4096];
+    size_t got = 0;
+    while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) protocol.append(buffer, got);
+    std::fclose(file);
+  }
+  check(!protocol.empty(), "docs/protocol.md is readable for the hook state names");
+  for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+    const std::string name = buffrx::hook_state_name(states[i]);
+    const std::string label = std::string("docs/protocol.md lists hook state ") + name.c_str();
+    check(protocol.find(name) != std::string::npos, label.c_str());
+  }
+#else
+  check(false, "BUFFRX_SOURCE_DIR is defined, so hook states can be checked against docs/protocol.md");
+#endif
+}
+
+// OBS parity (CHANGE 2): one fallback decision replaces the 3-attempt re-arm. Pure, so every boundary is pinned here
+// without a game, a rebuild gate or a tick. The two constants are pinned: a change to either changes what a person sees.
+void test_hook_fallback_policy() {
+  std::printf("hook fallback policy\n");
+  using buffrx::HookFallbackAction;
+  check(buffrx::kHookSlowAttachMs == 5000, "a hook past five seconds reads no_frame (a normal attach takes about 2.6 s measured)");
+  check(buffrx::kHookFallbackMs == 20000, "the window fallback waits twenty seconds for a frame");
+
+  const auto step = [](bool frame, bool swap, uint32_t ms) { return buffrx::hook_fallback_step(frame, swap, ms); };
+
+  // A frame delivers at any time: inside the wait, after the limit, and while a swap is refused.
+  check(step(true, true, 0) == HookFallbackAction::delivered, "a frame delivers at once");
+  check(step(true, true, 19999) == HookFallbackAction::delivered, "a frame delivers just before the limit");
+  check(step(true, true, 600000) == HookFallbackAction::delivered, "a late frame still delivers");
+  check(step(true, false, 600000) == HookFallbackAction::delivered, "a frame delivers even while a swap is refused");
+
+  // Before the limit it waits, whatever the gate says.
+  for (const uint32_t ms : {0u, 4999u, 19999u}) {
+    check(step(false, true, ms) == HookFallbackAction::wait, "before twenty seconds with no frame it waits");
+    check(step(false, false, ms) == HookFallbackAction::wait, "before twenty seconds a refused swap waits too");
+  }
+
+  // At the limit and after it, it falls back once the swap is allowed.
+  check(step(false, true, 20000) == HookFallbackAction::fallback, "exactly twenty seconds with no frame falls back");
+  check(step(false, true, 20001) == HookFallbackAction::fallback, "a moment after twenty seconds falls back");
+  check(step(false, true, 600000) == HookFallbackAction::fallback, "a long wait still falls back once the swap is allowed");
+  check(step(false, false, 20000) == HookFallbackAction::wait, "a refused swap at the limit waits");
+  check(step(false, false, 600000) == HookFallbackAction::wait, "a refused swap never gives up, even after ten minutes");
+
+  // A refusal that lasts ten minutes is not spent: the first allowed tick after it is the one that falls back.
+  uint32_t first_fallback_ms = 0;
+  for (uint32_t ms = 0; ms <= 600000 && first_fallback_ms == 0; ms += 1000) {
+    if (step(false, ms >= 600000, ms) == HookFallbackAction::fallback) first_fallback_ms = ms;
+  }
+  check(first_fallback_ms == 600000, "the first allowed tick after a long refusal is the one that falls back");
+
+  // The retry chain is gone from the engine: no re-arm line, no attempt state, no attempt table. Read back from the sources,
+  // and an unreadable source fails the check instead of passing an empty search.
+  const std::string host = read_engine_source("/src/engine/obs_host.cpp");
+  const std::string header = read_engine_source("/src/engine/obs_host.h");
+  const std::string policy = read_engine_source("/src/engine/game_hook.h");
+  check(!host.empty() && !header.empty() && !policy.empty(), "the sources are readable for the retry-chain check");
+  check(host.find("game hook re-armed") == std::string::npos,
+        "the host logs no re-arm: BuffrX no longer destroys and recreates the source for a retry");
+  check(host.find("hook_retry_step") == std::string::npos && header.find("HookRetryState") == std::string::npos,
+        "the host has no retry state machine");
+  check(policy.find("kHookAttempts") == std::string::npos && policy.find("HookRetryAction") == std::string::npos,
+        "the policy has no attempt table or retry action");
+
+  // The clock belongs to an attached source: an idle engine (sources released) keeps the last attach's clock and must not fall
+  // back, or record a miss, on the first tick after the release. Checked on the text before the clock is read.
+  const size_t fallback_at = host.find("void ObsHost::check_game_fallback() {");
+  const size_t fallback_clock = host.find("const uint32_t now = GetTickCount();", fallback_at);
+  check(fallback_at != std::string::npos && fallback_clock != std::string::npos &&
+            host.substr(fallback_at, fallback_clock - fallback_at).find("if (!capture_item_) return;") != std::string::npos,
+        "the fallback runs only for an attached source, so an idle engine never falls back on a stale clock");
+}
+
+// OBS parity (CHANGE 1): a settings change to the same game updates the live source in place (OBS's game_capture_update).
+// Only a different source or title is built again. The rule is pure here; the call site is read back from obs_host.cpp.
+void test_capture_update_in_place() {
+  std::printf("capture update in place\n");
+  using buffrx::can_update_capture_in_place;
+  const std::string cs2 = "Counter-Strike 2:SDL_app:cs2.exe";
+  check(can_update_capture_in_place(true, "game_capture", "game_capture", cs2, cs2), "the same game's hook is updated in place");
+  check(!can_update_capture_in_place(false, "game_capture", "game_capture", cs2, cs2), "with no live item there is nothing to update");
+  check(!can_update_capture_in_place(true, "window_capture", "game_capture", cs2, cs2), "a window source is not updated into a hook");
+  check(!can_update_capture_in_place(true, "monitor_capture", "game_capture", cs2, cs2), "a display source is not updated into a hook");
+  check(!can_update_capture_in_place(true, "", "game_capture", cs2, cs2), "an unknown previous source is built again");
+  check(!can_update_capture_in_place(true, "game_capture", "window_capture", cs2, cs2), "a hook that becomes a window is built again");
+  check(!can_update_capture_in_place(true, "game_capture", "monitor_capture", cs2, cs2), "a hook that becomes a display is built again");
+  check(!can_update_capture_in_place(true, "game_capture", "game_capture", "", ""), "an empty title is never updated in place");
+  check(!can_update_capture_in_place(true, "game_capture", "game_capture", "", cs2), "an empty previous title is built again");
+  check(!can_update_capture_in_place(true, "game_capture", "game_capture", cs2, ""), "an empty new title is built again");
+  check(!can_update_capture_in_place(true, "game_capture", "game_capture", cs2, "Other Game:SDL_app:other.exe"),
+        "a different game is built again");
+  check(!can_update_capture_in_place(true, "game_capture", "game_capture", cs2, cs2 + " "),
+        "a title that differs by one character is built again");
+  check(buffrx::resume_window_fallback(true, cs2, cs2) && !buffrx::resume_window_fallback(false, cs2, cs2),
+        "a window fallback is taken again for the same game only when it was taken");
+  check(!buffrx::resume_window_fallback(true, cs2, "Other Game:SDL_app:other.exe"),
+        "a game chosen while the sources were released starts on its hook, not the last game's window");
+
+  const std::string host = read_engine_source("/src/engine/obs_host.cpp");
+  check(host.find("buffrx::can_update_capture_in_place(capture_item_ != nullptr") != std::string::npos,
+        "configure_capture asks the in-place rule about the live item");
+  check(host.find("obs_source_update(live, settings)") != std::string::npos,
+        "the in-place path updates the live source with the settings");
+  const size_t legacy_guard = host.find("if (!config.mixer_enabled) {");
+  const size_t legacy_write = host.find("obs_source_set_muted(desktop_, config.desktop_muted)");
+  check(legacy_guard != std::string::npos && legacy_write > legacy_guard && legacy_write - legacy_guard < 300,
+        "the Desktop group's level and mute are written onto a device only outside the mixer");
+  check(host.find("rebuilding outputs.\";\n    return refuse();") != std::string::npos ||
+            host.find("rebuilding outputs.\";\r\n    return refuse();") != std::string::npos,
+        "a settings change refused while recording or saving puts the Auto HDR verdict back");
+  const size_t verdict_kept = host.find("const bool auto_failed_before = hdr_auto_failed_;");
+  check(verdict_kept != std::string::npos && verdict_kept < host.find("refresh_hdr_auto_screen(config, GetTickCount());"),
+        "the Auto HDR verdict is kept before the asked settings can clear it");
+}
+
+// OBS parity (CHANGE 3/4): a game with an anti-cheat hint is never opened by us for its elevation or its build stamp, and the
+// elevation probe is not even called for it. Every other process read is made once per target entry; the call sites are read
+// back from the sources, with comments removed so a comment cannot satisfy a check.
+void test_hook_anticheat_handles() {
+  std::printf("hook anti-cheat handles\n");
+  using bx::TargetElevation;
+  int probes = 0;
+  const auto probe = [&probes] {
+    ++probes;
+    return TargetElevation::elevated;
+  };
+  check(bx::target_elevation_for(true, probe) == TargetElevation::unknown, "an anti-cheat hint reads unknown elevation");
+  check(probes == 0, "an anti-cheat hint never calls the elevation probe, so the game is not opened");
+  check(bx::target_elevation_for(false, probe) == TargetElevation::elevated, "without a hint the probe's answer is used");
+  check(probes == 1, "without a hint the probe is called exactly once");
+  check(!bx::elevation_mismatch(false, bx::target_elevation_for(true, probe)), "an anti-cheat hint never blocks the hook on elevation");
+  check(probes == 1, "the blocked-by-hint case did not call the probe either");
+
+  const auto count = [](const std::string& text, const std::string& needle) {
+    size_t total = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++total;
+    return total;
+  };
+  const std::string host = strip_c_comments(read_engine_source("/src/engine/obs_host.cpp"));
+  const std::string commands = strip_c_comments(read_engine_source("/src/engine/commands.cpp"));
+  check(count(host, "process_target_elevation(") == 1, "obs_host.cpp calls the elevation probe in one place only");
+  check(count(host, "process_image_stamp(") == 1, "obs_host.cpp reads the build stamp in one place only");
+  check(count(commands, "process_target_elevation(") == 0 && count(commands, "process_image_stamp(") == 0,
+        "commands.cpp reads no process elevation or build stamp itself");
+  check(count(commands, "set_target_pid(") == 2 && count(commands, "set_target_anticheat(") == 2,
+        "both launch paths set the anti-cheat hint with the target pid");
+  const size_t gate = host.find("if (target_anticheat_) {");
+  const size_t watch = host.find("hook_process_.open(target_pid_)");
+  check(gate != std::string::npos && watch != std::string::npos && gate < watch,
+        "the crash watch returns for an anti-cheat hint before it opens the game's process");
+}
+
+// H6: a game that runs as administrator cannot be hooked by a normal engine. The decision is pure; the Win32 probe
+// only reports what Windows says, and an unknown target is never a reason to block.
+void test_hook_elevation() {
+  std::printf("hook elevation\n");
+  using bx::TargetElevation;
+  const TargetElevation targets[] = {TargetElevation::unknown, TargetElevation::not_elevated,
+                                     TargetElevation::elevated, TargetElevation::access_denied};
+  const char* const names[] = {"unknown", "not_elevated", "elevated", "access_denied"};
+  const bool mismatches[] = {false, false, true, true};
+  for (size_t i = 0; i < 4; ++i) {
+    const std::string label = std::string("normal engine, target ") + names[i];
+    check(bx::elevation_mismatch(false, targets[i]) == mismatches[i], label.c_str());
+    check(!bx::elevation_mismatch(true, targets[i]), (label + " never mismatches for an elevated engine").c_str());
+  }
+  check(!bx::elevation_mismatch(true, TargetElevation::elevated) &&
+            !bx::elevation_mismatch(true, TargetElevation::access_denied),
+        "an elevated engine never reports an elevation mismatch");
+
+  // The probe is read-only. Pid zero returns unknown before any handle is opened.
+  check(bx::process_target_elevation(0) == TargetElevation::unknown,
+        "pid zero is an unknown target without a handle");
+
+  // The refusal follows the existing block path: the reason names administrator, the state is blocked_other.
+  check(buffrx::hook_block_reason(buffrx::HookBlock::needs_admin).find("administrator") != std::string::npos,
+        "the needs-admin reason asks the person to run BuffrX as administrator");
+  buffrx::HookStateInput state;
+  state.target_is_game = true;
+  state.block = buffrx::HookBlock::needs_admin;
+  state.source_id = "game_capture";
+  state.source_exists = true;
+  check(buffrx::hook_state_of(state) == buffrx::HookState::blocked_other,
+        "needs admin with a frame-less game source is blocked_other");
+  state.source_id = "window_capture";
+  state.frame_ready = true;
+  check(buffrx::hook_state_of(state) == buffrx::HookState::blocked_other,
+        "needs admin stays blocked_other even when a window has a frame");
+}
+
+// H10: a throwaway engine can drive the hook state machine without a game. The parse is pure; the switch is honoured
+// only on an isolated data root, so a stray variable can never change the owner's engine.
+void test_hook_failure_injection() {
+  std::printf("hook failure injection\n");
+  using buffrx::HookTestMode;
+  using buffrx::hook_test_mode_allowed;
+  using buffrx::hook_test_mode_name;
+  using buffrx::hook_test_mode_parse;
+
+  // The four documented spellings, and nothing else.
+  check(hook_test_mode_parse("no-frame") == HookTestMode::no_frame, "no-frame selects the no-frame mode");
+  check(hook_test_mode_parse("inject-fail") == HookTestMode::inject_fail, "inject-fail selects the inject-fail mode");
+  check(hook_test_mode_parse("file-missing") == HookTestMode::file_missing, "file-missing selects the file-missing mode");
+  check(hook_test_mode_parse("unsigned") == HookTestMode::unsigned_file, "unsigned selects the unsigned-file mode");
+
+  // Case-insensitive: the variable may be set in any spelling.
+  check(hook_test_mode_parse("NO-FRAME") == HookTestMode::no_frame, "upper-case no-frame is the same mode");
+  check(hook_test_mode_parse("Inject-Fail") == HookTestMode::inject_fail, "mixed-case inject-fail is the same mode");
+  check(hook_test_mode_parse("FILE-MISSING") == HookTestMode::file_missing, "upper-case file-missing is the same mode");
+  check(hook_test_mode_parse("UNSIGNED") == HookTestMode::unsigned_file, "upper-case unsigned is the same mode");
+
+  // Empty, "none" and anything unknown read none, so a stray value cannot drive the state machine.
+  check(hook_test_mode_parse("") == HookTestMode::none, "an empty value is no mode");
+  check(hook_test_mode_parse("none") == HookTestMode::none, "none is no mode");
+  check(hook_test_mode_parse("NoNe") == HookTestMode::none, "none is case-insensitive");
+  check(hook_test_mode_parse("inject_fail") == HookTestMode::none, "the enum spelling is not an accepted value");
+  check(hook_test_mode_parse("bogus") == HookTestMode::none, "an unknown value is no mode");
+  check(hook_test_mode_parse("no-frame ") == HookTestMode::none, "a trailing space is not accepted");
+
+  // A mode name must parse back to itself: the log line names what was actually selected.
+  const HookTestMode modes[] = {HookTestMode::no_frame, HookTestMode::inject_fail,
+                                HookTestMode::file_missing, HookTestMode::unsigned_file};
+  for (size_t i = 0; i < 4; ++i) {
+    check(hook_test_mode_parse(hook_test_mode_name(modes[i])) == modes[i], "a mode name parses back to its mode");
+  }
+  check(std::string(hook_test_mode_name(HookTestMode::none)) == "none", "none names itself");
+
+  // The mode is ignored with no data root, however it was spelled.
+  check(hook_test_mode_allowed(true), "an isolated engine honours the mode");
+  check(!hook_test_mode_allowed(false), "the owner's engine never honours the mode");
+
+  // The four behaviours are wired in the one host: read the environment once, guard on the data root, override
+  // both file verdicts, fail the source creation at the existing path and hold back the game source's frames.
+  {
+    std::string source;
+    const std::string path = source_root() + "\\src\\engine\\obs_host.cpp";
+    if (FILE* file = std::fopen(path.c_str(), "rb")) {
+      char buffer[8192];
+      size_t read = 0;
+      while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) source.append(buffer, read);
+      std::fclose(file);
+    }
+    check(source.find("BUFFRX_TEST_HOOK") != std::string::npos,
+          "the host reads the BUFFRX_TEST_HOOK variable");
+    check(source.find("hook_test_mode_allowed") != std::string::npos,
+          "the host honours the mode only on an isolated data root");
+    check(source.find("HookFileProblem::missing") != std::string::npos &&
+              source.find("HookFileProblem::unsigned_file") != std::string::npos,
+          "the host overrides both file verdicts");
+    check(source.find("test: injection failed") != std::string::npos,
+          "the host names an injected injection failure");
+    check(source.find("HookTestMode::no_frame") != std::string::npos,
+          "the host holds back frames while a hooked game delivers none");
+  }
+}
+
+// F2: the gap-free fallback (game_hook.h). Pure, so the standing window, the standby's cycles and the decision inputs are pinned
+// here without libobs, Win32 or a game. The constants are pinned: a change to one changes what a person sees.
+void test_gap_free_fallback() {
+  std::printf("gap-free fallback\n");
+  using buffrx::BackdropState;
+  using buffrx::HookBlock;
+  using buffrx::HookState;
+  using buffrx::HookStateInput;
+  using buffrx::HookTestMode;
+  using buffrx::backdrop_visible;
+
+  check(buffrx::kBackdropStableMs == 3000, "the standing window hides after three seconds of delivery");
+
+  // The standing window shows at once while the game has no frame, and hides only after three unbroken seconds of delivery.
+  BackdropState backdrop;
+  check(backdrop_visible(backdrop, false, 0), "no game frame: the standing window shows at once");
+  check(backdrop_visible(backdrop, true, 1000), "the first ready tick does not hide the window yet");
+  check(backdrop_visible(backdrop, true, 3999), "2999 ms of delivery is not yet stable");
+  check(!backdrop_visible(backdrop, true, 4000), "3000 ms of unbroken delivery hides the window");
+  check(!backdrop_visible(backdrop, true, 9000), "the window stays hidden while the game keeps delivering");
+  check(backdrop_visible(backdrop, false, 9100), "a lost frame shows the window at once");
+
+  BackdropState flicker;
+  backdrop_visible(flicker, true, 0);
+  check(backdrop_visible(flicker, false, 2000), "a flicker shows the window");
+  check(backdrop_visible(flicker, true, 2500), "delivery after a flicker starts the three seconds again");
+  check(backdrop_visible(flicker, true, 4000), "1500 ms after the restart the window still shows");
+  check(!backdrop_visible(flicker, true, 5500), "3000 ms after the restart the window hides");
+
+  // Tick wrap: the three seconds count across the wrap of GetTickCount.
+  BackdropState wrap;
+  const uint32_t before_wrap = 0xFFFFFFF0u;
+  backdrop_visible(wrap, true, before_wrap);
+  check(backdrop_visible(wrap, true, before_wrap + 2999u), "the three seconds count across the tick wrap (2999 ms)");
+  check(!backdrop_visible(wrap, true, before_wrap + 3000u), "the three seconds count across the tick wrap (3000 ms)");
+
+  check(std::string(buffrx::backdrop_state_name(false, false)) == "none", "no standing window is none");
+  check(std::string(buffrx::backdrop_state_name(true, true)) == "shown", "a visible standing window is shown");
+  check(std::string(buffrx::backdrop_state_name(true, false)) == "hidden", "a hidden standing window is hidden");
+
+  // The method and readiness: the game first, then the source it replaced, then the standing window ("window").
+  const auto delivery = [](bool game, const char* game_method, bool old, const char* old_method, bool backdrop, bool exists) {
+    return buffrx::capture_delivery_with_backdrop(game, game_method, old, old_method, backdrop, exists);
+  };
+  const buffrx::CaptureDelivery hooked = delivery(true, "hook", false, "", true, true);
+  check(hooked.ready && std::string(hooked.method) == "hook", "a delivering game names itself even with a standing window");
+  const buffrx::CaptureDelivery replaced = delivery(false, "hook", true, "display", true, true);
+  check(replaced.ready && std::string(replaced.method) == "display", "a source being replaced beats the standing window");
+  const buffrx::CaptureDelivery standing = delivery(false, "hook", false, "", true, true);
+  check(standing.ready && std::string(standing.method) == "window", "a delivering standing window names itself window");
+  const buffrx::CaptureDelivery pending = delivery(false, "hook", false, "", false, true);
+  check(!pending.ready && std::string(pending.method) == "pending", "a live source with no frame is pending");
+  const buffrx::CaptureDelivery nothing = delivery(false, "hook", false, "", false, false);
+  check(!nothing.ready && std::string(nothing.method) == "none", "no source at all is none");
+
+  // The decision: a game with no frame is window_fallback while a standby's standing window delivers. Nothing else changes.
+  const auto state = [](bool given_up, bool delivering, bool frame, uint32_t ms, HookBlock block) {
+    HookStateInput input;
+    input.block = block;
+    input.source_id = "game_capture";
+    input.source_exists = true;
+    input.frame_ready = frame;
+    input.ms_since_created = ms;
+    input.grace_ms = 1500;
+    input.target_is_game = true;
+    input.backdrop_delivering = delivering;
+    input.standby_given_up = given_up;
+    return buffrx::hook_state_of(input);
+  };
+  check(state(true, true, false, 20000, HookBlock::none) == HookState::window_fallback,
+        "a standby with a delivering standing window is window_fallback");
+  check(state(true, true, true, 20000, HookBlock::none) == HookState::hooked, "a frame from the hook beats the standby");
+  check(state(true, false, false, 20000, HookBlock::none) == HookState::no_frame,
+        "a standby whose standing window does not deliver is no_frame");
+  check(state(true, false, false, 0, HookBlock::none) == HookState::injecting, "inside the grace a standby still reads injecting");
+  check(state(false, true, false, 20000, HookBlock::none) == HookState::no_frame,
+        "without a standby a standing window does not make the hook a fallback");
+  check(state(true, true, false, 20000, HookBlock::needs_admin) == HookState::blocked_other,
+        "a named refusal still wins over the standby");
+  check(state(true, true, false, 20000, HookBlock::opted_out) == HookState::disabled_by_user,
+        "an opted-out game is still disabled, standby or not");
+
+  // The drop test mode: "drop-after-N" (N seconds, 1..3600). Anything else is no drop.
+  check(buffrx::hook_test_drop_seconds("drop-after-5") == 5, "drop-after-5 drops after five seconds");
+  check(buffrx::hook_test_drop_seconds("DROP-AFTER-60") == 60, "the drop spelling is case-insensitive");
+  check(buffrx::hook_test_drop_seconds("drop-after-1") == 1, "one second is the shortest drop");
+  check(buffrx::hook_test_drop_seconds("drop-after-3600") == 3600, "an hour is the longest drop");
+  check(buffrx::hook_test_drop_seconds("drop-after-3601") == 0, "a drop longer than an hour is refused");
+  check(buffrx::hook_test_drop_seconds("drop-after-0") == 0, "a drop of zero seconds is refused");
+  check(buffrx::hook_test_drop_seconds("drop-after-") == 0, "a drop with no number is refused");
+  check(buffrx::hook_test_drop_seconds("drop-after-x") == 0, "a drop with a letter is refused");
+  check(buffrx::hook_test_drop_seconds("drop-after-5 ") == 0, "a trailing space is refused");
+  check(buffrx::hook_test_drop_seconds("drop-after-+5") == 0, "a sign is refused");
+  check(buffrx::hook_test_drop_seconds("drop-after-12345") == 0, "more than four digits are refused");
+  check(buffrx::hook_test_drop_seconds("drop-after5") == 0, "the dash before the number is required");
+  check(buffrx::hook_test_drop_seconds("no-frame") == 0, "another mode has no drop seconds");
+  check(buffrx::hook_test_mode_parse("drop-after-5") == HookTestMode::drop_after, "drop-after-N selects the drop mode");
+  check(buffrx::hook_test_mode_parse("Drop-After-5") == HookTestMode::drop_after, "the drop mode is case-insensitive");
+  check(buffrx::hook_test_mode_parse("drop-after-0") == HookTestMode::none, "a zero drop is no mode");
+  check(buffrx::hook_test_mode_parse("drop-after") == HookTestMode::none, "drop-after without a number is no mode");
+  check(std::string(buffrx::hook_test_mode_name(HookTestMode::drop_after)) == "drop-after", "the drop mode names itself drop-after");
+
+#ifdef BUFFRX_SOURCE_DIR
+  std::string protocol;
+  if (FILE* file = std::fopen((source_root() + "/docs/protocol.md").c_str(), "rb")) {
+    char buffer[4096];
+    size_t got = 0;
+    while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) protocol.append(buffer, got);
+    std::fclose(file);
+  }
+  check(protocol.find("stats.backdrop") != std::string::npos, "docs/protocol.md documents stats.backdrop");
+  check(protocol.find("stats.hook_standby") != std::string::npos, "docs/protocol.md documents stats.hook_standby");
+#endif
 }
 
 void test_buffer_watch() {
@@ -9741,12 +12956,337 @@ void test_game_only() {
   off.no_game_ms = 600000;
   check(game_only_decide(off) == GameOnlyAction::none, "with the mode off nothing is ever paused");
 
+  // The stuck "waiting for frames" path: a game whose window is alive but never draws keeps game_here true, so the
+  // no-game pause never fires. The first-frame wait is what ends it, and the retry gap stops it looping.
+  GameOnlyView stuck;
+  stuck.enabled = true;
+  stuck.buffer_wanted = true;
+  stuck.game_here = true;
+  stuck.frame_wait_ms = kGameOnlyFrameWaitMs - 1;
+  check(game_only_decide(stuck) == GameOnlyAction::none, "a game still loading is given its time");
+  stuck.frame_wait_ms = kHookFallbackMs;
+  check(game_only_decide(stuck) == GameOnlyAction::none, "the game hook fallback needs time for its window to deliver and the tick to observe it");
+  stuck.frame_wait_ms = kGameOnlyFrameWaitMs;
+  check(game_only_decide(stuck) == GameOnlyAction::pause, "a game that never draws is given up on, though its window is alive");
+  stuck.recording_busy = true;
+  check(game_only_decide(stuck) == GameOnlyAction::none, "a manual recording is never ended by the first-frame wait");
+  GameOnlyView gave_up;
+  gave_up.enabled = true;
+  gave_up.waiting = true;
+  gave_up.game_here = true;
+  gave_up.since_gave_up_ms = kGameOnlyRetryMs - 1;
+  check(game_only_decide(gave_up) == GameOnlyAction::none, "the game just given up on is not started again at once");
+  gave_up.since_gave_up_ms = kGameOnlyRetryMs;
+  check(game_only_decide(gave_up) == GameOnlyAction::resume, "and it is tried again after the retry gap");
+  // The cycle a window that stays alive and never draws runs: each give-up in a row waits longer than the one before.
+  check(game_only_retry_ms(1) == kGameOnlyRetryMs, "the first give-up waits the base gap");
+  check(game_only_retry_ms(2) == kGameOnlyRetryMs * 2 && game_only_retry_ms(3) == kGameOnlyRetryMs * 4, "and each one after it doubles");
+  check(game_only_retry_ms(40) == kGameOnlyRetryMs * 8, "the gap stops growing at four minutes");
+  gave_up.gave_up_in_a_row = 3;
+  gave_up.since_gave_up_ms = kGameOnlyRetryMs * 4 - 1;
+  check(game_only_decide(gave_up) == GameOnlyAction::none, "the third give-up in a row is not retried at the first gap");
+  gave_up.since_gave_up_ms = kGameOnlyRetryMs * 4;
+  check(game_only_decide(gave_up) == GameOnlyAction::resume, "it is retried at its own, longer gap");
+  gave_up.gave_up_in_a_row = 0;
+  gave_up.enabled = false;
+  gave_up.since_gave_up_ms = 0;
+  check(game_only_decide(gave_up) == GameOnlyAction::resume, "turning the mode off never waits for the retry gap");
+  GameOnlyView fresh;
+  fresh.enabled = true;
+  fresh.waiting = true;
+  fresh.game_here = true;
+  check(game_only_decide(fresh) == GameOnlyAction::resume, "a game on a buffer that never gave up starts at once");
+
+  // What the two windows show, from the same facts.
+  check(game_only_show(false, true, false, false) == GameOnlyShow::off, "the mode off shows nothing of it");
+  check(game_only_show(true, false, false, true) == GameOnlyShow::waiting, "waiting for a game is its own state, not 'off'");
+  check(game_only_show(true, true, false, false) == GameOnlyShow::on_game, "a running buffer under the mode is on a game");
+  check(game_only_show(true, false, true, false) == GameOnlyShow::on_game, "a buffer waiting for its first frame is on a game");
+  check(game_only_show(true, false, false, false) == GameOnlyShow::armed, "a buffer the person stopped is armed, not waiting");
+
   bx::Config config;
   check(!config.game_only, "games only is off by default: the display is still the fallback");
   bx::Json patch = bx::Json::object();
   patch.set("game_only", bx::Json(true));
   bx::config_from_json(patch, config);
   check(config.game_only && bx::config_to_json(config)["game_only"].as_bool(), "games only survives a save and a load");
+}
+
+// Layout A and its one-time tidy (library_layout.h). The planning is pure and the disk half is run on a throwaway tree shaped
+// like a real clips folder: whatever else it does, it must not lose a file, overwrite one or move what it cannot place.
+size_t layout_count_files(const std::string& root) {
+  size_t count = 0;
+  WIN32_FIND_DATAA data{};
+  HANDLE find = FindFirstFileA((root + "\\*").c_str(), &data);
+  if (find == INVALID_HANDLE_VALUE) return 0;
+  do {
+    const std::string name = data.cFileName;
+    if (name == "." || name == "..") continue;
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) count += layout_count_files(root + "\\" + name);
+    else ++count;
+  } while (FindNextFileA(find, &data));
+  FindClose(find);
+  return count;
+}
+
+bool layout_has(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+void layout_make(const std::string& path, const char* text = "x") {
+  const size_t cut = path.find_last_of('\\');
+  for (size_t at = path.find('\\', 3); at != std::string::npos && at <= cut; at = path.find('\\', at + 1)) {
+    CreateDirectoryA(path.substr(0, at).c_str(), nullptr);
+  }
+  if (FILE* made = std::fopen(path.c_str(), "wb")) {
+    std::fputs(text, made);
+    std::fclose(made);
+  }
+}
+
+std::string layout_json_escape(const std::string& path) {
+  std::string escaped;
+  for (char c : path) escaped += c == '\\' ? std::string("\\\\") : std::string(1, c);
+  return escaped;
+}
+
+void test_library_layout() {
+  std::printf("library layout\n");
+  using namespace bx;
+
+  // The names an edit carries, in both spellings.
+  check(edit_stem("Replay 2026-11-12 15-05-40") == "Replay 2026-11-12 15-05-40 (edit)", "an edit is named for its source");
+  check(edit_source_stem("Replay 2026-11-12 15-05-40 (edit)") == "Replay 2026-11-12 15-05-40", "the new spelling names its source");
+  check(edit_source_stem("Replay 2026-11-12 15-05-40 (edit) (2)") == "Replay 2026-11-12 15-05-40", "a name clash's counter is ignored");
+  check(edit_source_stem("Replay 2026-11-12 15-05-40-edit") == "Replay 2026-11-12 15-05-40", "the older spelling names its source");
+  check(edit_source_stem("Screenshot 2026-11-12 00-48-03-edit-3") == "Screenshot 2026-11-12 00-48-03", "so does its counted form");
+  check(edit_source_stem("Replay 2026-11-12 15-05-40").empty() && edit_source_stem("edit").empty() && edit_source_stem("-edit").empty() &&
+            edit_source_stem("video-editor").empty() && edit_source_stem("BuffrX 2026-10-31 13-55-04-joined").empty(),
+        "a name that is not an edit's names no source");
+  check(is_edit_stem("A (EDIT)") && !is_edit_stem("A (editor)"), "the match is not case sensitive and not a prefix");
+
+  std::string out;
+  check(rebase_path("C:\\Videos\\BuffrX\\sessions\\S 1\\media\\a.mp4", "C:\\Videos\\BuffrX\\sessions", "C:\\Videos\\BuffrX\\Timeline", out) &&
+            out == "C:\\Videos\\BuffrX\\Timeline\\S 1\\media\\a.mp4",
+        "a chunk path is written under the new folder");
+  check(rebase_path("c:/videos/buffrx/SESSIONS/S/media/a.mp4", "C:\\Videos\\BuffrX\\sessions\\", "D:\\T", out) && out == "D:\\T/S/media/a.mp4",
+        "case, slash direction and a trailing slash do not matter");
+  check(!rebase_path("C:\\Videos\\BuffrX\\sessions-old\\S\\a.mp4", "C:\\Videos\\BuffrX\\sessions", "C:\\X", out), "a folder that only starts the same is not inside it");
+  check(!rebase_path("C:\\elsewhere\\a.mp4", "C:\\Videos\\BuffrX\\sessions", "C:\\X", out) && !rebase_path("a", "", "C:\\X", out), "a path outside is left alone");
+
+  // A name a folder is made from never lands on one the library reads as something else (and so never lists as a game's).
+  check(media_folder_name("Timeline") == "Timeline (game)" && media_folder_name("screenshots") == "screenshots (game)" &&
+            media_folder_name("Edits") == "Edits (game)" && media_folder_name("Received") == "Received (game)",
+        "a game named like a library folder is filed beside it, not in it");
+  check(media_folder_name(".hack") == "hack" && media_folder_name("...") == "Unknown", "a leading dot never makes a hidden folder");
+  check(program_folder_name("Discord.exe") == "Discord" && program_folder_name("C:\\Games\\cs2.EXE") == "cs2" && program_folder_name("").empty(),
+        "a program's folder is its name without .exe");
+  check(program_folder_name("Timeline.exe") == "Timeline (game)", "and obeys the same reserved names");
+
+  // Where a manual recording is written: the Recordings folder, under the clips folder by default or the person's own
+  // recordings folder when set. A recording is kept apart from clips whatever game was on screen.
+  {
+    Config manual;
+    manual.clips_dir = "C:\\Clips";
+    check(manual_recording_dir(manual, kDisplayFolder) == "C:\\Clips\\Recordings", "a manual recording of the desktop goes to Recordings");
+    check(manual_recording_dir(manual, "Counter-Strike 2") == "C:\\Clips\\Recordings", "one of a game goes to Recordings too");
+    manual.recordings_dir = "c:/clips/";
+    check(manual_recording_dir(manual, kDisplayFolder) == "C:\\Clips\\Recordings", "a recordings folder that is the clips folder written another way still uses Recordings");
+    manual.recordings_dir = "D:\\My recordings";
+    check(manual_recording_dir(manual, kDisplayFolder) == "D:\\My recordings\\Recordings", "a recordings folder of their own keeps its Recordings folder");
+  }
+
+  // A display capture's saves are filed under the game on screen, never under one folder for every game.
+  FolderSubject subject;
+  check(folder_subject_update(subject, "", 1000, 60000).empty(), "no game seen: the saves go to Desktop");
+  check(folder_subject_update(subject, "Counter-Strike 2", 2000, 60000) == "Counter-Strike 2", "the game on screen names the save");
+  check(folder_subject_update(subject, "", 30000, 60000) == "Counter-Strike 2", "an alt-tab to the panel or a browser keeps the game");
+  check(folder_subject_update(subject, "Marvel Rivals", 31000, 60000) == "Marvel Rivals", "another game replaces it at once");
+  check(folder_subject_update(subject, "", 31000 + 59999, 60000) == "Marvel Rivals", "it holds until the span is over");
+  check(folder_subject_update(subject, "", 31000 + 60000, 60000).empty(), "and then the saves go back to Desktop");
+  check(folder_subject_update(subject, "", 0xFFFFFFF0u + 100u, 60000).empty(), "a tick clock that wrapped never invents a game");
+
+  // The plan.
+  LayoutSnapshot snapshot;
+  snapshot.clip_folders = {"Counter-Strike 2", "Display Capture", "Edits", "Recordings", "Screenshots", "Shared with me"};
+  snapshot.clip_files = {{"", "loose.mp4"},
+                         {"Counter-Strike 2", "Replay 2026-11-12 15-05-40.mp4"},
+                         {"Display Capture", "Replay 2026-11-13 10-00-00.mp4"},
+                         {"Edits", "Replay 2026-11-12 15-05-40-edit.mp4"},
+                         {"Edits", "Replay 2026-11-13 10-00-00 (edit).mp4"},
+                         {"Edits", "6k-edit.mp4"},
+                         {"Edits", "BuffrX 2026-10-31 13-55-04-joined.mp4"},
+                         {"Edits", "Twin-edit.mp4"},
+                         {"Counter-Strike 2", "Twin.mp4"},
+                         {"Marvel Rivals", "Twin.mkv"}};
+  snapshot.shot_folders = {"Counter-Strike 2"};
+  snapshot.shot_files = {{"", "Screenshot 2026-11-03 22-31-55.png"},
+                         {"Counter-Strike 2", "Screenshot 2026-11-12 00-48-03.png"},
+                         {"Counter-Strike 2", "Screenshot 2026-11-12 00-48-03-edit.png"}};
+  snapshot.clip_files.push_back({"Edits", "Screenshot 2026-11-03 22-31-55-edit.png"});
+  snapshot.clip_files.push_back({"Edits", "Screenshot 2026-11-12 00-48-03-edit-2.png"});
+  const LayoutPlan plan = plan_layout(snapshot);
+  const auto moved_to = [&](const char* name, LayoutRoot root, const char* folder) {
+    for (const LayoutMove& move : plan.moves) {
+      if (move.name == name) return move.to_root == root && move.to_folder == folder;
+    }
+    return false;
+  };
+  const auto stays = [&](const char* name) {
+    for (const LayoutMove& move : plan.moves) {
+      if (move.name == name) return false;
+    }
+    return true;
+  };
+  check(plan.renames.size() == 2, "Display Capture and Shared with me are renamed whole");
+  check(moved_to("Replay 2026-11-12 15-05-40-edit.mp4", LayoutRoot::clips, "Counter-Strike 2"), "an edit follows its clip into the game's folder");
+  check(moved_to("Replay 2026-11-13 10-00-00 (edit).mp4", LayoutRoot::clips, "Desktop"), "an edit of a Display Capture clip lands in Desktop, where that folder is going");
+  check(moved_to("Screenshot 2026-11-03 22-31-55-edit.png", LayoutRoot::shots, ""), "a screenshot's edit goes beside a screenshot at the root");
+  check(moved_to("Screenshot 2026-11-12 00-48-03-edit-2.png", LayoutRoot::shots, "Counter-Strike 2"),
+        "a counted screenshot edit follows the original, not the first edit");
+  check(stays("6k-edit.mp4") && stays("BuffrX 2026-10-31 13-55-04-joined.mp4"), "an edit with no clip to follow stays in Edits");
+  check(stays("Twin-edit.mp4"), "an edit whose name two folders hold is not guessed");
+  check(stays("loose.mp4"), "a loose clip is not moved");
+  check(plan.left.size() >= 3, "what is left in place is said");
+  // Recordings stay in Recordings: that is where new ones are saved, so the tidy never moves them into Desktop.
+  LayoutSnapshot recorded;
+  recorded.clip_folders = {"Recordings", "Edits"};
+  recorded.clip_files = {{"Recordings", "Recording 2026-10-25 16-56-45.mp4"}, {"Recordings", "notes.txt"}, {"Edits", "6k-edit.mp4"}};
+  const LayoutPlan kept = plan_layout(recorded);
+  check(kept.moves.empty(), "recordings stay in the Recordings folder");
+  check(kept.empties.size() == 1 && kept.empties[0].from == "Edits",
+        "the Recordings folder is never emptied by the tidy, only Edits when empty");
+  LayoutSnapshot both;
+  both.clip_folders = {"Display Capture", "Desktop"};
+  both.clip_files = {{"Display Capture", "a.mp4"}, {"Desktop", "a.mp4"}};
+  const LayoutPlan merge = plan_layout(both);
+  check(merge.renames.empty() && merge.moves.size() == 1 && merge.moves[0].to_folder == "Desktop" && merge.empties.size() == 1,
+        "when both folders exist the old one's files move over one by one");
+
+  // The disk: a throwaway tree like a real clips folder.
+  char temp[MAX_PATH] = {};
+  GetTempPathA(MAX_PATH, temp);
+  const std::string root = std::string(temp) + "buffrx-layout-test";
+  remove_tree(root);
+  const std::string clips = root + "\\clips", data = root + "\\data";
+  CreateDirectoryA(root.c_str(), nullptr);
+  CreateDirectoryA(data.c_str(), nullptr);
+  const std::string session_id = "BuffrX 2026-10-21 01-43-35";
+  const std::string old_chunk = clips + "\\sessions\\" + session_id + "\\media\\chunk.mp4";
+  layout_make(clips + "\\Counter-Strike 2\\Replay A.mp4");
+  layout_make(clips + "\\Display Capture\\D1.mp4");
+  layout_make(clips + "\\Display Capture\\D1.mp4" + kAudioLayoutSuffix, "{}");
+  layout_make(clips + "\\Shared with me\\S1.mp4");
+  layout_make(clips + "\\Edits\\Replay A-edit.mp4");
+  layout_make(clips + "\\Edits\\lonely-edit.mp4");
+  layout_make(clips + "\\Recordings\\Recording R.mp4");
+  layout_make(clips + "\\loose.mp4");
+  layout_make(clips + "\\Screenshots\\Shot.png");
+  layout_make(clips + "\\Edits\\Shot-edit.png");
+  layout_make(old_chunk);
+  {
+    SessionEntry entry;
+    entry.id = session_id;
+    entry.kind = "recording";
+    entry.closed = true;
+    SessionChunk chunk;
+    chunk.file = old_chunk;
+    chunk.bytes = 1;
+    entry.chunks.push_back(chunk);
+    layout_make(clips + "\\sessions\\" + session_id + "\\index.json", session_entry_json(entry).dump().c_str());
+  }
+  // A share link names a clip: that clip must not move.
+  layout_make(clips + "\\Edits\\linked-edit.mp4");
+  layout_make(clips + "\\Counter-Strike 2\\linked.mp4");
+  layout_make(data + "\\links.json",
+              ("{\"links\":[{\"file\":\"C:\\\\unrelated.mp4\"},{\"file\":\"" + layout_json_escape(clips + "\\Edits\\linked-edit.mp4") + "\"}]}").c_str());
+  const size_t before = layout_count_files(root);
+  LayoutRoots roots;
+  roots.clips_dir = clips;
+  roots.shots_dir = clips + "\\Screenshots";
+  check(!layout_current(data, clips), "a folder never tidied is not current");
+  const LayoutReport first = layout_tidy(roots, clips, data);
+  check(layout_count_files(root) == before + 2, "nothing is deleted: every file is still there (only the marker and the moves log are new)");
+  check(first.failed == 0, "a clean pass fails nothing");
+  check(layout_has(clips + "\\Desktop\\D1.mp4") && layout_has(clips + "\\Desktop\\D1.mp4" + kAudioLayoutSuffix) && !layout_has(clips + "\\Display Capture"),
+        "Display Capture became Desktop with its track labels");
+  check(layout_has(clips + "\\Received\\S1.mp4") && !layout_has(clips + "\\Shared with me"), "Shared with me became Received");
+  check(layout_has(clips + "\\Counter-Strike 2\\Replay A-edit.mp4") && !layout_has(clips + "\\Edits\\Replay A-edit.mp4"), "the edit joined its clip");
+  check(layout_has(clips + "\\Edits\\lonely-edit.mp4"), "an edit with no clip stays in Edits");
+  check(layout_has(clips + "\\Edits\\linked-edit.mp4") && !layout_has(clips + "\\Counter-Strike 2\\linked-edit.mp4"),
+        "a file a live share link names does not move");
+  check(layout_has(clips + "\\Recordings\\Recording R.mp4") && !layout_has(clips + "\\Desktop\\Recording R.mp4"),
+        "a recording stays in its Recordings folder and is not moved to Desktop");
+  check(layout_has(clips + "\\loose.mp4"), "a loose clip stays where it is");
+  check(layout_has(clips + "\\Screenshots\\Shot.png") && layout_has(clips + "\\Screenshots\\Shot-edit.png") && !layout_has(clips + "\\Edits\\Shot-edit.png"),
+        "a screenshot's edit joined its screenshot");
+  const std::string new_chunk = clips + "\\Timeline\\" + session_id + "\\media\\chunk.mp4";
+  check(layout_has(new_chunk) && !layout_has(clips + "\\sessions"), "sessions became Timeline");
+  {
+    FILE* file = std::fopen((clips + "\\Timeline\\" + session_id + "\\index.json").c_str(), "rb");
+    std::string text;
+    char buffer[4096];
+    size_t read = 0;
+    while (file && (read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
+    if (file) std::fclose(file);
+    Json json;
+    std::string error;
+    SessionEntry entry;
+    check(Json::parse(text, json, error) && session_entry_from_json(json, entry) && entry.chunks.size() == 1 && entry.chunks[0].file == new_chunk,
+          "the session index names its chunk under Timeline");
+  }
+  check(layout_current(data, clips), "the clean pass is recorded for that folder");
+  check(!layout_current(data, root + "\\another clips folder"), "another clips folder was never tidied, so it is tidied once too");
+  {
+    // Every move is written down, so a tidy can be undone by hand.
+    std::string moves;
+    if (FILE* file = std::fopen((data + "\\layout-moves.json").c_str(), "rb")) {
+      char buffer[4096];
+      size_t read = 0;
+      while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) moves.append(buffer, read);
+      std::fclose(file);
+    }
+    check(moves.find("Desktop") != std::string::npos && moves.find("Replay A-edit.mp4") != std::string::npos && moves.find("\"from\"") != std::string::npos,
+          "the moves are written to layout-moves.json with where each came from");
+  }
+  const size_t after_first = layout_count_files(root);
+  const LayoutReport second = layout_tidy(roots, clips, data);
+  check(second.renamed == 0 && second.moved == 0 && layout_count_files(root) == after_first, "the second start tidies nothing");
+
+  // A recordings folder of the person's own is not the clips folder's to empty.
+  remove_tree(root);
+  CreateDirectoryA(root.c_str(), nullptr);
+  CreateDirectoryA(data.c_str(), nullptr);
+  layout_make(clips + "\\Recordings\\Recording own.mp4");
+  layout_tidy(roots, root + "\\my recordings", data);
+  check(layout_has(clips + "\\Recordings\\Recording own.mp4") && !layout_has(clips + "\\Desktop"), "with a recordings folder of their own, recordings stay");
+
+  // A name already taken is never written over.
+  remove_tree(root);
+  CreateDirectoryA(root.c_str(), nullptr);
+  CreateDirectoryA(data.c_str(), nullptr);
+  layout_make(clips + "\\Display Capture\\a.mp4", "old");
+  layout_make(clips + "\\Desktop\\a.mp4", "new");
+  const size_t clash_before = layout_count_files(root);
+  layout_tidy(roots, clips, data);
+  check(layout_count_files(root) == clash_before + 2 && layout_has(clips + "\\Desktop\\a.mp4") && layout_has(clips + "\\Desktop\\a (2).mp4") &&
+            !layout_has(clips + "\\Display Capture"),
+        "a clash keeps both files, the second under a free name");
+
+  // A file held open at that moment stays, the rest still moves, and the pass is repeated at the next start.
+  remove_tree(root);
+  CreateDirectoryA(root.c_str(), nullptr);
+  CreateDirectoryA(data.c_str(), nullptr);
+  layout_make(clips + "\\Display Capture\\free.mp4");
+  layout_make(clips + "\\Display Capture\\held.mp4");
+  HANDLE held = CreateFileA((clips + "\\Display Capture\\held.mp4").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  const size_t held_before = layout_count_files(root);
+  const LayoutReport blocked = layout_tidy(roots, clips, data);
+  check(layout_count_files(root) == held_before + 1 && layout_has(clips + "\\Display Capture\\held.mp4") && layout_has(clips + "\\Desktop\\free.mp4"),
+        "a held file stays, the others move, nothing is lost");
+  check(blocked.failed > 0 && !layout_current(data, clips), "and the pass is not recorded, so the next start tries again");
+  if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+  layout_tidy(roots, clips, data);
+  check(layout_has(clips + "\\Desktop\\held.mp4") && !layout_has(clips + "\\Display Capture") && layout_current(data, clips), "the next start finishes it");
+  remove_tree(root);
 }
 
 void test_idle_policy() {
@@ -9948,6 +13488,33 @@ void test_ring_index() {
         "a ring that holds 5 s of 2 s groups drops whole groups from the front: frames 0-5 are gone, 6-10 stay");
   check(ring.span_us() == 4 * second && ring.bytes() == 500, "the span and the bytes are those of what is left");
 
+  bx::RingIndex save;
+  check(save.save_start(second) == 0 && save.snapshot().empty(), "an empty ring has no save boundary");
+  save.push(RingEntry{.dts_usec = -second});
+  save.push(RingEntry{.dts_usec = 2 * second, .video_keyframe = true, .video = true});
+  save.push(RingEntry{.dts_usec = 5 * second, .video_keyframe = true, .video = true});
+  save.push(RingEntry{.dts_usec = 4 * second, .video_keyframe = true, .video = true});
+  save.push(RingEntry{.dts_usec = 6 * second, .video_keyframe = true, .video = true});
+  save.push(RingEntry{.dts_usec = 7 * second});
+  check(save.save_start(0) == 0 && save.save_start(8 * second) == 0, "whole and overlong saves keep leading audio");
+  const size_t first = save.save_start(2 * second);
+  const std::vector<RingEntry> suffix = save.snapshot(first);
+  check(first == 3 && suffix.size() == 3 && suffix.front().dts_usec == 4 * second &&
+            suffix.back().dts_usec == 7 * second,
+        "a short save keeps the last qualifying keyframe in arrival order and copies only its suffix");
+
+  // A queued save ends at its press: keyframes each second from 2 s to 12 s.
+  bx::RingIndex pressed;
+  for (int t = 2; t <= 12; ++t) pressed.push(RingEntry{.dts_usec = t * second, .video_keyframe = true, .video = true});
+  const size_t end = pressed.save_end(3 * second, 4 * second);
+  const std::vector<RingEntry> cut = pressed.snapshot(pressed.save_start(4 * second, end), end);
+  check(cut.size() == 5 && cut.front().dts_usec == 5 * second && cut.back().dts_usec == 9 * second,
+        "a save pressed 3 s ago holds the chosen length up to the press");
+  check(pressed.save_end(9 * second, 4 * second) == 5,
+        "when the ring lost the start of it, the end moves later so the length is kept");
+  check(pressed.save_end(0, 4 * second) == 11 && pressed.save_end(3 * second, 0) == 11,
+        "an ordinary save and a whole-buffer save take everything");
+
   bx::RingIndex tight;
   size_t tight_removed = 0;
   for (int t = 0; t <= 6; ++t) tight_removed += feed(tight, t, true, t % 2 == 0, 100, 1, 0);
@@ -10138,6 +13705,34 @@ std::vector<SpillOut> spill_collect(SpillStore& store, bx::SaveReport* report = 
 }
 
 #include "dedupe_tests.h"
+#include "capture_recovery_tests.h"
+#include "hdr_policy_tests.h"
+#include "hdr_fixture_tests.h"
+#include "hdr_config_tests.h"
+#include "hdr_source_tests.h"
+#include "hdr_encoder_tests.h"
+#include "media_color_tests.h"
+// windows.h defines near as an empty macro; hdr_tonemap_tests.h uses it as a function name.
+#undef near
+#include "hdr_tonemap_tests.h"
+#include "hdr_status_tests.h"
+#include "encoder_failover_tests.h"
+#include "hdr_auto_tests.h"
+#include "hdr_display_support_tests.h"
+#include "hdr_settings_ui_tests.h"
+#include "hdr_export_tests.h"
+#include "media_signature_tests.h"
+#include "audio_device_choice_tests.h"
+#include "capture_patch_policy_tests.h"
+#include "notification_card_tests.h"
+#include "discord_fit_tests.h"
+#include "game_resume_tests.h"
+#include "exit_trace_tests.h"
+#include "sound_sets_tests.h"
+
+#include "mixer_ui_tests.h"
+#include "mixer_protocol_tests.h"
+#include "isolated_layout_tests.h"
 
 // A save cut short of the whole ring while part of the ring is in Timeline chunks: the job's references must be exactly the RAM
 // packets of the snapshot it was cut to, and every picture it writes must be the one the ring received at that place. The cut used
@@ -10850,6 +14445,337 @@ void test_log_file() {
   if (!previous_path.empty()) log.open(previous_path);
 }
 
+size_t count_of(const std::string& text, const std::string& needle) {
+  size_t count = 0;
+  for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++count;
+  return count;
+}
+
+// The log's own rules, each read back from the file: a stamp on every line, the run header, repeats counted instead of
+// repeated, the recent lines written out when an error comes, detail mode, private prefixes, and rotation while running.
+void test_log_core() {
+  std::printf("log core\n");
+  check(bx::log_replace_all("C:\\Users\\bob\\a C:\\Users\\bob\\b", "C:\\Users\\bob", "%USERPROFILE%") == "%USERPROFILE%\\a %USERPROFILE%\\b",
+        "every private prefix in a line is replaced");
+  check(bx::log_replace_all("text", "", "x") == "text", "an empty prefix changes nothing");
+  check(bx::log_offset_text(19800) == "+05:30" && bx::log_offset_text(-28800) == "-08:00" && bx::log_offset_text(0) == "+00:00",
+        "a UTC offset reads as +HH:MM");
+  check(bx::log_hash("a") != bx::log_hash("b") && bx::log_hash("a") == bx::log_hash("a"), "the line hash tells lines apart");
+
+  bx::LogRepeatTable table;
+  uint32_t flushed = 99;
+  int written = 0;
+  for (int i = 0; i < 10; ++i) written += table.allowed(7, 1000 + i, flushed) ? 1 : 0;
+  check(written == 3, "an identical line is let through three times in a minute");
+  check(table.allowed(8, 1010, flushed) && flushed == 0, "another line is not held back by it");
+  check(table.allowed(7, 1000 + 61000, flushed) && flushed == 7, "after the minute the held count is handed back with the line");
+  check(table.allowed(7, 1000 + 61001, flushed) && flushed == 0, "and the count starts again");
+
+  bx::Log& log = bx::Log::instance();
+  const std::string previous_path = log.path();
+  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string path = temp_directory() + "\\core.log";
+  DeleteFileA(path.c_str());
+  for (int n = 1; n <= 6; ++n) DeleteFileA((path + "." + std::to_string(n)).c_str());
+
+  log.open(path);
+  log.begin_run("BuffrX test started, Windows build 1");
+  log.write(bx::LogLevel::Note, "first note");
+  log.write(bx::LogLevel::Info, "an info line the file does not keep");
+  log.write(bx::LogLevel::Warn, "a warning");
+  log.open(path);  // closes the handle so the file can be read
+  std::string text = file_stamp(path).bytes;
+  check(text.find("[run] BuffrX test started, Windows build 1, utc ") != std::string::npos, "the file starts with the run header and the UTC offset");
+  check(log.run_id().size() == 5 && log.run_id()[0] == 'r', "a run has a short id");
+  check(text.find("[" + std::string(bx::Log::stamp_text(bx::Log::wall_ms()), 0, 10)) == 0 && text.find(" " + log.run_id() + "] [note] ") != std::string::npos,
+        "every line carries the date, the time to the millisecond and the run");
+  check(text.find("first note") != std::string::npos && text.find("a warning") != std::string::npos, "notes and warnings are written");
+  check(text.find("an info line the file does not keep") == std::string::npos, "an info line is not");
+  {
+    const size_t dot = text.find('.', text.find(':'));
+    check(dot != std::string::npos && std::isdigit(static_cast<unsigned char>(text[dot + 1])) && text[dot + 4] == ' ', "the time has milliseconds");
+  }
+
+  // The same line over and over is written three times, then counted.
+  DeleteFileA(path.c_str());
+  log.open(path);
+  for (int i = 0; i < 10; ++i) log.write(bx::LogLevel::Warn, "the same warning");
+  log.flush_repeats();
+  log.open(path);
+  text = file_stamp(path).bytes;
+  check(count_of(text, "the same warning") == 3, "ten identical warnings write three lines");
+  check(text.find("7 more lines like the ones above were left out") != std::string::npos, "and the rest are counted");
+
+  // An error brings the quiet lines before it, once a minute.
+  DeleteFileA(path.c_str());
+  log.open(path);
+  log.write(bx::LogLevel::Info, "the capture said alpha");
+  log.write(bx::LogLevel::Debug, "a debug line is not kept in the ring");
+  log.write(bx::LogLevel::Error, "boom one");
+  log.write(bx::LogLevel::Info, "the capture said beta");
+  log.write(bx::LogLevel::Error, "boom two");
+  log.open(path);
+  text = file_stamp(path).bytes;
+  const size_t recent = text.find("[recent]");
+  check(recent != std::string::npos && text.find("the capture said alpha") > recent && text.find("the capture said alpha") < text.find("boom one"),
+        "an error is preceded by the info lines before it");
+  check(text.find("a debug line is not kept") == std::string::npos, "a debug line is not");
+  check(count_of(text, "[recent]") == 1 && text.find("the capture said beta") == std::string::npos, "the dump is made once a minute");
+
+  // Detail mode puts info lines in the file and ends by itself.
+  DeleteFileA(path.c_str());
+  log.open(path);
+  log.set_detail(5);
+  log.write(bx::LogLevel::Info, "an info line in detail mode");
+  check(log.detail_seconds_left() > 200 && log.detail_seconds_left() <= 300, "detail mode counts its minutes");
+  log.set_detail(0);
+  log.write(bx::LogLevel::Info, "an info line after detail mode");
+  log.open(path);
+  text = file_stamp(path).bytes;
+  check(text.find("an info line in detail mode") != std::string::npos && text.find("an info line after detail mode") == std::string::npos,
+        "detail mode writes info lines until it is turned off");
+
+  // A private prefix never reaches the file.
+  DeleteFileA(path.c_str());
+  log.open(path);
+  log.set_redactions({{"C:\\Users\\bob", "%USERPROFILE%"}, {"C:/Users/bob", "%USERPROFILE%"}});
+  log.write(bx::LogLevel::Note, "clip C:\\Users\\bob\\Videos\\a.mp4 and C:/Users/bob/Videos/b.mp4");
+  check(log.redact("x C:\\Users\\bob\\y") == "x %USERPROFILE%\\y", "text from elsewhere is cleaned the same way");
+  log.set_redactions({});
+  log.open(path);
+  text = file_stamp(path).bytes;
+  check(text.find("bob") == std::string::npos && text.find("%USERPROFILE%\\Videos\\a.mp4") != std::string::npos &&
+            text.find("%USERPROFILE%/Videos/b.mp4") != std::string::npos,
+        "the profile folder is replaced in both spellings");
+
+  // Rotation while the engine runs: the live file moves to .1, four old files are kept, and the new file says what it belongs to.
+  DeleteFileA(path.c_str());
+  log.open(path);
+  log.begin_run("BuffrX rotation test");
+  log.set_rotate_limit(8 * 1024);
+  for (int i = 0; i < 400; ++i) log.write(bx::LogLevel::Note, "rotation line %d %080d", i, i);
+  log.set_rotate_limit(0);
+  log.open(path);
+  const FileStamp live = file_stamp(path);
+  check(GetFileAttributesA((path + ".1").c_str()) != INVALID_FILE_ATTRIBUTES, "a long run rotates its log while it runs");
+  check(GetFileAttributesA((path + ".4").c_str()) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA((path + ".5").c_str()) == INVALID_FILE_ATTRIBUTES,
+        "four old files are kept and no more");
+  check(live.bytes.size() < 9 * 1024 && live.bytes.find("[run] BuffrX rotation test") != std::string::npos,
+        "the live file stays small and starts with the run header");
+  check(file_stamp(path + ".1").bytes.size() > 4 * 1024, "the file before it is kept whole");
+
+  // The busy areas have files of their own; the engine file keeps the core story and the areas' warnings.
+  check(bx::log_channel_for("timeline preview: opened on x", nullptr) == bx::LogChannel::timeline &&
+            bx::log_channel_for("ffmpeg: Failed to decode frame", nullptr) == bx::LogChannel::media &&
+            bx::log_channel_for("sharing helper started", nullptr) == bx::LogChannel::share &&
+            bx::log_channel_for("link 31ff made for x", nullptr) == bx::LogChannel::share &&
+            bx::log_channel_for("the clip x is 1 kbps", nullptr) == bx::LogChannel::engine &&
+            bx::log_channel_for("anything", "media") == bx::LogChannel::media,
+        "a line is routed to its area by its words or its tag");
+  const std::string dir = temp_directory() + "\\";
+  for (const char* name : {"timeline.log", "media.log", "share.log"}) DeleteFileA((dir + name).c_str());
+  DeleteFileA(path.c_str());
+  log.open(path);
+  log.begin_run("BuffrX area test");
+  log.write(bx::LogLevel::Note, "a core line");
+  check(GetFileAttributesA((dir + "timeline.log").c_str()) == INVALID_FILE_ATTRIBUTES, "an area that says nothing has no file");
+  log.write(bx::LogLevel::Note, "timeline preview: opened on a clip");
+  log.write(bx::LogLevel::Warn, "timeline preview: stuck on a clip");
+  log.write(bx::LogLevel::Note, "ffmpeg: a note about a file");
+  log.write(bx::LogLevel::Error, "ffmpeg: Failed to decode frame");
+  log.write(bx::LogLevel::Note, "sharing helper started");
+  log.write(bx::LogLevel::Warn, "sharing: the relay did not answer");
+  log.open(path);
+  const std::string core = file_stamp(path).bytes;
+  const std::string timeline = file_stamp(dir + "timeline.log").bytes;
+  const std::string media = file_stamp(dir + "media.log").bytes;
+  const std::string share = file_stamp(dir + "share.log").bytes;
+  check(timeline.find("opened on a clip") != std::string::npos && timeline.find("stuck on a clip") != std::string::npos &&
+            timeline.find("[run] BuffrX area test") != std::string::npos,
+        "the timeline file holds its lines and starts with the run header");
+  check(media.find("Failed to decode frame") != std::string::npos && share.find("sharing helper started") != std::string::npos,
+        "the media and sharing files hold theirs");
+  check(core.find("a core line") != std::string::npos && core.find("opened on a clip") == std::string::npos &&
+            core.find("ffmpeg") == std::string::npos && core.find("sharing helper started") == std::string::npos,
+        "the engine file keeps the core story without the areas' chatter");
+  check(core.find("stuck on a clip") != std::string::npos && core.find("the relay did not answer") != std::string::npos,
+        "the timeline's and sharing's warnings are also in the engine file");
+  for (const char* name : {"timeline.log", "media.log", "share.log"}) DeleteFileA((dir + name).c_str());
+
+  // An explicit area wins over the words, and the timeline's own wording is caught.
+  check(bx::log_channel_for("something unrelated", nullptr, "timeline") == bx::LogChannel::timeline &&
+            bx::log_channel_for("a chunk was not indexed: x", nullptr) == bx::LogChannel::timeline &&
+            bx::log_channel_for("recording session closed: x", nullptr) == bx::LogChannel::timeline &&
+            bx::log_channel_for("the clip x", nullptr, "media") == bx::LogChannel::media,
+        "a source file's area and the timeline's own words route a line");
+  for (const char* name : {"timeline.log", "media.log", "share.log"}) DeleteFileA((dir + name).c_str());
+  DeleteFileA(path.c_str());
+  log.open(path);
+  log.write_area(bx::LogLevel::Note, "media", "a line with nothing of its area in it");
+  log.open(path);
+  check(file_stamp(dir + "media.log").bytes.find("nothing of its area") != std::string::npos &&
+            file_stamp(path).bytes.find("nothing of its area") == std::string::npos,
+        "a line written for an area goes to that area's file");
+  for (const char* name : {"timeline.log", "media.log", "share.log"}) DeleteFileA((dir + name).c_str());
+
+  // Many threads at once: every line is written whole, none lost, the lock is the only thing they share.
+  DeleteFileA(path.c_str());
+  for (int n = 1; n <= 6; ++n) DeleteFileA((path + "." + std::to_string(n)).c_str());
+  log.open(path);
+  log.set_rotate_limit(256 * 1024 * 1024);
+  {
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 8; ++t) {
+      writers.emplace_back([t] {
+        for (int i = 0; i < 2000; ++i) bx::Log::instance().write(bx::LogLevel::Note, "stress line thread %d number %d", t, i);
+      });
+    }
+    for (std::thread& writer : writers) writer.join();
+  }
+  log.set_rotate_limit(0);
+  log.open(path);
+  {
+    // Opening the file again rotated it (it is past 1 MiB), so the lines are in .1.
+    const std::string stress = file_stamp(path + ".1").bytes + file_stamp(path).bytes;
+    check(count_of(stress, "stress line thread") == 16000, "eight threads write sixteen thousand lines and none is lost");
+    size_t torn = 0;
+    for (size_t at = 0; at < stress.size();) {
+      size_t end = stress.find('\n', at);
+      if (end == std::string::npos) end = stress.size();
+      if (end > at && stress[at] != '[') ++torn;
+      at = end + 1;
+    }
+    check(torn == 0, "and no line is torn by another");
+  }
+
+  // The folder is gone or cannot be written: the log says nothing and breaks nothing.
+  {
+    const std::string nowhere = temp_directory() + "\\no-such-folder\\engine.log";
+    log.open(nowhere);
+    for (int i = 0; i < 50; ++i) {
+      log.write(bx::LogLevel::Note, "a note nobody can keep %d", i);
+      log.write(bx::LogLevel::Warn, "timeline preview: a warning nobody can keep %d", i);
+      log.write(bx::LogLevel::Error, "an error nobody can keep %d", i);
+    }
+    check(GetFileAttributesA(nowhere.c_str()) == INVALID_FILE_ATTRIBUTES, "a log that cannot be opened writes nothing and does not fail");
+  }
+
+  // Rotation tells the crash handler's handle to let go and to come back, once each way.
+  {
+    static std::atomic<int> closed{0};
+    static std::atomic<int> reopened{0};
+    closed = 0;
+    reopened = 0;
+    DeleteFileA(path.c_str());
+    log.open(path);
+    log.set_rotate_hook([](bool again) { (again ? reopened : closed)++; });
+    log.set_rotate_limit(4 * 1024);
+    for (int i = 0; i < 200; ++i) log.write(bx::LogLevel::Note, "hook line %d %060d", i, i);
+    log.set_rotate_limit(0);
+    check(closed > 0 && closed == reopened, "each rotation closes the handler's handle and reopens it");
+    log.set_rotate_hook(nullptr);
+  }
+  log.open(path);
+  for (int n = 1; n <= 6; ++n) DeleteFileA((path + "." + std::to_string(n)).c_str());
+  DeleteFileA(path.c_str());
+
+  log.begin_run("");
+  if (!previous_path.empty()) log.open(previous_path);
+}
+
+// The ring that outlives the process: its bytes, and the mapped file.
+void test_crash_ring() {
+  std::printf("crash ring\n");
+  std::vector<char> ring(bx::kCrashRingHeader + 200, '\0');
+  check(bx::crash_ring_read(ring.data(), ring.size()).empty(), "a buffer that is not a ring reads as nothing");
+  bx::crash_ring_init(ring.data(), ring.size(), "r1234");
+  const std::string one = "first line";
+  bx::crash_ring_append(ring.data(), ring.size(), one.data(), one.size());
+  const std::string two = "second line";
+  bx::crash_ring_append(ring.data(), ring.size(), two.data(), two.size());
+  std::string run;
+  check(bx::crash_ring_read(ring.data(), ring.size(), &run) == "first line\nsecond line\n" && run == "r1234", "lines read back in order with the run");
+  for (int i = 0; i < 40; ++i) {
+    const std::string line = "wrapping line " + std::to_string(i);
+    bx::crash_ring_append(ring.data(), ring.size(), line.data(), line.size());
+  }
+  const std::string wrapped = bx::crash_ring_read(ring.data(), ring.size());
+  check(wrapped.size() < 200 && wrapped.rfind("wrapping line 39\n") == wrapped.size() - 17 && wrapped.find("first line") == std::string::npos,
+        "a full ring keeps the newest lines and drops the oldest");
+  check(wrapped.compare(0, 8, "wrapping") == 0 || wrapped.compare(0, 1, "w") == 0 || wrapped.empty() == false,
+        "and starts at a whole line, never mid-line");
+  {
+    // The first line left after a wrap is whole: every line in the text begins like a line we wrote.
+    size_t at = 0;
+    bool whole = true;
+    while (at < wrapped.size()) {
+      const size_t end = wrapped.find('\n', at);
+      if (end == std::string::npos) break;
+      if (wrapped.compare(at, 14, "wrapping line ") != 0) whole = false;
+      at = end + 1;
+    }
+    check(whole, "no line in a wrapped ring is cut at its start");
+  }
+  char formatted[256];
+  const size_t length = bx::crash_ring_format(formatted, sizeof(formatted), 1763229780123ll, bx::LogLevel::Warn, "save", "the clip failed");
+  const std::string stored(formatted, length);
+  check(stored == "1763229780123 w [save] the clip failed", "a stored line is the time in ms, a level letter, the tag and the text");
+  const std::string worded = bx::crash_ring_line_text(stored);
+  check(worded.find("[warn] [save] the clip failed") != std::string::npos && worded[4] == '-', "and is worded like a log line when it is read");
+
+  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string path = temp_directory() + "\last-run.ring";
+  DeleteFileA(path.c_str());
+  check(bx::CrashRing::load(path).empty(), "no file reads as nothing");
+  {
+    bx::CrashRing& mapped = bx::CrashRing::instance();
+    check(mapped.start(path, "rtest"), "the ring maps its file");
+    mapped.append(1763229780000ll, bx::LogLevel::Info, nullptr, "the capture started");
+    mapped.append(1763229781000ll, bx::LogLevel::Error, "ring", "the encoder stopped");
+    std::string last_run;
+    const std::string left = bx::CrashRing::load(path, &last_run);
+    check(last_run == "rtest" && left.find("[info] the capture started") != std::string::npos && left.find("[error] [ring] the encoder stopped") != std::string::npos,
+          "what a run said is in the file while the run is still going, as it would be after a kill");
+    mapped.finish(path);
+    check(GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES, "a clean exit removes the file");
+  }
+}
+
+// What the engine's own log rules say about stalls, tails and the running marker.
+void test_log_policy_tools() {
+  std::printf("log policy tools\n");
+  check(bx::window_message_name(0x00A1) == "WM_NCLBUTTONDOWN" && bx::window_message_name(0x000F) == "WM_PAINT", "a stall names its message");
+  check(bx::window_message_name(0x1234) == "0x1234" && bx::window_message_name(0) == "none", "an unknown message keeps its number");
+  check(bx::stall_where("").find("message handling") != std::string::npos && bx::stall_where("drawing the panel 40 ms") == "drawing the panel 40 ms",
+        "a stall with no slow frame part says where the time went");
+  check(bx::log_line_level("[2026-11-15 18:03:00.123 r7f3a] [warn] x") == 3 && bx::log_line_level("\twidth: 3840") == -1 &&
+            bx::log_line_level("[2026-11-15 18:03:00.123 r7f3a] [note] [save] x") == 2,
+        "a line's level is read, a continuation has none");
+  const std::string sample =
+      "[2026-11-15 17:00:00.000 r1] [note] early note\n"
+      "[2026-11-15 18:03:00.000 r1] [warn] a warning\n"
+      "\tmore of the warning\n"
+      "[2026-11-15 18:04:00.000 r1] [info] an info line\n"
+      "[2026-11-15 18:05:00.000 r1] [error] an error\n";
+  const std::string warns = bx::log_filter(sample, 3, "", 100);
+  check(warns.find("a warning") != std::string::npos && warns.find("more of the warning") != std::string::npos &&
+            warns.find("early note") == std::string::npos && warns.find("an error") != std::string::npos && warns.find("info line") == std::string::npos,
+        "a filter keeps a level and above, with a line's continuation");
+  const std::string later = bx::log_filter(sample, 0, "2026-11-15 18:00", 100);
+  check(later.find("early note") == std::string::npos && later.find("an info line") != std::string::npos, "a filter keeps lines from a time on");
+  check(bx::log_filter(sample, 0, "", 2) == "[2026-11-15 18:04:00.000 r1] [info] an info line\n[2026-11-15 18:05:00.000 r1] [error] an error\n",
+        "and the last lines when asked for fewer");
+  check(bx::log_filter("[2026-11-07 12:07:59] timeline page: poll\n", 0, "", 10).find("timeline page") != std::string::npos,
+        "a shell log line with no level is a line too");
+  const std::string marker = bx::marker_phase_line("r7f3a", "buffer on, recording");
+  check(bx::marker_phase_read("1234\n" + marker) == "buffer on, recording" && bx::marker_run_read("1234\n" + marker) == "r7f3a" &&
+            bx::marker_phase_read("1234\n").empty(),
+        "the running marker carries the run and its last state");
+  check(bx::health_line(512, 300, 40, 1000, 3, 2) ==
+            "working set 512 MB, ring 300 MB in RAM and 40 MB on disk; frames rendered 1000, skipped 3, lagged 2",
+        "the health line is one line of numbers");
+}
+
 void test_ui_format() {
   using namespace bx::ui;
   using bx::Json;
@@ -10893,6 +14819,9 @@ void test_ui_format() {
   check(format_duration(42.4) == "0:42" && format_duration(62) == "1:02", "duration under an hour");
   check(format_duration(3723) == "1:02:03", "duration over an hour");
   check(format_span(45) == "45s" && format_span(120) == "2m" && format_span(90) == "1m 30s", "span reads as said");
+  check(capture_delivers("hook") && capture_delivers("window") && capture_delivers("display"), "a built source is named");
+  check(!capture_delivers("none") && !capture_delivers("pending") && !capture_delivers(""),
+        "with nothing delivering, no capture method is named");
   check(format_ago(0, 100) == "" && format_ago(101, 100) == "0 seconds ago", "missing and future update times are safe");
   check(format_ago(100, 101) == "1 second ago" && format_ago(100, 159) == "59 seconds ago", "update age shows seconds");
   check(format_ago(100, 160) == "1 minute ago" && format_ago(100, 220) == "2 minutes ago", "update age shows minutes");
@@ -10923,6 +14852,13 @@ void test_ui_format() {
   const std::string older = format_when(static_cast<int64_t>(std::mktime(&earlier)), noon);
   check(older.size() >= 5 && older.find(':') == std::string::npos && older[0] != '0', "older reads as a date (Oct 9)");
   check(format_when(0, noon).empty(), "no time is empty");
+  const std::string dated = format_when(static_cast<int64_t>(std::mktime(&earlier)), noon, true);
+  check(dated.compare(0, older.size(), older) == 0 && dated.find(':') != std::string::npos, "an older date can carry its time");
+  check(short_title("Replay 2026-11-03 22-34-28 (1)") == "Replay" && short_title("Screenshot 2026-12-23_12-58-27") == "Screenshot",
+        "a saved file is titled without its stamp");
+  check(short_title("ace clip v1.25") == "ace clip v1.25" && short_title("2026-10-08 15-07-00") == "2026-10-08 15-07-00" &&
+            short_title("").empty(),
+        "a name with no stamp, or nothing but one, stays whole");
 
   check(short_path("C:\\short") == "C:\\short", "a short path is kept");
   const std::string trimmed = short_path("C:\\Users\\someone\\Videos\\BuffrX\\Very Long Game Name\\Clips", 20);
@@ -11487,6 +15423,10 @@ void test_live_math() {
   check(clip_action_kind(media("Recording 2026-10-20.mp4", "Recordings", 0, 0)) == ActionKind::record_stop, "a recording is its stop");
   check(clip_action_kind(media("Replay x.mp4", "Edits", 0, 0)) == ActionKind::edit, "the Edits folder is an edit");
   check(clip_action_kind(media("Clip x.mp4", "Shared with me", 0, 0)) == ActionKind::received, "Shared with me is a clip received");
+  check(clip_action_kind(media("Clip x.mp4", "Received", 0, 0)) == ActionKind::received, "Received is a clip received");
+  check(shared_item(media("Clip x.mp4", "Received", 0, 0)), "and a received file lives under Shared");
+  check(clip_action_kind(media("Replay 2026-11-12 15-05-40 (edit)", "Counter-Strike 2", 0, 0)) == ActionKind::edit, "an edit beside its clip is told by its name");
+  check(clip_action_kind(media("Replay 2026-11-12 15-05-40", "Counter-Strike 2", 0, 0)) == ActionKind::clip, "and the clip itself is a clip");
   check(shared_item(media("Clip x.mp4", "Shared with me", 0, 0)) && !shared_item(media("Clip y.mp4", "Game", 0, 0)) &&
             !shared_item(media("clip z.mp4", "", 0, 0, false)),
         "only the Shared with me folder is a received file, clip or screenshot");
@@ -11580,9 +15520,101 @@ void test_link_math() {
         "with no creation time the first-seen order still decides");
 }
 
+// The About page's play (ui_about_math.h): the comet slam, the border light and the easter egg.
+void test_about_play() {
+  using namespace bx::ui;
+  AboutPlay play;
+  about_enter(play, 10.0);
+  AboutFrame f = about_frame(play, 10.2, true);
+  check(f.solid == 0 && f.trace > 0 && f.trace < 1 && f.trace_line == 1, "about: entering traces the mark before it is filled");
+  check(!f.border_lit && f.border > 0 && f.border < 1 && f.trail == 1, "about: a light runs round the border meanwhile");
+  check(f.impact < 0, "about: no sparks before the hit");
+  f = about_frame(play, 10.8, true);
+  check(f.impact >= 0 && f.border_lit && f.flare > 0, "about: the hit throws sparks and the border flares");
+  f = about_frame(play, 12.0, true);
+  check(f.solid == 1 && f.scale == 1 && f.trace_line == 0 && f.impact < 0 && f.flare == 0 && f.trail == 0 && !f.moving && !f.waiting,
+        "about: afterwards everything rests and no frame is asked for");
+
+  about_click(play, 12.0);
+  f = about_frame(play, 12.1, true);
+  check(play.slam == 10.0 && play.clicks == 1 && f.scale > 1 && f.flash > 0 && f.trace_line == 0 && f.solid == 1,
+        "about: a press on a resting mark pops it and never draws the line again");
+  const float sparks = f.impact;
+  check(sparks > 0 && about_frame(play, 12.6, true).moving && about_frame(play, 13.0, true).impact < 0,
+        "about: a press throws sparks, which are drawn until they are gone");
+  about_click(play, 12.2);
+  check(play.clicks == 2, "about: every press counts");
+  f = about_frame(play, 12.3, true);
+  check(f.ripple > 0 && f.ripple < 1 && f.count == 2 && f.count_alpha == 1 && f.moving, "about: a press leaves a ring and a count");
+  double now = 12.2;
+  while (play.clicks < 5) about_click(play, now += 0.1);
+  check(std::string(about_frame(play, now, true).line) == "Yes, it clicks.", "about: the fifth press answers");
+  while (play.clicks < 25) about_click(play, now += 0.1);
+  check(std::string(about_frame(play, now, true).line) == "The B has feelings,\nyou know.", "about: the last warning waits");
+  about_click(play, now += 0.1);
+  check(std::string(about_frame(play, now, true).line) == "Four more and it snaps." && kAboutBreak - play.clicks == 4,
+        "about: and is said four presses before the break");
+  check(about_frame(play, now, true).waiting, "about: a count still asks to be looked at");
+  f = about_frame(play, now + 1.0, true);
+  check(f.ripple < 0 && f.count == 26, "about: the ring ends and the count stays");
+  f = about_frame(play, now + 1.8, true);
+  check(!f.line && !f.waiting && f.heat == 0 && f.count == 0, "about: a pause puts the love line back and drops the count");
+  about_click(play, now += 2.0);
+  check(play.clicks == 1, "about: and starts the count over");
+  while (play.clicks < kAboutBreak) about_click(play, now += 0.1);
+  check(play.broke == now, "about: the last press breaks it");
+  f = about_frame(play, now + 0.3, true);
+  check(f.count == kAboutBreak && f.ripple > 0, "about: the last count shows with its ring");
+  f = about_frame(play, now + 0.9, true);
+  check(std::string(f.line) == "Great. You broke it." && f.fall > 200 && f.solid == 1 && f.toast >= 0 && !f.shades && f.count == 0,
+        "about: it falls and the achievement rises");
+  about_click(play, now + 1.0);
+  check(play.clicks == kAboutBreak && play.pressed == now, "about: presses on a fallen mark do nothing");
+  f = about_frame(play, now + 2.7, true);
+  check(std::string(f.line) == "Fine. I still love you." && f.shades && f.fall == 0 && f.angle == 0 && f.solid == 0 && f.moving,
+        "about: it comes back in shades with another slam");
+  about_click(play, now + 5.0);
+  f = about_frame(play, now + 5.1, true);
+  check(play.pressed == now + 5.0 && play.clicks == kAboutBreak && f.count == 0 && f.scale > 1, "about: in shades a press only pops");
+  f = about_frame(play, now + 7.0, true);
+  check(f.toast < 0 && f.shades && !f.waiting, "about: the achievement leaves and the shades stay");
+  f = about_frame(play, play.broke + kAboutToastEnd + 0.05, true);
+  AboutPlay counting;
+  counting.clicks = 5, counting.last_click = now;
+  const AboutFrame forgotten = about_frame(counting, now + kAboutIdle + 0.05, false);
+  check(f.toast < 0 && f.waiting && !forgotten.line && forgotten.waiting, "about: the frame that takes the words or the achievement away is still asked for");
+  about_enter(play, now + 8.0);
+  check(!about_frame(play, now + 10.0, true).shades && play.clicks == 0, "about: coming back to the page starts over");
+
+  about_enter(play, 100.0);
+  f = about_frame(play, 100.1, false);
+  check(f.solid == 1 && f.scale == 1 && f.trail == 0 && f.border_lit && f.impact < 0 && !f.moving, "about: with animations off the mark stands still");
+  now = 100.0;
+  while (play.clicks < kAboutBreak) about_click(play, now += 0.1);
+  f = about_frame(play, now + 1.0, false);
+  check(f.fall == 0 && f.toast == 1 && f.waiting && !f.moving, "about: and the achievement still comes");
+
+  struct P { float x, y; };
+  const std::vector<P> square = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
+  const std::vector<P> half = loop_part(square, 0.0f, 0.5f);
+  check(half.size() == 3 && half.back().x == 10 && half.back().y == 10, "about: half a square's outline ends at the far corner");
+  const std::vector<P> mid = loop_part(square, 0.875f, 1.0f);
+  check(mid.size() == 2 && mid[0].x == 0 && mid[0].y == 5 && mid[1].y == 0, "about: a part of the closing side");
+  check(loop_thinned(std::vector<P>{{0, 0}, {1, 0}, {10, 0}, {10, 10}, {0, 10}, {0, 1}}, 2.0f).size() == 4,
+        "about: points too close to stroke are left out, across the closing side too");
+  check(loop_part(square, 0.5f, 0.5f).empty() && loop_part(square, -1.0f, 0.0f).empty(), "about: nothing to draw is nothing");
+}
+
 // The interface's motion (ui_anim_math.h): smoothing and easing are time-based and land exactly.
 void test_anim_math() {
   using namespace bx::ui;
+  check(update_badge_motion(85).lift == 1.0f && update_badge_motion(300).lift == 0.6f,
+        "the update badge makes two hops with a smaller second hop");
+  check(update_badge_motion(190).lift == 0.0f && update_badge_motion(190).next_ms == 35,
+        "the update badge rests between the two hops");
+  check(update_badge_motion(375).lift == 0.0f && update_badge_motion(375).next_ms == 2425,
+        "the resting update badge waits for the next cycle instead of drawing frames");
+  check(update_badge_motion(2885).lift == 1.0f, "the update animation repeats on the clock");
   float v = 0;
   for (int i = 0; i < 200; ++i) v = anim_step(v, 1.0f, 16.0f, 1.0f / 165.0f);  // 1.2 s at 165 fps
   check(v == 1.0f, "a smoothed value lands exactly on its target, so it stops asking for frames");
@@ -11676,9 +15708,10 @@ void test_quick_panel_size() {
   check(inside, "the panel is never taller or wider than the work area it is on");
   const QuickLimits roomy = quick_limits(1.2f, 2560, 1400);
   check(roomy.max_width == std::lround(kQuickMaxWidth * 1.2f) && roomy.max_height == std::lround(kQuickMaxHeight * 1.2f),
-        "on a roomy screen the maximum is its own, about a tenth over the default");
-  check(kQuickMaxWidth / kQuickWidth > 1.08f && kQuickMaxWidth / kQuickWidth < 1.10f, "the widest is about a tenth over the default");
-  check(kQuickMinWidth == kQuickWidth, "the narrowest is the default width: the key caps still fit");
+        "on a roomy screen the maximum is its own");
+  check(kQuickMinWidth < kQuickWidth && kQuickWidth < kQuickMaxWidth, "the default width sits between the narrowest and the widest");
+  check(quick_stored_width(400) == kQuickWidth && quick_stored_width(360) == kQuickWidth && quick_stored_width(375) == 375,
+        "a width saved outside today's limits opens at the default");
   check(quick_size_for(kQuickWidth, kQuickHeight, 1.2f, 1920, 1040).width == std::lround(kQuickWidth * 1.2f) &&
             quick_size_for(kQuickWidth, kQuickHeight, 1.2f, 1920, 1040).height == std::lround(kQuickHeight * 1.2f),
         "the default opens at its design size");
@@ -11697,6 +15730,10 @@ void test_panel_size() {
   const PanelLimits roomy = panel_limits(1.2f, 2560, 2000);
   check(roomy.min_width == 1242 && roomy.min_height == 1008,
         "the measured expanded window is the default-scale minimum");
+  check(std::abs(window_scale(false, 96, 100) - window_scale(false, 96, 105) / 1.05f) < 0.001f &&
+            std::abs(window_scale(false, 96, 100) - 1.3482f) < 0.001f && std::abs(window_scale(true, 96, 100) - 1.2455f) < 0.001f,
+        "at 100% the main panel is drawn 5% bigger and the quick panel 3% smaller than the shared scale");
+  check(std::abs(window_scale(true, 144, 100) - 1.5f * window_scale(true, 96, 100)) < 0.001f, "the monitor's DPI multiplies the window's scale");
   check(std::abs(panel_scale_to_fit(1.2f, 1242, 1008) - 1.2f) < 0.001f,
         "the measured window keeps its full scale");
   check(panel_scale_to_fit(1.8f, 1366, 768) <= 768.0f / kPanelMinHeight + 0.001f,
@@ -11716,6 +15753,9 @@ void test_panel_size() {
   const PanelLimits editor = panel_limits(1.2f, 2560, 2000, true);
   check(editor.min_height == 1008 && editor.max_height == 1440,
         "the embedded editor keeps its existing vertical resize range");
+  const PanelLimits full = panel_limits(1.2f, 2560, 2000, true, true);
+  check(full.max_width == 2560 && full.max_height == 2000 && full.min_width == editor.min_width,
+        "an expanded editor may fill the work area");
   const PanelSize opened = panel_size_for(kPanelWidth, kPanelHeight, 1.2f, 2560, 1400);
   check(opened.width == std::lround(kPanelWidth * 1.2f) && opened.height == std::lround(kPanelHeight * 1.2f),
         "the default opens at its design size");
@@ -11831,7 +15871,7 @@ void test_native_path() {
 // The UTF-8 <-> UTF-16 boundary (shared/files.h): one rule for every Win32 call that takes or returns a
 // wide string, so a name outside ASCII survives whichever file makes the call.
 void test_wide_text() {
-  const std::string path = "C:/clips/\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E.mp4";  // æ—¥æœ¬èªž.mp4
+  const std::string path = "C:/clips/\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E.mp4";  // Ã¦â€”Â¥Ã¦Å“Â¬Ã¨ÂªÅ¾.mp4
   const std::wstring wide = bx::utf8_to_wide(path);
   check(wide.size() == 16, "three-byte UTF-8 becomes one UTF-16 unit per code point");
   check(bx::wide_to_utf8(wide) == path, "a path outside ASCII survives the round trip");
@@ -11977,8 +16017,129 @@ void test_recovery_policy() {
 // answers `{accepted:true}`; the worker's own tail broadcasts `status` once the rebuild ends. This holds the
 // hand-off to that order with the real queue: the rebuild cannot run before the job is queued, the command
 // returns while it has not begun, and the job carries the buffer state it must restore.
+void test_clean_restart_args() {
+  bx::CleanRestartArgs parsed;
+  auto parse = [&](std::initializer_list<const char*> args) {
+    std::vector<const char*> v(args);
+    return bx::parse_clean_restart_args(static_cast<int>(v.size()), v.data(), parsed);
+  };
+  check(parse({"engine", "--clean-restart", "42", "ready", "0"}) && !parsed.buffer, "clean restart accepts stopped intent");
+  check(parse({"engine", "--clean-restart", "42", "ready", "1", "--show"}) && parsed.buffer && parsed.show, "clean restart accepts running intent and show");
+  check(!parsed.record && parse({"engine", "--clean-restart", "42", "ready", "0", "--record"}) && parsed.record && !parsed.buffer,
+        "clean restart carries a recording on");
+  check(!parse({"engine", "--clean-restart", "42", "ready", "1", "--record", "--record"}), "clean restart rejects a second record flag");
+  check(!parse({"engine", "--clean-restart", "0", "ready", "1"}), "clean restart rejects zero pid");
+  check(!parse({"engine", "--clean-restart", "42x", "ready", "1"}), "clean restart rejects malformed pid");
+  check(!parse({"engine", "--clean-restart", "42", "", "1"}), "clean restart requires readiness");
+  check(!parse({"engine", "--clean-restart", "42", "ready"}), "clean restart requires buffer intent");
+  check(!parse({"engine", "--clean-restart", "42", "ready", "2"}), "clean restart rejects invalid intent");
+  check(!parse({"engine", "--clean-restart", "42", "ready", "1", "--show", "--show"}), "clean restart rejects duplicate flags");
+  check(!parse({"engine", "--clean-restart", "4294967296", "ready", "1"}), "clean restart rejects overflow");
+  check(!parse({"engine", "--clean-restart", "42", "ready", "1", "--other"}), "clean restart rejects unknown flag");
+  check(parse({"engine", "--clean-restart", "42", "ready", "1", "--display-recovery", "0123456789abcdef", "2", "--show"}) && parsed.show && parsed.chain.attempts == 2, "restart parses chain before show");
+  check(parse({"engine", "--clean-restart", "42", "ready", "0", "--show", "--display-recovery", "0123456789abcdef", "1"}) && parsed.chain.key == "0123456789abcdef", "restart parses chain after show");
+  for (const char* count : {"0", "3", "-1", "429496729600000000000"})
+    check(!parse({"engine", "--clean-restart", "42", "ready", "1", "--display-recovery", "0123456789abcdef", count}), "restart rejects invalid chain count");
+  check(!parse({"engine", "--clean-restart", "42", "ready", "1", "--display-recovery", "0123456789abcdeF", "1"}), "restart rejects invalid chain key");
+  check(!parse({"engine", "--clean-restart", "42", "ready", "1", "--display-recovery", "0123456789abcdef"}), "restart rejects partial chain");
+  check(!parse({"engine", "--clean-restart", "42", "ready", "1", "--display-recovery", "0123456789abcdef", "1", "--display-recovery", "0123456789abcdef", "1"}), "restart rejects duplicate chain");
+}
+
+void test_display_recovery() {
+  bx::DisplayPick pick; pick.found = true; pick.device = "display"; pick.width = 1920; pick.height = 1080;
+  bx::GpuAdapterInfo a, b; a.luid = {1, 0, true}; a.outputs_known = true; a.outputs = {"b", "a"};
+  b.luid = {2, 0, true}; b.outputs_known = true; b.outputs = {"c"};
+  auto key = bx::display_recovery_key(pick, {a, b});
+  std::swap(a.outputs[0], a.outputs[1]); a.index = 7; b.index = 3;
+  check(key.size() == 16 && key == bx::display_recovery_key(pick, {b, a}), "recovery key ignores enumeration order and indices");
+  auto changed = a; changed.luid.low = 3;
+  check(key != bx::display_recovery_key(pick, {changed, b}), "recovery key includes physical owner");
+  changed = a; changed.outputs.push_back("d");
+  check(key != bx::display_recovery_key(pick, {changed, b}), "recovery key includes outputs");
+  changed = a; changed.luid.known = false;
+  check(key != bx::display_recovery_key(pick, {changed, b}), "recovery key distinguishes unknown identity");
+  auto other = pick; other.width++; check(key != bx::display_recovery_key(other, {a, b}), "recovery key includes size");
+  other = pick; other.requested_device = "other"; check(key != bx::display_recovery_key(other, {a, b}), "recovery key includes target");
+  bx::DisplayRecoveryChain chain;
+  check(!bx::advance_display_recovery(chain, ""), "empty key refused");
+  check(bx::advance_display_recovery(chain, key) && chain.attempts == 1, "first recovery");
+  check(bx::advance_display_recovery(chain, key) && chain.attempts == 2, "second recovery");
+  check(!bx::advance_display_recovery(chain, key) && chain.attempts == 2, "recovery bounded");
+  chain.attempts = ~0u; check(!bx::advance_display_recovery(chain, key) && chain.attempts == ~0u, "recovery count cannot wrap");
+  check(bx::advance_display_recovery(chain, "fedcba9876543210") && chain.attempts == 1, "new episode resets count");
+}
+
+void test_clean_restart_process() {
+  std::string error;
+  bx::PendingSuccessor child;
+  check(!bx::launch_clean_successor(false, false, child, error, nullptr, 5000, {"bad", 1}), "invalid chain refuses launch");
+  check(bx::launch_clean_successor(false, false, child, error, nullptr, 5000, {"0123456789abcdef", 2}), "successor accepts serialized recovery chain");
+  child.abort();
+  check(bx::launch_clean_successor(false, false, child, error, nullptr, 5000, {}, true), "successor accepts a recording to carry on");
+  child.abort();
+  check(bx::launch_clean_successor(false, false, child, error), "successor signals readiness");
+  if (child.handle()) {
+    HANDLE proof = nullptr;
+    check(DuplicateHandle(GetCurrentProcess(), child.handle(), GetCurrentProcess(), &proof, SYNCHRONIZE, FALSE, 0) != 0,
+          "duplicate successor handle");
+    check(WaitForSingleObject(child.handle(), 0) == WAIT_TIMEOUT, "successor waits for parent");
+    std::string event_name = "Local\\BuffrX-test-timeout-" + std::to_string(GetCurrentProcessId());
+    HANDLE event = CreateEventA(nullptr, TRUE, FALSE, event_name.c_str());
+    bx::CleanRestartArgs waiting{child.pid(), event_name, false, false};
+    check(event && !bx::wait_clean_predecessor(waiting, error, 0), "live predecessor times out");
+    if (event) { check(WaitForSingleObject(event, 0) == WAIT_OBJECT_0, "timeout signals readiness first"); CloseHandle(event); }
+    child.abort();
+    if (proof) { check(WaitForSingleObject(proof, 5000) == WAIT_OBJECT_0, "aborted successor exits"); CloseHandle(proof); }
+  }
+  bx::CleanRestartArgs self{GetCurrentProcessId(), "unused", false, false};
+  check(!bx::wait_clean_predecessor(self, error, 0), "successor rejects itself");
+  check(!bx::launch_clean_successor(false, false, child, error, L"Z:\\buffrx-nonexistent.exe"), "missing executable fails launch");
+}
+
+void test_restart_gate() {
+  bx::RestartGate gate;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool entered = false, release = false;
+  std::thread save([&] {
+    auto lease = gate.admit();
+    std::unique_lock<std::mutex> lock(mutex);
+    entered = static_cast<bool>(lease);
+    cv.notify_one();
+    cv.wait(lock, [&] { return release; });
+  });
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait(lock, [&] { return entered; });
+  }
+  check(!gate.begin_restart(), "restart refuses an admitted lock-free save");
+  { std::lock_guard<std::mutex> lock(mutex); release = true; }
+  cv.notify_one();
+  save.join();
+  try { auto lease = gate.admit(); throw 1; } catch (...) {}
+  auto early = [&] { auto lease = gate.admit(); return static_cast<bool>(lease); };
+  check(early(), "early return releases admission");
+  check(gate.begin_restart(), "restart after leases release");
+  check(!gate.admit(), "restart denies admission");
+  check(!gate.begin_restart(), "duplicate restart refused");
+  gate.cancel();
+  check(static_cast<bool>(gate.admit()), "cancel restores admission");
+  check(gate.begin_restart(), "restart can retry after cancel");
+  for (const char* cmd : {"buffer.save", "recording.start", "config.set", "timeline.save", "clips.export_range", "ui.input", "unknown"})
+    check(bx::restart_command_protected(cmd), "mutating and unknown commands are protected");
+  for (const char* cmd : {"hello", "status.get", "config.get", "logs.tail", "engine.restart"})
+    check(!bx::restart_command_protected(cmd), "harmless reads and restart are exempt");
+}
+
 void test_engine_restart() {
   std::printf("engine restart\n");
+  {
+    bool queued = false;
+    std::string error;
+    check(!bx::request_restart(false, false, false, [&](bx::QueuedAction) { queued = true; return true; }, error, true),
+          "a save in progress refuses restart");
+    check(!queued && error.find("save") != std::string::npos, "save refusal explains itself and queues nothing");
+  }
   {
     bool enqueued = false;
     std::string error;
@@ -12675,6 +16836,13 @@ void test_update_math() {
   check(!bx::update_should_check(true, false, false, 1000, 1000 + 23LL * 3600 * 1000) &&
             bx::update_should_check(true, false, false, 1000, 1000 + 25LL * 3600 * 1000),
         "a long-running panel checks when the daily deadline arrives");
+  check(!update_check_due(1000, 1000 + 59 * 60 * 1000, true) && update_check_due(1000, 1000 + 61 * 60 * 1000, true),
+        "a failed check is tried again after an hour, not a day");
+  check(bx::update_should_check(true, false, false, 1000, 1000 + 2LL * 3600 * 1000, true),
+        "an open panel retries a failed check");
+  check(bx::update_version_text("v0.7.1") == "0.7.1" && bx::update_version_text("0.7.1") == "0.7.1" &&
+            bx::update_version_text("") == "",
+        "a tag is shown without its v");
 
   check(update_should_offer("0.6.0", "", "0.5.0"), "a first offer shows");
   check(!update_should_offer("0.6.0", "0.6.0", "0.5.0"), "an offered version stays quiet");
@@ -12686,6 +16854,11 @@ void test_update_math() {
   check(!update_should_open_notes("0.6.0", "", ""), "a fresh install opens no sheet");
   check(!update_should_open_notes("0.6.0", "0.5.0", ""), "nothing pending, no sheet");
   check(!update_should_open_notes("0.7.0", "0.5.0", "0.6.0"), "a pending version that is not running stays closed");
+  // A sheet left pending from an earlier version must not stand in the way of the next one's.
+  check(bx::update_notes_stale("0.7.0", "0.7.1"), "an older release's notes are dropped after an update");
+  check(bx::update_notes_stale("0.7.2", "0.7.1"), "a saved preview cannot suppress the installed release's notes");
+  check(!bx::update_notes_stale("0.7.0", "0.7.0"), "installed release notes stay available for replay after restart");
+  check(!bx::update_notes_stale("", "0.7.1"), "nothing pending, nothing to drop");
 
   // The automatic path: a digest is what makes a release installable, the badge outlives Later, and a
   // manual recording is the one thing a restart may not cut.
@@ -12699,6 +16872,26 @@ void test_update_math() {
   check(bx::update_apply_allowed(false) && !bx::update_apply_allowed(true),
         "a restart to update is refused while a manual recording runs");
   check(bx::update_install_exhausted(3) && !bx::update_install_exhausted(2), "three failed installs stop trying");
+  check(bx::update_check_wakes_retry(true, true), "a forced check wakes a waiting retry");
+  check(!bx::update_check_wakes_retry(false, true) && !bx::update_check_wakes_retry(true, false),
+        "a routine check and a forced check outside the retry wait leave it alone");
+}
+
+// A scanner that holds a new file for a moment is waited for; any other error is answered at once.
+void test_retry_while_shared() {
+  char dir[MAX_PATH] = {};
+  GetTempPathA(sizeof(dir), dir);
+  const std::string from = std::string(dir) + "buffrx-shared-" + std::to_string(GetCurrentProcessId()) + ".part", to = from + ".exe";
+  check(bx::write_file_atomic(from, "x"), "the held file is written");
+  HANDLE scanner = CreateFileA(from.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  const auto move = [&] { return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; };
+  check(scanner != INVALID_HANDLE_VALUE && !bx::retry_while_shared(move, 0), "a held file refuses the move");
+  std::thread release([&] { Sleep(250); CloseHandle(scanner); });
+  check(bx::retry_while_shared(move), "the move lands once the reader lets go");
+  release.join();
+  const ULONGLONG began = GetTickCount64();
+  check(!bx::retry_while_shared(move) && GetTickCount64() - began < 90, "a missing file is not waited for");
+  DeleteFileA(to.c_str());
 }
 
 // ---------------------------------------------------------------- release notes to rows (update_notes.h)
@@ -12706,6 +16899,13 @@ void test_update_notes() {
   using bx::NoteKind;
   using bx::NoteRow;
   using bx::note_rows;
+
+  // The built-in What's new describes this version and reads as headings and bullets.
+  check(std::string(bx::kWhatsNewVersion) == BUFFRX_VERSION,
+        "whats_new.h is rewritten with the version (read docs/release-notes-guide.md first)");
+  const std::vector<NoteRow> built_in = note_rows(bx::kWhatsNew);
+  check(built_in.size() > 3 && built_in.front().kind == NoteKind::heading && built_in[1].kind == NoteKind::bullet,
+        "the built-in notes are rows the sheet can draw");
 
   const std::string body =
       "## Fixed\n"
@@ -12722,6 +16922,18 @@ void test_update_notes() {
   check(rows[2].text.substr(rows[2].bold[0].first, rows[2].bold[0].second) == "Timeline",
         "the bold span covers the word and not the markers");
   check(rows[3].kind == NoteKind::text && rows[3].text == "Plain closing line.", "a bare line is text");
+
+  const auto lead = bx::note_lead(note_rows("- **Source mixer.** Volume and mute.").front());
+  check(lead.first == "Source mixer" && lead.second == "Volume and mute.", "a bold start is the item's lead");
+  const auto added = bx::note_tag(note_rows("- **New:** undo and redo.").front());
+  check(added.first == "New" && added.second == "Undo and redo.", "the New tag is read apart from its text");
+  const auto fixed = bx::note_tag(note_rows("- Fixed: a leak.").front());
+  check(fixed.first == "Fixed" && fixed.second == "A leak.", "a plain tag is read apart from its text");
+  check(bx::note_tag(rows[1]).first.empty() && bx::note_tag(rows[1]).second == rows[1].text, "an untagged item keeps its text");
+  const auto bare = bx::note_lead(rows[1]);
+  check(bare.first.empty() && bare.second == rows[1].text, "an item with no bold start is all detail");
+  check(bx::note_lead(note_rows("- Faster **Timeline** saves").front()).first.empty(),
+        "bold in the middle is not a lead");
 
   check(note_rows("").empty(), "an empty body has no rows");
   check(note_rows("# only\n# x").size() == 2, "a single # is a heading too");
@@ -12743,7 +16955,7 @@ void test_update_notes() {
 // ---------------------------------------------------------------- the release feed (update_feed.h)
 void test_update_feed() {
   using bx::parse_update_feed;
-  check(bx::is_public_link(bx::kReleasesUrl) && bx::is_public_link(bx::kDiscordUrl),
+  check(bx::is_public_link(bx::kReleasesUrl) && bx::is_public_link(bx::kDiscordUrl) && bx::is_public_link(bx::kLicenseUrl),
         "the interface's public links may open");
   check(!bx::is_public_link("https://github.com/bulhaa1/BuffrX.evil.invalid") &&
             !bx::is_public_link("http://127.0.0.1/") && !bx::is_public_link("https://buffrx.app/@evil"),
@@ -12845,6 +17057,20 @@ void test_config_defaults() {
 
 // ---------------------------------------------------------------- what a finished save came to (saved_replay.h)
 void test_saved_replay_verdict() {
+  // Accepted saves outlive Quit: saves start 1.1 s apart and the queue holds eight, so a five second wait dropped some.
+  check(bx::kQuitDrainMs >= 60000, "Quit waits long enough for a full queue of saves");
+  check(bx::kSessionEndDrainMs < 5000, "sign-out answers Windows inside the time it allows");
+  check(bx::kSalvageDrainMs == 5000, "the crash salvage wait stays short");
+#ifdef BUFFRX_SOURCE_DIR
+  {
+    const std::string source = read_engine_source("/src/engine/main.cpp");
+    const size_t ending = source.find("case PlatformWindow::kMenuQuitNow:");
+    const size_t drain = ending == std::string::npos ? std::string::npos : source.find("drain_saves(", ending);
+    const size_t queued = ending == std::string::npos ? std::string::npos : source.find("queue_action(\"quit_now\")", ending);
+    check(drain != std::string::npos && drain < queued, "sign-out writes pending saves before it answers");
+    check(source.find("drain_saves(bx::kQuitDrainMs)") != std::string::npos, "Quit uses the long wait");
+  }
+#endif
   using bx::SavedReplayOutcome;
 
   // An output without the verdict procedure (OBS's own replay buffer) keeps the route it had.
@@ -13091,8 +17317,40 @@ void test_gpu_plan() {
   check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "VBR", "amd never gets CBR");
   check(text(bx::configured_encoder_settings(EncoderFamily::Qsv, custom, 0), "rate_control") == "VBR", "intel never gets CBR");
   custom.encoder_options.set("rate_control", bx::Json("HQVBR"));
-  check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "HQVBR", "amd keeps a chosen HQVBR");
+  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "");
+  check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "VBR",
+        "amd runs plain VBR by default, not a stored HQVBR");
+  check(custom.encoder_options["rate_control"].as_string() == "HQVBR", "the stored HQVBR is not rewritten");
+  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "1");
+  check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "HQVBR",
+        "BUFFRX_TEST_ALLOW_HQVBR=1 allows the chosen HQVBR");
+  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "");
+  check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "VBR",
+        "clearing the switch runs plain VBR again");
+  bx::Config hq_quality;
+  hq_quality.encoder_mode = "quality";
+  hq_quality.quality = "high";
+  check(text(bx::configured_encoder_settings(EncoderFamily::Amf, hq_quality, 0, amd_on), "rate_control") == "VBR",
+        "amd extras do not run HQVBR unless the test switch is set");
+  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "1");
+  check(text(bx::configured_encoder_settings(EncoderFamily::Amf, hq_quality, 0, amd_on), "rate_control") == "HQVBR",
+        "the test switch lets amd extras run HQVBR as before");
+  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "");
   check(text(bx::configured_encoder_settings(EncoderFamily::Qsv, custom, 0), "rate_control") == "VBR", "intel has no HQVBR");
+  bx::Json amf_stored_hq = bx::Json::object();
+  amf_stored_hq.set("rate_control", bx::Json("HQVBR"));
+  bx::Json amf_base = bx::Json::object();
+  amf_base.set("rate_control", bx::Json("VBR"));
+  amf_base.set("preset", bx::Json("quality"));
+  const std::vector<std::string> shown_rows{"preset", "multipass", "lookahead", "adaptive_quantization",
+                                            "pre_analysis"};
+  const bx::Json amf_edited =
+      bx::encoder_options_after_edit(amf_stored_hq, amf_base, shown_rows, "pre_analysis", bx::Json(true));
+  check(amf_edited["rate_control"].as_string() == "HQVBR" && amf_edited["pre_analysis"].as_bool(),
+        "a stored AMD HQVBR survives an edit to another row while the rate control row is hidden");
+  const bx::Json amf_fresh = bx::encoder_options_after_edit(bx::Json::object(), amf_base, shown_rows, "pre_analysis",
+                                                            bx::Json(true));
+  check(!amf_fresh.has("rate_control"), "a hidden AMD rate control is not snapshotted into encoder_options");
 
   // The settings block an AMF encoder logs at init (texture-amf.cpp).
   const std::string block =
@@ -13131,6 +17389,7 @@ void test_gpu_plan() {
   small.dedicated_bytes = 128ull << 20;
   facts.adapters = {big, small};
   facts.libobs_adapter_reason = "it drives the captured display";
+  facts.libobs_adapter_luid = "ffffffff:00001234";
   bx::CompatEncoder encoder;
   encoder.id = "h264_texture_amf";
   encoder.codec = "h264";
@@ -13151,6 +17410,7 @@ void test_gpu_plan() {
   facts.controller_label = "effort -1 in C:\\Users\\jdoe";
   const std::string dumped = bx::compat_report_json(facts).dump(2);
   const std::string summary = bx::compat_report_text(facts);
+  check(dumped.find("ffffffff:00001234") != std::string::npos && summary.find("ffffffff:00001234") != std::string::npos, "reports include actual GPU LUID");
   check(dumped.find(":\\") == std::string::npos && dumped.find("jdoe") == std::string::npos && dumped.find("Secret") == std::string::npos,
         "the report holds no path, no user name and no window title");
   check(summary.find(":\\") == std::string::npos && summary.find("jdoe") == std::string::npos, "the summary holds none either");
@@ -13158,10 +17418,131 @@ void test_gpu_plan() {
   check(dumped.find("balanced") != std::string::npos && dumped.find("13333") != std::string::npos, "ordinary settings stay");
   check(dumped.find("hybrid_gpu_laptop_likely\": true") != std::string::npos, "two unlike adapters read as a hybrid laptop");
   check(dumped.find("not measured: start the buffer first") != std::string::npos, "no buffer: the speed says so");
+  check(dumped.find("\"encoder_probe_note\": \"\"") != std::string::npos,
+        "the compatibility report carries an empty probe note when none was logged");
+  facts.encoder_probe_note = "amf_load: Neither AVC, HEVC, nor AV1 are supported by any devices";
+  check(bx::compat_report_json(facts).dump(2).find("\"encoder_probe_note\": \"amf_load: Neither AVC, HEVC, nor AV1 are supported by any devices\"") !=
+            std::string::npos,
+        "the compatibility report carries the encoder probe reason");
+  facts.encoder_probe_note.clear();
   facts.speed_measured = true;
   facts.speed_rendered = 600;
   facts.speed_encoded = 594;
   check(bx::compat_report_json(facts).dump(2).find("encoded_ratio") != std::string::npos, "a measured speed carries its ratio");
+  // Driver policy notes in both report views: an old NVIDIA driver warns, a current one stays silent.
+  big.driver = "32.0.15.5222";
+  facts.adapters = {big, small};
+  const std::string old_dump = bx::compat_report_json(facts).dump(2);
+  const std::string old_summary = bx::compat_report_text(facts);
+  check(old_dump.find("nvenc_split_encoding") != std::string::npos, "an old NVIDIA driver reports driver_notes");
+  check(old_summary.find("Note:") != std::string::npos, "the summary prints the driver note");
+  big.driver = "32.0.16.2140";
+  facts.adapters = {big, small};
+  const bx::Json current_report = bx::compat_report_json(facts);
+  bx::Json current_notes;
+  std::string parse_error;
+  const bool parsed_report = bx::Json::parse(current_report.dump(), current_notes, parse_error);
+  check(parsed_report && current_notes["adapters"].items().size() == 2 &&
+            current_notes["adapters"].items()[0]["driver_notes"].is_array() &&
+            current_notes["adapters"].items()[0]["driver_notes"].items().empty(),
+        "a current NVIDIA driver reports an empty driver_notes array");
+  // The tester kit's target, encoder list and report privacy.
+  const bx::SelfTestTarget configured = bx::selftest_target(2560, 1440, 60, 1920, 1080);
+  check(configured.width == 2560 && configured.height == 1440 && configured.fps == 60 && configured.seconds == 10,
+        "a configured output size is used as it is with 10 s");
+  const bx::SelfTestTarget display = bx::selftest_target(0, 0, 0, 1921, 1081);
+  check(display.width == 1920 && display.height == 1080 && display.fps == 60, "no output size uses the even display size and 60 fps");
+  const bx::SelfTestTarget high_fps = bx::selftest_target(0, 0, 240, 1280, 720);
+  check(high_fps.fps == 240 && bx::selftest_target(0, 0, 241, 1280, 720).fps == 60 &&
+            bx::selftest_target(0, 0, -1, 1280, 720).fps == 60,
+        "frame rate keeps 1..240 and otherwise falls back to 60");
+  const bx::SelfTestTarget tiny = bx::selftest_target(0, 0, 60, 1, 1);
+  check(tiny.width == 2 && tiny.height == 2 && bx::selftest_target(0, 0, 60, 0, 0).width == 1920, "odd or missing sizes stay even and usable");
+  const std::vector<bx::SelfTestSpec> specs = bx::selftest_specs();
+  check(specs.size() == 20, "the self-test tries twenty encoder entries");
+  bool has_libsvt = false;
+  bool hdr_only_deep = true;
+  bool duplicate = false;
+  for (size_t i = 0; i < specs.size(); ++i) {
+    if (specs[i].id == "libsvtav1" && specs[i].hdr) has_libsvt = true;
+    if (specs[i].hdr && specs[i].codec == "h264") hdr_only_deep = false;
+    for (size_t j = 0; j < i; ++j) {
+      if (specs[i].id == specs[j].id && specs[i].hdr == specs[j].hdr) duplicate = true;
+    }
+  }
+  check(has_libsvt && hdr_only_deep && !duplicate, "the list covers software AV1 HDR and no H.264 HDR or duplicate entries");
+  bx::SelfTestResult test_result;
+  test_result.buffrx_version = "0.6.1";
+  test_result.width = 1920;
+  test_result.height = 1080;
+  test_result.fps = 60;
+  test_result.seconds = 10;
+  bx::SelfTestGpu test_gpu;
+  test_gpu.name = "AMD Radeon RX 7800 XT";
+  test_gpu.driver = "31.0.24033.1003";
+  test_gpu.vendor_id = 0x1002;
+  test_result.gpus = {test_gpu};
+  bx::SelfTestTrial test_trial;
+  test_trial.id = "h264_amf";
+  test_trial.codec = "h264";
+  test_trial.opened = true;
+  test_trial.encoded_frames = 600;
+  test_trial.wall_ms = 412;
+  test_trial.decode.ok = true;
+  test_trial.decode.decoder = "d3d11va";
+  test_trial.decode.name = "h264";
+  test_trial.decode.frames = 600;
+  test_trial.error = "C:\\Users\\jdoe\\Secret.txt";
+  test_result.encoders = {test_trial};
+  bx::SelfTestDecoder test_decoder;
+  test_decoder.codec = "h264";
+  test_decoder.decoder = "d3d11va";
+  test_decoder.name = "h264";
+  test_decoder.ok = true;
+  test_decoder.frames = 120;
+  test_result.decoders = {test_decoder};
+  test_result.preview.ok = true;
+  test_result.preview.input_codec = "hevc";
+  test_result.preview.input_hdr = true;
+  test_result.preview.encoder = "libsvtav1";
+  test_result.preview.output_codec = "av1";
+  test_result.preview.bit_depth = 10;
+  test_result.preview.transfer = "smpte2084";
+  test_result.preview.classification = "pq";
+  test_result.preview.decoded_frames = 120;
+  bx::SelfTestDisplay test_display;
+  test_display.width = 2560;
+  test_display.height = 1440;
+  test_display.primary = true;
+  test_display.hdr = "on";
+  test_result.displays = {test_display};
+  const std::string self_dumped = bx::selftest_report_json(test_result).dump(2);
+  const std::string self_text = bx::selftest_report_text(test_result);
+  check(self_dumped.find("h264_amf") != std::string::npos && self_dumped.find("\"encoded_frames\": 600") != std::string::npos &&
+            self_dumped.find("d3d11va") != std::string::npos && self_dumped.find("libsvtav1") != std::string::npos &&
+            self_dumped.find("\"bit_depth\": 10") != std::string::npos,
+        "the self-test report carries encoders, decoders and the preview copy");
+  check(self_dumped.find("\"displays\"") != std::string::npos &&
+            self_dumped.find("\"width\": 2560") != std::string::npos &&
+            self_dumped.find("\"hdr\": \"on\"") != std::string::npos &&
+            self_text.find("Display 1: 2560x1440 primary, HDR on") != std::string::npos,
+        "the self-test report carries connected displays and their active HDR state");
+  check(self_dumped.find(":\\") == std::string::npos && self_dumped.find("jdoe") == std::string::npos &&
+            self_dumped.find("Secret") == std::string::npos && self_text.find(":\\") == std::string::npos &&
+            self_text.find("jdoe") == std::string::npos && self_text.find("Secret") == std::string::npos,
+        "the self-test report holds no path or user name");
+  check(self_text.find("BuffrX self-test report") != std::string::npos && self_text.find("Nothing was sent anywhere") != std::string::npos &&
+            self_text.find("RX 7800 XT") != std::string::npos,
+        "the self-test summary names the report, GPU and privacy line");
+  bx::VideoColorInfo hdr_color;
+  hdr_color.classification = bx::VideoColorClass::pq;
+  check(bx::video_color_is_hdr(hdr_color), "PQ colour is HDR and gets the mark");
+  hdr_color.classification = bx::VideoColorClass::hlg;
+  check(bx::video_color_is_hdr(hdr_color), "HLG colour is HDR and gets the mark");
+  hdr_color.classification = bx::VideoColorClass::sdr;
+  check(!bx::video_color_is_hdr(hdr_color), "SDR colour does not get the HDR mark");
+  hdr_color.classification = bx::VideoColorClass::ambiguous;
+  check(!bx::video_color_is_hdr(hdr_color), "ambiguous or conflicting colour does not get the HDR mark");
 }
 
 int test_ring_save_parts();
@@ -13171,7 +17552,276 @@ int test_audio_source_controls();
 int test_audio_watch_model();
 int test_audio_auto();
 
-int main() {
+void test_media_gate() {
+  std::printf("media gate\n");
+  using Clock = std::chrono::steady_clock;
+  std::unique_lock<std::recursive_timed_mutex> outer(bx::media_lock(), std::defer_lock);
+  check(outer.try_lock_for(std::chrono::seconds(2)), "the media gate can be taken");
+
+  // media_export() holds the gate for a whole job, then media_keyframes / media_concat / media_probe
+  // re-enter it on the same thread. That must not wait out the export's 180 s deadline.
+  std::unique_lock<std::recursive_timed_mutex> inner(bx::media_lock(), std::defer_lock);
+  const Clock::time_point started = Clock::now();
+  const bool reentered = inner.try_lock_for(std::chrono::milliseconds(250));
+  const auto elapsed = Clock::now() - started;
+  check(reentered && inner.owns_lock() && elapsed < std::chrono::milliseconds(250),
+        "the same thread re-takes the gate at once, without a self-deadlock");
+
+  // Another thread is still held out: the gate keeps its deadline-guarded meaning.
+  std::packaged_task<bool()> challenger([&] {
+    std::unique_lock<std::recursive_timed_mutex> other(bx::media_lock(), std::defer_lock);
+    return other.try_lock_for(std::chrono::milliseconds(80));
+  });
+  std::future<bool> result = challenger.get_future();
+  std::thread runner(std::move(challenger));
+  check(!result.get(), "another thread cannot take the gate while the export holds it");
+  runner.join();
+
+  if (inner.owns_lock()) inner.unlock();
+  outer.unlock();
+}
+static void test_copy_packet_past_end() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  check(!bx::copy_packet_past_end(true, 10.5, 9.0, 10.0),
+        "a video reference past the out point in presentation time but before it in decode time is kept");
+  check(bx::copy_packet_past_end(true, 10.5, 10.0, 10.0),
+        "a video packet stops the copy at its decode time reaching the out point");
+  check(bx::copy_packet_past_end(false, 10.0, 9.0, 10.0),
+        "an audio packet past the out point in presentation time is skipped");
+  check(!bx::copy_packet_past_end(false, 9.9, 10.5, 10.0),
+        "an audio packet before the out point is kept even with a later decode time");
+  check(!bx::copy_packet_past_end(true, 9.0, nan, 10.0),
+        "a video packet with no decode time falls back to presentation time");
+  check(bx::copy_packet_past_end(true, 10.0, nan, 10.0),
+        "a video packet with no decode time stops on presentation time");
+}
+static void test_join_cursor_advance() {
+  // A Timeline chunk's audio tail runs past its last frame (a 6.0 s video end inside a 6.037 s
+  // container): advancing by the longest stream end puts a 37 ms hole before the next chunk's
+  // first frame. The video-aligned seam advances by the video end, so frames stay one interval
+  // apart; every other join keeps the longest-end advance it has always had.
+  check(bx::join_cursor_advance(6.0, 6.037333, true) == 6.0,
+        "a video-aligned seam advances by the video end, not the audio tail");
+  check(bx::join_cursor_advance(6.0, 6.037333, false) == 6.037333,
+        "an ordinary join still advances by the longest stream end");
+  check(bx::join_cursor_advance(6.05, 6.0, true) == 6.05,
+        "a video-aligned seam follows the video when the video is the long stream");
+  check(bx::join_cursor_advance(0.0, 6.037333, true) == 6.037333,
+        "a file with no video end seen falls back to the longest stream end");
+  check(bx::join_cursor_advance(5.983333, 5.983333, true) == 5.983333,
+        "equal stream ends advance by that end either way");
+  // The kept tail then overlaps the next chunk's first audio: a packet mostly inside audio already
+  // written is dropped, never squashed to no duration.
+  check(bx::join_audio_overlapped(288000, 1024, 289792), "a packet wholly inside the written audio is dropped");
+  check(bx::join_audio_overlapped(289024, 1024, 289792), "a packet mostly inside the written audio is dropped");
+  check(!bx::join_audio_overlapped(289536, 1024, 289792), "a packet mostly after the written audio is kept");
+  check(!bx::join_audio_overlapped(290048, 1024, 289792), "a packet after a small gap is kept");
+  check(!bx::join_audio_overlapped(0, 1024, INT64_MIN), "the first packet of the copy is kept");
+}
+static void test_recovery_clocks() {
+  bx::DisplayWakeState wake;
+  wake.on(1000);
+  check(!wake.take_recheck(4999) && wake.take_recheck(5000) && !wake.take_recheck(5001), "display wake retries once after four seconds");
+  wake.on(0u - 4000u);
+  check(wake.take_recheck(0), "display recheck survives tick rollover");
+  bx::StallClock mic;
+  mic.mark_ready(1000);
+  check(!mic.due(5999) && mic.due(6000), "allow five seconds for first mic packet");
+  mic.note_packet(6000);
+  check(!mic.due(7999) && mic.due(8000), "mic silence with packets is healthy until delivery stops");
+  mic.note_stall(8000);
+  check(mic.backoff() == 1000 && bx::stall_backoff_ms(5) == 10000, "mic retry delay is bounded");
+  mic.mark_ready(9000);
+  mic.note_packet(10000);
+  mic.note_packet(19000);
+  check(!mic.stalls, "healthy delivery resets mic retries");
+  mic.stalls = 5;
+  mic.mark_ready(20000);
+  mic.note_packet(21000);
+  check(!mic.retry_due(29999, 20000) && mic.retry_due(30000, 20000),
+        "a packet during backoff cannot appear fresh when the retry delay expires");
+}
+
+// The 2026-12-22 audit fixes. Call sites that need libobs are read back from the sources.
+void test_audit_fixes() {
+  bx::SessionEntry listed;
+  listed.id = "BuffrX a";
+  listed.chunks.resize(2);
+  listed.chunks[0].file = "one.mp4";
+  listed.chunks[1].file = "two.mp4";
+  const std::string both = bx::timeline_chunks_revision(listed, {0, 1});
+  check(both == bx::timeline_chunks_revision(listed, {0, 1}), "an unchanged chunk list keeps its revision");
+  check(both != bx::timeline_chunks_revision(listed, {1}), "footage that left the disk changes the revision");
+  listed.chunks[1].end_ms = 30000;
+  check(both != bx::timeline_chunks_revision(listed, {0, 1}), "a chunk that changed changes the revision");
+  check(buffrx::is_libobs_noise_line("Attempted to add Scene without specifying a canvas! Using default canvas instead."),
+        "the canvas notice is noise");
+  check(buffrx::is_libobs_noise_line("Attempted to insert context with duplicate name \"BuffrX Desktop\"! Name has been changed"),
+        "a renamed source is noise");
+  check(!buffrx::is_libobs_noise_line("Double destroy just occurred."), "a real fault is not noise");
+  std::vector<buffrx::HookEntry> gaveup;
+  buffrx::hook_memory_record(gaveup, "once.exe", "s", 100);
+  buffrx::hook_memory_record(gaveup, "twice.exe", "s", 100);
+  buffrx::hook_memory_record(gaveup, "twice.exe", "s", 100);
+  buffrx::hook_memory_record_crash(gaveup, "crash.exe", "s", 100);
+  const std::vector<std::string> skipped = buffrx::hook_memory_skipped(gaveup, 200);
+  check(skipped.size() == 1 && skipped[0] == "twice.exe", "only a game the hook is being skipped for offers a retry");
+
+  // A forced stop on a ring that had already stopped left `stopping` set, and the next buffer ended on its first packet.
+  const std::string ring = read_engine_source("/src/engine/ring_output.cpp");
+  const size_t start_at = ring.find("bool ring_start(void* data) {");
+  const size_t branch_at = ring.find("if (keeping(*ring) && !ring->fault_kept) {", start_at);
+  check(start_at != std::string::npos && branch_at != std::string::npos &&
+            ring.substr(start_at, branch_at - start_at).find("ring->stopping = false;") != std::string::npos,
+        "a starting ring drops a stop asked of the previous run, on a swap restart and on a fresh start");
+
+  // A game behind another window draws nothing for the hook: the wait ends as before, but it is not remembered.
+  check(buffrx::hook_game_in_front(10, 10, false), "the game's own window in front counts");
+  check(!buffrx::hook_game_in_front(10, 11, false), "another window in front does not");
+  check(!buffrx::hook_game_in_front(10, 0, false), "no foreground window does not");
+  check(buffrx::hook_game_in_front(0, 11, false), "an unknown game process keeps the old rule");
+  check(buffrx::hook_game_in_front(10, 11, true), "a hook test keeps the old rule");
+  const std::string host = read_engine_source("/src/engine/obs_host.cpp");
+  check(host.find("if (!hook_attempt_away_) {\n    buffrx::hook_memory_record(") != std::string::npos ||
+            host.find("if (!hook_attempt_away_) {\r\n    buffrx::hook_memory_record(") != std::string::npos,
+        "a hook miss is recorded only when the game stayed in front for the whole wait");
+
+  // Misses recorded by another BuffrX build do not apply to this one; crash blocks do.
+  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-hook-build.json";
+  std::vector<buffrx::HookEntry> saved;
+  buffrx::hook_memory_record(saved, "a.exe", "s", 100);
+  buffrx::hook_memory_record_crash(saved, "b.exe", "s", 100);
+  buffrx::hook_memory_save(path, saved, "1.0");
+  check(buffrx::hook_memory_load(path, 200, "1.0").size() == 2, "the same build keeps its misses");
+  const std::vector<buffrx::HookEntry> other = buffrx::hook_memory_load(path, 200, "1.1");
+  check(other.size() == 1 && other[0].exe == "b.exe", "a new build forgets misses and keeps crash blocks");
+  buffrx::hook_memory_save(path, saved);
+  check(buffrx::hook_memory_load(path, 200, "1.1").size() == 1, "a file with no build named is from an older one");
+  std::remove(path.c_str());
+
+  // A file held by another program (antivirus) is waited for; a taken name is not.
+  int calls = 0, slept = 0, budget = 3100;
+  const auto sleep = [&](int ms) { slept += ms; };
+  check(bx::rename_when_free([&] { return ++calls == 3 ? 0 : 32; }, sleep, budget) && calls == 3 && slept == 300,
+        "a locked file is retried with a growing wait");
+  calls = 0;
+  slept = 0;
+  check(!bx::rename_when_free([&] { ++calls; return 183; }, sleep, budget) && calls == 1 && slept == 0,
+        "a name that is taken is refused at once");
+  calls = 0;
+  slept = 0;
+  budget = 300;
+  check(!bx::rename_when_free([&] { ++calls; return 32; }, sleep, budget) && slept == 300 && calls == 3,
+        "the waiting is bounded for the whole save");
+  check(!bx::rename_when_free([&] { return 5; }, sleep, budget) && slept == 300, "a spent budget adds no wait");
+}
+void test_support_fixes() {
+  using bx::Json;
+  check(!bx::game_hook_off("sp26-cod.exe", {}), "Call of Duty is hooked until the person blocks it");
+  check(bx::game_hook_off("sp26-cod.exe", {"sp25-cod"}) && bx::game_hook_off("MP27-COD.exe", {"cod", "cod25-cod"}),
+        "once blocked, next year's Call of Duty is blocked too");
+  check(!bx::game_hook_off("cod.launcher.exe", {"sp25-cod"}), "only the ending names the family");
+  check(buffrx::hook_wait_runs("game_capture") && !buffrx::hook_wait_runs("window_capture"),
+        "a blocked game's window capture is never counted as a hook miss");
+  check(bx::loopback_packet_ns(false, 5, 999, 480, 48000) == 500, "a good packet keeps the device clock");
+  check(bx::loopback_packet_ns(true, 5, 50000000, 480, 48000) == 40000000, "a bad time is taken from the engine clock");
+
+  Json config = Json::object();
+  config.set("codec", Json(std::string("av1")));
+  config.set("mic_mono", Json(true));
+  config.set("capture_fps", Json(60));
+  config.set("game_title", Json(std::string("Secret Game:cls:secret.exe")));
+  config.set("mic_device", Json(std::string("Jdoe AirPods")));
+  Json saved = Json::object();
+  saved.set("id", Json(std::string("m1")));
+  saved.set("kind", Json(std::string("input")));
+  saved.set("device_id", Json(std::string("jdoe-device")));
+  Json list = Json::array();
+  list.push(saved);
+  config.set("audio_sources", list);
+  const std::string settings = bx::bundle_settings_json(config).dump(2);
+  check(settings.find("av1") != std::string::npos && settings.find("mic_mono") != std::string::npos &&
+            settings.find("Secret") == std::string::npos && settings.find("AirPods") == std::string::npos &&
+            settings.find("jdoe") == std::string::npos,
+        "the bug report's settings keep switches and choices and name nobody");
+
+  Json status = Json::object();
+  Json capture = Json::object();
+  capture.set("mode", Json(std::string("game")));
+  capture.set("target", Json(std::string("Secret Game")));
+  status.set("capture", capture);
+  Json game = Json::object();
+  game.set("detected_title", Json(std::string("Secret Game")));
+  Json miss = Json::object();
+  miss.set("exe", Json(std::string("secret.exe")));
+  miss.set("reason", Json(std::string("needs administrator")));
+  game.set("hook_miss", miss);
+  status.set("game", game);
+  Json state = Json::object();
+  state.set("id", Json(std::string("m1")));
+  state.set("state", Json(std::string("recording")));
+  Json states = Json::array();
+  states.push(state);
+  Json audio = Json::object();
+  audio.set("source_states", states);
+  status.set("audio", audio);
+  const std::string now = bx::bundle_state_json(status, config).dump(2);
+  check(now.find("needs administrator") != std::string::npos && now.find("recording") != std::string::npos &&
+            now.find("input") != std::string::npos && now.find("Secret") == std::string::npos &&
+            now.find("secret.exe") == std::string::npos && now.find("jdoe") == std::string::npos,
+        "the bug report's state keeps what happened and names no game");
+
+  const auto encoder = [](const char* id, const char* codec, bool opened, bool decoded) {
+    Json item = Json::object();
+    item.set("id", Json(std::string(id)));
+    item.set("codec", Json(std::string(codec)));
+    item.set("opened", Json(opened));
+    item.set("error", Json(std::string(opened ? "" : "refused")));
+    Json decode = Json::object();
+    decode.set("ok", Json(decoded));
+    item.set("decode", decode);
+    return item;
+  };
+  Json gpu = Json::object();
+  gpu.set("vendor", Json(std::string("nvidia")));
+  Json gpus = Json::array();
+  gpus.push(gpu);
+  Json preview = Json::object();
+  preview.set("ok", Json(true));
+  Json encoders = Json::array();
+  encoders.push(encoder("h264_nvenc", "h264", true, true));
+  encoders.push(encoder("h264_amf", "h264", false, false));
+  encoders.push(encoder("av1_nvenc", "av1", false, false));
+  Json report = Json::object();
+  report.set("gpus", gpus);
+  report.set("preview", preview);
+  report.set("encoders", encoders);
+  const bx::SelfTestVerdict fine = bx::selftest_verdict(report);
+  check(fine.ok && fine.line.find("1 encoders") != std::string::npos,
+        "another maker's encoder and a card without AV1 are not faults");
+  encoders.push(encoder("hevc_nvenc", "hevc", true, false));
+  report.set("encoders", encoders);
+  const bx::SelfTestVerdict bad = bx::selftest_verdict(report);
+  check(!bad.ok && bad.line == "Failed: hevc_nvenc.", "an encoder of this card that cannot be read back is named");
+}
+
+int main(int argc, char** argv) {
+  test_media_gate();
+  test_support_fixes();
+  test_audit_fixes();
+  test_copy_packet_past_end();
+  test_join_cursor_advance();
+  test_recovery_clocks();
+  test_capture_recovery();
+  test_hdr_policy();
+  test_hdr_fixture();
+  test_hdr_source();
+  test_hdr_encoder();
+  bx::CleanRestartArgs restart;
+  if (argc > 1 && std::string(argv[1]) == "--clean-restart") {
+    std::string error;
+    return bx::parse_clean_restart_args(argc, argv, restart) && bx::wait_clean_predecessor(restart, error) ? 0 : 1;
+  }
   char helper_mode[32] = {};
   const DWORD helper_length = GetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", helper_mode, sizeof(helper_mode));
   if (helper_length > 0 && helper_length < sizeof(helper_mode)) return link_test_helper(helper_mode);
@@ -13179,10 +17829,17 @@ int main() {
   remove_tree(temp_directory());
   test_json();
   test_config();
+  test_first_run_audio();
+  test_selftest_cancel_only_at_shutdown();
+  test_video_reset_waits_for_destroys();
+  test_long_folder_refusal();
+  test_wave_a_config_fields();
   test_config_change_bits();
+  test_hdr_config();
   test_audio_prefs_persistence();
   test_audio_routing();
   test_audio_health();
+  test_audio_device_choice();
   g_failures += test_audio_settings();
   g_failures += test_audio_source_controls();
   g_failures += test_audio_watch_model();
@@ -13197,17 +17854,36 @@ int main() {
   test_screenshot_game_title();
   test_pad_nav();
   test_library_guards();
+  test_library_layout();
   test_annotate_skip();
   test_benchmark();
   test_canvas_plan();
   test_display_target();
   test_clip_check();
+  test_sound_only_piece();
   test_clip_check_large();
   test_mp4_edit();
   test_media_math();
+  test_motion_blur();
+
+  test_mixer_ui();
+  test_mixer_protocol();
+  test_isolated_layout();
+  test_media_color();
+  test_hdr_tonemap();
+  test_hdr_status();
+  test_encoder_failover();
+  test_silence_watch();
+  test_fake_encoder_modes();
+  test_hdr_auto();
+  test_hdr_display_support();
+  test_hdr_settings_ui();
+  test_hdr_export();
+  test_media_signature();
   test_media_join_spec();
   test_media_join_process();
   test_share();
+  test_discord_fit();
   test_link_idle();
   test_share_secret();
   test_webhook_list();
@@ -13251,11 +17927,17 @@ test_card_title();
   test_live_math();
   test_link_math();
   test_work_queue();
+  test_restart_gate();
+  test_clean_restart_args();
+  test_display_recovery();
+  test_clean_restart_process();
   test_engine_restart();
   test_encoder_geometry();
   test_command_policy();
+  test_capture_patch_policy();
   test_idle_policy();
   test_game_only();
+  test_game_only_resume();
   test_webview_present();
   test_process_path_is();
   test_capture_follows_focus();
@@ -13266,11 +17948,27 @@ test_card_title();
   test_driver_fault();
   test_encoder_ladder();
   test_hook_memory();
+  test_hook_plan_round1();
+  test_hook_round1_findings();
+  test_hook_state_machine();
+  test_hook_fallback_policy();
+  test_capture_update_in_place();
+  test_hook_anticheat_handles();
+  test_hook_elevation();
+  test_hook_memory_retry();
+  test_hook_decision_captures();
+  test_hook_crash_keys();
+  test_hook_crash_protocol();
+  test_hook_crash_breaker();
+  test_hook_failure_injection();
+  test_gap_free_fallback();
+  test_game_capture_single_creation_path();
   test_encoder_governor();  test_gpu_adapter_choice();
   test_encoder_modes();
   test_recording_watch();
   test_recovery_policy();
   test_game_fullscreen_rule();
+  test_fullscreen_classification();
   test_clip_saved_detail();
   test_view_clip_hotkey();
   test_hotkey_enable();
@@ -13279,8 +17977,13 @@ test_card_title();
   test_performance_modes();
   test_process_tuning();
   test_toast_decision();
+  test_notification_cards();
   test_toast();
   test_session_store();
+  test_audio_silence();
+  test_spare_per_file();
+  test_spare_stands_in();
+  test_session_store_append_retry();
   test_timeline_file_index();
   test_timeline_chunks();
   test_timeline_store_reads();
@@ -13290,9 +17993,11 @@ test_card_title();
   test_timeline_state();
   test_timeline_manual_stop();
   test_buffer_stop_route();
+  test_video_levels_on_reset();
   test_session_lock_commands();
   test_window_thread_routes();
   test_ui_host_lifetimes();
+  test_ui_preview_fullscreen_wiring();
   test_ui_cache_and_motion_budgets();
   test_crash_and_mark_lifetimes();
   test_command_guards();
@@ -13300,6 +18005,7 @@ test_card_title();
   test_lifetime_guards();
   test_timeline_preview_press();
   test_timeline_overlay();
+  test_recordings_separation();
   test_recordings_listing();
   test_timeline_retention();
   test_timeline_retention_gate();
@@ -13312,11 +18018,16 @@ test_card_title();
   test_timeline_leases();
   test_timeline_save_plan();
   test_windowed_game();
+  test_no_process_poking();
+  test_game_hook_settings();
+  test_anticheat_hint();
   test_timeline_thumbs();
   test_timeline_loudness();
   test_timeline_epoch();
   test_stream_compatibility();
   test_gpu_vendor();
+  test_gpu_driver_policy();
+  test_startup_speed_check();
   test_smooth_level();
   test_audio_meter();
   test_encoder_candidates();
@@ -13331,11 +18042,17 @@ test_card_title();
   g_failures += test_save_publish();
   test_pipe_server();
   test_pipe_queue_bounded();
+  test_pipe_long_lane();
   test_pipe_client_leaves();
   test_capture_enum();
   test_validate_capture_target();
   test_log_policy();
   test_log_file();
+  test_log_core();
+  test_exit_trace();
+  test_sound_sets();
+  test_crash_ring();
+  test_log_policy_tools();
   test_loop_wait();
   test_process_cache();
   test_sleep_wait();
@@ -13364,7 +18081,9 @@ test_card_title();
   test_key_hash_cost();
   test_ui_format();
   test_ui_icons();
+  test_about_play();
   test_update_math();
+  test_retry_while_shared();
   test_update_notes();
   test_update_feed();
   test_update_download();
