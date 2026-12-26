@@ -4,7 +4,6 @@
 
 #include "media_preview.h"
 
-#include <windows.h>
 
 #include <algorithm>
 #include <chrono>
@@ -24,6 +23,7 @@
 #include "library.h"
 #include "link_math.h"
 #include "media.h"
+#include "media_card.h"
 #include "motion_blur.h"
 #include "mp4_edit.h"
 #include "stitch_plan.h"
@@ -90,21 +90,15 @@ double file_duration(AVFormatContext* format) {
 }
 
 int64_t file_bytes(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
-  return (static_cast<int64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+  fs::Info info;
+  return fs::info(path, info) ? info.size : 0;
 }
 
 // The last write time, seconds since 1970: a cached track copy is keyed by it, because a replaced file
 // keeps its path and may keep its size.
 int64_t file_modified(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
-  ULARGE_INTEGER stamp{};
-  stamp.LowPart = data.ftLastWriteTime.dwLowDateTime;
-  stamp.HighPart = data.ftLastWriteTime.dwHighDateTime;
-  constexpr uint64_t kUnixEpochInFileTime = 116444736000000000ull;
-  return stamp.QuadPart > kUnixEpochInFileTime ? static_cast<int64_t>((stamp.QuadPart - kUnixEpochInFileTime) / 10000000ull) : 0;
+  fs::Info info;
+  return fs::info(path, info) ? info.modified_ms / 1000 : 0;
 }
 
 // Owners for the FFmpeg objects one pipeline creates; released in reverse order by the destructor.
@@ -189,7 +183,7 @@ bool open_decoder(AVStream* stream, CodecContext& decoder, std::string& error, b
         }
       }
     }
-    decoder.context = open_d3d11_decoder(stream->codecpar, stream->time_base);
+    decoder.context = open_card_decoder(stream->codecpar, stream->time_base);
     if (decoder.context) return true;
   }
   const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
@@ -223,7 +217,7 @@ bool frame_to_software(AVFrame* frame, AVFrame* software, std::string& error) {
 // names the software format it copies them out to, which is what the filter chain is fed.
 AVPixelFormat decoder_software_format(AVCodecContext* context) {
   if (!context->hw_device_ctx) return context->pix_fmt;
-  if (decodes_on_d3d11(context)) {
+  if (decodes_on_card(context)) {
     // Asked before the first frame, so from the stream's own format: 10-bit is copied out as P010.
     const AVPixFmtDescriptor* format = av_pix_fmt_desc_get(context->pix_fmt);
     return format && format->comp[0].depth > 8 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
@@ -390,7 +384,7 @@ bool open_video_encoder(int width, int height, AVRational time_base, AVRational 
     attempt.context = avcodec_alloc_context3(codec);
     if (!attempt.context) continue;
     AVCodecContext* c = attempt.context;
-    const bool on_card = candidate.size() > 8 && candidate.compare(candidate.size() - 8, 8, "_d3d12va") == 0;
+    const bool on_card = candidate.ends_with(card_encoder_suffix());
     c->width = width;
     c->height = height;
     c->time_base = time_base;
@@ -1101,12 +1095,12 @@ bool media_audio_track(const std::string& path, int track, const std::string& ou
   if (!ok || av_write_trailer(output) < 0) {
     error = "the audio file could not be written";
     avio_closep(&output->pb);
-    DeleteFileA(part.c_str());
+    fs::remove_file(part);
     return false;
   }
   avio_closep(&output->pb);
-  if (!MoveFileExA(part.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-    DeleteFileA(part.c_str());
+  if (!fs::move_file(part, out, fs::Move::replace)) {
+    fs::remove_file(part);
     error = "the audio file could not be saved";
     return false;
   }
@@ -1219,33 +1213,33 @@ bool media_peaks(const std::string& path, int buckets, std::vector<std::vector<f
 // renamed aside first, so a failure at any point leaves one of the two files whole, and the aside file
 // goes to the Recycle Bin rather than being deleted.
 bool put_export_in_place(const ExportJob& job, const std::string& part, std::string& error) {
-  const bool replacing = job.replace_original && GetFileAttributesA(job.output.c_str()) != INVALID_FILE_ATTRIBUTES;
-  std::string aside = job.output + ".old-" + std::to_string(GetCurrentProcessId());
-  for (int n = 1; GetFileAttributesA(aside.c_str()) != INVALID_FILE_ATTRIBUTES && n < 100; ++n) {
-    aside = job.output + ".old-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(n);
+  const bool replacing = job.replace_original && fs::exists(job.output);
+  std::string aside = job.output + ".old-" + std::to_string(process_id());
+  for (int n = 1; fs::exists(aside) && n < 100; ++n) {
+    aside = job.output + ".old-" + std::to_string(process_id()) + "-" + std::to_string(n);
   }
-  if (GetFileAttributesA(aside.c_str()) != INVALID_FILE_ATTRIBUTES) {
-    DeleteFileA(part.c_str());
+  if (fs::exists(aside)) {
+    fs::remove_file(part);
     error = "the original could not be set aside; it was left as it was";
     return false;
   }
-  if (replacing && !MoveFileExA(job.output.c_str(), aside.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-    DeleteFileA(part.c_str());
+  if (replacing && !fs::move_file(job.output, aside, fs::Move::replace)) {
+    fs::remove_file(part);
     error = "the original could not be set aside; it was left as it was";
     return false;
   }
-  const DWORD move_flags = job.fail_if_exists && !replacing ? 0 : MOVEFILE_REPLACE_EXISTING;
-  if (!MoveFileExA(part.c_str(), job.output.c_str(), move_flags)) {
-    const DWORD move_error = GetLastError();
+  const fs::Move how = job.fail_if_exists && !replacing ? fs::Move::keep : fs::Move::replace;
+  if (!fs::move_file(part, job.output, how)) {
+    const bool name_taken = fs::error_is_exists(fs::last_error());
     const bool restore_failed =
-        replacing && !MoveFileExA(aside.c_str(), job.output.c_str(), MOVEFILE_REPLACE_EXISTING);
-    DeleteFileA(part.c_str());
+        replacing && !fs::move_file(aside, job.output, fs::Move::replace);
+    fs::remove_file(part);
     if (restore_failed) {
       const size_t slash = aside.find_last_of("\\/");
       const std::string aside_name = slash == std::string::npos ? aside : aside.substr(slash + 1);
       error = "the export could not be put in place; the original is kept as \"" + aside_name + "\" in the same folder";
     } else {
-      error = job.fail_if_exists && (move_error == ERROR_ALREADY_EXISTS || move_error == ERROR_FILE_EXISTS)
+      error = job.fail_if_exists && name_taken
                   ? "a file with that name appeared while saving; save again to choose another name"
                   : "the export could not be put in place; the original was left as it was";
     }
@@ -1264,7 +1258,7 @@ std::filesystem::path utf8_path(const std::string& text) {
 struct LookFiles {
   std::string cube, title;
   bool write(const std::string& path, const std::string& bytes, std::string& kept) {
-    FILE* file = _wfopen(utf8_path(path).c_str(), L"wb");
+    FILE* file = std::fopen(path.c_str(), "wb");
     if (!file) return false;
     const bool whole = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
     std::fclose(file);
@@ -1318,7 +1312,7 @@ bool export_once(const ExportJob& job, const std::function<void(double)>& progre
     error = "the export temporary file is the clip it reads";
     return false;
   }
-  DeleteFileA(part.c_str());
+  fs::remove_file(part);
   // The library's listing skips any name with ".part" in it, so a temporary left behind by a failed
   // export would sit in the clips folder, unseen, at the clip's own size. Both success paths move
   // their temporary into place first, so deleting a name that is no longer there costs nothing.
@@ -1326,8 +1320,8 @@ bool export_once(const ExportJob& job, const std::function<void(double)>& progre
     const std::string& part;
     const std::string& staged;
     ~TemporaryOwner() {
-      DeleteFileA(part.c_str());
-      DeleteFileA(staged.c_str());
+      fs::remove_file(part);
+      fs::remove_file(staged);
     }
   } temporaries{part, staged};
   ExportJob planned = job;
@@ -1378,7 +1372,7 @@ bool export_once(const ExportJob& job, const std::function<void(double)>& progre
     }
     // The keyframe this copy landed on cannot be hidden, or the index would not take it: the copy is
     // thrown away and the same range re-encoded, so the cut is honoured however slow that is.
-    DeleteFileA(staged.c_str());
+    fs::remove_file(staged);
     encoder_name.clear();
     error.clear();
     if (!open_file(job.input, input, error)) return false;
@@ -2152,7 +2146,7 @@ bool export_once(const ExportJob& job, const std::function<void(double)>& progre
       // The keyframe is further back than an edit list may hide, or this container has no edit list to
       // write: the part is thrown away and the same range re-encoded, so the picture still starts where
       // the user cut it. Once only - the re-encode is the same export with the video re-encoded.
-      DeleteFileA(part.c_str());
+      fs::remove_file(part);
       encoder_name.clear();
       error.clear();
       if (export_once(job, progress, encoder_name, error, allow_hardware, decision,
@@ -2165,7 +2159,7 @@ bool export_once(const ExportJob& job, const std::function<void(double)>& progre
   // Verified before it is put in place, the same way a saved clip is.
   const ClipCheck check = check_clip_file(part);
   if (!check.ok) {
-    DeleteFileA(part.c_str());
+    fs::remove_file(part);
     error = "the export did not verify: " + check.reason;
     return false;
   }
@@ -2236,7 +2230,7 @@ bool export_stitch(const ExportJob& job, const std::function<void(double)>& prog
   const std::filesystem::path output = utf8_path(job.output);
   const std::filesystem::path work =
       output.parent_path() / ".buffrx" / "stitch" /
-      (std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
+      (std::to_string(process_id()) + "-" + std::to_string(uptime_ms()));
   std::error_code made;
   std::filesystem::create_directories(work, made);
   if (made) {
@@ -2314,29 +2308,29 @@ bool export_stitch(const ExportJob& job, const std::function<void(double)>& prog
 
   if (progress) progress(0.90);
   const std::string staged = job.output + ".part.mp4";
-  DeleteFileA(staged.c_str());
+  fs::remove_file(staged);
   const double last_length = segments_length(plan.parts.back()) / sources.back().speed;
   if (!media_concat(parts, staged, 0.0, last_length, error)) {
-    DeleteFileA(staged.c_str());
+    fs::remove_file(staged);
     return false;
   }
   if (progress) progress(0.97);
   const ClipCheck check = check_clip_file(staged);
   if (!check.ok) {
-    DeleteFileA(staged.c_str());
+    fs::remove_file(staged);
     error = "the join did not verify: " + check.reason;
     return false;
   }
   const MediaInfo probe = media_probe(staged);
   if (!probe.ok || !stitch_duration_ok(plan.total_seconds, probe.duration_seconds)) {
-    DeleteFileA(staged.c_str());
+    fs::remove_file(staged);
     error = "the join did not come out the right length";
     return false;
   }
   ExportJob final_job = job;
   final_job.replace_original = false;
   if (!put_export_in_place(final_job, staged, error)) {
-    DeleteFileA(staged.c_str());
+    fs::remove_file(staged);
     return false;
   }
   // The joined file carries the layout decided from every clip before the encode: identical clips keep
@@ -2428,8 +2422,8 @@ static bool media_export_scored(const ExportJob& job, const std::function<void(d
       }
     }
   } gone{plain, mixed};
-  DeleteFileA(plain.c_str());
-  DeleteFileA(mixed.c_str());
+  fs::remove_file(plain);
+  fs::remove_file(mixed);
 
   ExportJob picture = job;
   picture.music.clear();

@@ -1,8 +1,6 @@
 // The Timeline dedupe's host side (docs/review-timeline-mux-2026-11-02.md): finds the chunks the writer closes, has them probed off every lock, hands the
 // probes to the replay ring, and keeps the ring's reliance on a chunk file safe - a pin against retention first, then the file's existence, then the ring may
 // take records out of RAM for it. Off unless BUFFRX_DEDUPE=1 (BUFFRX_NO_DEDUPE=1 wins) while it is being proved.
-#include <windows.h>
-
 #include <obs.h>
 
 #include <algorithm>
@@ -134,7 +132,7 @@ struct ObsHost::DedupeState {
       if (report.busy && job.tries < 8) {
         // The media lock is held by a trim or a join: this goes again in a moment, first in line, so the order of chunks is kept.
         ++job.tries;
-        Sleep(500);
+        sleep_ms(500);
         std::lock_guard<std::mutex> lock(state->mutex);
         state->jobs.push_front(std::move(job));
         continue;
@@ -167,9 +165,9 @@ struct ObsHost::DedupeState {
 
 // Asked once, when the ring is made: whether it hashes keyframes for chunks to be matched to. Needs a disk part (otherwise nothing spills) and Timeline on.
 bool ObsHost::dedupe_wanted() const {
-  if (GetEnvironmentVariableA("BUFFRX_NO_DEDUPE", nullptr, 0) > 0) return false;
+  if (read_env("BUFFRX_NO_DEDUPE", nullptr, 0) > 0) return false;
   char text[8] = {0};
-  if (GetEnvironmentVariableA("BUFFRX_DEDUPE", text, sizeof(text)) == 0 || text[0] != '1') return false;
+  if (read_env("BUFFRX_DEDUPE", text, sizeof(text)) == 0 || text[0] != '1') return false;
   return spill_wanted_ && config_.timeline_minutes > 0;
 }
 
@@ -189,7 +187,7 @@ void ObsHost::dedupe_ring_started() {
   state.known.clear();
   state.have_previous = false;
   state.pinned = false;
-  state.ring_tick = GetTickCount();
+  state.ring_tick = tick_ms();
   state.last_pin_tick = 0;
 }
 
@@ -264,7 +262,7 @@ void ObsHost::dedupe_tick(uint32_t now) {
   for (const RingChunkState& chunk : states) {
     const auto found = state.known.find(chunk.id);
     const bool ours = found != state.known.end() && found->second.session == session_id;
-    if (!allowed || !chunk.linked || !ours || GetFileAttributesA(chunk.file.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+    if (!allowed || !chunk.linked || !ours || !fs::exists(chunk.file)) continue;
     if (wanted.empty()) {
       start_ms = found->second.wall_start_ms;
       end_ms = found->second.wall_end_ms;

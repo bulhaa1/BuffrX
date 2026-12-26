@@ -2,7 +2,6 @@
 #include "libobs_guard.h"
 #include "../shared/log.h"
 
-#include <windows.h>
 #include <obs.h>
 #include <cstring>
 
@@ -31,8 +30,8 @@ void ObsHost::initialize_capture_recovery() {
   monitor_wgc_ = supports_wgc("monitor_capture");
   window_wgc_ = supports_wgc("window_capture");
   char root[2] = {}, test[16] = {};
-  if (GetEnvironmentVariableA("BUFFRX_DATA_ROOT", root, sizeof(root)) &&
-      GetEnvironmentVariableA("BUFFRX_TEST_CAPTURE_UNREADY_METHOD", test, sizeof(test))) {
+  if (read_env("BUFFRX_DATA_ROOT", root, sizeof(root)) &&
+      read_env("BUFFRX_TEST_CAPTURE_UNREADY_METHOD", test, sizeof(test))) {
     if (std::strcmp(test, "auto") == 0) capture_unready_test_ = 1;
     else if (std::strcmp(test, "all") == 0) capture_unready_test_ = 2;
   }
@@ -50,7 +49,7 @@ CaptureRecoveryFacts ObsHost::capture_recovery_facts() const {
   f.wanted = initialized_ && capture_wanted();
   f.awake = !deep_idle_ && !recovery_paused();
   f.rebuilding = rebuild_gate_.busy();
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   f.driver_backoff = !buffrx::video_init_allowed(video_backoff_, now) || capture_device_recovering();
   f.available = capture_item_ != nullptr;
   f.ready = f.available && capture_item_ready();
@@ -84,11 +83,11 @@ void ObsHost::observe_capture_recovery() {
     capture_simulated_noticed_ = true;
     BX_LOG_NOTE("SIMULATED capture recovery readiness failure");
   }
-  const auto ticket = capture_recovery_.offer(f, GetTickCount64());
+  const auto ticket = capture_recovery_.offer(f, uptime_ms());
   if (ticket.valid) { capture_recovery_ticket_ = ticket; capture_recovery_due_ = true; }
   if (!capture_recovery_.pending()) capture_recovery_due_ = false;
   const auto status = capture_recovery_status();
-  if (status.exhausted && GetTickCount() - capture_created_ms_ >= 5000 && !capture_recovery_noticed_) {
+  if (status.exhausted && tick_ms() - capture_created_ms_ >= 5000 && !capture_recovery_noticed_) {
     capture_recovery_noticed_ = true;
     if (last_error_.empty()) last_error_ = kRecoveryMessage;
     if (on_notice) on_notice("Capture unavailable", kRecoveryMessage);
@@ -115,23 +114,23 @@ bool ObsHost::recover_capture_source(CaptureRecoveryTicket ticket, std::string& 
   auto f = capture_recovery_facts();
   if (!f.wanted || !f.awake || f.rebuilding || f.driver_backoff || f.native_hook || f.ready) {
     capture_recovery_.refused(ticket);
-    capture_recovery_.observe(f, GetTickCount64());
+    capture_recovery_.observe(f, uptime_ms());
     return false;
   }
   if (f.window && !window_id_available(capture_recovery_status_.window_target)) {
     f.available = false;
-    capture_recovery_.observe(f, GetTickCount64());
+    capture_recovery_.observe(f, uptime_ms());
     return false;
   }
   if (!f.window && !f.native_hook && stitched_signature_.empty()) {
     const auto display = pick_display(displays(), config_.display_id, config_.display_name);
     if (!display.found || display.device != capture_display_device_) {
       f.available = false;
-      capture_recovery_.observe(f, GetTickCount64());
+      capture_recovery_.observe(f, uptime_ms());
       return false;
     }
   }
-  if (!capture_recovery_.begin(ticket, f, GetTickCount64())) return false;
+  if (!capture_recovery_.begin(ticket, f, uptime_ms())) return false;
   BX_LOG_NOTE("capture source recovery attempt=%d method=%d generation=%llu", capture_recovery_.attempts(),
               ticket.method, static_cast<unsigned long long>(f.generation));
   RebuildGuard guard(rebuild_gate_);

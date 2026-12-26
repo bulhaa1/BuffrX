@@ -44,7 +44,7 @@ void remove_job_folder(const std::string& folder) {
   if (search != INVALID_HANDLE_VALUE) {
     do {
       if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-      DeleteFileW(utf8_to_wide(folder + fs::kSep + wide_to_utf8(found.cFileName)).c_str());
+      fs::remove_file(folder + fs::kSep + wide_to_utf8(found.cFileName));
     } while (FindNextFileW(search, &found));
     FindClose(search);
   }
@@ -53,7 +53,7 @@ void remove_job_folder(const std::string& folder) {
 
 std::string read_text(const std::string& path) {
   std::string text;
-  if (FILE* file = _wfopen(utf8_to_wide(path).c_str(), L"rb")) {
+  if (FILE* file = std::fopen(path.c_str(), "rb")) {
     char buffer[4096];
     size_t read = 0;
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
@@ -67,7 +67,7 @@ std::string read_text(const std::string& path) {
 bool image_signature(const std::string& path) {
   unsigned char head[8] = {0};
   const size_t read = [&] {
-    FILE* file = _wfopen(utf8_to_wide(path).c_str(), L"rb");
+    FILE* file = std::fopen(path.c_str(), "rb");
     if (!file) return size_t{0};
     const size_t count = std::fread(head, 1, sizeof(head), file);
     std::fclose(file);
@@ -294,7 +294,7 @@ bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, Jso
       error = "BuffrX is closing";
       return false;
     }
-    job->id = "s" + std::to_string(GetTickCount64()) + "-" + std::to_string(++next_id_);
+    job->id = "s" + std::to_string(uptime_ms()) + "-" + std::to_string(++next_id_);
     if (job->fit.copy) {
       job->path = file;
       job->bytes = job->source_bytes;
@@ -354,8 +354,8 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
     plan = job->plan;
     remux = job->remux;
   }
-  CreateDirectoryW(utf8_to_wide(cache_root_).c_str(), nullptr);
-  CreateDirectoryW(utf8_to_wide(folder).c_str(), nullptr);
+  fs::make_dir(cache_root_);
+  fs::make_dir(folder);
   int kbps = fit.video_kbps;
   auto publish_fields = [&]() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -366,9 +366,9 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
   };
   auto discard_output = [&]() {
     if (folder.empty() || path.rfind(folder + fs::kSep, 0) != 0) return;
-    DeleteFileW(utf8_to_wide(path).c_str());
-    DeleteFileW(utf8_to_wide(path + ".part").c_str());
-    DeleteFileW(utf8_to_wide(path + ".part.mp4").c_str());
+    fs::remove_file(path);
+    fs::remove_file(path + ".part");
+    fs::remove_file(path + ".part.mp4");
     remove_audio_layout(path);
   };
   auto fail = [&](const char* message) {
@@ -550,7 +550,7 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
     plan = fit;
     publish_fields();
   }
-  DeleteFileW(utf8_to_wide(folder + fs::kSep + "job.json").c_str());
+  fs::remove_file(folder + fs::kSep + "job.json");
   std::string state;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -690,7 +690,7 @@ bool ShareService::cancel(const std::string& id, std::string& error) {
   std::thread([folder, job_id] {
     for (int tries = 0; tries < 300; ++tries) {
       remove_job_folder(folder);
-      if (GetFileAttributesW(utf8_to_wide(folder).c_str()) == INVALID_FILE_ATTRIBUTES) return;
+      if (!fs::exists(folder)) return;
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     BX_LOG_WARN("share %s: its cached folder could not be removed - a file in it is still open", job_id.c_str());
@@ -705,7 +705,7 @@ bool ShareService::read_webhooks(std::vector<WebhookEntry>& hooks, std::string& 
   Json stored;
   std::string parse_error;
   const std::string text = read_text(data_root_ + fs::kSep + "share.json");
-  if (text.empty() && GetFileAttributesW(utf8_to_wide(data_root_ + fs::kSep + "share.json").c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+  if (text.empty() && !fs::exists(data_root_ + fs::kSep + "share.json")) return true;
   if (!Json::parse(text, stored, parse_error) || !stored.is_object()) {
     error = "saved Discord destinations could not be read";
     return false;

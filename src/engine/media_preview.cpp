@@ -1,7 +1,5 @@
 #include "media_preview.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -15,10 +13,13 @@
 #include <vector>
 
 #include "../shared/files.h"
+#include "../shared/fs.h"
 #include "../shared/log.h"
 #include "hdr_frame_convert.h"
 #include "media.h"
+#include "media_card.h"
 #include "media_color.h"
+#include "process_tuning.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -208,7 +209,7 @@ class CopyPipeline {
 
   // Any vendor's card. Its frames are read back: only NVIDIA's encoder takes a frame from its own decoder.
   bool open_any_card_decoder(const AVStream* video) {
-    decoder_ = open_d3d11_decoder(video->codecpar, video->time_base);
+    decoder_ = bx::open_card_decoder(video->codecpar, video->time_base);
     card_ = decoder_ != nullptr;
     return card_;
   }
@@ -219,6 +220,7 @@ class CopyPipeline {
     const AVCodec* codec = refused ? nullptr : avcodec_find_encoder_by_name(name);
     AVCodecContext* context = codec ? avcodec_alloc_context3(codec) : nullptr;
     const bool d3d12 = std::strstr(name, "_d3d12va") != nullptr;
+    const bool takes_card_frames = std::string_view(name).ends_with(card_encoder_suffix());
     const bool mf = std::strstr(name, "_mf") != nullptr;
     if (!context) return false;
     if (fragmented_ && d3d12) {
@@ -251,7 +253,7 @@ class CopyPipeline {
       context->color_range = source->color_range;
     }
     context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (d3d12 && !give_card_frames(context, static_cast<int>(format))) {
+    if (takes_card_frames && !give_card_frames(context, static_cast<int>(format))) {
       avcodec_free_context(&context);
       return false;
     }
@@ -282,7 +284,7 @@ class CopyPipeline {
       av_dict_set(&options, "hw_encoding", "1", 0);
       av_dict_set(&options, "rate_control", "pc_vbr", 0);
       if (live_) context->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    } else if (d3d12 && live_) {
+    } else if (takes_card_frames && live_) {
       av_dict_set(&options, "async_depth", "1", 0);
     }
     const int opened = avcodec_open2(context, codec, &options);
@@ -317,7 +319,7 @@ class CopyPipeline {
       }
       width_ = whole.first;
       height_ = whole.second;
-      if (open_encoder("av1_d3d12va", AV_PIX_FMT_P010LE, nullptr)) return true;
+      if (open_encoder((std::string("av1") + card_encoder_suffix()).c_str(), AV_PIX_FMT_P010LE, nullptr)) return true;
     }
     if (deep && hdr_ && !live_) {
       // The processor's AV1 encoder keeps up at 1080p, not above, and never with a recording's edge.
@@ -637,14 +639,10 @@ struct LiveState {
   }
 };
 
-// Read with ReadFile, not the C runtime: a thread blocked inside `std::cin` holds the lock that exit
-// takes to flush the streams, and the process would never end.
 void read_asks(LiveState& state) {
-  const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
   std::string pending;
   char buffer[4096];
-  DWORD got = 0;
-  while (ReadFile(input, buffer, sizeof(buffer), &got, nullptr) && got > 0) {
+  while (const size_t got = read_standard_input(buffer, sizeof(buffer))) {
     pending.append(buffer, got);
     std::lock_guard<std::mutex> lock(state.mutex);
     state.heard = Clock::now();
@@ -664,20 +662,9 @@ void read_asks(LiveState& state) {
 // The chunk being written: read to its end, then as it grows. It ends when its writer lets go of it.
 class GrowingFile {
  public:
-  GrowingFile(const std::string& path, LiveState& state) : path_(wide_path(path)), state_(state) {
-    file_ = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                        OPEN_EXISTING, 0, nullptr);
-  }
-  GrowingFile(const GrowingFile&) = delete;
-  GrowingFile& operator=(const GrowingFile&) = delete;
-  ~GrowingFile() {
-    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-  }
-  bool ok() const { return file_ != INVALID_HANDLE_VALUE; }
-  int64_t size() const {
-    LARGE_INTEGER bytes{};
-    return GetFileSizeEx(file_, &bytes) ? bytes.QuadPart : 0;
-  }
+  GrowingFile(const std::string& path, LiveState& state) : path_(path), file_(path), state_(state) {}
+  bool ok() const { return file_.ok(); }
+  int64_t size() const { return file_.size(); }
   int64_t position() const { return position_; }
 
   static int read(void* opaque, uint8_t* buffer, int size) {
@@ -685,31 +672,23 @@ class GrowingFile {
     const auto quiet_since = Clock::now();
     while (true) {
       // Asked before the read, so the last bytes of a writer that has just finished are still read.
-      const bool written = self->being_written();
-      DWORD got = 0;
-      if (!ReadFile(self->file_, buffer, static_cast<DWORD>(size), &got, nullptr)) return AVERROR(EIO);
+      const bool written = !fs::writer_closed(self->path_);
+      const int64_t got = self->file_.read(buffer, static_cast<size_t>(size));
+      if (got < 0) return AVERROR(EIO);
       if (got > 0) {
         self->position_ += got;
         return static_cast<int>(got);
       }
       if (!written || self->state_.over()) return AVERROR_EOF;
       if (self->state_.newer() && Clock::now() - quiet_since > std::chrono::seconds(1)) return AVERROR_EOF;
-      Sleep(15);
+      sleep_ms(15);
     }
   }
 
  private:
-  bool being_written() const {
-    const HANDLE probe = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                                     OPEN_EXISTING, 0, nullptr);
-    if (probe == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_SHARING_VIOLATION;
-    CloseHandle(probe);
-    return false;
-  }
-
-  std::wstring path_;
+  std::string path_;
+  fs::SharedReader file_;
   LiveState& state_;
-  HANDLE file_ = INVALID_HANDLE_VALUE;
   int64_t position_ = 0;
 };
 
@@ -816,7 +795,7 @@ bool live_once(const LiveAsk& ask, bool hardware, LiveState& state, bool& ready,
 bool media_preview_copy(const ExportJob& job, const std::function<void(double)>& progress, std::string& encoder,
                         std::string& error) {
   // Somebody is waiting for this picture; the other media jobs keep the background mode.
-  SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+  buffrx::set_thread_background(false);
   const std::string part = job.output + ".part";
   const auto began = Clock::now();
   bool hardware = true;
@@ -825,7 +804,7 @@ bool media_preview_copy(const ExportJob& job, const std::function<void(double)>&
     error.clear();
     bool on_card = false;
     if (copy_once(job, part, hardware, progress, encoder, error, on_card)) {
-      if (!MoveFileExW(wide_path(part).c_str(), wide_path(job.output).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+      if (!fs::move_file(part, job.output, fs::Move::replace)) {
         error = "the copy could not be put in place";
         break;
       }
@@ -842,13 +821,13 @@ bool media_preview_copy(const ExportJob& job, const std::function<void(double)>&
     if (!on_card) break;
     hardware = false;
   }
-  DeleteFileW(wide_path(part).c_str());
+  fs::remove_file(part);
   return false;
 }
 
 int media_live_main() {
   media_install_log_callback();
-  SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+  buffrx::set_thread_background(false);
   static LiveState state;  // the reading thread outlives this call
   std::thread([] { read_asks(state); }).detach();
 
@@ -866,7 +845,7 @@ int media_live_main() {
     outputs.push_back(ask.output);
     // The page has read past a copy two chunks old.
     while (outputs.size() > 2) {
-      DeleteFileW(wide_path(outputs.front()).c_str());
+      fs::remove_file(outputs.front());
       outputs.pop_front();
     }
     bool ready = false;
@@ -892,7 +871,7 @@ int media_live_main() {
       if (!ready) say("LIVE_FAIL " + ask.output + "\t" + error);
     }
   }
-  for (const std::string& output : outputs) DeleteFileW(wide_path(output).c_str());
+  for (const std::string& output : outputs) fs::remove_file(output);
   return 0;
 }
 

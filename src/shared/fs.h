@@ -71,7 +71,6 @@ bool read_ends(const std::string& path, size_t bytes, Ends& out);
 // Whether nobody holds the file open for writing. False when it is not there.
 bool writer_closed(const std::string& path);
 
-// Creates `path`, which must not exist, and removes it again: whether this folder really takes a file.
 // A file of a fixed size mapped into the process: the system owns the pages, so what is written there reaches the disk even when the
 // process is killed. What the file held is kept, up to that size.
 class MappedFile {
@@ -94,6 +93,26 @@ private:
 #endif
 };
 
+// A file read from its start while somebody else may still be writing it, renaming it or removing it.
+class SharedReader {
+public:
+  explicit SharedReader(const std::string& path);
+  ~SharedReader();
+  SharedReader(const SharedReader&) = delete;
+  SharedReader& operator=(const SharedReader&) = delete;
+  bool ok() const;
+  int64_t size() const;                          // now, not when it was opened
+  int64_t read(void* out, size_t bytes) const;   // 0 at what is its end for now, -1 on an error
+
+private:
+#ifdef _WIN32
+  void* file_ = nullptr;
+#else
+  int file_ = -1;
+#endif
+};
+
+// Creates `path`, which must not exist, and removes it again: whether this folder really takes a file.
 bool probe_write(const std::string& path);
 // Moves a file to the person's Recycle Bin or Trash. False, with the reason in the log, when that is not possible; the file is
 // then still where it was, never deleted.
@@ -104,6 +123,7 @@ size_t path_length(const std::string& path);
 // Makes every missing level of `path`. True when the folder is there afterwards.
 bool make_dirs(const std::string& path);
 
+std::string executable_path();  // this program's own file; empty when the system does not say
 std::string executable_dir();
 bool videos_dir(std::string& out);      // the person's Videos folder
 bool app_data_root(std::string& out);   // where BuffrX keeps its settings, index and logs; not created here
@@ -114,11 +134,18 @@ namespace bx {
 
 void sleep_ms(unsigned milliseconds);
 uint32_t process_id();
+// Straight from the system: a thread blocked inside `std::cin` holds the lock that exit takes to flush the streams, and the
+// process would never end. 0 when the input is closed.
+size_t read_standard_input(char* out, size_t size);
 std::tm local_now();
 std::tm local_tm(std::time_t when);
 std::string time_of_day_text(const std::tm& at);  // hours and minutes in this person's own format: "12:46 PM", "12:46"
 bool random_bytes(void* out, size_t size);
 uint64_t uptime_ms();  // a steady clock: GetTickCount64 on Windows, CLOCK_BOOTTIME on Linux; both count time asleep
+uint32_t tick_ms();    // the low half of uptime_ms, for differences between two of them
+// An environment variable, in the shape of the Windows call: its length, 0 when it is not set. A value that does not fit, or
+// no buffer at all, answers the size it needs and writes nothing.
+size_t read_env(const char* name, char* out, size_t size);
 uint64_t awake_ms();   // the same without the time asleep: the difference between the two is a sleep
 
 }  // namespace bx

@@ -1,7 +1,5 @@
 #include "ring_output.h"
 
-#include <windows.h>
-
 #include <obs.h>
 #include <util/pipe.h>
 #include <util/platform.h>
@@ -21,7 +19,9 @@
 #include <thread>
 #include <vector>
 
+#include "../shared/files.h"
 #include "../shared/log.h"
+#include "process_tuning.h"
 #include "audio_leak.h"
 #include "library.h"
 #include "media.h"
@@ -196,7 +196,7 @@ struct Ring {
 constexpr int64_t kFaultKeepMs = 60000;
 
 // A swap asked the ring to keep its footage and the moment has not passed.
-bool keeping(const Ring& ring) { return ring.keep_store.load() && static_cast<int64_t>(GetTickCount64()) <= ring.keep_until_ms.load(); }
+bool keeping(const Ring& ring) { return ring.keep_store.load() && static_cast<int64_t>(uptime_ms()) <= ring.keep_until_ms.load(); }
 
 void join_mux(Ring& ring) {
   if (ring.mux_thread.joinable()) ring.mux_thread.join();
@@ -205,7 +205,7 @@ void join_mux(Ring& ring) {
 // The spill thread: reserves the file, then writes what is due. Low priority in every sense (CPU, I/O, memory): a game's own loading comes
 // first, and a write that waits only leaves the footage in RAM a little longer.
 void spill_main(Ring* ring) {
-  SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+  buffrx::set_thread_background(true);
   std::string error;
   bool ready = ring->file != nullptr;
   for (uint8_t*& block : ring->blocks) {
@@ -590,9 +590,9 @@ struct SaveName {
 // save's own. A save only ever creates its staging name (this save's process and number, ring_publish.h), so nothing
 // another writer made is opened and the empty file a save that wrote nothing leaves behind is its own to remove.
 bool create_exclusive(const std::string& path) {
-  HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return false;
-  CloseHandle(file);
+  FILE* file = std::fopen(path.c_str(), "wbx");
+  if (!file) return false;
+  std::fclose(file);
   return true;
 }
 
@@ -603,7 +603,7 @@ constexpr int64_t kClaimHoldMs = 120000;
 // This save's tag in a staged name: its process and its own number, so no other save - in this process or another, before
 // or after a restart - is writing the file this save writes.
 std::string owner_tag(uint64_t save_id) {
-  return std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) + "-" + std::to_string(save_id);
+  return std::to_string(static_cast<unsigned long>(process_id())) + "-" + std::to_string(save_id);
 }
 
 // The staged name for one attempt: the folder the person chose, cleaned and counted by the one function that hands out
@@ -612,8 +612,7 @@ std::string owner_tag(uint64_t save_id) {
 std::string staged_name_for(const SaveName& name, int attempt) {
   std::string staged =
       reserve_output_path(name.directory, ring_staging_stem(name.stem, owner_tag(name.id), attempt), name.suffix);
-  std::replace(staged.begin(), staged.end(), '\\', '/');
-  return staged;
+  return forward_slashes(staged);
 }
 
 // The staging file this save writes and later publishes, created in the destination folder under a name of its own: the
@@ -634,29 +633,28 @@ std::string stage_part(const std::string& part, const SaveName& name) {
   return ring_stage(
       part, [&name](int attempt) { return staged_name_for(name, attempt); },
       [](const std::string& from, const std::string& to) {
-        return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_COPY_ALLOWED) != 0;
+        return fs::move_file(from, to, fs::Move::anywhere);
       });
 }
 
 // True when the file holds at least one byte: footage, whatever the writer's verdict. A save that wrote nothing leaves an
 // empty file, and an empty file is not a clip.
 bool file_has_bytes(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA info{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &info)) return false;
-  return info.nFileSizeHigh != 0 || info.nFileSizeLow != 0;
+  fs::Info info;
+  return fs::info(path, info) && info.size != 0;
 }
 
 // Removes an empty file at a name this save created, when nothing wrote to it: a failed save leaves no 0-byte clip beside
 // the clips. Only a name this save made is ever passed here, and a file with bytes in it is footage and stays.
 void remove_empty_staged(const std::string& path) {
-  if (!file_has_bytes(path)) DeleteFileA(path.c_str());
+  if (!file_has_bytes(path)) fs::remove_file(path);
 }
 
 // Publishes this save's staged file under the configured name, at the first name no other file holds, and keeps that name
 // as this ring's own for a while. Runs on the save's thread: every attempt asks the file system a question, and nothing
 // about a save may ask the packet thread that. Empty when every name was refused; the staged file is untouched then.
 std::string publish_staged_output(Ring& ring, const std::string& staged, const SaveName& name) {
-  const int64_t now = static_cast<int64_t>(GetTickCount64());
+  const int64_t now = static_cast<int64_t>(uptime_ms());
   for (auto it = ring.claimed_paths.begin(); it != ring.claimed_paths.end();) {
     if (now - it->second > kClaimHoldMs) it = ring.claimed_paths.erase(it);
     else ++it;
@@ -665,15 +663,13 @@ std::string publish_staged_output(Ring& ring, const std::string& staged, const S
   const std::string published = ring_publish(
       staged, name.directory, name.stem, name.suffix,
       [](const std::string& directory, const std::string& stem, const std::string& suffix) {
-        std::string path = reserve_output_path(directory, stem, suffix);
-        std::replace(path.begin(), path.end(), '\\', '/');  // libobs splits its paths on '/'
-        return path;
+        return forward_slashes(reserve_output_path(directory, stem, suffix));  // libobs splits its paths on '/'
       },
       [&wait_budget_ms](const std::string& from, const std::string& to) {
         // MOVEFILE_REPLACE_EXISTING is never given: a file another writer put at the name keeps every byte it has.
         return rename_when_free(
-            [&] { return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) ? 0ul : GetLastError(); },
-            [](int ms) { Sleep(static_cast<DWORD>(ms)); }, wait_budget_ms);
+            [&] { return fs::move_file(from, to, fs::Move::keep) ? 0ul : fs::last_error(); },
+            [](int ms) { sleep_ms(static_cast<unsigned>(ms)); }, wait_budget_ms);
       },
       [&ring](const std::string& key) { return ring.claimed_paths.count(key) != 0; });
   if (!published.empty()) ring.claimed_paths[ring_name_key(published)] = now;
@@ -804,7 +800,7 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
     // A chunk of a session a removal already owns is not read; a chunk with no session (a store used without the
     // host) is judged by its file alone, as it always was.
     if (!chunk.session_id.empty() && !guarded(chunk.session_id)) return false;
-    return GetFileAttributesA(chunk.file.c_str()) != INVALID_FILE_ATTRIBUTES;
+    return fs::exists(chunk.file);
   });
   std::vector<uint32_t> all(job.entries.size());
   for (uint32_t i = 0; i < all.size(); ++i) all[i] = i;
@@ -848,7 +844,7 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
       for (const uint32_t id : part.chunks) files.push_back(job.chunks.at(id).file);
       continue;
     }
-    temps[i] = folder + "/part-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(name.id) + "-" + std::to_string(i) + extension;
+    temps[i] = folder + "/part-" + std::to_string(process_id()) + "-" + std::to_string(name.id) + "-" + std::to_string(i) + extension;
     if (!write_packet_part(ring, job, part.entries, temps[i], outcome, epoch, audio_map)) outcome.failed = true;
     files.push_back(temps[i]);
   }
@@ -911,7 +907,7 @@ PartsOutcome save_in_parts(Ring& ring, Store::SaveJob& job, const SaveName& name
   if (!refused) {
     for (const std::string& temp : temps) {
       if (temp.empty()) continue;
-      if (!outcome.failed || settled) DeleteFileA(temp.c_str());
+      if (!outcome.failed || settled) fs::remove_file(temp);
       else if (file_has_bytes(temp)) newest_kept = temp;
       else remove_empty_staged(temp);
     }
@@ -970,7 +966,7 @@ PartsOutcome save_epochs(Ring& ring, Store::SaveJob& job, const SaveName& name, 
   const std::string extension = dot == std::string::npos ? std::string(".mp4") : staged.substr(dot);
   std::vector<std::string> temps(parts.size());
   for (size_t i = 0; i < parts.size() && !outcome.failed; ++i) {
-    temps[i] = folder + "/part-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(name.id) + "-e" + std::to_string(parts[i].epoch) + extension;
+    temps[i] = folder + "/part-" + std::to_string(process_id()) + "-" + std::to_string(name.id) + "-e" + std::to_string(parts[i].epoch) + extension;
     if (!write_packet_part(ring, job, parts[i].entries, temps[i], outcome, infos[i], audio_map)) outcome.failed = true;
   }
   bool settled = false;
@@ -1025,7 +1021,7 @@ PartsOutcome save_epochs(Ring& ring, Store::SaveJob& job, const SaveName& name, 
   if (!refused) {
     for (const std::string& temp : temps) {
       if (temp.empty()) continue;
-      if (!outcome.failed || settled) DeleteFileA(temp.c_str());
+      if (!outcome.failed || settled) fs::remove_file(temp);
       else if (file_has_bytes(temp)) newest_kept = temp;
       else remove_empty_staged(temp);
     }
@@ -1228,12 +1224,11 @@ void start_save(Ring& ring) {
                                  ? std::string(".") + (extension && *extension ? extension : "mp4")
                                  : generated.substr(dot);
   std::string directory = directory_setting ? directory_setting : "";
-  std::replace(directory.begin(), directory.end(), '/', '\\');
-  while (!directory.empty() && directory.back() == '\\') directory.pop_back();
+  directory = native_path(directory);
+  while (!directory.empty() && directory.back() == fs::kSep) directory.pop_back();
   if (directory.empty()) directory = ".";
   if (!folder.empty()) {
-    std::replace(folder.begin(), folder.end(), '/', '\\');
-    directory += "\\" + folder;
+    directory += fs::kSep + native_path(folder);
   }
   obs_data_release(settings);
   SaveName name;
@@ -1278,7 +1273,7 @@ void deactivate(Ring& ring, int code) {
     if (!ring.active) return;  // the host ended this run while a packet was on its way
     // A death between a swap's ask and its stop is the swap's to finish: the footage is kept for the next encoder already.
     if (fault && !keeping(ring)) {
-      ring.keep_until_ms = static_cast<int64_t>(GetTickCount64()) + kFaultKeepMs;
+      ring.keep_until_ms = static_cast<int64_t>(uptime_ms()) + kFaultKeepMs;
       ring.keep_store = true;
       ring.fault_kept = true;
     }
@@ -1457,7 +1452,7 @@ void swap_prepare_proc(void* data, calldata_t* call) {
   // Keep the footage intact by refusing swaps while the experimental tier is on.
   const bool ok = ring->active && !ring->muxing && !ring->save_ts && !ring->stopping && !ring->store.dedupe_enabled();
   if (ok) {
-    ring->keep_until_ms = static_cast<int64_t>(GetTickCount64()) + 20000;
+    ring->keep_until_ms = static_cast<int64_t>(uptime_ms()) + 20000;
     ring->keep_store = true;
   }
   calldata_set_bool(call, "ok", ok);
@@ -1595,7 +1590,7 @@ bool ring_start(void* data) {
   }
   {
     char key_path[1024] = {0};
-    if (GetEnvironmentVariableA("BUFFRX_RING_KEYLOG", key_path, sizeof(key_path)) > 0) {
+    if (read_env("BUFFRX_RING_KEYLOG", key_path, sizeof(key_path)) > 0) {
       ring->keylog = std::fopen(key_path, "wb");
       obs_encoder_t* video = obs_output_get_video_encoder(ring->output);
       ring->keylog_codec = hash_codec_from_name(video ? obs_encoder_get_codec(video) : nullptr);

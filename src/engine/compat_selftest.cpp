@@ -23,6 +23,7 @@
 #include "gpu.h"
 #include "hdr_source.h"
 #include "media.h"
+#include "media_card.h"
 #include "media_export.h"
 #include "media_gate.h"
 #include "media_math.h"
@@ -234,7 +235,7 @@ SelfTestDecode run_decoder(const std::string& path, const std::string& kind, int
       return out;
     }
   } else if (kind == "d3d11va") {
-    decoder.value = open_d3d11_decoder(parameters, stream->time_base);
+    decoder.value = open_card_decoder(parameters, stream->time_base);
     if (!decoder.value) {
       out.error = "not available";
       return out;
@@ -373,7 +374,7 @@ bool encode_trial(const SelfTestSpec& spec, const SelfTestTarget& target, const 
       c->colorspace = AVCOL_SPC_BT709;
     }
     c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    const bool on_card = ends_with(spec.id, "_d3d12va");
+    const bool on_card = ends_with(spec.id, card_encoder_suffix());
     if (on_card) {
       if (!give_card_frames(c, static_cast<int>(spec.hdr ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12))) {
         out.error = "the card encoder could not be opened";
@@ -690,7 +691,7 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
     for (const std::string& sample : samples) {
       if (!sample.empty() && path == sample) kept = true;
     }
-    if (!kept) DeleteFileA(path.c_str());
+    if (!kept) fs::remove_file(path);
   }
 
   const char* const codec_names[3] = {"h264", "hevc", "av1"};
@@ -778,7 +779,7 @@ bool compat_selftest_child(const std::string& data_root, std::string& file, std:
                            const std::function<void(int)>& progress) {
   file = data_root + fs::kSep + "BuffrX self-test report.json";
   const std::string progress_path = data_root + fs::kSep + "selftest-progress.txt";
-  DeleteFileA(progress_path.c_str());
+  fs::remove_file(progress_path);
   std::wstring executable(MAX_PATH, L'\0');
   while (true) {
     const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
@@ -813,11 +814,11 @@ bool compat_selftest_child(const std::string& data_root, std::string& file, std:
     return false;
   }
   CloseHandle(process.hThread);
-  const ULONGLONG deadline = GetTickCount64() + 300000;
+  const ULONGLONG deadline = uptime_ms() + 300000;
   int shown = 0;
   DWORD waited = WAIT_TIMEOUT;
   bool cancelled = false;
-  while ((waited = WaitForSingleObject(process.hProcess, 250)) == WAIT_TIMEOUT && GetTickCount64() < deadline) {
+  while ((waited = WaitForSingleObject(process.hProcess, 250)) == WAIT_TIMEOUT && uptime_ms() < deadline) {
     if (g_selftest_cancelled.load()) {
       cancelled = true;
       break;
@@ -830,11 +831,11 @@ bool compat_selftest_child(const std::string& data_root, std::string& file, std:
     TerminateProcess(process.hProcess, 1);
     WaitForSingleObject(process.hProcess, 1000);
     CloseHandle(process.hProcess);
-    DeleteFileA(progress_path.c_str());
+    fs::remove_file(progress_path);
     error = "the self-test was cancelled because BuffrX is closing";
     return false;
   }
-  DeleteFileA(progress_path.c_str());
+  fs::remove_file(progress_path);
   if (waited == WAIT_TIMEOUT) {
     TerminateProcess(process.hProcess, 1);
     WaitForSingleObject(process.hProcess, 1000);
@@ -849,7 +850,7 @@ bool compat_selftest_child(const std::string& data_root, std::string& file, std:
     error = "the self-test failed (code " + std::to_string(static_cast<unsigned long>(exit_code)) + ")";
     return false;
   }
-  if (GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+  if (!fs::exists(file)) {
     error = "the self-test report was not written";
     return false;
   }

@@ -1,0 +1,24 @@
+// The graphics card's video hardware as FFmpeg reaches it through the system's own interface, whatever the vendor: Direct3D on
+// Windows, VA-API on Linux. NVIDIA's own interface (CUDA, NVENC) is the same on both systems and is not here.
+#pragma once
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/buffer.h>
+#include <libavutil/pixfmt.h>
+}
+
+namespace bx {
+
+const char* card_decode_name();      // "d3d11va", "vaapi": for the log, and for BUFFRX_TEST_REFUSE names
+AVPixelFormat card_decode_format();  // what its frames are
+// A card whose driver decodes `codec`, in ten bits when `deep`; null when there is none. Kept for the process: not the
+// caller's to release.
+AVBufferRef* card_decode_device(AVCodecID codec, bool deep);
+
+const char* card_encoder_suffix();   // "_d3d12va", "_vaapi": how FFmpeg's encoder names end
+AVPixelFormat card_encode_format();  // what those encoders take
+AVBufferRef* card_encode_device();   // the same rules as card_decode_device
+void card_encoder_options(AVCodecContext* encoder);  // what this card's driver needs set before the encoder opens
+
+}  // namespace bx

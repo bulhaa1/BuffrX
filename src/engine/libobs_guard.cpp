@@ -74,7 +74,7 @@ void log_handler(int level, const char* format, va_list args, void*) {
     bool admit = false;
     {
       std::lock_guard<std::mutex> lock(g_limiter_mutex);
-      admit = g_limiter.admit(message, GetTickCount(), suppressed);
+      admit = g_limiter.admit(message, tick_ms(), suppressed);
     }
     if (suppressed > 0) BX_LOG_WARN("libobs: %d similar hook lines suppressed", suppressed);
     if (admit) BX_LOG_NOTE("libobs: %s", message);
@@ -91,14 +91,14 @@ void log_handler(int level, const char* format, va_list args, void*) {
     return;
   }
   if (buffrx::is_device_lost_line(message)) {
-    unsigned long now = GetTickCount();
+    unsigned long now = tick_ms();
     g_device_lost_at = now == 0 ? 1 : now;
   }
   int suppressed = 0;
   bool admit = false;
   {
     std::lock_guard<std::mutex> lock(g_limiter_mutex);
-    admit = g_limiter.admit(format, GetTickCount(), suppressed);
+    admit = g_limiter.admit(format, tick_ms(), suppressed);
   }
   if (suppressed > 0) BX_LOG_WARN("libobs: %d similar lines suppressed", suppressed);
   if (!admit) return;
@@ -110,8 +110,8 @@ bool relaunch_allowed_here() {
   // A test engine runs on a data root of its own and its harness stops only the pids it started: a copy it did not start
   // would be left behind. BUFFRX_CRASH_RELAUNCH=1 asks for the real behaviour there too.
   char probe[8] = {0};
-  if (GetEnvironmentVariableA("BUFFRX_CRASH_RELAUNCH", probe, sizeof(probe)) > 0) return probe[0] == '1';
-  return GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0) == 0;
+  if (read_env("BUFFRX_CRASH_RELAUNCH", probe, sizeof(probe)) > 0) return probe[0] == '1';
+  return read_env("BUFFRX_DATA_ROOT", nullptr, 0) == 0;
 }
 
 void spawn_relaunch() {
@@ -120,7 +120,7 @@ void spawn_relaunch() {
   std::wstring directory = path;
   const size_t slash = directory.find_last_of(L"\\/");
   if (slash != std::wstring::npos) directory.resize(slash);
-  std::wstring command = L"\"" + std::wstring(path) + L"\" --relaunch-after " + std::to_wstring(GetCurrentProcessId());
+  std::wstring command = L"\"" + std::wstring(path) + L"\" --relaunch-after " + std::to_wstring(process_id());
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
   PROCESS_INFORMATION process{};
@@ -216,7 +216,7 @@ std::string libobs_encoder_probe_note() {
 unsigned long libobs_device_lost_at_ms() { return g_device_lost_at.load(); }
 
 void libobs_note_device_lost() {
-  const unsigned long now = GetTickCount();
+  const unsigned long now = tick_ms();
   g_device_lost_at = now == 0 ? 1 : now;
 }
 
@@ -244,7 +244,7 @@ void wait_for_dying_engine(unsigned long pid) {
     CloseHandle(process);
   }
   // The driver has just reset: starting the graphics device on it at once is how the first start failed too.
-  Sleep(5000);
+  sleep_ms(5000);
 }
 
 }  // namespace bx

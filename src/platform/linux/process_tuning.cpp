@@ -38,14 +38,27 @@ bool apply_gpu_priority(void*, int priority) {
   return true;
 }
 
-bool begin_background_io() {
-  constexpr int kWhoThread = 1;      // IOPRIO_WHO_PROCESS, which takes a thread id
-  constexpr int kIdleClass = 3 << 13;  // IOPRIO_CLASS_IDLE
+namespace {
+bool set_thread_class(int nice_value, int io_class) {
+  constexpr int kWhoThread = 1;  // IOPRIO_WHO_PROCESS, which takes a thread id
   const long tid = ::syscall(SYS_gettid);
-  const bool io = ::syscall(SYS_ioprio_set, kWhoThread, static_cast<int>(tid), kIdleClass) == 0;
-  const bool cpu = ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10) == 0;
-  BX_LOG_INFO("tuning: background I/O for the trim thread %s", io && cpu ? "accepted" : "refused");
+  const bool io = ::syscall(SYS_ioprio_set, kWhoThread, static_cast<int>(tid), io_class) == 0;
+  // Coming back up is refused to an ordinary account unless its limits allow it: the thread then stays polite.
+  const bool cpu = ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_value) == 0;
   return io && cpu;
+}
+constexpr int kIdleClass = 3 << 13;    // IOPRIO_CLASS_IDLE
+constexpr int kNormalClass = 0;        // IOPRIO_CLASS_NONE: from the nice value
+}  // namespace
+
+void set_thread_background(bool background) { set_thread_class(background ? 10 : 0, background ? kIdleClass : kNormalClass); }
+
+void lower_thread_priority() { ::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 5); }
+
+bool begin_background_io() {
+  const bool done = set_thread_class(10, kIdleClass);
+  BX_LOG_INFO("tuning: background I/O for the trim thread %s", done ? "accepted" : "refused");
+  return done;
 }
 
 }  // namespace buffrx

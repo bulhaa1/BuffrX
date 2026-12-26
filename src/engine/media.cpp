@@ -19,12 +19,9 @@
 #include "audio_layout.h"
 #include "hdr_thumbnail.h"
 #include "log_policy.h"
+#include "media_card.h"
 #include "packet_hash.h"
 #include "screenshot.h"
-
-#include <windows.h>
-#include <d3d11.h>
-#include <dxgi.h>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -32,7 +29,6 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
-#include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
 #include <libavutil/mastering_display_metadata.h>
@@ -373,65 +369,24 @@ int send_video_packet(AVCodecContext* decoder, const AVPacket* packet, bool fix)
 
 namespace {
 
-// The decode profiles of the codecs BuffrX records, as Microsoft's headers define them. Written out here
-// because the pinned SDK headers do not all carry AV1's.
-constexpr GUID kDecodeH264 = {0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
-constexpr GUID kDecodeHevcMain = {0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
-constexpr GUID kDecodeHevcMain10 = {0x107af0e0, 0xef1a, 0x4d19, {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}};
-constexpr GUID kDecodeAv1Profile0 = {0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
-
-AVPixelFormat pick_d3d11(AVCodecContext*, const AVPixelFormat* formats) {
+AVPixelFormat pick_card_format(AVCodecContext*, const AVPixelFormat* formats) {
   for (; *formats != AV_PIX_FMT_NONE; ++formats) {
-    if (*formats == AV_PIX_FMT_D3D11) return *formats;
+    if (*formats == card_decode_format()) return *formats;
   }
   return AV_PIX_FMT_NONE;
 }
-
-// The first card whose driver says it decodes `profile`. A laptop's first card may be too old for AV1 when
-// its second is not. Cards are opened as they are needed and kept: opening one is most of a decoder's cost.
-// shortcut: a card that is reset stays dead here until the process ends, and its files decode in software.
-// Media work runs in short processes; open it again here if a long-lived one ever decodes.
-AVBufferRef* d3d11_decode_device(const GUID& profile, DXGI_FORMAT format) {
-  static std::vector<AVBufferRef*> cards;
-  IDXGIFactory1* factory = nullptr;
-  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return nullptr;
-  AVBufferRef* found = nullptr;
-  IDXGIAdapter1* adapter = nullptr;
-  for (UINT index = 0; !found && factory->EnumAdapters1(index, &adapter) == S_OK; ++index) {
-    DXGI_ADAPTER_DESC1 description{};
-    const bool real = SUCCEEDED(adapter->GetDesc1(&description)) && !(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
-    adapter->Release();
-    if (index == cards.size()) {
-      AVBufferRef* made = nullptr;
-      if (real) av_hwdevice_ctx_create(&made, AV_HWDEVICE_TYPE_D3D11VA, std::to_string(index).c_str(), nullptr, 0);
-      cards.push_back(made);
-    }
-    if (!cards[index]) continue;
-    const auto* context = reinterpret_cast<const AVHWDeviceContext*>(cards[index]->data);
-    ID3D11VideoDevice* video = static_cast<const AVD3D11VADeviceContext*>(context->hwctx)->video_device;
-    BOOL taken = FALSE;
-    if (video && SUCCEEDED(video->CheckVideoDecoderFormat(&profile, format, &taken)) && taken) found = cards[index];
-  }
-  factory->Release();
-  return found;
-}
-
 }  // namespace
 
-AVCodecContext* open_d3d11_decoder(const AVCodecParameters* parameters, AVRational time_base) {
+AVCodecContext* open_card_decoder(const AVCodecParameters* parameters, AVRational time_base) {
   const char* off = std::getenv("BUFFRX_NO_HW_DECODE");
-  if ((off && std::strcmp(off, "1") == 0) || media_name_refused("d3d11va")) return nullptr;
+  if ((off && std::strcmp(off, "1") == 0) || media_name_refused(card_decode_name())) return nullptr;
   // Cards decode 4:2:0 video-range pictures; anything else is the processor's. A live file does not say its
   // format before the first picture (AV_PIX_FMT_NONE), and is always one of ours.
   const auto format = static_cast<AVPixelFormat>(parameters->format);
   const bool deep = format == AV_PIX_FMT_YUV420P10LE || format == AV_PIX_FMT_P010LE ||
                     parameters->profile == AV_PROFILE_HEVC_MAIN_10 || parameters->bits_per_raw_sample > 8;
   if (!deep && format != AV_PIX_FMT_NONE && format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_NV12) return nullptr;
-  const GUID* profile = nullptr;
-  if (parameters->codec_id == AV_CODEC_ID_H264 && !deep) profile = &kDecodeH264;
-  if (parameters->codec_id == AV_CODEC_ID_HEVC) profile = deep ? &kDecodeHevcMain10 : &kDecodeHevcMain;
-  if (parameters->codec_id == AV_CODEC_ID_AV1) profile = &kDecodeAv1Profile0;
-  AVBufferRef* device = profile ? d3d11_decode_device(*profile, deep ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12) : nullptr;
+  AVBufferRef* device = card_decode_device(parameters->codec_id, deep);
   // By name: FFmpeg's default AV1 decoder is a processor one, and only the decoder named "av1" reaches the card.
   const char* name = avcodec_get_name(parameters->codec_id);
   const AVCodec* codec = device ? avcodec_find_decoder_by_name(name) : nullptr;
@@ -440,10 +395,10 @@ AVCodecContext* open_d3d11_decoder(const AVCodecParameters* parameters, AVRation
   if (avcodec_parameters_to_context(context, parameters) >= 0) {
     context->pkt_timebase = time_base;
     context->hw_device_ctx = av_buffer_ref(device);
-    context->get_format = pick_d3d11;
+    context->get_format = pick_card_format;
     context->thread_count = 1;  // the card does the work
     if (avcodec_open2(context, codec, nullptr) >= 0) {
-      BX_LOG_NOTE("decoding %s on the graphics card (d3d11va: d3d11 frames, %s readback)", name,
+      BX_LOG_NOTE("decoding %s on the graphics card (%s, %s readback)", name, card_decode_name(),
                   deep ? "p010le" : "nv12");
       return context;
     }
@@ -452,20 +407,17 @@ AVCodecContext* open_d3d11_decoder(const AVCodecParameters* parameters, AVRation
   return nullptr;
 }
 
-bool decodes_on_d3d11(const AVCodecContext* decoder) {
-  return decoder && decoder->hw_device_ctx &&
-         reinterpret_cast<const AVHWDeviceContext*>(decoder->hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_D3D11VA;
-}
+bool decodes_on_card(const AVCodecContext* decoder) { return decoder && decoder->get_format == pick_card_format; }
 
 bool read_back_frame(const AVFrame* card, AVFrame* software) {
   // Probe only: makes a card decoder that opened fail on its first read-back, so the software retry runs.
   if (const char* fail = std::getenv("BUFFRX_TEST_FAIL_HW_DECODE");
-      fail && std::strcmp(fail, "1") == 0 && GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0) > 0) {
+      fail && std::strcmp(fail, "1") == 0 && read_env("BUFFRX_DATA_ROOT", nullptr, 0) > 0) {
     return false;
   }
   av_frame_unref(software);
   if (av_hwframe_transfer_data(software, card, 0) < 0) return false;
-  if (card->format != AV_PIX_FMT_D3D11) {
+  if (card->format == AV_PIX_FMT_CUDA) {
     software->pts = card->pts;
     return true;
   }
@@ -475,7 +427,8 @@ bool read_back_frame(const AVFrame* card, AVFrame* software) {
 }
 
 bool encoder_is_usable(const AVCodecContext* encoder) {
-  // Direct3D 12's encoders write their parameter sets in the bitstream itself, so they have no extradata at open.
+  // Direct3D 12's encoders write their parameter sets in the bitstream itself, so they have no extradata at open. (VA-API
+  // fills it in, so there it is held to the same rule as every other encoder.)
   const bool in_band_headers = encoder->codec && encoder->codec->name &&
                                std::strstr(encoder->codec->name, "_d3d12va") != nullptr;
   if (!in_band_headers && (encoder->flags & AV_CODEC_FLAG_GLOBAL_HEADER) && encoder->extradata_size <= 0) return false;
@@ -488,17 +441,14 @@ bool encoder_is_usable(const AVCodecContext* encoder) {
 }
 
 bool give_card_frames(AVCodecContext* encoder, int pixels) {
-  if (media_name_refused("d3d12va")) return false;
+  if (media_name_refused(card_encoder_suffix() + 1)) return false;
   const auto sw_format = static_cast<AVPixelFormat>(pixels);
   if (sw_format != AV_PIX_FMT_NV12 && sw_format != AV_PIX_FMT_P010LE) return false;
-  static AVBufferRef* const device = [] {
-    AVBufferRef* made = nullptr;
-    return av_hwdevice_ctx_create(&made, AV_HWDEVICE_TYPE_D3D12VA, nullptr, nullptr, 0) >= 0 ? made : nullptr;
-  }();
+  AVBufferRef* device = card_encode_device();
   AVBufferRef* frames = device ? av_hwframe_ctx_alloc(device) : nullptr;
   if (!frames) return false;
   auto* context = reinterpret_cast<AVHWFramesContext*>(frames->data);
-  context->format = AV_PIX_FMT_D3D12;
+  context->format = card_encode_format();
   context->sw_format = sw_format;
   context->width = encoder->width;
   context->height = encoder->height;
@@ -507,7 +457,8 @@ bool give_card_frames(AVCodecContext* encoder, int pixels) {
     return false;
   }
   encoder->hw_frames_ctx = frames;  // released with the encoder
-  encoder->pix_fmt = AV_PIX_FMT_D3D12;
+  encoder->pix_fmt = card_encode_format();
+  card_encoder_options(encoder);
   return true;
 }
 
@@ -1308,7 +1259,7 @@ namespace {
 // The spec and its result sit beside a clip, so they carry whatever name the user gave that folder.
 std::string read_text_file(const std::string& path) {
   std::string text;
-  if (FILE* file = _wfopen(wide_path(path).c_str(), L"rb")) {
+  if (FILE* file = std::fopen(path.c_str(), "rb")) {
     char buffer[4096];
     size_t read = 0;
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
@@ -1332,7 +1283,7 @@ int run_media_join(const std::string& spec_path) {
   const auto write_result = [](const std::string& output, const Json& body) {
     if (output.empty()) return;
     const std::string result_path = media_join_result_path(output);
-    if (FILE* file = _wfopen(wide_path(result_path).c_str(), L"wb")) {
+    if (FILE* file = std::fopen(result_path.c_str(), "wb")) {
       const std::string dumped = body.dump() + "\n";
       std::fwrite(dumped.data(), 1, dumped.size(), file);
       std::fclose(file);

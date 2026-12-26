@@ -7,8 +7,6 @@
 #include "clip_check.h"
 #include "file_final.h"
 
-#include <windows.h>
-
 #include <cctype>
 #include <cstdio>
 #include <ctime>
@@ -68,7 +66,7 @@ std::string thumbnail_path(const std::string& directory, const std::string& file
 
 std::string cached_thumbnail_in(const std::string& directory, const std::string& file) {
   std::string target = thumbnail_path(directory, file);
-  if (target.empty() || GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES) return std::string();
+  if (target.empty() || !fs::exists(target)) return std::string();
   return target;
 }
 
@@ -127,7 +125,7 @@ void save_cache_locked() {
   if (path.empty()) return;
   // Entries for files that are gone are forgotten here, so the file cannot grow forever.
   for (auto found = g_durations.begin(); found != g_durations.end();) {
-    if (GetFileAttributesA(found->first.c_str()) == INVALID_FILE_ATTRIBUTES) found = g_durations.erase(found);
+    if (!fs::exists(found->first)) found = g_durations.erase(found);
     else ++found;
   }
   Json files = Json::object();
@@ -239,7 +237,7 @@ std::vector<std::string> ensure_preview_frames(const std::string& file) {
   LibraryPaths paths;
   library_paths(paths);
   if (paths.thumbnails_dir.empty() || !file_writer_closed(file) || !check_clip_file(file).has_video_track) return frames;
-  CreateDirectoryA(paths.thumbnails_dir.c_str(), nullptr);
+  fs::make_dir(paths.thumbnails_dir);
   const double length = probe_duration(file);
   if (length <= 0) return frames;
   const auto file_key = static_cast<unsigned long long>(library_file_key(file));
@@ -247,7 +245,7 @@ std::vector<std::string> ensure_preview_frames(const std::string& file) {
     char key[80];
     std::snprintf(key, sizeof(key), "%016llx-f%d.jpg", file_key, i);
     const std::string target = paths.thumbnails_dir + fs::kSep + key;
-    if (GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!fs::exists(target)) {
       std::string error;
       if (!media_thumbnail(file, target, 320, length * (i + 0.5) / kPreviewFrames, error)) continue;
     }
@@ -267,8 +265,8 @@ std::string ensure_thumbnail(const std::string& file, std::string* reason) {
   library_paths(paths);
   const std::string target = thumbnail_path(paths.thumbnails_dir, file);
   if (target.empty()) return std::string();
-  if (GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES) return target;
-  CreateDirectoryA(paths.thumbnails_dir.c_str(), nullptr);
+  if (fs::exists(target)) return target;
+  fs::make_dir(paths.thumbnails_dir);
 
   // A single frame one second in (a screenshot is its own first frame), scaled to a card size, and
   // frame 0 when a clip is shorter than a second. Failures are silent: a missing thumbnail must never
@@ -292,7 +290,7 @@ std::string ensure_thumbnail(const std::string& file, std::string* reason) {
     if (reason) *reason = error;  // "the media work is busy" or why the frame could not be decoded
     return std::string();
   }
-  return GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES ? std::string() : target;
+  return !fs::exists(target) ? std::string() : target;
 }
 
 }  // namespace bx

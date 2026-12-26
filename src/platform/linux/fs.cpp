@@ -246,10 +246,31 @@ bool make_dirs(const std::string& path) {
   return is_dir(path);
 }
 
-std::string executable_dir() {
+SharedReader::SharedReader(const std::string& path) : file_(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {}
+SharedReader::~SharedReader() {
+  if (ok()) ::close(file_);
+}
+bool SharedReader::ok() const { return file_ >= 0; }
+int64_t SharedReader::size() const {
+  struct stat data;
+  return ::fstat(file_, &data) == 0 ? static_cast<int64_t>(data.st_size) : 0;
+}
+int64_t SharedReader::read(void* out, size_t bytes) const {
+  ssize_t got;
+  do got = ::read(file_, out, bytes);
+  while (got < 0 && errno == EINTR);
+  return got;
+}
+
+std::string executable_path() {
   std::error_code error;
   const std::filesystem::path path = std::filesystem::read_symlink("/proc/self/exe", error);
-  return error ? std::string(".") : path.parent_path().string();
+  return error ? std::string() : path.string();
+}
+
+std::string executable_dir() {
+  const std::string path = executable_path();
+  return path.empty() ? std::string(".") : path.substr(0, path.rfind('/'));
 }
 
 // XDG_VIDEOS_DIR="$HOME/Videos" in user-dirs.dirs: the desktop writes it in the person's own language.
@@ -391,6 +412,13 @@ void sleep_ms(unsigned duration) {
   }
 }
 
+size_t read_standard_input(char* out, size_t size) {
+  ssize_t got;
+  do got = ::read(STDIN_FILENO, out, size);
+  while (got < 0 && errno == EINTR);
+  return got > 0 ? static_cast<size_t>(got) : 0;
+}
+
 uint32_t process_id() { return static_cast<uint32_t>(::getpid()); }
 
 std::tm local_now() {
@@ -446,6 +474,17 @@ std::string time_of_day_text(const std::tm& at) {
 }
 
 uint64_t uptime_ms() { return clock_ms(CLOCK_BOOTTIME); }
+uint32_t tick_ms() { return static_cast<uint32_t>(uptime_ms()); }
+
+size_t read_env(const char* name, char* out, size_t size) {
+  const char* value = std::getenv(name);
+  if (!value) return 0;
+  const size_t length = std::strlen(value);
+  if (length >= size) return length + 1;
+  std::memcpy(out, value, length + 1);
+  return length;
+}
+
 uint64_t awake_ms() { return clock_ms(CLOCK_MONOTONIC); }
 
 }  // namespace bx

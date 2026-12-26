@@ -1,7 +1,5 @@
 #include "obs_host.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -9,7 +7,9 @@
 
 #include <obs.h>
 
+#include "../shared/fs.h"
 #include "../shared/log.h"
+#include "child_process.h"
 #include "config.h"
 #include "gpu.h"
 
@@ -66,27 +66,27 @@ bool ObsHost::run_speed_check(bx::SpeedCheckOutcome& outcome, std::string& error
       obs_output_release(probe);
       return false;
     }
-    const DWORD active_started = GetTickCount();
-    while (GetTickCount() - active_started < 2000) {
+    const uint32_t active_started = tick_ms();
+    while (tick_ms() - active_started < 2000) {
       if (obs_output_active(probe) && obs_encoder_get_encoded_frames(video_encoder_) > 0) break;
-      Sleep(10);
+      sleep_ms(10);
     }
     const uint64_t rendered0 =
         obs_get_total_frames() / static_cast<uint64_t>(std::max(1, frame_divisor_));
     const uint64_t encoded0 = obs_encoder_get_encoded_frames(video_encoder_);
-    for (uint32_t elapsed = 0; elapsed < bx::kSpeedCheckSeconds * 1000; elapsed += 50) Sleep(50);
+    for (uint32_t elapsed = 0; elapsed < bx::kSpeedCheckSeconds * 1000; elapsed += 50) sleep_ms(50);
     const uint64_t rendered1 =
         obs_get_total_frames() / static_cast<uint64_t>(std::max(1, frame_divisor_));
     const uint64_t encoded1 = obs_encoder_get_encoded_frames(video_encoder_);
     obs_output_stop(probe);
-    const DWORD stop_started = GetTickCount();
-    while (obs_output_active(probe) && GetTickCount() - stop_started < 2000) Sleep(10);
+    const uint32_t stop_started = tick_ms();
+    while (obs_output_active(probe) && tick_ms() - stop_started < 2000) sleep_ms(10);
     if (obs_output_active(probe)) obs_output_force_stop(probe);
     obs_output_release(probe);
     const uint64_t rendered = rendered1 > rendered0 ? rendered1 - rendered0 : 0;
     uint64_t encoded = encoded1 > encoded0 ? encoded1 - encoded0 : 0;
     char ratio_spec[512] = {0};
-    if (GetEnvironmentVariableA("BUFFRX_TEST_ENCODER_RATIO", ratio_spec, sizeof(ratio_spec)) > 0 &&
+    if (read_env("BUFFRX_TEST_ENCODER_RATIO", ratio_spec, sizeof(ratio_spec)) > 0 &&
         ratio_spec[0] == '@') {
       double ratio = 1.0;
       if (std::FILE* file = std::fopen(ratio_spec + 1, "rb")) {
@@ -146,47 +146,28 @@ int run_speed_check_child(const std::string& runtime_root, const std::string& da
 }
 
 void run_startup_speed_check(const std::string& data_root, const Config& config) {
-  if (GetEnvironmentVariableA("BUFFRX_NO_GOVERNOR", nullptr, 0) > 0 ||
-      GetEnvironmentVariableA("BUFFRX_NO_SPEED_CHECK", nullptr, 0) > 0) {
+  if (read_env("BUFFRX_NO_GOVERNOR", nullptr, 0) > 0 ||
+      read_env("BUFFRX_NO_SPEED_CHECK", nullptr, 0) > 0) {
     return;
   }
   const std::string gpu_identity = speed_check_gpu_identity();
   const std::string marker_path = data_root + fs::kSep + "speed_check.json";
   const std::string marker_key = speed_check_key(config, gpu_identity);
   if (speed_check_done(marker_path, marker_key)) return;
-  wchar_t exe[MAX_PATH * 4] = {0};
-  const DWORD exe_length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(sizeof(exe) / sizeof(exe[0])));
-  if (exe_length == 0 || exe_length >= sizeof(exe) / sizeof(exe[0])) {
-    BX_LOG_WARN("startup speed check could not find the engine path; starting normally");
-    return;
-  }
-  std::wstring command = L"\"" + std::wstring(exe, exe_length) + L"\" --speed-check";
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  PROCESS_INFORMATION process{};
-  if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup,
-                      &process)) {
-    BX_LOG_WARN("startup speed check could not be started (Windows error %lu); starting normally",
-                static_cast<unsigned long>(GetLastError()));
-    return;
-  }
-  const DWORD waited = WaitForSingleObject(process.hProcess, bx::kSpeedCheckParentTimeoutMs);
-  if (waited == WAIT_TIMEOUT) {
-    TerminateProcess(process.hProcess, 1);
-    WaitForSingleObject(process.hProcess, 5000);
-    bx::speed_check_mark_done(marker_path, marker_key);
-    BX_LOG_WARN("startup speed check timed out; starting normally; not repeated for these settings");
+  // At the usual priority: it measures what this PC can encode.
+  const ChildResult child = run_child({fs::executable_path(), "--speed-check"}, kSpeedCheckParentTimeoutMs, false);
+  if (!child.started) {
+    BX_LOG_WARN("startup speed check could not be started; starting normally");
+  } else if (child.exit_code == 0 && !child.timed_out) {
+    BX_LOG_NOTE("startup speed check finished");
   } else {
-    DWORD code = 1;
-    if (GetExitCodeProcess(process.hProcess, &code) && code == 0) {
-      BX_LOG_NOTE("startup speed check finished");
+    speed_check_mark_done(marker_path, marker_key);
+    if (child.timed_out) {
+      BX_LOG_WARN("startup speed check timed out; starting normally; not repeated for these settings");
     } else {
-      bx::speed_check_mark_done(marker_path, marker_key);
-      BX_LOG_WARN("startup speed check failed (exit %lu); starting normally; not repeated for these settings", static_cast<unsigned long>(code));
+      BX_LOG_WARN("startup speed check failed (exit %d); starting normally; not repeated for these settings", child.exit_code);
     }
   }
-  CloseHandle(process.hThread);
-  CloseHandle(process.hProcess);
 }
 
 }  // namespace bx

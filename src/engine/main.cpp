@@ -62,6 +62,7 @@
 #include "obs_host.h"
 #include "saved_replay.h"
 #include "platform.h"
+#include "process_tuning.h"
 #include "platform_window.h"
 #include "recovery_policy.h"
 #include "speed_check.h"
@@ -94,7 +95,7 @@ bool has_argument(int argc, char** argv, const char* name) {
 
 std::string environment(const char* name) {
   char buffer[1024] = {0};
-  DWORD length = GetEnvironmentVariableA(name, buffer, sizeof(buffer));
+  const size_t length = bx::read_env(name, buffer, sizeof(buffer));
   return length > 0 && length < sizeof(buffer) ? std::string(buffer, length) : std::string();
 }
 
@@ -126,7 +127,7 @@ LRESULT CALLBACK display_power_wndproc(HWND hwnd, UINT message, WPARAM wparam, L
     if (state == 0) was_off = true;
     if (state == 1 && was_off) {
       was_off = false;
-      g_display_wake.on(GetTickCount());
+      g_display_wake.on(bx::tick_ms());
       BX_LOG_NOTE("the displays woke without a sleep; rechecking the capture");
       if (g_display_wake_replan) g_display_wake_replan();
     }
@@ -220,12 +221,12 @@ int main(int argc, char** argv) {
   const std::string override_root = environment("BUFFRX_DATA_ROOT");
   if (!override_root.empty()) {
     data_root = override_root;
-    CreateDirectoryA(data_root.c_str(), nullptr);
+    fs::make_dir(data_root);
   }
   std::string runtime_root = executable_directory();
   // Packaged layout keeps the engine in bin/64bit next to the OBS DLLs, so the runtime root is two
   // levels up; a development build sits in the repository root instead.
-  if (GetFileAttributesA((runtime_root + fs::kSep + ".." + fs::kSep + ".." + fs::kSep + "data" + fs::kSep + "libobs").c_str()) != INVALID_FILE_ATTRIBUTES) {
+  if (fs::exists(runtime_root + fs::kSep + ".." + fs::kSep + ".." + fs::kSep + "data" + fs::kSep + "libobs")) {
     char resolved[MAX_PATH * 2] = {0};
     if (GetFullPathNameA((runtime_root + fs::kSep + ".." + fs::kSep + "..").c_str(), sizeof(resolved), resolved, nullptr) > 0) {
       runtime_root = resolved;
@@ -234,7 +235,7 @@ int main(int argc, char** argv) {
   const std::string runtime_override = environment("BUFFRX_RUNTIME_ROOT");
   if (!runtime_override.empty()) runtime_root = runtime_override;
 
-  CreateDirectoryA((data_root + fs::kSep + "logs").c_str(), nullptr);
+  fs::make_dir(data_root + fs::kSep + "logs");
   Log::instance().open(data_root + (speed_check_child ? "\\logs\\speed_check.log" : "\\logs\\engine.log"));
   // The profile folder holds the person's name: it never reaches the file, so a log can be attached to a public issue.
   {
@@ -279,7 +280,7 @@ int main(int argc, char** argv) {
     std::printf("%s\n", buffrx::hook_report_collect(runtime_root, exe_path, redactions).c_str());
     return 0;
   }
-  const ULONGLONG engine_started_ms = GetTickCount64();
+  const ULONGLONG engine_started_ms = uptime_ms();
   {
     // One line at the top of every log file the run writes: which build this is, on what.
     char windows_text[32] = {0};
@@ -426,7 +427,7 @@ int main(int argc, char** argv) {
     // (16-bit RGB frames) then spent most of its time in page faults, 50 s instead of 7 s for a 6 s clip.
     if (args.size() > 1 && args[1].starts_with("--media-")) {
       SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-      SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);  // the reads and writes run here
+      buffrx::set_thread_background(true);  // the reads and writes run here
     }
     if (has_flag("--media-info")) {
       const MediaDetails details = media_details(argument_after("--media-info", 1));
@@ -883,7 +884,7 @@ int main(int argc, char** argv) {
   // Sessions live under the recordings folder: one directory per recording, holding its chunks and the
   // index that recovery, retention and range export all read. The clips directory itself is created
   // here so the store can refuse a root whose parent does not exist instead of inventing one.
-  CreateDirectoryA(config.clips_dir.c_str(), nullptr);
+  fs::make_dir(config.clips_dir);
   session_store_init(sessions_dir(config));
   // Set before anything reads a session: a read is what recovers a crashed one's chunks.
   session_store_set_recovered_filter(silence_recovered_backup);
@@ -917,7 +918,7 @@ int main(int argc, char** argv) {
     // A full machine is not a broken package: the person is told the RAM looks full, in the words of memory_policy.h. The probe
     // variable that fakes the reading (BUFFRX_TEST_FREE_MB) skips the box so a test never waits on a click.
     if (host.memory_full()) {
-      if (GetEnvironmentVariableA("BUFFRX_TEST_FREE_MB", nullptr, 0) == 0) MessageBoxA(nullptr, error.c_str(), "BuffrX", MB_ICONWARNING);
+      if (read_env("BUFFRX_TEST_FREE_MB", nullptr, 0) == 0) MessageBoxA(nullptr, error.c_str(), "BuffrX", MB_ICONWARNING);
       return 4;
     }
     // A packaged build that cannot start libobs is a broken package; report it plainly.
@@ -1103,12 +1104,12 @@ int main(int argc, char** argv) {
     const bool editor_connected = std::any_of(client_roles.begin(), client_roles.end(),
         [](const auto& entry) { return entry.second == "editor"; });
     if (!editor_connected) {
-      if (editor_launched_at && GetTickCount() - editor_launched_at < 15000) {
+      if (editor_launched_at && bx::tick_ms() - editor_launched_at < 15000) {
         editor_pending.push_back(PendingEditor{files, preview});
         return true;
       }
       editor_pending.clear();               // an earlier start never said hello: its requests are void
-      editor_launched_at = GetTickCount();  // the caller starts one now
+      editor_launched_at = bx::tick_ms();  // the caller starts one now
       if (!preview) {
         ui_host.request_editor(files);
         return true;
@@ -1192,7 +1193,7 @@ int main(int argc, char** argv) {
                           if (client_roles[client] == "editor") {
                             std::lock_guard<std::mutex> editor_lock(editor_mutex);
                             editor_launched_at = 0;
-                            editor_hello_at = GetTickCount();  // queued files follow once its page listens
+                            editor_hello_at = bx::tick_ms();  // queued files follow once its page listens
                           }
                           ui_host.wake();  // the loop may be asleep to its next deadline: a new client gets its status now
                         }
@@ -1249,7 +1250,7 @@ int main(int argc, char** argv) {
     const bool editor_connected = std::any_of(client_roles.begin(), client_roles.end(),
         [](const auto& entry) { return entry.second == "editor"; });
     if (editor_connected || !editor_pending.empty() ||
-        (editor_launched_at && GetTickCount() - editor_launched_at < 15000)) {
+        (editor_launched_at && bx::tick_ms() - editor_launched_at < 15000)) {
       restart_error = "close the editor before restarting";
       return RestartOutcome::deferred;
     }
@@ -1299,10 +1300,10 @@ int main(int argc, char** argv) {
       return;
     }
     // The same engine lock a protocol command takes: a hotkey and a pipe command never race on libobs.
-    const uint32_t asked = GetTickCount();
+    const uint32_t asked = bx::tick_ms();
     std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
-    if (GetTickCount() - asked > 750) {
-      BX_LOG_WARN("the %s action waited %u ms for the engine", action.c_str(), GetTickCount() - asked);
+    if (bx::tick_ms() - asked > 750) {
+      BX_LOG_WARN("the %s action waited %u ms for the engine", action.c_str(), bx::tick_ms() - asked);
     }
     const LockWatch::Scope held(engine_lock_watch(), "the " + action + " action");
     if (protocol.update_shutting_down() || protocol.restarting()) return;
@@ -1318,9 +1319,9 @@ int main(int argc, char** argv) {
       // that has to wait longer than two minutes does not begin a recording nobody expects any more.
       if (host.recording_busy()) {
         host.stop_recording();
-        recording_lost_ms = GetTickCount();
+        recording_lost_ms = bx::tick_ms();
       }
-      const bool record = recording_lost_ms && GetTickCount() - *recording_lost_ms < 120000;
+      const bool record = recording_lost_ms && bx::tick_ms() - *recording_lost_ms < 120000;
       const auto outcome = restart_successor(true, {}, action_error, true, record);
       if (outcome == RestartOutcome::deferred) {
         host.defer_capture_device_restart();
@@ -1342,7 +1343,7 @@ int main(int argc, char** argv) {
     auto enable_off_feature = [&](bool timeline) {
       const bool start_buffer = !host.buffer_wanted();
       const char* feature = timeline ? "timeline" : "buffer";
-      if (!hotkey_enable.press(action, feature, GetTickCount())) {
+      if (!hotkey_enable.press(action, feature, bx::tick_ms())) {
         const char* detail = timeline
             ? (start_buffer ? "Press the hotkey again to enable 30M Timeline and start Buffer."
                             : "Press the hotkey again to enable 30M Timeline.")
@@ -1619,10 +1620,10 @@ int main(int argc, char** argv) {
       case PlatformWindow::kMenuQuitNow:
         // Windows is ending the session (WM_ENDSESSION), with no box. It may end this process as soon as the message
         // is answered, so accepted saves get the few seconds it allows to be written and filed first.
-        for (const uint32_t began = GetTickCount(); GetTickCount() - began < bx::kSessionEndDrainMs; Sleep(20)) {
+        for (const uint32_t began = bx::tick_ms(); bx::tick_ms() - began < bx::kSessionEndDrainMs; sleep_ms(20)) {
           std::unique_lock<std::mutex> engine_lock(protocol.engine_mutex(), std::try_to_lock);
           if (!engine_lock) continue;
-          const uint32_t waited = GetTickCount() - began;
+          const uint32_t waited = bx::tick_ms() - began;
           if (waited >= bx::kSessionEndDrainMs) break;
           host.drain_saves(bx::kSessionEndDrainMs - waited);
           if (!host.save_busy() && actions.outstanding() == 0) break;
@@ -1699,7 +1700,7 @@ int main(int argc, char** argv) {
   std::string driver_crash_detail;
   const std::string running_marker = data_root + fs::kSep + "engine.running";
   const std::string ring_path = data_root + fs::kSep + "logs" + fs::kSep + "last-run.ring";
-  if (GetFileAttributesA(running_marker.c_str()) != INVALID_FILE_ATTRIBUTES) {
+  if (fs::exists(running_marker)) {
     buffrx::RecoveryFacts facts;
     // The container check is the engine's own (clip_check.h) and reads the file, so it is bounded to the newest
     // handful: the card is about what the person just lost, not an audit of the library.
@@ -1841,7 +1842,7 @@ int main(int argc, char** argv) {
     };
     auto sample = [&](BenchmarkSample& out) {
       out.cpu_seconds = process_cpu_seconds();
-      out.wall_seconds = GetTickCount() / 1000.0;
+      out.wall_seconds = bx::tick_ms() / 1000.0;
       const EngineStats stats = host.stats();
       out.frames = stats.total_frames;
       out.dropped = stats.dropped_frames;
@@ -1849,7 +1850,7 @@ int main(int argc, char** argv) {
     const int window = options.seconds - options.settle_seconds;
     BX_LOG_INFO("benchmark: discarding %d s, measuring %d s", options.settle_seconds, window);
     for (int i = 0; i < options.settle_seconds * 4; ++i) {
-      Sleep(250);
+      sleep_ms(250);
       host.tick();
     }
     BenchmarkSample start;
@@ -1858,7 +1859,7 @@ int main(int argc, char** argv) {
     // happened while nobody was looking.
     for (int second = 0; second < window; ++second) {
       for (int slice = 0; slice < 4; ++slice) {
-        Sleep(250);
+        sleep_ms(250);
         host.tick();
         if (host.device_reset_recovery_due()) actions.push(QueuedAction{"recover_capture_device"});
       }
@@ -1907,7 +1908,7 @@ int main(int argc, char** argv) {
     std::set<std::string> existing;
     for (const auto& clip : list_clips()) existing.insert(clip.file);
     for (int i = 0; i < 24; ++i) {
-      Sleep(250);
+      sleep_ms(250);
       host.tick();
       if (i % 4 == 3) {
         const EngineStats stats = host.stats();
@@ -1928,7 +1929,7 @@ int main(int argc, char** argv) {
     int64_t last_size = -1;
     int stable_polls = 0;
     for (int i = 0; i < 120 && saved_path.empty(); ++i) {
-      Sleep(250);
+      sleep_ms(250);
       host.tick();
       for (const auto& clip : list_clips()) {
         if (clip.size <= 0 || existing.find(clip.file) != existing.end()) continue;
@@ -1970,7 +1971,7 @@ int main(int argc, char** argv) {
   auto set_phase = [&](const std::string& phase) {
     last_phase = phase;
     std::ofstream marker(running_marker, std::ios::binary | std::ios::trunc);
-    marker << static_cast<unsigned long>(GetCurrentProcessId()) << "\n" << marker_phase_line(Log::instance().run_id(), phase);
+    marker << static_cast<unsigned long>(process_id()) << "\n" << marker_phase_line(Log::instance().run_id(), phase);
   };
   set_phase("starting up");
   // From here on the last lines are kept in a mapped file (crash_ring.h), read by the next start if this run is cut short.
@@ -2032,14 +2033,14 @@ int main(int argc, char** argv) {
   // and the hotkeys, and ticks the ring. When it stops coming round, this thread says so while it is
   // still stuck, and names who holds the engine lock - a deadlock leaves no other trace, because
   // nothing that is stuck ever gets to write its own line.
-  std::atomic<uint32_t> heartbeat{GetTickCount()};
+  std::atomic<uint32_t> heartbeat{bx::tick_ms()};
   std::atomic<bool> detector_running{true};
   std::thread detector([&] {
     uint32_t reported_at = 0;
     while (detector_running) {
-      Sleep(1000);
+      sleep_ms(1000);
       const uint32_t beat = heartbeat.load();
-      const uint32_t silent = GetTickCount() - beat;
+      const uint32_t silent = bx::tick_ms() - beat;
       if (silent > 4000 && reported_at != beat) {
         reported_at = beat;
         BX_LOG_ERROR("the engine's window thread has not come round for %u ms; the engine lock is %s", silent,
@@ -2051,7 +2052,7 @@ int main(int argc, char** argv) {
     }
   });
 
-  uint32_t last_tick = GetTickCount();
+  uint32_t last_tick = bx::tick_ms();
   // The heartbeat: the tick every 250 ms and the status every 500 ms. The main loop calls these, and so
   // does the interface while Windows runs its own loop for a dragged or resized panel - the engine's
   // loop does not come round then, and the watchdog, the levels and the status must not stop with it.
@@ -2064,7 +2065,7 @@ int main(int argc, char** argv) {
       // A worker can hold the engine lock through a rebuild. Keep pumping the window in the meantime.
       std::unique_lock<std::mutex> engine_lock(protocol.engine_mutex(), std::try_to_lock);
       if (!engine_lock.owns_lock()) return;
-      const uint32_t tick_started = GetTickCount();
+      const uint32_t tick_started = bx::tick_ms();
       lock_wait_ms = tick_started - now;
       const LockWatch::Scope held(engine_lock_watch(), "the tick");
       if (protocol.restarting()) { window.retry_pending(); return; }
@@ -2100,7 +2101,7 @@ int main(int argc, char** argv) {
         if (host.take_display_replan_due() && !actions.push(QueuedAction{"display_replan"})) host.rearm_display_replan();
         if (host.take_hdr_auto_replan_due() && !actions.push(QueuedAction{"hdr_auto_replan"})) host.rearm_hdr_auto_replan();
         // The second check after a display woke without a sleep, four seconds after the first.
-        if (g_display_wake.take_recheck(GetTickCount())) {
+        if (g_display_wake.take_recheck(bx::tick_ms())) {
           BX_LOG_NOTE("the display wake's second capture check is due");
           queue_action("display_replan");
         }
@@ -2109,15 +2110,15 @@ int main(int argc, char** argv) {
         {
           static const uint32_t wake_after_ms = [] {
             char text[32];
-            if (GetEnvironmentVariableA("BUFFRX_TEST_DISPLAY_WAKE_MS", text, sizeof(text)) == 0) return 0u;
+            if (read_env("BUFFRX_TEST_DISPLAY_WAKE_MS", text, sizeof(text)) == 0) return 0u;
             return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
           }();
-          static const uint32_t wake_started = GetTickCount();
+          static const uint32_t wake_started = bx::tick_ms();
           static bool wake_fired = false;
-          if (wake_after_ms && !wake_fired && GetTickCount() - wake_started > wake_after_ms) {
+          if (wake_after_ms && !wake_fired && bx::tick_ms() - wake_started > wake_after_ms) {
             wake_fired = true;
             BX_LOG_NOTE("BUFFRX_TEST_DISPLAY_WAKE_MS: rechecking the capture as a display wake does");
-            g_display_wake.on(GetTickCount());
+            g_display_wake.on(bx::tick_ms());
             queue_action("display_replan");
           }
         }
@@ -2126,12 +2127,12 @@ int main(int argc, char** argv) {
         {
           static const uint32_t resume_after_ms = [] {
             char text[32];
-            if (GetEnvironmentVariableA("BUFFRX_TEST_RESUME_MS", text, sizeof(text)) == 0) return 0u;
+            if (read_env("BUFFRX_TEST_RESUME_MS", text, sizeof(text)) == 0) return 0u;
             return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
           }();
-          static const uint32_t run_started = GetTickCount();
+          static const uint32_t run_started = bx::tick_ms();
           static bool resume_fired = false;
-          if (resume_after_ms && !resume_fired && GetTickCount() - run_started > resume_after_ms) {
+          if (resume_after_ms && !resume_fired && bx::tick_ms() - run_started > resume_after_ms) {
             resume_fired = true;
             BX_LOG_NOTE("BUFFRX_TEST_RESUME_MS: asking for the rebuild a wake runs");
             queue_action("resume");
@@ -2142,12 +2143,12 @@ int main(int argc, char** argv) {
         {
           static const uint32_t replan_after_ms = [] {
             char text[32];
-            if (GetEnvironmentVariableA("BUFFRX_TEST_DISPLAY_REPLAN_MS", text, sizeof(text)) == 0) return 0u;
+            if (read_env("BUFFRX_TEST_DISPLAY_REPLAN_MS", text, sizeof(text)) == 0) return 0u;
             return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
           }();
-          static const uint32_t replan_started = GetTickCount();
+          static const uint32_t replan_started = bx::tick_ms();
           static bool replan_fired = false;
-          if (replan_after_ms && !replan_fired && GetTickCount() - replan_started > replan_after_ms) {
+          if (replan_after_ms && !replan_fired && bx::tick_ms() - replan_started > replan_after_ms) {
             replan_fired = true;
             BX_LOG_NOTE("BUFFRX_TEST_DISPLAY_REPLAN_MS: asking for the display rebuild the follow check queues");
             queue_action("display_replan");
@@ -2160,12 +2161,12 @@ int main(int argc, char** argv) {
         {
           static const uint32_t stop_after_ms = [] {
             char text[32];
-            if (GetEnvironmentVariableA("BUFFRX_TEST_STOP_OUTPUT_MS", text, sizeof(text)) == 0) return 0u;
+            if (read_env("BUFFRX_TEST_STOP_OUTPUT_MS", text, sizeof(text)) == 0) return 0u;
             return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
           }();
-          static const uint32_t run_started = GetTickCount();
+          static const uint32_t run_started = bx::tick_ms();
           static bool stop_fired = false;
-          if (stop_after_ms && !stop_fired && GetTickCount() - run_started > stop_after_ms) {
+          if (stop_after_ms && !stop_fired && bx::tick_ms() - run_started > stop_after_ms) {
             stop_fired = true;
             BX_LOG_NOTE("BUFFRX_TEST_STOP_OUTPUT_MS: asking for the stop of the live output");
             queue_action("stop_output_test");
@@ -2174,7 +2175,7 @@ int main(int argc, char** argv) {
         // A record click that waited for its first frame starts here, on the action worker, so the
         // encoder creation never runs on the window thread.
         if (host.take_recording_start_due()) queue_action("start_recording");
-        const uint32_t poll_started = GetTickCount();
+        const uint32_t poll_started = bx::tick_ms();
         protocol.poll_game(now);
         {
           std::string remember_exe, remember_title;
@@ -2205,7 +2206,7 @@ int main(int argc, char** argv) {
         protocol.poll_audio(now);
         // A link being downloaded while a game has focus uploads slower, so the game keeps its connection.
         links.set_gaming(protocol.game_in_focus());
-        const uint32_t poll_ms = GetTickCount() - poll_started;
+        const uint32_t poll_ms = bx::tick_ms() - poll_started;
         if (poll_ms > 100) {
           BX_LOG_WARN("the game detection took %u ms", poll_ms);
         }
@@ -2231,8 +2232,8 @@ int main(int argc, char** argv) {
             set_phase(phase);
           }
           // One line every ten minutes while the buffer runs: a slow leak or a creeping backlog shows before the failure.
-          static uint32_t last_health = GetTickCount();
-          const uint32_t health_now = GetTickCount();
+          static uint32_t last_health = bx::tick_ms();
+          const uint32_t health_now = bx::tick_ms();
           if (output.buffer_active && health_now - last_health >= 10u * 60u * 1000u) {
             last_health = health_now;
             const EngineStats health = host.stats();
@@ -2244,7 +2245,7 @@ int main(int argc, char** argv) {
           }
         }
       });
-      tick_ms = GetTickCount() - tick_started;
+      tick_ms = bx::tick_ms() - tick_started;
       // Pause on battery, and come back on mains power (it used to stay paused for good).
       const bool battery = config.pause_on_battery && on_battery_power();
       if (battery && !paused_for_battery && host.output_stats().buffer_active) {
@@ -2389,7 +2390,7 @@ int main(int argc, char** argv) {
   };
   bool meter_requested = false;
   bool meters_were_active = false;
-  uint32_t last_meter_sample = GetTickCount();
+  uint32_t last_meter_sample = bx::tick_ms();
   uint32_t last_mic_meter_sample = last_meter_sample;
   auto audio_beat = [&](uint32_t now) {
     const bool wanted = ui_host.audio_meter_visible();
@@ -2425,7 +2426,7 @@ int main(int argc, char** argv) {
   // timer) and the tray menu (the message window's). The tick and the status keep going, and beat_tick marks the
   // heartbeat, so a long drag or a menu left open is not reported as a hang.
   auto modal_beat = [&] {
-    const uint32_t now = GetTickCount();
+    const uint32_t now = bx::tick_ms();
     uint32_t lock_wait_ms = 0, tick_ms = 0;
     beat_tick(now, lock_wait_ms, tick_ms);
     audio_beat(now);
@@ -2442,7 +2443,7 @@ int main(int argc, char** argv) {
     }
     return 0;
   }();
-  const uint32_t profile_started = GetTickCount();
+  const uint32_t profile_started = bx::tick_ms();
   if (profile_seconds > 0) profile_begin();
   while (!quit) {
     // An update was told to restart the app (`update.install`): the same clean stop and quit as the tray's
@@ -2458,7 +2459,7 @@ int main(int argc, char** argv) {
     try {
     // Each part of the loop is timed: the window, the tray and every hotkey wait for this thread, so a
     // part that takes long is "the app stopped responding", and the log says which part it was.
-    const uint32_t loop_started = GetTickCount();
+    const uint32_t loop_started = bx::tick_ms();
     uint32_t window_ms = 0, lock_wait_ms = 0, tick_ms = 0, pump_ms = 0, frame_ms = 0;
     // Phase 0.3: how long this pass held the window thread, and the last message it dispatched (ui.frame_stats hitches).
     const auto pass_started = std::chrono::steady_clock::now();
@@ -2472,12 +2473,12 @@ int main(int argc, char** argv) {
       }
       ++messages;
       TranslateMessage(&message);
-      const uint32_t dispatched = GetTickCount();
+      const uint32_t dispatched = bx::tick_ms();
       DispatchMessageW(&message);
       last_message = static_cast<uint32_t>(message.message);
       // One message that holds the thread names itself: a drag or resize loop, the tray menu, a hotkey
       // action. The window part of a stall line is the sum of these and the frame.
-      const uint32_t took = GetTickCount() - dispatched;
+      const uint32_t took = bx::tick_ms() - dispatched;
       if (took > 100) {
         // A caption drag or a size loop is Windows running its own loop for the person's hand; a stuck message is a fault.
         if (is_modal_loop_message(static_cast<uint32_t>(message.message))) {
@@ -2487,14 +2488,14 @@ int main(int argc, char** argv) {
         }
       }
     }
-    const uint32_t frame_started = GetTickCount();
+    const uint32_t frame_started = bx::tick_ms();
     ui_host.frame();
-    if (GetTickCount() - frame_started > 100) {
-      BX_LOG_WARN("the interface took %u ms to draw: %s", GetTickCount() - frame_started, ui_host.last_frame_report().c_str());
+    if (bx::tick_ms() - frame_started > 100) {
+      BX_LOG_WARN("the interface took %u ms to draw: %s", bx::tick_ms() - frame_started, ui_host.last_frame_report().c_str());
     }
     pump_ms = frame_started - loop_started;
-    frame_ms = GetTickCount() - frame_started;
-    window_ms = GetTickCount() - loop_started;
+    frame_ms = bx::tick_ms() - frame_started;
+    window_ms = bx::tick_ms() - loop_started;
     ui_host.note_pass(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pass_started).count(), last_message);
     // Files asked for while the editor was starting reach it a moment after its hello, when its page is
     // listening (a preview plays the last one asked for; files for editing are all added).
@@ -2502,14 +2503,14 @@ int main(int argc, char** argv) {
       std::vector<PendingEditor> deliver;
       {
         std::lock_guard<std::mutex> lock(editor_mutex);
-        if (editor_hello_at && GetTickCount() - editor_hello_at > 1500) {
+        if (editor_hello_at && bx::tick_ms() - editor_hello_at > 1500) {
           deliver.swap(editor_pending);
           editor_hello_at = 0;
         }
       }
       for (const PendingEditor& request : deliver) protocol.editor_router(request.files, request.preview);
     }
-    const uint32_t now = GetTickCount();
+    const uint32_t now = bx::tick_ms();
     beat_tick(now, lock_wait_ms, tick_ms);
     audio_beat(now);
     // Low disk: one warning when the drive holding the clips drops below the minimum, again only after
@@ -2544,7 +2545,7 @@ int main(int argc, char** argv) {
       quit = true;
     }
     // A drag or resize inside this pass ran its own loop with the heartbeat going: its time is not a stall.
-    const uint32_t loop_ms = stall_without_modal(GetTickCount() - loop_started, ui_host.take_modal_ms());
+    const uint32_t loop_ms = stall_without_modal(bx::tick_ms() - loop_started, ui_host.take_modal_ms());
     if (loop_ms > 750) {
       BX_LOG_WARN("the engine's window thread stalled for %u ms (window %u ms, waiting for the engine lock %u ms, "
                   "tick %u ms; %u messages in %u ms, the frame %u ms)",
@@ -2555,7 +2556,7 @@ int main(int argc, char** argv) {
     // message or request (at most 20 ms), so a click does not wait for the end of a sleep.
     // Sleeps to the earliest deadline the loop owns; a message, a request, a reply or an event wakes it sooner.
     {
-      const uint32_t after = GetTickCount();
+      const uint32_t after = bx::tick_ms();
       // The status beat wakes the loop itself (the worker calls wake()), so it needs no deadline here.
       uint32_t next_ms = ms_until(after, last_tick, 250);
       if (meter_requested && host.audio_meters_active())
@@ -2578,10 +2579,10 @@ int main(int argc, char** argv) {
   g_display_wake_replan = {};
   BX_LOG_INFO("engine shutting down");
   crash_log_mark_clean_exit();
-  BX_LOGT_NOTE("run", "clean exit after %llu s", static_cast<unsigned long long>((GetTickCount64() - engine_started_ms) / 1000));
+  BX_LOGT_NOTE("run", "clean exit after %llu s", static_cast<unsigned long long>((uptime_ms() - engine_started_ms) / 1000));
   protocol.stop_update_download();  // The worker's notifier refers to UI objects that are about to be stopped.
   // A clean exit says so: the next start has nothing to warn about and shows no card.
-  DeleteFileA(running_marker.c_str());
+  fs::remove_file(running_marker);
   Log::instance().set_recent_sink(nullptr);
   CrashRing::instance().finish(ring_path);
   actions.stop();  // what was pressed is finished first: a save the user asked for is still filed

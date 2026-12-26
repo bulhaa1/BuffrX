@@ -125,7 +125,7 @@ std::string child_command_line(const std::vector<std::string>& command) {
   return line;
 }
 
-ChildResult run_child(const std::vector<std::string>& arguments, unsigned timeout_ms) {
+ChildResult run_child(const std::vector<std::string>& arguments, unsigned timeout_ms, bool low_priority) {
   ChildResult result;
   std::wstring command = utf8_to_wide(child_command_line(arguments));
   // What it prints goes nowhere, and it must not land on a console.
@@ -138,7 +138,8 @@ ChildResult run_child(const std::vector<std::string>& arguments, unsigned timeou
   startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
   PROCESS_INFORMATION info{};
   const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
-                                      CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &startup, &info);
+                                      CREATE_NO_WINDOW | (low_priority ? BELOW_NORMAL_PRIORITY_CLASS : 0), nullptr, nullptr,
+                                      &startup, &info);
   if (sink != INVALID_HANDLE_VALUE) CloseHandle(sink);
   if (!started) return result;
   result.started = true;

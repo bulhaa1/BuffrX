@@ -56,10 +56,12 @@ if(WIN32)
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/win/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/engine/platform.cpp)
+  set(BUFFRX_MEDIA_CARD src/platform/win/media_card.cpp)  # the engine only: the tests are built without FFmpeg
 else()
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
+  set(BUFFRX_MEDIA_CARD src/platform/linux/media_card.cpp)
 endif()
 
 # ---------------------------------------------------------------- interface library
@@ -109,6 +111,7 @@ add_executable(buffrx-engine
   src/engine/anticheat.cpp
   src/engine/library_media.cpp
   src/engine/media.cpp
+  ${BUFFRX_MEDIA_CARD}
   src/engine/media_sound.cpp
   src/engine/media_color.cpp
   src/engine/media_export.cpp

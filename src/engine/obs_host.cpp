@@ -321,7 +321,7 @@ void snapshot_device_outputs(std::vector<std::string>& outputs, bool& known) {
   obs_leave_graphics();
   known = snapshot.ok;
   char probe[8] = {};
-  if (GetEnvironmentVariableA("BUFFRX_TEST_DEVICE_OUTPUTS", probe, sizeof(probe)) && std::string(probe) == "none") {
+  if (read_env("BUFFRX_TEST_DEVICE_OUTPUTS", probe, sizeof(probe)) && std::string(probe) == "none") {
     outputs.clear(); known = true;
   }
 }
@@ -368,8 +368,8 @@ int display_refresh_hz(const Config& config) {
 // The file is read on every call, so a probe edits it to plug and unplug screens.
 bool test_fake_displays(std::vector<buffrx::mm::MonitorRect>& out) {
   char path[MAX_PATH] = {};
-  const DWORD length = GetEnvironmentVariableA("BUFFRX_TEST_FAKE_DISPLAYS", path, sizeof(path));
-  if (length == 0 || length >= sizeof(path) || !GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0)) return false;
+  const DWORD length = read_env("BUFFRX_TEST_FAKE_DISPLAYS", path, sizeof(path));
+  if (length == 0 || length >= sizeof(path) || !read_env("BUFFRX_DATA_ROOT", nullptr, 0)) return false;
   out.clear();
   std::ifstream file(path);
   int x = 0, y = 0;
@@ -394,8 +394,8 @@ bool test_fake_displays(std::vector<buffrx::mm::MonitorRect>& out) {
 // Test hook: the screen named in the file BUFFRX_TEST_STITCH_FAIL_FILE names cannot be captured while that file is not empty.
 bool test_stitch_tile_fails(const std::string& id) {
   char path[MAX_PATH] = {};
-  const DWORD length = GetEnvironmentVariableA("BUFFRX_TEST_STITCH_FAIL_FILE", path, sizeof(path));
-  if (length == 0 || length >= sizeof(path) || !GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0)) return false;
+  const DWORD length = read_env("BUFFRX_TEST_STITCH_FAIL_FILE", path, sizeof(path));
+  if (length == 0 || length >= sizeof(path) || !read_env("BUFFRX_DATA_ROOT", nullptr, 0)) return false;
   std::ifstream file(path);
   std::string named;
   return (file >> named) && named == id;
@@ -898,8 +898,8 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   // data root, so a stray variable can never change the owner's engine.
   {
     char value[64] = {0};
-    GetEnvironmentVariableA("BUFFRX_TEST_HOOK", value, sizeof(value));
-    hook_test_mode_ = buffrx::hook_test_mode_allowed(GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0) > 0)
+    read_env("BUFFRX_TEST_HOOK", value, sizeof(value));
+    hook_test_mode_ = buffrx::hook_test_mode_allowed(read_env("BUFFRX_DATA_ROOT", nullptr, 0) > 0)
                           ? buffrx::hook_test_mode_parse(value)
                           : buffrx::HookTestMode::none;
     hook_test_drop_seconds_ = hook_test_mode_ == buffrx::HookTestMode::drop_after ? buffrx::hook_test_drop_seconds(value) : 0;
@@ -908,14 +908,14 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   }
   // A probe, not a setting: BUFFRX_NO_GOVERNOR=1 keeps the encoder governor from stepping, which a benchmark of
   // encoder settings needs - it would otherwise lower the very settings it is measuring.
-  governor_disabled_ = GetEnvironmentVariableA("BUFFRX_NO_GOVERNOR", nullptr, 0) > 0;
+  governor_disabled_ = read_env("BUFFRX_NO_GOVERNOR", nullptr, 0) > 0;
   governor_step_ = 0;
   frame_divisor_ = 1;
   // A probe, not a setting: BUFFRX_TUNE=gpu:-7,eco,below,io switches the candidate optimizations on, one at a time,
   // for a measurement (process_tuning.h, docs/measurement.md).
   {
     char spec[256] = {0};
-    GetEnvironmentVariableA("BUFFRX_TUNE", spec, sizeof(spec));
+    read_env("BUFFRX_TUNE", spec, sizeof(spec));
     buffrx::set_active_tuning(buffrx::parse_tuning(spec));
     BX_LOG_INFO("tuning: %s", buffrx::tuning_describe(buffrx::active_tuning()).c_str());
     buffrx::apply_process_tuning(buffrx::active_tuning());
@@ -923,8 +923,8 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
 
   auto injected = [&](const char* phase) {
     char value[32] = {};
-    if (!init_test_injection_ || !GetEnvironmentVariableA("BUFFRX_TEST_OBS_INIT", value, sizeof(value)) ||
-        !GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0) || std::strcmp(value, phase) != 0) return false;
+    if (!init_test_injection_ || !read_env("BUFFRX_TEST_OBS_INIT", value, sizeof(value)) ||
+        !read_env("BUFFRX_DATA_ROOT", nullptr, 0) || std::strcmp(value, phase) != 0) return false;
     error = std::string("injected initialization failure: ") + phase;
     return true;
   };
@@ -1068,7 +1068,7 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
 
   // A probe, not a setting: the recording gets encoders of its own and pauses the buffer, as it did before
   // it could share the ring's. Keeps that path testable.
-  if (GetEnvironmentVariableA("BUFFRX_NO_SHARED_ENCODER", nullptr, 0) > 0) shared_encoders_ok_ = false;
+  if (read_env("BUFFRX_NO_SHARED_ENCODER", nullptr, 0) > 0) shared_encoders_ok_ = false;
 
   reaper_.start([this](ReapJob job) {
     obs_output_release(job.output);
@@ -1077,7 +1077,7 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
     if (job.video_encoder) obs_encoder_release(job.video_encoder);
     for (obs_encoder* encoder : job.audio_encoders) obs_encoder_release(encoder);
     if (!job.delete_path.empty()) {
-      DeleteFileA(job.delete_path.c_str());
+      fs::remove_file(job.delete_path);
       library_release(job.delete_path);
     }
   });
@@ -1087,7 +1087,7 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   save_worker_.start([this](PendingSave pending) {
     // A trim re-reads and rewrites a whole clip, at the moment the person is playing: it runs behind the
     // game's own threads, not beside them.
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    buffrx::lower_thread_priority();
     if (buffrx::active_tuning().background_io) buffrx::begin_background_io();
     // The trim worker is a thread of its own: a C++ exception here would end the process, so it is
     // caught and named, where the runtime is safe to use.
@@ -1104,7 +1104,7 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   // A finished manual recording is remuxed for its spare decision off the tick: the copy takes seconds,
   // so it runs behind the game's own threads, like the trim worker.
   remux_worker_.start([this](RecordingRemux job) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    buffrx::lower_thread_priority();
     if (buffrx::active_tuning().background_io) buffrx::begin_background_io();
     try {
       finish_recording_remux(job);
@@ -1120,7 +1120,7 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   // Retention: the sessions directory walk and its deletions happen here, never on the tick or a command
   // (prune_sessions queues one of these).
   prune_worker_.start([this](PruneJob job) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    buffrx::lower_thread_priority();
     if (buffrx::active_tuning().background_io) buffrx::begin_background_io();
     // A worker thread: an exception here would end the process, so it is caught and named.
     try {
@@ -1209,7 +1209,7 @@ bool ObsHost::load_modules(std::string& error) {
     if (test_encoders_active() && std::strcmp(module.name, "obs-nvenc") == 0) continue;
     const std::string binary = slashify(runtime_root_ + fs::kSep + "obs-plugins" + fs::kSep + "64bit" + fs::kSep + module.name + ".dll");
     const std::string data = slashify(runtime_root_ + fs::kSep + "data" + fs::kSep + "obs-plugins" + fs::kSep + module.name + fs::kSep);
-    if (GetFileAttributesA(binary.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!fs::exists(binary)) {
       if (module.required) {
         error = std::string("required module missing from the package: ") + module.name;
         return false;
@@ -1328,7 +1328,7 @@ bool ObsHost::configure_video(const Config& requested, std::string& error) {
   actual_video_info_valid_ = false;
 
   // Auto and explicit HDR read the captured monitor's Windows HDR state before any video reset.
-  refresh_hdr_auto_screen(config_, GetTickCount());
+  refresh_hdr_auto_screen(config_, tick_ms());
   const Config config = layered(requested);
   const std::string mode = dynamic_range_name(config);
   const bool explicit_hdr = mode == "hdr";
@@ -1447,7 +1447,7 @@ bool ObsHost::configure_video(const Config& requested, std::string& error) {
   // gigabytes leaves the capture with nothing to work with, and the engine says so instead of
   // vanishing mid-startup.
   char probe[32] = {0};
-  GetEnvironmentVariableA("BUFFRX_TEST_FREE_MB", probe, sizeof(probe));  // a probe, not a setting (memory_policy.h)
+  read_env("BUFFRX_TEST_FREE_MB", probe, sizeof(probe));  // a probe, not a setting (memory_policy.h)
   const int64_t free_mb = free_memory_reading(system_free_memory_mb(), probe);
   if (!capture_memory_ok(free_mb)) {
     BX_LOG_WARN("only %lld MB of memory is free; the graphics device will not fit", static_cast<long long>(free_mb));
@@ -1649,7 +1649,7 @@ bool ObsHost::configure_video(const Config& requested, std::string& error) {
   BX_LOG_WARN("%s; variants refused: %s", error.c_str(), refused_variants.c_str());
   // A failure while the engine runs is the driver (a reset that has not finished), not a setup problem: automatic callers
   // wait out the backoff, and the person is told once that BuffrX keeps trying.
-  buffrx::video_init_failed(video_backoff_, GetTickCount());
+  buffrx::video_init_failed(video_backoff_, tick_ms());
   if (initialized_ && !video_trouble_told_) {
     video_trouble_told_ = true;
     if (on_notice) on_notice("Graphics driver not responding", "BuffrX keeps trying to start the capture again.");
@@ -1851,7 +1851,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     obs_data_t* actual_settings = obs_source_get_settings(live);
     capture_recovery_status_.cursor_enabled = obs_data_get_bool(actual_settings, "capture_cursor");
     obs_data_release(actual_settings);
-    const uint32_t updated_ms = GetTickCount();
+    const uint32_t updated_ms = tick_ms();
     game_fallback_ = window_fallback;
     hook_block_reason_ = hook_block_reason;
     hook_block_ = decision.block;
@@ -1869,8 +1869,8 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
   // The method is named from the source actually built, never from the setting asked for. The first hook also writes
   // the one note-level evidence line a tester needs: version, hash, certificate thumbprint and provenance.
   const bool simulate_failure = capture_item_ && !capture_create_fail_injected_ &&
-      GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0) &&
-      GetEnvironmentVariableA("BUFFRX_TEST_CAPTURE_CREATE_FAIL_ONCE", nullptr, 0);
+      read_env("BUFFRX_DATA_ROOT", nullptr, 0) &&
+      read_env("BUFFRX_TEST_CAPTURE_CREATE_FAIL_ONCE", nullptr, 0);
   if (simulate_failure) {
     capture_create_fail_injected_ = true;
     BX_LOG_NOTE("SIMULATED capture source creation failure");
@@ -1915,7 +1915,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
       drop_retiring_capture();
       retiring_item_ = capture_item_;
       retiring_method_ = previous_method;  // the old source may still deliver during the swap
-      retiring_since_ms_ = GetTickCount();
+      retiring_since_ms_ = tick_ms();
     } else {
       obs_sceneitem_remove(capture_item_);
     }
@@ -1924,7 +1924,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     obs_sceneitem_set_visible(backdrop_item_, true);
     retiring_item_ = backdrop_item_;
     retiring_method_ = "window";
-    retiring_since_ms_ = GetTickCount();
+    retiring_since_ms_ = tick_ms();
     backdrop_item_ = nullptr;
   }
   destroy_backdrop();  // F2: the standing window belonged to the game source just replaced; a new one is made after the commit
@@ -1940,7 +1940,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
   fallback_reason_ = fallback_reason;
   capture_method_ = buffrx::capture_method_name(source_id);
   capture_source_id_ = source_id;
-  capture_created_ms_ = GetTickCount();
+  capture_created_ms_ = tick_ms();
   const bool game_source = std::strcmp(source_id, "game_capture") == 0;
   if (game_source) {
     // A new game target or a return from a window fallback starts a fresh crash watch, with the new target's pid and stamp.
@@ -1982,7 +1982,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
   capture_display_device_ = config.capture_mode == "display" ? display.device : std::string();
   stitched_signature_ = stitched_sig;
   stitched_skipped_ = stitched_left_out > 0;
-  stitched_built_ms_ = GetTickCount();
+  stitched_built_ms_ = tick_ms();
   obs_source_release(candidate);
   // A new source starts unlimited.
   capture_fit_applied_ = false;
@@ -2013,7 +2013,7 @@ void ObsHost::drop_retiring_capture() {
 
 void ObsHost::settle_retiring_capture() {
   if (!retiring_item_) return;
-  const bool timed_out = GetTickCount() - retiring_since_ms_ >= kRetireMaxMs;
+  const bool timed_out = tick_ms() - retiring_since_ms_ >= kRetireMaxMs;
   // No current source at all (it could not be created): nothing is left to take over, and the old frames
   // would be the wrong thing's.
   if (capture_item_ready() || !capture_item_ || timed_out) {
@@ -2093,7 +2093,7 @@ bool ObsHost::enter_deep_idle() {
   if (buffer_intent_ || recording_active_ || manual_active_ || recording_pending_ ||
       !sources_released_ || capture_item_ || desktop_ || mic_ || !app_channels_.empty() || !auto_channels_.empty() ||
       !mixer_devices_.empty()) return false;
-  const uint32_t started = GetTickCount();
+  const uint32_t started = tick_ms();
   // The outputs and encoders hold the video handler that the reset frees, so they go first, as in a video change.
   // The encoder's settings stay as a snapshot of what last ran; the Video page derives the next settings from the config.
   if (video_encoder_) {
@@ -2114,7 +2114,7 @@ bool ObsHost::enter_deep_idle() {
   deep_idle_ = true;  // the pipeline is down from here: set before the reset so a failure below wakes it
   if (!configure_video(sleeping, error)) {
     BX_LOG_WARN("could not drop to the idle rate: %s; building the pipeline again", error.c_str());
-    deep_idle_failed_ms_ = GetTickCount() == 0 ? 1 : GetTickCount();
+    deep_idle_failed_ms_ = tick_ms() == 0 ? 1 : tick_ms();
     std::string wake_error;
     if (!wake_from_deep_idle(wake_error)) {
       last_error_ = "the capture pipeline could not be rebuilt after the idle rate failed: " + wake_error;
@@ -2125,7 +2125,7 @@ bool ObsHost::enter_deep_idle() {
   }
   deep_idle_failed_ms_ = 0;
   BX_LOG_INFO("idle: the canvas now ticks at %d fps (was %d), the encoder and outputs are released (%u ms)",
-              sleeping.capture_fps, effective_config().capture_fps, GetTickCount() - started);
+              sleeping.capture_fps, effective_config().capture_fps, tick_ms() - started);
   return true;
 }
 
@@ -2133,13 +2133,13 @@ bool ObsHost::wake_from_deep_idle(std::string& error) {
   if (!deep_idle_) return true;
   // After a failed video start nothing automatic tries again until the backoff ends (driver_fault.h); a press the person
   // made clears the deadline first (allow_video_init_now), so it may try once at once.
-  if (!buffrx::video_init_allowed(video_backoff_, GetTickCount())) {
+  if (!buffrx::video_init_allowed(video_backoff_, tick_ms())) {
     error = "the graphics driver is not answering; BuffrX tries again in " +
-            std::to_string((buffrx::video_init_wait_ms(video_backoff_, GetTickCount()) + 999) / 1000) + " s";
+            std::to_string((buffrx::video_init_wait_ms(video_backoff_, tick_ms()) + 999) / 1000) + " s";
     return false;
   }
   RebuildGuard rebuilding(rebuild_gate_);
-  const uint32_t started = GetTickCount();
+  const uint32_t started = tick_ms();
   // No capture source exists (sleep requires them released), so the video may be reset: the same order as a
   // video change in apply().
   if (!configure_video(effective_config(), error)) {
@@ -2207,7 +2207,7 @@ bool ObsHost::wake_from_deep_idle(std::string& error) {
   }
   deep_idle_ = false;
   idle_since_ms_ = 0;
-  BX_LOG_INFO("woke from idle: the canvas is back at %d fps (%u ms)", effective_config().capture_fps, GetTickCount() - started);
+  BX_LOG_INFO("woke from idle: the canvas is back at %d fps (%u ms)", effective_config().capture_fps, tick_ms() - started);
   return true;
 }
 
@@ -2238,7 +2238,7 @@ void ObsHost::check_game_fallback() {
   if (!capture_item_) return;
   // A blocked game is a window capture from the start: there is no hook to wait for.
   if (!buffrx::hook_wait_runs(capture_source_id_)) return;
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   if (capture_item_ready()) {
     // The hook works for this game after all: forget its earlier misses (a list of a few games, checked per tick).
     if (!hook_memory_.empty() && buffrx::hook_memory_forget(hook_memory_, buffrx::hook_exe_of(config_.game_title))) {
@@ -2334,7 +2334,7 @@ void ObsHost::check_hook_crash() {
       hook_watch_stamp_.clear();
       return;
     }
-    const uint32_t now = GetTickCount();
+    const uint32_t now = tick_ms();
     // The build stamp is read now (or was read when the target started): a crashed process can no longer tell us which exe it was.
     const std::string stamp = target_stamp();
     buffrx::hook_watch_arm(hook_watch_, target_pid_, now, runtime_exclusive_);
@@ -2352,7 +2352,7 @@ void ObsHost::check_hook_crash() {
   if (!hook_watch_.armed || hook_watch_.judged) return;
   uint32_t code = 0;
   const bool exited = hook_process_.exited(code);  // the only per-tick query, and only while the watch is live
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   const buffrx::HookWatchAction action = buffrx::hook_watch_step(hook_watch_, now, exited, code);
   if (action == buffrx::HookWatchAction::none) return;
   const uint32_t elapsed = now - hook_watch_.attached_ms;
@@ -2383,7 +2383,7 @@ void ObsHost::reset_hook_crash_watch() {
 }
 
 void ObsHost::check_display_present() {
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   if (!capture_wanted() || deep_idle_ || recovery_paused() ||
       !buffrx::video_init_allowed(video_backoff_, now) ||
       buffrx::stall_restart_held(now, static_cast<uint32_t>(libobs_device_lost_at_ms()))) return;
@@ -2427,9 +2427,9 @@ void ObsHost::check_display_present() {
   // (display_target.h).
   const bool needs_card = !all_displays && display_capture_needs_card(config_.display_method);
   char simulated_ms[32] = {};
-  const DWORD simulated_len = GetEnvironmentVariableA("BUFFRX_TEST_DISPLAY_DEVICE_RESTART_MS", simulated_ms, sizeof(simulated_ms));
+  const DWORD simulated_len = read_env("BUFFRX_TEST_DISPLAY_DEVICE_RESTART_MS", simulated_ms, sizeof(simulated_ms));
   const bool simulated = simulated_len > 0 && simulated_len < sizeof(simulated_ms) &&
-      GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0) && needs_card &&
+      read_env("BUFFRX_DATA_ROOT", nullptr, 0) && needs_card &&
       now - capture_created_ms_ >= strtoul(simulated_ms, nullptr, 10) &&
       (config_.display_method == "dxgi" ||
        (config_.display_method == "auto" && !(capture_item_ready() && capture_display_device_ == wanted)));
@@ -2628,7 +2628,7 @@ void ObsHost::detach_mic_watch() {
 bool ObsHost::mic_recovery_due() {
   if (!initialized_ || sources_released_ || deep_idle_ || (!capture_wanted() && !timeline_writer_.load()))
     return false;
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   if (config_.mic_enabled) {
     if (!mic_) {
       if (mic_retry_ && now - mic_retry_started_ >= mic_clock_.backoff()) return true;
@@ -2677,7 +2677,7 @@ void ObsHost::recover_mic() {
   // The action worker rechecks under the engine lock in case a packet or device change won the race.
   if (!initialized_ || sources_released_ || deep_idle_ || (!capture_wanted() && !timeline_writer_.load()))
     return;
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   bool legacy_due = false;
   if (config_.mic_enabled) {
     if (!mic_) {
@@ -2714,7 +2714,7 @@ void ObsHost::recover_mic() {
   if (legacy_due || mixer_due) {
     configure_audio(effective_config());
     if (legacy_due) {
-      mic_retry_started_ = GetTickCount();
+      mic_retry_started_ = tick_ms();
       mic_retry_ = true;
       BX_LOG_WARN("microphone packet delivery stopped; reopen attempt %u", mic_clock_.stalls);
     }
@@ -2797,7 +2797,7 @@ bool ObsHost::update_audio_channel(obs_source*& source, obs_volmeter** meter, st
     bound_device = device_id;
     if (&source == &mic_ && !(test_mic && *test_mic)) {
       seen_mic_packets_ = mic_packets_.load(std::memory_order_relaxed);
-      mic_clock_.mark_ready(GetTickCount());
+      mic_clock_.mark_ready(tick_ms());
       obs_source_add_audio_capture_callback(source, count_mic_packet, &mic_packets_);
     }
     obs_source_set_volume(source, volume);
@@ -2940,7 +2940,7 @@ bool ObsHost::configure_audio(const Config& config) {
   }
 
   configure_app_audio(plan);
-  if (auto_mode) configure_auto_audio(auto_sessions_, GetTickCount64());
+  if (auto_mode) configure_auto_audio(auto_sessions_, uptime_ms());
   else release_auto_audio();
   apply_mic_filters(config);
   return desktop_ != nullptr || mic_ != nullptr || !app_channels_.empty() || !mixer_devices_.empty() ||
@@ -3020,7 +3020,7 @@ void ObsHost::configure_app_audio(const AudioRoutingPlan& plan) {
       BX_LOG_INFO("application audio %s on track %d", app.exe.c_str(), app.track);
     }
   }
-  audio_app_check_at_ = GetTickCount();
+  audio_app_check_at_ = tick_ms();
   audio_health_poll_at_ = audio_app_check_at_;
 }
 
@@ -3124,7 +3124,7 @@ void ObsHost::poll_audio_health() {
   // twice a second at most) and a source that could not be created at all (retried slowly). No window or
   // session list is enumerated here, and nothing is sampled.
   if (app_channels_.empty()) return;
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   const bool poll = audio_health_poll_at_ == 0 || now - audio_health_poll_at_ >= kAudioHealthPollMs;
   if (poll) audio_health_poll_at_ = now;
   bool missing = false;
@@ -3176,7 +3176,7 @@ void ObsHost::set_game_audio_target(const GameAudioTarget& target) {
         break;
       }
     }
-    if (game_source) configure_auto_audio(auto_sessions_, GetTickCount64());
+    if (game_source) configure_auto_audio(auto_sessions_, uptime_ms());
   }
 }
 
@@ -3412,7 +3412,7 @@ void ObsHost::configure_mixer_audio(const Config& config, const AudioRoutingPlan
     }
     return nullptr;
   };
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   for (size_t i = 0; i < sources.size() && i < mixer_device_bindings_.size(); ++i) {
     const MixerDeviceBinding& binding = mixer_device_bindings_[i];
     if (!binding.device || binding.legacy || binding.view_channel <= 0) continue;
@@ -3887,7 +3887,7 @@ void ObsHost::sync_spare_audio() {
     release_spare_audio();
     return;
   }
-  const uint64_t now = GetTickCount64();
+  const uint64_t now = uptime_ms();
   // Windows leaves exactly one process tree out of a capture: the one excluded program when it can be that,
   // else BuffrX. A change of target makes the copy again, and the gap is journaled like any other.
   std::set<std::string> excluded;
@@ -3898,7 +3898,7 @@ void ObsHost::sync_spare_audio() {
   // backup track holds a fixture and never the person's sound.
   const char* test_pid = std::getenv("BUFFRX_TEST_SPARE_PID");
   const long long spare_pid = test_pid && *test_pid ? std::atoll(test_pid) : 0;
-  const uint32_t left_out = spare_pid > 0 ? 0 : auto_spare_leave_out(auto_processes_, excluded, GetCurrentProcessId());
+  const uint32_t left_out = spare_pid > 0 ? 0 : auto_spare_leave_out(auto_processes_, excluded, process_id());
   if (spare_ && left_out != spare_left_out_) {
     obs_set_output_source(kSpareViewChannel, nullptr);
     obs_source_release(spare_);
@@ -3939,7 +3939,7 @@ void ObsHost::sync_spare_audio() {
   obs_data_t* settings = obs_data_create();
   obs_data_set_int(settings, kProcessAudioPidSetting,
                    spare_pid > 0 ? spare_pid
-                                 : static_cast<long long>(left_out ? left_out : GetCurrentProcessId()));
+                                 : static_cast<long long>(left_out ? left_out : process_id()));
   spare_left_out_ = left_out;
   obs_data_set_string(settings, kProcessAudioLabelSetting, "BuffrX Spare");
   obs_data_set_bool(settings, kProcessAudioExcludeSetting, spare_pid <= 0);
@@ -4034,7 +4034,7 @@ void ObsHost::sync_auto_bus(AutoAudioChannel& channel, const std::string& key, c
       // stay failed, and silent, until the program or the lane changed.
       const ProcessAudioState state = process_audio_state(it->second);
       AutoAudioChannel::RootRetry& retry = channel.root_retry[pid];
-      const uint64_t now = GetTickCount64();
+      const uint64_t now = uptime_ms();
       if (state.ready) {
         if (retry.tries > 0) BX_LOG_NOTE("automatic audio for %s is back after %d tries", exe.c_str(), retry.tries);
         retry = {};
@@ -4306,7 +4306,7 @@ AudibleFacts ObsHost::audible_facts(const AutoAudioSession& session,
 
   // Only the engine itself: its loopback captures are listed as sessions metering what they read. Its players
   // (editor, clip page) stay own and block, as decided.
-  facts.self = session.pid != 0 && session.pid == GetCurrentProcessId();
+  facts.self = session.pid != 0 && session.pid == process_id();
   facts.own = auto_own_executable(exe);
   if (!facts.own && session.pid != 0) {
     const auto node = nodes.find(session.pid);
@@ -4366,7 +4366,7 @@ AudibleFacts ObsHost::audible_facts(const AutoAudioSession& session,
           last_sound = std::max(last_sound, state.last_sound_ms);
         }
         facts.captured = ready;
-        facts.stale = ready && GetTickCount64() > last_sound + StaleHeard::kSustainMs;
+        facts.stale = ready && uptime_ms() > last_sound + StaleHeard::kSustainMs;
       }
     }
   }
@@ -4453,7 +4453,7 @@ void ObsHost::note_audible_spans(const std::vector<AudibleSpan>& spans) {
     leak_journal_.add(LeakKind::unavailable, "", chime_start, chime_end + SpareMute::kHoldMs);
   }
   if (spare_) {
-    const uint64_t now = GetTickCount64();
+    const uint64_t now = uptime_ms();
     const bool muted = spare_mute_.muted(now);
     obs_source_set_muted(spare_, muted);
     // A late pass unmutes late: everything since the last muted pass is noted, so no save splices silence in.
@@ -4462,7 +4462,7 @@ void ObsHost::note_audible_spans(const std::vector<AudibleSpan>& spans) {
   }
   // The rolling window must cover the longest ring a clip can ask for, as the automatic journal does.
   // A manual recording decides over its whole span when it stops, so keep back to its start while it runs.
-  const uint64_t now64 = GetTickCount64();
+  const uint64_t now64 = uptime_ms();
   uint64_t keep = std::max<uint64_t>(600000, static_cast<uint64_t>(std::max(1, config_.buffer_seconds)) * 1000 + 60000);
   if (manual_recording_ && (manual_started_ms_ != 0 || manual_opened_ms_ != 0)) {
     const uint64_t start64 = auto_tick64(manual_started_ms_ != 0 ? manual_started_ms_ : manual_opened_ms_, now64);
@@ -4740,7 +4740,7 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
   // words refuse to start, which is how a machine without them is imitated.
   {
     char refused[512] = {0};
-    if (GetEnvironmentVariableA("BUFFRX_TEST_REFUSE_ENCODER", refused, sizeof(refused)) > 0) {
+    if (read_env("BUFFRX_TEST_REFUSE_ENCODER", refused, sizeof(refused)) > 0) {
       std::string list = refused;
       // A value that starts with @ names a file read on every build, so a probe can make an encoder
       // refuse mid-session: rewrite the file, then ask for a rebuild.
@@ -5149,15 +5149,15 @@ bool ObsHost::create_outputs(std::string& error) {
     const int64_t ceiling_bytes = static_cast<int64_t>(ring_safety_mb(system_memory_bytes())) * 1024 * 1024;
     int64_t limit = ring_ram_limit_bytes(ceiling_bytes);
     char probe[32] = {0};
-    if (GetEnvironmentVariableA("BUFFRX_RING_RAM_MB", probe, sizeof(probe)) > 0 && std::atoll(probe) > 0) {
+    if (read_env("BUFFRX_RING_RAM_MB", probe, sizeof(probe)) > 0 && std::atoll(probe) > 0) {
       limit = std::min<int64_t>(ceiling_bytes, std::atoll(probe) * 1024 * 1024);
     }
-    const bool disabled = GetEnvironmentVariableA("BUFFRX_NO_SPILL", nullptr, 0) > 0;
+    const bool disabled = read_env("BUFFRX_NO_SPILL", nullptr, 0) > 0;
     const int64_t peak_kbps = std::max<int64_t>(std::max(created_max_kbps_, created_kbps_), reserve_peak_kbps_);  // 0 for a rate control with no peak (CQP)
     const int64_t audio_kbps = static_cast<int64_t>(audio_track_count(config_)) * std::max(64, config_.audio_bitrate_kbps);
     const int64_t file_bytes = disabled ? 0 : spill_reservation_bytes(peak_kbps, audio_kbps, std::max(1, config_.buffer_seconds), limit);
     if (file_bytes > 0) {
-      const SpillPlacement placement = place_spill_file(clips_dir, data_root_, file_bytes, GetCurrentProcessId());
+      const SpillPlacement placement = place_spill_file(clips_dir, data_root_, file_bytes, process_id());
       if (placement.path.empty()) {
         spill_problem_ = placement.problem;
         BX_LOG_WARN("the replay ring needs a %lld MB file for a %d s buffer and has no place for it (%s)", static_cast<long long>(file_bytes / (1024 * 1024)),
@@ -5226,8 +5226,8 @@ bool ObsHost::create_outputs(std::string& error) {
 // stuck in the driver.
 static bool bring_output_down(obs_output_t* output, uint32_t packet_wait_ms, bool ended = false) {
   const auto down_within = [output](uint32_t ms) {
-    const uint32_t since = GetTickCount();
-    while (obs_output_active(output) && GetTickCount() - since < ms) Sleep(5);
+    const uint32_t since = tick_ms();
+    while (obs_output_active(output) && tick_ms() - since < ms) sleep_ms(5);
     return !obs_output_active(output);
   };
   if (ended) {
@@ -5281,16 +5281,16 @@ void ObsHost::destroy_outputs(bool exiting) {
   release_recording_output();
   // A file the muxer split before the release: its change is still queued, and that file is the one that was
   // open. Taken before the wait below, so the wait is on the last file rather than the one before it.
-  poll_timeline_split(GetTickCount());
+  poll_timeline_split(tick_ms());
   // The file is normally closed the moment the output is released; a muxer handle that outlives that
   // by a moment is waited for here, on the one thread nothing else needs, so the last chunk of a
   // session still reaches the index.
-  const uint32_t released = GetTickCount();
+  const uint32_t released = tick_ms();
   while (!current_chunk_.empty() && !file_writer_closed(current_chunk_) &&
-         GetTickCount() - released < kShutdownFinalWaitMs) {
-    Sleep(10);
+         tick_ms() - released < kShutdownFinalWaitMs) {
+    sleep_ms(10);
   }
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   index_open_chunk(now);
   timeline_chunks_ = TimelineFileIndex{};
   pending_chunk_publish_locked(now);
@@ -5354,7 +5354,7 @@ buffrx::HookState ObsHost::hook_state() const {
   input.source_id = capture_source_id_;
   input.source_exists = capture_item_ != nullptr;
   input.frame_ready = capture_item_ready();
-  input.ms_since_created = GetTickCount() - hook_attempt_started_ms_;
+  input.ms_since_created = tick_ms() - hook_attempt_started_ms_;
   input.grace_ms = buffrx::kHookSlowAttachMs;
   input.target_is_game = capture_mode_now() == "game";
   input.backdrop_delivering = backdrop_delivering();
@@ -5493,7 +5493,7 @@ void ObsHost::destroy_backdrop() {
 // F2: the tick shows or hides the standing window without creating or destroying a source.
 void ObsHost::update_backdrop() {
   if (!capture_item_) return;
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   // H10 drop test: the hook delivers for N seconds, then its frames are taken away (capture_item_ready reads the latch).
   if (hook_test_mode_ == buffrx::HookTestMode::drop_after && capture_source_id_ == "game_capture" && !drop_fired_) {
     if (!capture_item_ready()) {
@@ -5561,7 +5561,7 @@ void ObsHost::count_encoder_start() {
     if (std::exchange(encoder_started_ms_, 0) != 0) libobs_encoder_start_over(false);
     return;
   }
-  encoder_started_ms_ = std::max<uint32_t>(1, GetTickCount());
+  encoder_started_ms_ = std::max<uint32_t>(1, tick_ms());
   libobs_encoder_starting(ladder_key_now(), encoder_id_);
 }
 
@@ -5632,7 +5632,7 @@ bool ObsHost::renew_video_encoder(std::string& error) {
 // The video encoder would not initialize. Three in a row over six seconds and the next encoder is tried (apply_ladder_step); with the CPU
 // encoder failing too the encoder is not the cause, so it is said once and retried slowly.
 void ObsHost::note_encoder_start_failed() {
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   const uint32_t lost = static_cast<uint32_t>(libobs_device_lost_at_ms());
   if (capture_device_recovering() || buffrx::encoder_step_held(true, lost != 0, lost, now)) return;
   if (!buffrx::note_start_failure(start_failures_, now)) return;
@@ -5755,7 +5755,7 @@ void ObsHost::stop_buffer() {
   if (replay_ && obs_output_active(replay_)) {
     stop_replay(false);
     buffer_stopping_ = true;
-    buffer_stop_issued_ms_ = GetTickCount();
+    buffer_stop_issued_ms_ = tick_ms();
   }
   buffer_active_ = false;
   // "Not producing frames" describes a running buffer: left behind by a stop it read as a fault on a buffer that is
@@ -5801,7 +5801,7 @@ int ObsHost::save_clip(int seconds, std::string& error) {
   request.whole_buffer = seconds >= config_.buffer_seconds;
   request.folder = capture_folder();
   request.stem = timestamped_stem_now("Replay");
-  request.queued_at = GetTickCount();
+  request.queued_at = tick_ms();
   save_queue_.push_back(request);
   return 0;
 }
@@ -5946,7 +5946,7 @@ bool ObsHost::start_recording_output(std::string& error) {
   const bool chunked = !session_.id.empty();
   const std::string directory =
       chunked ? session_media_dir(session_.id) : manual_recording_dir(config_, capture_folder());
-  if (!chunked) CreateDirectoryA(directory.c_str(), nullptr);
+  if (!chunked) fs::make_dir(directory);
   const std::string path = reserve_output_path(directory, timestamped_stem_now("Recording"), std::string(".") + chunk_container());
 
   recording_ = create_chunk_output(path, shared ? video_encoder_ : recording_video_encoder_,
@@ -5976,11 +5976,11 @@ bool ObsHost::start_recording_output(std::string& error) {
     return false;
   }
   current_chunk_ = path;
-  current_chunk_start_ms_ = GetTickCount();
+  current_chunk_start_ms_ = tick_ms();
   chunk_start_unconfirmed_ = true;
   // The automatic lanes' names for this file start being summarised now. A manual recording keeps every
   // identity it carries until it stops, even after the rolling journal has pruned the buffer's window.
-  if (!timeline) auto_journal_.start_output(GetTickCount64());
+  if (!timeline) auto_journal_.start_output(uptime_ms());
   if (timeline) {
     const Config running = effective_config();
     const int width = running.output_width > 0 ? running.output_width : canvas_width_;
@@ -6032,16 +6032,16 @@ bool ObsHost::start_shared_manual_recording(std::string& error) {
       release_manual_recording();
     }
     const std::string directory = manual_recording_dir(config_, capture_folder());
-    CreateDirectoryA(directory.c_str(), nullptr);
+    fs::make_dir(directory);
     // The routing this file is written with, kept for the sidecar a stop writes: a settings change while
     // the file runs must not rename tracks that were already recorded.
     manual_audio_plan_ = audio_plan_;
     manual_file_ = reserve_output_path(directory, timestamped_stem_now("Recording"), std::string(".") + config_.container);
-    auto_journal_.start_output(GetTickCount64());
+    auto_journal_.start_output(uptime_ms());
     manual_closed_ = false;
     manual_stop_requested_ms_ = 0;
     manual_stop_code_ = 0;
-    manual_opened_ms_ = GetTickCount();
+    manual_opened_ms_ = tick_ms();
     manual_started_ms_ = 0;
     manual_start_unconfirmed_ = true;
     manual_recording_ = create_chunk_output(manual_file_, video_encoder_, audio_encoders_,
@@ -6072,8 +6072,8 @@ bool ObsHost::start_shared_manual_recording(std::string& error) {
       error = "no video encoder works right now";
       return false;
     }
-    recording_request_ms_ = GetTickCount();
-    record_retry_ms_ = GetTickCount();
+    recording_request_ms_ = tick_ms();
+    record_retry_ms_ = tick_ms();
     recording_pending_ = true;
     recording_start_due_ = false;
     error.clear();
@@ -6103,18 +6103,18 @@ void ObsHost::release_manual_recording() {
     // listed as a clip that cannot play.
     const bool empty = frames == 0 || file_size_now(manual_file_) == 0;
     if (empty) {
-      DeleteFileA(manual_file_.c_str());
+      fs::remove_file(manual_file_);
     } else {
       // Automatic lanes are named by everyone who occupied them while the file ran, not by the program
       // that happened to be on the lane at the start. The bus ids keep the decomposition exact.
       const AudioRoutingPlan plan =
           auto_pipeline(config_)
-              ? audio_plan_for_span(0, GetTickCount64(), true)
+              ? audio_plan_for_span(0, uptime_ms(), true)
               : manual_audio_plan_;
       if (mixer_group_audio(config_)) {
         const int spare = spare_track_index(plan);
         if (spare >= 0) {
-          const uint64_t now64 = GetTickCount64();
+          const uint64_t now64 = uptime_ms();
           const uint64_t start64 =
               (manual_started_ms_ != 0 || manual_opened_ms_ != 0)
                   ? auto_tick64(manual_started_ms_ != 0 ? manual_started_ms_ : manual_opened_ms_, now64)
@@ -6141,7 +6141,7 @@ void ObsHost::release_manual_recording() {
         }
       }
     }
-    auto_journal_.end_output(GetTickCount64());
+    auto_journal_.end_output(uptime_ms());
     if (!remux_queued) library_release(manual_file_);
     if (frames != 0 && on_session_changed) on_session_changed(std::string(), false);
   }
@@ -6169,7 +6169,7 @@ void ObsHost::finish_recording_remux(const RecordingRemux& job) {
   const std::string extension =
       dot != std::string::npos && (slash == std::string::npos || dot > slash) ? path.substr(dot) : std::string();
   const std::string staged = path + ".remux.part" + extension;
-  DeleteFileA(staged.c_str());  // a copy left by an earlier failed attempt is not this one's
+  fs::remove_file(staged);  // a copy left by an earlier failed attempt is not this one's
   MediaJoinRequest request;
   request.files = {path};
   request.output = staged;
@@ -6186,12 +6186,12 @@ void ObsHost::finish_recording_remux(const RecordingRemux& job) {
   unsigned long move_error = 0;
   bool moved = false;
   if (joined && check.ok) {
-    moved = MoveFileExA(staged.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    moved = fs::move_file(staged, path, fs::Move::replace);
     if (!moved) move_error = GetLastError();
   }
   if (moved) {
-    DeleteFileA(media_join_spec_path(staged).c_str());
-    DeleteFileA(media_join_result_path(staged).c_str());
+    fs::remove_file(media_join_spec_path(staged));
+    fs::remove_file(media_join_result_path(staged));
     if (!write_audio_sidecar(path, plan_after_spare(job.plan, job.decision))) {
       BX_LOG_WARN("the audio track labels for %s were not written", path.c_str());
     }
@@ -6210,9 +6210,9 @@ void ObsHost::finish_recording_remux(const RecordingRemux& job) {
     if (!joined) reason = error.empty() ? "the join failed" : error;
     else if (!check.ok) reason = check.reason;
     else reason = "the finished copy could not replace the recording (error " + std::to_string(move_error) + ")";
-    DeleteFileA(staged.c_str());
-    DeleteFileA(media_join_spec_path(staged).c_str());
-    DeleteFileA(media_join_result_path(staged).c_str());
+    fs::remove_file(staged);
+    fs::remove_file(media_join_spec_path(staged));
+    fs::remove_file(media_join_result_path(staged));
     BX_LOG_WARN("the recording %s was kept as recorded: %s", path.c_str(), reason.c_str());
     if (job.blocked) silence_backup_finally(path, spare_track_index(job.plan));
     if (!write_audio_sidecar(path, job.plan)) {
@@ -6225,8 +6225,8 @@ void ObsHost::finish_recording_remux(const RecordingRemux& job) {
 bool ObsHost::defer_recording_start(std::string& error) {
   if (!timeline_writer_active() && !recording_) return false;
   // The writer is closing its final chunk; the output slot is free once it has.
-  if (timeline_writer_active()) close_timeline(GetTickCount());
-  recording_request_ms_ = GetTickCount();
+  if (timeline_writer_active()) close_timeline(tick_ms());
+  recording_request_ms_ = tick_ms();
   recording_pending_ = true;
   recording_start_due_ = false;
   error.clear();
@@ -6245,7 +6245,7 @@ bool ObsHost::start_recording(std::string& error) {
     if (recording_pending_) { error.clear(); return true; }
     if (!ensure_capture_sources(error)) return false;
     if (!recording_capture_ready() || stuck_outputs_ > 0) {
-      recording_request_ms_ = GetTickCount();
+      recording_request_ms_ = tick_ms();
       recording_pending_ = true;
       recording_start_due_ = false;
       error.clear();
@@ -6478,7 +6478,7 @@ void ObsHost::close_timeline(uint32_t now) {
 void ObsHost::end_timeline() {
   timeline_closing_ = !session_.id.empty();
   if (!timeline_closing_) timeline_writer_ = false;  // a flag with no session behind it is a leftover
-  finish_timeline_close(GetTickCount());
+  finish_timeline_close(tick_ms());
 }
 
 void ObsHost::finish_timeline_close(uint32_t now) {
@@ -6553,7 +6553,7 @@ bool ObsHost::start_recording_inner(std::string& error, bool timeline) {
       error = "waiting for the capture source to produce frames";
       return false;
     }
-    recording_request_ms_ = GetTickCount();
+    recording_request_ms_ = tick_ms();
     recording_pending_ = true;
     recording_start_due_ = false;
     BX_LOG_INFO("recording will start when the capture source has a frame");
@@ -6638,7 +6638,7 @@ bool ObsHost::start_recording_inner(std::string& error, bool timeline) {
       // A session that never wrote a segment must not load as interrupted: it is closed with nothing.
       timeline_writer_ = false;
       std::string close_error;
-      if (!session_store_close(session_, GetTickCount(), close_error)) {
+      if (!session_store_close(session_, tick_ms(), close_error)) {
         BX_LOG_WARN("the empty timeline session was not closed: %s", close_error.c_str());
       }
     }
@@ -6674,7 +6674,7 @@ bool ObsHost::start_pending_recording(std::string& error) {
     return true;  // still waiting; the next tick asks again if a frame has arrived
   }
   if (!shared_encoders_ok_ && (timeline_writer_active() || recording_)) {
-    if (timeline_writer_active()) close_timeline(GetTickCount());
+    if (timeline_writer_active()) close_timeline(tick_ms());
     error.clear();
     return true;
   }
@@ -6692,7 +6692,7 @@ void ObsHost::stop_recording() {
   {
     std::lock_guard<std::mutex> lock(recording_mutex_);
     if (manual_recording_) {
-      manual_stop_requested_ms_ = GetTickCount() == 0 ? 1 : GetTickCount();
+      manual_stop_requested_ms_ = tick_ms() == 0 ? 1 : tick_ms();
       if (obs_output_active(manual_recording_)) obs_output_stop(manual_recording_);
       else manual_closed_ = true;
       manual_active_ = false;
@@ -6712,7 +6712,7 @@ void ObsHost::stop_primary_recording() {
     } else {
       chunk_closed_ = true;
     }
-    stop_requested_ms_ = GetTickCount();
+    stop_requested_ms_ = tick_ms();
   }
   recording_active_ = false;
 }
@@ -6735,7 +6735,7 @@ void ObsHost::stamp_chunk_start() {
   std::lock_guard<std::mutex> lock(recording_mutex_);
   if (!recording_active_) return;
   if (!chunk_start_unconfirmed_ || !recording_ || obs_output_get_total_frames(recording_) == 0) return;
-  current_chunk_start_ms_ = GetTickCount();
+  current_chunk_start_ms_ = tick_ms();
   recording_started_ms_ = current_chunk_start_ms_;
   chunk_start_unconfirmed_ = false;
   if (timeline_writer_.load()) timeline_chunks_.retime_current(current_chunk_start_ms_);
@@ -6818,7 +6818,7 @@ bool ObsHost::rebuild_for_auto_hdr(std::string& error) {
     error = "a rebuild is already running; the next tick asks again";
     return false;
   }
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   refresh_hdr_auto_screen(config_, now);
   bx::HdrAutoInput auto_in;
   auto_in.mode = dynamic_range_name(config_);
@@ -6863,7 +6863,7 @@ bool ObsHost::capture_device_recovering() const {
 
 bool ObsHost::device_reset_recovery_due() {
   const uint32_t report = static_cast<uint32_t>(libobs_device_lost_at_ms());
-  return initialized_ && device_reset_recovery_.ready(report, GetTickCount()) &&
+  return initialized_ && device_reset_recovery_.ready(report, tick_ms()) &&
          buffrx::device_recovery_may_run(recovery_paused(), rebuild_gate_.busy(), save_busy(), save_waits_for_picture());
 }
 
@@ -6893,7 +6893,7 @@ HRESULT ObsHost::capture_device_removed_reason() {
   }
   if (const char* test = std::getenv("BUFFRX_TEST_AMF_DEVICE_LOSS");
       test && (std::strcmp(test, "removed") == 0 || std::strcmp(test, "silent-removed") == 0) &&
-      GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0)) {
+      read_env("BUFFRX_DATA_ROOT", nullptr, 0)) {
     removed = DXGI_ERROR_DEVICE_RESET;
   }
   return removed;
@@ -6917,7 +6917,7 @@ bool ObsHost::capture_device_needs_restart() {
   if (!device_reset_recovery_due()) return false;
   const uint32_t report = static_cast<uint32_t>(libobs_device_lost_at_ms());
   const HRESULT removed = capture_device_removed_reason();
-  device_reset_recovery_.checked(report, GetTickCount());
+  device_reset_recovery_.checked(report, tick_ms());
   capture_device_invalid_ = FAILED(removed);
   if (!capture_device_invalid_) {
     BX_LOG_NOTE("capture device recovery check passed; output starts may resume");
@@ -6934,7 +6934,7 @@ bool ObsHost::recover_after_sleep(std::string& error) {
   refused_encoders_.clear();
   start_failures_ = buffrx::StartFailures{};
   every_encoder_failed_ = every_encoder_told_ = false;
-  controller_grace(GetTickCount());
+  controller_grace(tick_ms());
   // Nothing inside libobs reports a lost device after a sleep: the outputs keep their old state and the next frame
   // never comes. The pipeline is therefore built from the settings that were running, through the same teardown a
   // video change uses (sources down before obs_reset_video). A sleeping engine has nothing to rebuild.
@@ -7014,7 +7014,7 @@ void ObsHost::note_display_replan_failure(const std::string& wanted) {
   if (display_replan_failed_for_ != wanted) display_replan_attempts_ = 0;
   display_replan_failed_for_ = wanted;
   ++display_replan_attempts_;
-  display_replan_retry_at_ = GetTickCount();
+  display_replan_retry_at_ = tick_ms();
   // The desk this refusal belongs to: equal next time means the same failed state, a different one a new episode.
   display_replan_topology_ = capture_topology_;
   display_replan_topology_at_ = display_replan_retry_at_;
@@ -7044,7 +7044,7 @@ bool ObsHost::rebuild_for_display(std::string& error) {
   if (deep_idle_ || recovery_paused() || !capture_wanted() || capture_mode_now() != "display") return true;
   // A queued display change must not split a manual recording. The follow check asks again after it ends.
   // Nothing automatic resets the video while the driver is in backoff; the tick asks again.
-  if (!buffrx::video_init_allowed(video_backoff_, GetTickCount())) return true;
+  if (!buffrx::video_init_allowed(video_backoff_, tick_ms())) return true;
   if (capture_device_recovering()) return true;
   // Nothing to do when no display is captured any more, and nothing when the capture is already right: the device
   // reaches the display (a queued ask another rebuild answered, or the display moved back) and, with a Native output,
@@ -7055,13 +7055,13 @@ bool ObsHost::rebuild_for_display(std::string& error) {
   if (wanted.empty()) return true;
   refresh_capture_topology();
   if (display_replan_attempts_ > 0 && capture_topology_ != display_replan_topology_) reset_display_replan();
-  display_replan_topology_at_ = GetTickCount();
-  if (!display_replan_due(display_replan_failed_for_, wanted, display_replan_attempts_, GetTickCount(),
+  display_replan_topology_at_ = tick_ms();
+  if (!display_replan_due(display_replan_failed_for_, wanted, display_replan_attempts_, tick_ms(),
                           display_replan_retry_at_, kDisplayReplanRetryMs, kDisplayReplanMaxAttempts, false)) return true;
   const bool all_displays = stitched_capture(config_);
   const bool follow_needed =
       all_displays ? stitch_rebuild_due(all_displays, stitched_signature_, buffrx::mm::layout_signature(multi_monitor_rects()),
-                                        stitched_skipped_, GetTickCount(), stitched_built_ms_, kStitchRetryMs)
+                                        stitched_skipped_, tick_ms(), stitched_built_ms_, kStitchRetryMs)
                    : display_follow_needed(capture_display_device_, wanted);
   if (follow_needed) {
     if (rebuild_gate_.busy()) return true;
@@ -7107,9 +7107,9 @@ bool ObsHost::rebuild_for_display(std::string& error) {
   bool ready = capture_item_ready();
   const bool current = capture_display_device_ == wanted;
   char simulated_ms[32] = {};
-  const DWORD len = GetEnvironmentVariableA("BUFFRX_TEST_DISPLAY_DEVICE_RESTART_MS", simulated_ms, sizeof(simulated_ms));
-  const bool simulated = len > 0 && len < sizeof(simulated_ms) && GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0) &&
-      needs_card && GetTickCount() - capture_created_ms_ >= strtoul(simulated_ms, nullptr, 10) &&
+  const DWORD len = read_env("BUFFRX_TEST_DISPLAY_DEVICE_RESTART_MS", simulated_ms, sizeof(simulated_ms));
+  const bool simulated = len > 0 && len < sizeof(simulated_ms) && read_env("BUFFRX_DATA_ROOT", nullptr, 0) &&
+      needs_card && tick_ms() - capture_created_ms_ >= strtoul(simulated_ms, nullptr, 10) &&
       (config_.display_method == "dxgi" || (config_.display_method == "auto" && !(ready && current)));
   if (simulated) {
     reachability = DeviceReachability::unreachable;
@@ -7120,7 +7120,7 @@ bool ObsHost::rebuild_for_display(std::string& error) {
   if (!all_displays && config_.display_method == "auto" && current && !ready &&
       capture_recovery_.backend_pending(capture_recovery_facts())) return true;
   if (!all_displays && display_device_restart_eligible(config_.display_method, reachability, owner_known, ready, current,
-                                      GetTickCount() - capture_created_ms_)) {
+                                      tick_ms() - capture_created_ms_)) {
     auto proposed = display_recovery_chain_;
     if (advance_display_recovery(proposed, display_recovery_key(pick, adapters))) {
       display_restart_request_ = {wanted, proposed, follow_display_};
@@ -7217,7 +7217,7 @@ uint32_t ObsHost::last_fault_ms() const {
 // Runs on libobs's thread (an output's stop signal): only sets what the tick reads.
 void ObsHost::note_output_stop_code(long long code) {
   if (code != -8) return;  // OBS_OUTPUT_ENCODE_ERROR
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   fault_tick_ = now == 0 ? 1 : now;
   encoder_spent_ = true;
   encoder_death_pending_ = true;
@@ -7242,7 +7242,7 @@ bool ObsHost::apply_ladder_step(std::string& error) {
     const bool pending;
     ~HoldRequest() {
       if (!pending) return;
-      host.recording_request_ms_ = GetTickCount();
+      host.recording_request_ms_ = tick_ms();
       host.recording_pending_ = true;
     }
   } hold{*this, recording_pending_.exchange(false)};
@@ -7391,11 +7391,11 @@ bool ObsHost::swap_encoder(int step, int divisor, std::string& error) {
     error = "a clip is being saved";
     return false;
   }
-  if (buffrx::governor_held(GetTickCount(), last_fault_ms())) {
+  if (buffrx::governor_held(tick_ms(), last_fault_ms())) {
     error = "the graphics driver faulted a moment ago";
     return false;
   }
-  const uint32_t began = GetTickCount();
+  const uint32_t began = tick_ms();
   bool prepared = false;
   ring_call("swap_prepare", "ok", &prepared);
   if (!prepared) {
@@ -7436,10 +7436,10 @@ bool ObsHost::swap_encoder(int step, int divisor, std::string& error) {
     if (!timeline_paused_) {
       timeline_paused_ = true;
       timeline_pause_state_ = TimelineState::PausedRebuild;
-      timeline_paused_at_ms_ = GetTickCount();
+      timeline_paused_at_ms_ = tick_ms();
     }
     stop_primary_recording();
-    const uint32_t waited = GetTickCount();
+    const uint32_t waited = tick_ms();
     for (;;) {
       bool active = false;
       {
@@ -7447,7 +7447,7 @@ bool ObsHost::swap_encoder(int step, int divisor, std::string& error) {
         active = recording_ && obs_output_active(recording_);
       }
       if (!active) break;
-      if (GetTickCount() - waited > 3000) {
+      if (tick_ms() - waited > 3000) {
         // The old Timeline output still owns an active encoder session. Starting another one here can exceed the device's session limit.
         obs_encoder_release(new_encoder);
         video_encoder_ = old_encoder;
@@ -7458,13 +7458,13 @@ bool ObsHost::swap_encoder(int step, int divisor, std::string& error) {
         BX_LOG_WARN("the encoder swap was given up: %s", error.c_str());
         return false;
       }
-      Sleep(2);
+      sleep_ms(2);
     }
   }
 
   stop_replay(false);
-  const uint32_t stop_began = GetTickCount();
-  while (obs_output_active(replay_) && GetTickCount() - stop_began < 5000) Sleep(1);
+  const uint32_t stop_began = tick_ms();
+  while (obs_output_active(replay_) && tick_ms() - stop_began < 5000) sleep_ms(1);
   if (obs_output_active(replay_)) {
     // Neither forced nor cancelled: the ring is still asked to keep its footage, and the stop finishes with the next packet. The old encoder is
     // still the one it is bound to, so the watchdog's restart continues the same footage (the ask is good for twenty seconds).
@@ -7477,7 +7477,7 @@ bool ObsHost::swap_encoder(int step, int divisor, std::string& error) {
     BX_LOG_WARN("the encoder swap was given up: %s", error.c_str());
     return false;
   }
-  const uint32_t stopped_ms = GetTickCount() - stop_began;
+  const uint32_t stopped_ms = tick_ms() - stop_began;
 
   const auto start_with = [&](obs_encoder_t* encoder, int fail_when) {
     obs_output_set_video_encoder(replay_, encoder);
@@ -7531,7 +7531,7 @@ bool ObsHost::swap_encoder(int step, int divisor, std::string& error) {
   encoder_watch_ = buffrx::EncoderWatch{};  // the new encoder counts its frames from zero: that is not a frozen encoder
   buffer_active_ = true;
   BX_LOG_NOTE("encoder swap: %s at effort step %d -> %d, divisor %d -> %d, output down %u ms, whole swap %u ms%s", encoder_id_.c_str(), old_step, step,
-              old_divisor, frame_divisor_, stopped_ms, GetTickCount() - began, restored_old ? " (the new encoder failed; the old one carries on)" : "");
+              old_divisor, frame_divisor_, stopped_ms, tick_ms() - began, restored_old ? " (the new encoder failed; the old one carries on)" : "");
   return !restored_old;
 }
 
@@ -7598,7 +7598,7 @@ void ObsHost::queue_session_chunk(const std::string& file, uint32_t start_ms, ui
   chunk.wall_end_ms = chunk.wall_start_ms + static_cast<int64_t>(end_ms - start_ms);
   chunk.published = true;
   chunk.epoch = timeline_epoch_;
-  pending_chunks_.push_back(PendingChunk{session_.id, chunk, GetTickCount()});
+  pending_chunks_.push_back(PendingChunk{session_.id, chunk, tick_ms()});
 }
 
 void ObsHost::reap_output(obs_output* output, const std::string& delete_path, obs_encoder* video_encoder,
@@ -7612,7 +7612,7 @@ void ObsHost::reap_output(obs_output* output, const std::string& delete_path, ob
     if (video_encoder) obs_encoder_release(video_encoder);
     for (obs_encoder* encoder : audio_encoders) obs_encoder_release(encoder);
     if (!delete_path.empty()) {
-      DeleteFileA(delete_path.c_str());
+      fs::remove_file(delete_path);
       library_release(delete_path);
     }
   }
@@ -7628,7 +7628,7 @@ void ObsHost::index_open_chunk(uint32_t now) {
   // The chunk is closed and filed, so the library may show it again. An empty one is deleted first, and
   // its hold with it, so the library never lists a file that is gone.
   if (!current_chunk_.empty()) {
-    if (empty && DeleteFileA(current_chunk_.c_str())) {
+    if (empty && fs::remove_file(current_chunk_)) {
       BX_LOG_INFO("an empty recording chunk was dropped: %s", current_chunk_.c_str());
     }
     // A manual recording kept on the fallback encoder path has no session to publish it, so its labels
@@ -7640,9 +7640,9 @@ void ObsHost::index_open_chunk(uint32_t now) {
       if (file_writer_closed(current_chunk_)) {
         const AudioRoutingPlan plan =
             auto_pipeline(config_)
-                ? audio_plan_for_span(0, GetTickCount64(), true)
+                ? audio_plan_for_span(0, uptime_ms(), true)
                 : manual_audio_plan_;
-        const uint64_t now64 = GetTickCount64();
+        const uint64_t now64 = uptime_ms();
         bool queued = false;
         if (mixer_group_audio(config_) && spare_track_index(plan) >= 0 &&
             !leak_journal_.blocked_in(auto_tick64(current_chunk_start_ms_, now64), now64).empty()) {
@@ -7676,7 +7676,7 @@ void ObsHost::pending_chunk_publish(uint32_t now) {
 }
 
 void ObsHost::pending_chunk_publish_locked(uint32_t now, bool settle) {
-  const uint64_t now64 = GetTickCount64();
+  const uint64_t now64 = uptime_ms();
   for (std::ptrdiff_t index = 0; index < static_cast<std::ptrdiff_t>(pending_chunks_.size());) {
     PendingChunk& pending = pending_chunks_[static_cast<size_t>(index)];
     if (file_writer_closed(pending.chunk.file)) {
@@ -7727,7 +7727,7 @@ void ObsHost::pending_chunk_publish_locked(uint32_t now, bool settle) {
           // A session deleted or pruned has no index left to publish into; anything else is a failed read
           // and the entry waits for a later tick.
           const std::string index_path = session_store_root() + fs::kSep + pending.session_id + fs::kSep + "index.json";
-          if (GetFileAttributesA(index_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+          if (!fs::exists(index_path)) {
             if (!pending.failure_logged) {
               pending.failure_logged = true;
               BX_LOG_WARN("a chunk was not indexed: %s", error.c_str());
@@ -7759,7 +7759,7 @@ void ObsHost::pending_chunk_publish_locked(uint32_t now, bool settle) {
     }
     if (now - pending.since_ms >= kPendingPublishTimeoutMs) {
       // A file that is not there has no writer to wait for: kept, it would leave the session open at shutdown.
-      if (GetFileAttributesA(pending.chunk.file.c_str()) == INVALID_FILE_ATTRIBUTES &&
+      if (!fs::exists(pending.chunk.file) &&
           (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) {
         BX_LOG_ERROR("a chunk has no file and is left out of the index: %s", pending.chunk.file.c_str());
         pending_chunks_.erase(pending_chunks_.begin() + index);
@@ -7815,7 +7815,7 @@ void ObsHost::process_closed_chunk() {
   // session can never stay open behind the user's back.
   const uint32_t asked = stop_requested_ms_;
   const uint32_t grace_ms = buffrx::recording_stop_grace_ms();
-  const bool overdue = !chunk_closed_ && asked != 0 && GetTickCount() - asked > grace_ms;
+  const bool overdue = !chunk_closed_ && asked != 0 && tick_ms() - asked > grace_ms;
   if (!overdue && !chunk_closed_.exchange(false)) return;
   bool restore_after = false;
   // A fault that should cost the ring nothing: set inside the lock, acted on after it.
@@ -7838,7 +7838,7 @@ void ObsHost::process_closed_chunk() {
     // A shared encoder that was refused shows up as an output that stops within moments of starting: the
     // recording then gets encoders of its own (the way it always had) rather than failing again. Timeline
     // has none of its own, so one of its segments dying says nothing about sharing the encoders.
-    if (recording_shared_ && !timeline_writer_.load() && GetTickCount() - current_chunk_start_ms_ < 3000) {
+    if (recording_shared_ && !timeline_writer_.load() && tick_ms() - current_chunk_start_ms_ < 3000) {
       BX_LOG_WARN("the recording stopped moments after starting on the ring's encoders; using its own from now on");
       shared_encoders_ok_ = false;
     }
@@ -7850,7 +7850,7 @@ void ObsHost::process_closed_chunk() {
     // Whether a session is open or not: a manual recording is one file with no index, and it used to be
     // finished here, so one output failure took the rest of the recording with it. The budget is what
     // keeps an output that fails again and again from being restarted for ever.
-    resume = buffrx::recording_resume_allowed(recording_resume_budget_, GetTickCount());
+    resume = buffrx::recording_resume_allowed(recording_resume_budget_, tick_ms());
     last_error_ = resume ? "the recording stopped by itself and carries on in a new file (" + detail + ")"
                          : "the recording stopped by itself (" + detail + ")";
     // A Timeline that carries on lost nothing the person started: the card about the encoder says what happened.
@@ -7900,7 +7900,7 @@ void ObsHost::process_closed_chunk() {
     release_current_output();
   }
 
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   const bool has_session = !session_.id.empty();
   // A file the splitter opened between the last tick and this stop: that one is what was open, and the file
   // before it is a closed span. Taken before the last span is indexed, so the index ends at the real file.
@@ -7962,18 +7962,18 @@ void ObsHost::process_manual_recording() {
   std::unique_lock<std::mutex> lock(recording_mutex_);
   if (!manual_recording_) return;
   if (manual_active_ && manual_start_unconfirmed_ && obs_output_get_total_frames(manual_recording_) > 0) {
-    manual_started_ms_ = GetTickCount();
+    manual_started_ms_ = tick_ms();
     manual_start_unconfirmed_ = false;
   }
   const uint32_t requested = manual_stop_requested_ms_;
   const bool overdue = requested != 0 && !manual_closed_ &&
-                       GetTickCount() - requested > buffrx::recording_stop_grace_ms();
+                       tick_ms() - requested > buffrx::recording_stop_grace_ms();
   if (!overdue && !manual_closed_.exchange(false)) return;
 
   const bool unexpected = requested == 0 && !overdue;
   if (unexpected) {
     // An encoder that died is the ladder's business: encoders of its own would only fail the same way.
-    if (manual_stop_code_ != OBS_OUTPUT_ENCODE_ERROR && GetTickCount() - manual_opened_ms_ < 3000) {
+    if (manual_stop_code_ != OBS_OUTPUT_ENCODE_ERROR && tick_ms() - manual_opened_ms_ < 3000) {
       BX_LOG_WARN("the recording stopped moments after starting on shared encoders; using its own from now on");
       shared_encoders_ok_ = false;
     }
@@ -7981,14 +7981,14 @@ void ObsHost::process_manual_recording() {
     const char* reason = obs_output_get_last_error(manual_recording_);
     const std::string detail = std::string("code ") + std::to_string(code) +
                                (reason && *reason ? std::string(": ") + reason : std::string());
-    const bool resume = buffrx::recording_resume_allowed(manual_resume_budget_, GetTickCount());
+    const bool resume = buffrx::recording_resume_allowed(manual_resume_budget_, tick_ms());
     last_error_ = resume ? "the recording stopped by itself and carries on in a new file (" + detail + ")"
                          : "the recording stopped by itself (" + detail + ")";
     BX_LOG_WARN("%s", last_error_.c_str());
     if (on_error) on_error("recording", last_error_);
     release_manual_recording();
     if (resume) {
-      recording_request_ms_ = GetTickCount();
+      recording_request_ms_ = tick_ms();
       recording_pending_ = true;
       recording_start_due_ = true;
     }
@@ -8069,7 +8069,7 @@ void ObsHost::process_save_queue() {
     // without a packet is the exception: its buffer is stopped on purpose while the ring writes itself out,
     // and a long ring takes longer than five seconds to write.
     const uint32_t down_limit_ms = in_flight_.now ? kSaveTimeoutMs : 5000;
-    if ((!replay_ || (!obs_output_active(replay_) && !ring_kept_for_salvage_)) && GetTickCount() - in_flight_since_ > down_limit_ms) {
+    if ((!replay_ || (!obs_output_active(replay_) && !ring_kept_for_salvage_)) && tick_ms() - in_flight_since_ > down_limit_ms) {
       save_in_flight_ = false;
       save_timeout_reported_ = false;
       last_error_ = "the buffer stopped before the clip was saved";
@@ -8081,7 +8081,7 @@ void ObsHost::process_save_queue() {
     // that passes the timeout is NOT dropped: it stays outstanding, so a save slower than a minute still
     // reports its own file to its own request instead of the next one being trimmed to it. The timeout is
     // reported once, not every tick.
-    if (!save_timeout_reported_ && GetTickCount() - in_flight_since_ > kSaveTimeoutMs) {
+    if (!save_timeout_reported_ && tick_ms() - in_flight_since_ > kSaveTimeoutMs) {
       save_timeout_reported_ = true;
       last_error_ = "the clip save did not finish";
       BX_LOG_ERROR("replay save did not report a file within %u ms; it is still waited for", kSaveTimeoutMs);
@@ -8091,7 +8091,7 @@ void ObsHost::process_save_queue() {
   }
   if (save_queue_.empty()) return;
   if (!replay_ || (!obs_output_active(replay_) && !ring_kept_for_salvage_)) {
-    if (GetTickCount() - save_queue_.front().queued_at > 5000) {
+    if (tick_ms() - save_queue_.front().queued_at > 5000) {
       last_error_ = "the buffer stopped before the clip could be saved";
       if (on_error) on_error("buffer", last_error_);
       save_queue_.clear();
@@ -8100,10 +8100,10 @@ void ObsHost::process_save_queue() {
   }
   // One save a second, so a burst of presses cannot stack muxers over one buffer. It is not a naming rule: a save
   // claims its own free name (ring_save.h), so saves inside the same second land side by side.
-  if (GetTickCount() - last_save_tick_ < 1100) return;
+  if (tick_ms() - last_save_tick_ < 1100) return;
   SaveRequest request = save_queue_.front();
   save_queue_.erase(save_queue_.begin());
-  last_save_tick_ = GetTickCount();
+  last_save_tick_ = tick_ms();
   const uint32_t late_ms = queued_save_late_ms(last_save_tick_ - request.queued_at, request.seconds,
                                                request.now || request.salvage || request.whole_buffer);
 
@@ -8121,7 +8121,7 @@ void ObsHost::process_save_queue() {
   calldata_init(&data);
   const int spare_index = spare_track_index(audio_plan_);
   if (mixer_group_audio(config_) && spare_index >= 0) {
-    const uint64_t end_ms = GetTickCount64() - late_ms;
+    const uint64_t end_ms = uptime_ms() - late_ms;
     const uint64_t ring_seconds = static_cast<uint64_t>(request.seconds > 0
                                                            ? request.seconds
                                                            : std::max(1, config_.buffer_seconds) + 2);
@@ -8132,7 +8132,7 @@ void ObsHost::process_save_queue() {
     if (!request.spare.spans.empty()) {
       // The ring compares packets against system time, in microseconds.
       const int64_t offset_us =
-          static_cast<int64_t>(os_gettime_ns() / 1000ull) - static_cast<int64_t>(GetTickCount64()) * 1000;
+          static_cast<int64_t>(os_gettime_ns() / 1000ull) - static_cast<int64_t>(uptime_ms()) * 1000;
       std::vector<SpareSpan> spans = request.spare.spans;
       for (SpareSpan& span : spans) {
         span.start = span.start * 1000 + offset_us;
@@ -8175,7 +8175,7 @@ void ObsHost::process_save_queue() {
   save_in_flight_ = true;
   save_timeout_reported_ = false;
   in_flight_ = request;
-  in_flight_since_ = GetTickCount();
+  in_flight_since_ = tick_ms();
 }
 
 void ObsHost::process_saved_replay() {
@@ -8279,7 +8279,7 @@ void ObsHost::process_saved_replay() {
   pending.peak_kbps = peak_kbps_for(config_, canvas_width_, canvas_height_);
   // A clip asks for the last N seconds of the ring: the automatic lanes are named by who occupied them in
   // that window, not by the whole buffer's history.
-  const uint64_t now64_ms = GetTickCount64();
+  const uint64_t now64_ms = uptime_ms();
   const uint64_t span_seconds = request.seconds > 0 ? static_cast<uint64_t>(request.seconds)
                                                      : static_cast<uint64_t>(std::max(1, config_.buffer_seconds) + 2);
   const uint64_t span_ms = span_seconds * 1000;
@@ -8338,13 +8338,13 @@ void ObsHost::finish_save(const std::string& saved_path, const SaveRequest& requ
   media.trim = [](const std::string& path, const std::string& output_path, double start, double length,
                   std::string& error) { return media_trim(path, output_path, start, length, error); };
   media.verify = [](const std::string& path) { return check_clip_file(path); };
-  const uint32_t filing_began = GetTickCount();
+  const uint32_t filing_began = tick_ms();
   const SaveFiling filed = file_saved_clip(saved_path, request.seconds, request.whole_buffer,
                                            config_.keyframe_seconds, request.folder, request.stem, media);
-  const uint32_t filing_ms = GetTickCount() - filing_began;
+  const uint32_t filing_ms = tick_ms() - filing_began;
   if (!filed.error.empty()) {
     BX_LOGT_ERROR("save", "the clip %s did not verify (%u ms to file, %u ms since asked): %s", saved_path.c_str(), filing_ms,
-                  request.queued_at ? GetTickCount() - request.queued_at : 0u, filed.error.c_str());
+                  request.queued_at ? tick_ms() - request.queued_at : 0u, filed.error.c_str());
     // A clip that did not verify is not footage the person can open, so a salvage says nothing more here: the
     // failure is reported below, and it is the whole report.
     if (request.salvage) {
@@ -8395,7 +8395,7 @@ void ObsHost::finish_save(const std::string& saved_path, const SaveRequest& requ
     BX_LOGT_NOTE("save", "the clip %s: asked %s, %s%s, %d kbps at a %d kbps peak, %u ms to file, %u ms since asked%s", filed.path.c_str(),
                  request.whole_buffer ? "the whole buffer" : (std::to_string(request.seconds) + " s").c_str(),
                  filed.trimmed ? "trimmed" : "not trimmed", filed.filed ? ", filed under its game" : ", left in the clips root",
-                 filed.video_kbps, peak_kbps, filing_ms, request.queued_at ? GetTickCount() - request.queued_at : 0u,
+                 filed.video_kbps, peak_kbps, filing_ms, request.queued_at ? tick_ms() - request.queued_at : 0u,
                  request.salvage ? ", a salvage" : "");
   }
   if (black && on_notice) on_notice("That clip looks black", "The display capture may have stopped delivering frames");
@@ -8420,13 +8420,13 @@ namespace {
 // and the resume: the suspended thread may hold a lock everything else needs, and the resume must not wait for it.
 void start_test_freeze() {
   char text[64] = {0};
-  if (GetEnvironmentVariableA("BUFFRX_TEST_FREEZE_VIDEO", text, sizeof(text)) == 0) return;
+  if (read_env("BUFFRX_TEST_FREEZE_VIDEO", text, sizeof(text)) == 0) return;
   char* end = nullptr;
   const DWORD after_ms = std::strtoul(text, &end, 10);
   const DWORD for_ms = end && *end == ',' ? std::strtoul(end + 1, nullptr, 10) : 0;
   if (after_ms == 0 || for_ms == 0) return;
   std::thread([after_ms, for_ms] {
-    Sleep(after_ms);
+    sleep_ms(after_ms);
     using Describe = HRESULT(WINAPI*)(HANDLE, PWSTR*);
     const auto describe = reinterpret_cast<Describe>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetThreadDescription")));
@@ -8436,7 +8436,7 @@ void start_test_freeze() {
     entry.dwSize = sizeof(entry);
     if (describe && snapshot != INVALID_HANDLE_VALUE && Thread32First(snapshot, &entry)) {
       do {
-        if (entry.th32OwnerProcessID != GetCurrentProcessId()) continue;
+        if (entry.th32OwnerProcessID != process_id()) continue;
         HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
         if (!thread) continue;
         PWSTR name = nullptr;
@@ -8453,7 +8453,7 @@ void start_test_freeze() {
     }
     BX_LOG_WARN("test freeze: the graphics thread is suspended for %lu ms", for_ms);
     SuspendThread(graphics);
-    Sleep(for_ms);
+    sleep_ms(for_ms);
     ResumeThread(graphics);
     CloseHandle(graphics);
     BX_LOG_WARN("test freeze: the graphics thread runs again");
@@ -8498,7 +8498,7 @@ bool ObsHost::end_silent_encoder(obs_encoder* encoder, buffrx::SilenceWatch& wat
 
 void ObsHost::watchdog() {
   if (!replay_) return;
-  const uint32_t looked_ms = GetTickCount();
+  const uint32_t looked_ms = tick_ms();
   const uint64_t rendered = obs_get_total_frames();
   if (rendered != run_rendered_) {
     run_rendered_ = rendered;
@@ -8538,7 +8538,7 @@ void ObsHost::watchdog() {
     // The user asked for no buffer and the output has not finished unwinding. Finishing the stop is
     // the whole job; calling it running is what made the stall detector restart it a moment later.
     // The stop is issued once, and forced only when libobs has not finished it within the grace.
-    const uint32_t now = GetTickCount();
+    const uint32_t now = tick_ms();
     if (!buffer_stopping_) {
       stop_replay(false);
       buffer_stopping_ = true;
@@ -8562,8 +8562,8 @@ void ObsHost::watchdog() {
     // stops working. A source still warming up is retried at the tick's pace, so the buffer follows
     // the fallback source by half a second instead of two; anything else keeps the slower retry.
     const uint32_t retry_ms = capture_source_ready() ? buffrx::encoder_retry_gap_ms(every_encoder_failed_) : 500;
-    if (GetTickCount() - last_restart_tick_ > retry_ms) {
-      last_restart_tick_ = GetTickCount();
+    if (tick_ms() - last_restart_tick_ > retry_ms) {
+      last_restart_tick_ = tick_ms();
       const bool was_running = buffer_active_;
       const bool after_fault = restart_after_fault_;
       const bool after_stall = stall_reported_;
@@ -8580,7 +8580,7 @@ void ObsHost::watchdog() {
           ++restarts_;
           BX_LOG_WARN("replay buffer restarted automatically");
           // "Buffer saved" has just said it, when there was enough footage to save.
-          const bool said = after_fault && last_salvage_ms_ != 0 && GetTickCount() - last_salvage_ms_ < 60000;
+          const bool said = after_fault && last_salvage_ms_ != 0 && tick_ms() - last_salvage_ms_ < 60000;
           if (!said && on_notice) on_notice("Buffer restarted", "It stopped on its own and BuffrX started it again");
         } else {
           BX_LOG_INFO("replay buffer started once the capture source was ready");
@@ -8596,11 +8596,11 @@ void ObsHost::watchdog() {
   if (action == buffrx::WatchdogAction::restart) {
     // A restart empties the ring, so a frozen counter that keeps recurring is not allowed to wipe the
     // buffer every three seconds.
-    if (GetTickCount() - last_restart_tick_ < kStallRestartCooldownMs) return;
+    if (tick_ms() - last_restart_tick_ < kStallRestartCooldownMs) return;
     // The driver has just reset the device: libobs is rebuilding it, and an output restarted on top of that rebuild is
     // what hung the engine. Ten seconds to come back; after that the ordinary restart below runs once.
     if (capture_device_recovering()) return;
-    last_restart_tick_ = GetTickCount();
+    last_restart_tick_ = tick_ms();
     fault_tick_ = last_restart_tick_ == 0 ? 1 : last_restart_tick_;
     stall_ticks_ = 0;
     last_tick_frames_ = 0;
@@ -8678,7 +8678,7 @@ void ObsHost::watchdog() {
 }
 
 void ObsHost::poll_recording() {
-  const uint32_t waited = GetTickCount() - recording_request_ms_.load();
+  const uint32_t waited = tick_ms() - recording_request_ms_.load();
   const bool pending = recording_pending_.load();
   const buffrx::RecordingAction action =
       buffrx::recording_action(pending, pending && recording_capture_ready(), waited);
@@ -8698,8 +8698,8 @@ void ObsHost::poll_recording() {
   }
   // The encoder is being changed, or its last start failed a moment ago: the request keeps its place and its clock waits.
   if (ring_kept_for_salvage_ || encoder_step_waiting() || (encoder_death_pending_ && video_encoder_) || capture_device_recovering() ||
-      (record_retry_ms_ != 0 && GetTickCount() - record_retry_ms_ < 2000)) {
-    recording_request_ms_ = GetTickCount();
+      (record_retry_ms_ != 0 && tick_ms() - record_retry_ms_ < 2000)) {
+    recording_request_ms_ = tick_ms();
     recording_start_due_ = false;
     return;
   }
@@ -8726,7 +8726,7 @@ void ObsHost::poll_recording() {
 // hours when nothing is wrong. Called before the restart that would throw the ring away, and only by a caller that
 // has seen a fault.
 void ObsHost::salvage_buffer(const char* reason, bool wait_for_file, bool at_once) {
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   // One dead encoder ends the ring and the recording together: the ring is saved for that once, by poll_ring_fault.
   if (!wait_for_file && !at_once) {
     if (!ring_kept_for_salvage_) poll_ring_fault(now);
@@ -8775,23 +8775,23 @@ void ObsHost::salvage_buffer(const char* reason, bool wait_for_file, bool at_onc
 }
 
 void ObsHost::drain_saves(uint32_t limit_ms) {
-  if (!ring_kept_for_salvage_) poll_ring_fault(GetTickCount());  // an encoder that died since the last tick still holds the footage asked for
-  const uint32_t began = GetTickCount();  // elapsed, not a deadline: the tick clock wraps every 49.7 days
+  if (!ring_kept_for_salvage_) poll_ring_fault(tick_ms());  // an encoder that died since the last tick still holds the footage asked for
+  const uint32_t began = tick_ms();  // elapsed, not a deadline: the tick clock wraps every 49.7 days
   while (save_in_flight_ || !save_queue_.empty()) {
     if (replay_saved_ && replay_) process_saved_replay();
-    if (GetTickCount() - began >= limit_ms) {
+    if (tick_ms() - began >= limit_ms) {
       BX_LOG_WARN("%zu saves were still pending after %u ms", save_queue_.size() + (save_in_flight_ ? 1 : 0), limit_ms);
       break;
     }
     process_save_queue();
-    Sleep(20);
+    sleep_ms(20);
   }
   if (replay_saved_) process_saved_replay();
 }
 
 void ObsHost::tick() {
   if (!initialized_) return;
-  if (memory_watch_.observe(system_free_memory_mb(), buffer_active_, GetTickCount())) {
+  if (memory_watch_.observe(system_free_memory_mb(), buffer_active_, tick_ms())) {
     BX_LOG_WARN("memory is nearly full while the buffer runs (%lld MB free)", static_cast<long long>(system_free_memory_mb()));
     // A machine that runs out while buffering does not fail politely: libobs faults inside the graphics device.
     // The start says so in a box; a buffer that meets it later says so on a card.
@@ -8818,18 +8818,18 @@ void ObsHost::tick() {
     }
   }
   process_saved_replay();
-  poll_ring_fault(GetTickCount());
+  poll_ring_fault(tick_ms());
   process_save_queue();
   process_closed_chunk();
   process_manual_recording();
   stamp_chunk_start();
-  poll_timeline_split(GetTickCount());
-  pending_chunk_publish(GetTickCount());
-  dedupe_tick(GetTickCount());
+  poll_timeline_split(tick_ms());
+  pending_chunk_publish(tick_ms());
+  dedupe_tick(tick_ms());
   poll_recording();
   // Exercises the real log and output-stop paths on a private engine without resetting the GPU.
   if (const char* test = std::getenv("BUFFRX_TEST_AMF_DEVICE_LOSS"); test && buffer_active_ &&
-      GetEnvironmentVariableA("BUFFRX_DATA_ROOT", nullptr, 0)) {
+      read_env("BUFFRX_DATA_ROOT", nullptr, 0)) {
     static bool fired = false;
     if (!fired && obs_output_get_total_frames(replay_) >= 120) {
       fired = true;
@@ -8847,19 +8847,19 @@ void ObsHost::tick() {
   {
     static const uint32_t salvage_after_ms = [] {
       char text[32];
-      if (GetEnvironmentVariableA("BUFFRX_TEST_SALVAGE_MS", text, sizeof(text)) == 0) return 0u;
+      if (read_env("BUFFRX_TEST_SALVAGE_MS", text, sizeof(text)) == 0) return 0u;
       return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
     }();
-    static const uint32_t started_ms = GetTickCount();
+    static const uint32_t started_ms = tick_ms();
     static bool fired = false;
     static const bool freeze_armed = (start_test_freeze(), true);
     (void)freeze_armed;
-    if (salvage_after_ms && !fired && GetTickCount() - started_ms > salvage_after_ms) {
+    if (salvage_after_ms && !fired && tick_ms() - started_ms > salvage_after_ms) {
       fired = true;
       // BUFFRX_TEST_SALVAGE_WAIT=1 takes the path a frozen capture takes: the save starts without a packet and is waited for.
       // =2 takes the game-hook path instead: saved without a packet, not waited for, and the buffer stopped behind it.
       char wait[8] = {0};
-      GetEnvironmentVariableA("BUFFRX_TEST_SALVAGE_WAIT", wait, sizeof(wait));
+      read_env("BUFFRX_TEST_SALVAGE_WAIT", wait, sizeof(wait));
       salvage_buffer("a test fault", wait[0] == '1', wait[0] == '2');
       if (wait[0] == '2') stop_buffer();
     }
@@ -8879,7 +8879,7 @@ void ObsHost::tick() {
       char text[256] = {0};
       const auto parse = [](const char* name, auto&& put) {
         char value[256] = {0};
-        if (GetEnvironmentVariableA(name, value, sizeof(value)) == 0) return;
+        if (read_env(name, value, sizeof(value)) == 0) return;
         const char* cursor = value;
         while (*cursor) {
           char* end = nullptr;
@@ -8897,11 +8897,11 @@ void ObsHost::tick() {
       parse("BUFFRX_TEST_ENCODER_SWAP_MS", [&t](long v) { t.at.push_back(static_cast<uint32_t>(v)); });
       parse("BUFFRX_TEST_ENCODER_SWAP_LEVELS", [&t](long v) { t.levels.push_back(static_cast<int>(v)); });
       char fail[8] = {0};
-      if (GetEnvironmentVariableA("BUFFRX_TEST_SWAP_FAIL", fail, sizeof(fail)) > 0) swap_test_fail_ = std::atoi(fail);
+      if (read_env("BUFFRX_TEST_SWAP_FAIL", fail, sizeof(fail)) > 0) swap_test_fail_ = std::atoi(fail);
       return t;
     }();
     if (!test.at.empty() && test.next < test.at.size() && buffer_active_ && !encoder_swapping_) {
-      const uint32_t tick_now = GetTickCount();
+      const uint32_t tick_now = tick_ms();
       if (test.from == 0) test.from = tick_now == 0 ? 1 : tick_now;
       if (tick_now - test.from >= test.at[test.next]) {
         encoder_swap_due_ = test.next < test.levels.size() ? test.levels[test.next] : 0;
@@ -8919,7 +8919,7 @@ void ObsHost::tick() {
   // Auto dynamic range: read the captured screen at most every 2 s and ask for a rebuild when its
   // Windows HDR state flips, once the debounce passes and no recording, rebuild or handoff blocks it.
   {
-    const uint32_t auto_now = GetTickCount();
+    const uint32_t auto_now = tick_ms();
     const std::string range_mode = dynamic_range_name(config_);
     if (range_mode == "auto" || range_mode == "hdr") {
       refresh_hdr_auto_screen(config_, auto_now);
@@ -8954,7 +8954,7 @@ void ObsHost::tick() {
   if (!buffer_intent_ && !recording_active_ && !manual_active_ && !recording_pending_ &&
       (capture_item_ || desktop_ || mic_ || !app_channels_.empty() || !mixer_devices_.empty() ||
        !auto_channels_.empty() || !sources_released_)) {
-    const uint32_t idle_now = GetTickCount();
+    const uint32_t idle_now = tick_ms();
     if (idle_since_ms_ == 0) {
       idle_since_ms_ = idle_now;
     } else if (idle_now - idle_since_ms_ >= kIdleReleaseGraceMs) {
@@ -8968,10 +8968,10 @@ void ObsHost::tick() {
   {
     const buffrx::IdleView view{.buffer_wanted = buffer_intent_, .recording = recording_active_ || manual_active_ || recording_pending_,
                         .sources_released = sources_released_ && !capture_item_ && !desktop_ && !mic_, .asleep = deep_idle_};
-    if (buffrx::deep_idle_due(view, effective_config().capture_fps, GetTickCount(), deep_idle_failed_ms_)) deep_idle_due_ = true;
+    if (buffrx::deep_idle_due(view, effective_config().capture_fps, tick_ms(), deep_idle_failed_ms_)) deep_idle_due_ = true;
   }
 
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   if (replay_) {
     const uint64_t frames = obs_output_get_total_frames(replay_);
     if (last_tick_time_ != 0) {
@@ -9070,9 +9070,9 @@ OutputStats ObsHost::output_stats() const {
   stats.recording = recording_busy();
   stats.recording_pending = recording_pending_;
   if (manual_active_ && manual_started_ms_ != 0) {
-    stats.recording_seconds = (GetTickCount() - manual_started_ms_) / 1000.0;
+    stats.recording_seconds = (tick_ms() - manual_started_ms_) / 1000.0;
   } else if (recording_ && recording_active_ && !timeline_writer_.load() && recording_started_ms_ != 0) {
-    stats.recording_seconds = (GetTickCount() - recording_started_ms_) / 1000.0;
+    stats.recording_seconds = (tick_ms() - recording_started_ms_) / 1000.0;
   }
   stats.capture_fps = capture_fps_;
   if (replay_) stats.dropped_frames = obs_output_get_frames_dropped(replay_);
@@ -9193,7 +9193,7 @@ EngineStats ObsHost::stats() const {
 
 HdrOutputState ObsHost::hdr_output_state() const {
   HdrOutputState state;
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   if (hdr_display_checked_ms_ == 0 || now - hdr_display_checked_ms_ >= 10000) {
     bool known = false;
     hdr_display_supported_ = bx::any_display_supports_hdr(known);
@@ -9414,7 +9414,7 @@ Json ObsHost::encoder_properties(bool configured) const {
 }
 
 std::vector<WindowInfo> ObsHost::windows() {
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   if (!enum_cache_.windows.empty() && (now - enum_cache_.windows_at) < kEnumCacheTtlMs) return enum_cache_.windows;
   // Direct Win32 enumeration: no temporary capture source, which is where win-capture.dll crashed.
   const std::vector<WindowInfo> list = enumerate_windows();
@@ -9424,7 +9424,7 @@ std::vector<WindowInfo> ObsHost::windows() {
 }
 
 std::vector<WindowInfo> ObsHost::game_windows() {
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   if (!enum_cache_.games.empty() && (now - enum_cache_.games_at) < kEnumCacheTtlMs) return enum_cache_.games;
   const std::vector<WindowInfo> list = enumerate_game_windows();
   enum_cache_.games = list;
@@ -9444,7 +9444,7 @@ void ObsHost::invalidate_audio_device_cache() {
 std::string ObsHost::default_audio_device_id(bool input) const { return default_audio_endpoint_id(input); }
 
 std::vector<AudioDeviceInfo> ObsHost::audio_devices(bool inputs) {
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   auto& cache = inputs ? enum_cache_.audio_inputs : enum_cache_.audio_outputs;
   uint32_t& cached_at = inputs ? enum_cache_.audio_inputs_at : enum_cache_.audio_outputs_at;
   if (!cache.empty() && (now - cached_at) < kEnumCacheTtlMs) return cache;
@@ -9471,7 +9471,7 @@ std::vector<AudioDeviceInfo> ObsHost::audio_devices(bool inputs) {
   if (properties) obs_properties_destroy(properties);
   if (inputs) enum_cache_.audio_inputs = devices;
   else enum_cache_.audio_outputs = devices;
-  cached_at = GetTickCount();
+  cached_at = tick_ms();
   return devices;
 }
 
@@ -9501,7 +9501,7 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   // which takes seconds. Two of those overlapping is the hang libobs does not survive, so the second
   // waits here for the first rather than entering a pipeline that is halfway destroyed.
   RebuildGuard rebuilding(rebuild_gate_);
-  if (!ring_kept_for_salvage_) poll_ring_fault(GetTickCount());  // an encoder that died since the last tick: its footage is a save in progress
+  if (!ring_kept_for_salvage_) poll_ring_fault(tick_ms());  // an encoder that died since the last tick: its footage is a save in progress
   // Any setting may change what the enumeration helpers should report; drop the caches.
   enum_cache_.windows_at = 0;
   enum_cache_.games_at = 0;
@@ -9527,7 +9527,7 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   // Kept before the screen is read for the asked settings: asking for SDR clears the verdict.
   const bool auto_failed_before = hdr_auto_failed_;
   const std::string auto_reason_before = hdr_auto_failure_reason_;
-  refresh_hdr_auto_screen(config, GetTickCount());
+  refresh_hdr_auto_screen(config, tick_ms());
   const Config next = effective_for(config, clear_codec_override, retry_hdr);
   bool video_changed = next.scale_filter != running.scale_filter || next.capture_fps != running.capture_fps ||
                        next.output_width != running.output_width ||
@@ -9703,7 +9703,7 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
     start_notice_.asked_again();
   }
   // A new capture target or canvas costs pictures that are not the encoder's: the controller waits them out.
-  if (video_changed || capture_changed) controller_grace(GetTickCount());
+  if (video_changed || capture_changed) controller_grace(tick_ms());
   const bool clips_moved = config.clips_dir != config_.clips_dir;
   if (config.stretch_mode != config_.stretch_mode) capture_fit_applied_ = false;  // the tick re-fits, live
   // The settings that are running now. A rebuild that does not finish puts them back, so the engine is
@@ -9955,7 +9955,7 @@ void ObsHost::shutdown() {
   // Every accepted save is written by now. A driver call that never returns would hold what follows, and the process, for ever, and an update
   // waits for the process: past this the end is forced, and the next start finds the marker of an unclean end.
   std::thread([] {
-    Sleep(60000);
+    sleep_ms(60000);
     BX_LOG_ERROR("the teardown did not finish in 60 s (a driver call that does not return): ending the process");
     TerminateProcess(GetCurrentProcess(), 0);
   }).detach();
@@ -10084,7 +10084,7 @@ void ObsHost::on_recording_file_changed(void* data, calldata* call) {
     if (!next || !*next) return;
     std::string file = next;
     std::replace(file.begin(), file.end(), '/', '\\');
-    const uint32_t at_ms = GetTickCount();
+    const uint32_t at_ms = tick_ms();
     std::lock_guard<std::mutex> lock(self->split_mutex_);
     // A session writes one file every few seconds, so a queue this long means the tick has stopped: dropping
     // the change loses index entries but never the footage, which stays in the session's own media folder.
@@ -10282,7 +10282,7 @@ void ObsHost::prune_timeline_now(int64_t now_wall_ms) {
     std::lock_guard<std::mutex> lock(recording_mutex_);
     if (!session_.id.empty() && session_.kind == "timeline") {
       std::string drop_error;
-      const int64_t footage_now_ms = timeline_session_now_ms(session_.started_at, session_.started_ms, GetTickCount());
+      const int64_t footage_now_ms = timeline_session_now_ms(session_.started_at, session_.started_ms, tick_ms());
       if (!session_store_drop_expired(session_, config_.timeline_minutes, now_wall_ms, footage_now_ms, job.delete_chunks,
                                       drop_error)) {
         BX_LOG_WARN("the open timeline session's expired footage was not dropped: %s", drop_error.c_str());
@@ -10311,7 +10311,7 @@ bool ObsHost::add_marker(const std::string& kind, const std::string& label, std:
       error = "no session open";
       return false;
     }
-    if (!session_store_add_marker(session_, kind, label, GetTickCount(), error)) return false;
+    if (!session_store_add_marker(session_, kind, label, tick_ms(), error)) return false;
     session_id = session_.id;
     marker = session_.markers.back();
   }

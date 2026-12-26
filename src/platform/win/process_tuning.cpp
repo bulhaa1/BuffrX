@@ -85,6 +85,12 @@ bool apply_gpu_priority(void* d3d11_device, int priority) {
   return SUCCEEDED(result);
 }
 
+void set_thread_background(bool background) {
+  SetThreadPriority(GetCurrentThread(), background ? THREAD_MODE_BACKGROUND_BEGIN : THREAD_MODE_BACKGROUND_END);
+}
+
+void lower_thread_priority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+
 bool begin_background_io() {
   const bool done = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0;
   BX_LOG_INFO("tuning: background I/O for the trim thread %s", done ? "accepted" : "refused");

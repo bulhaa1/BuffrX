@@ -17,6 +17,16 @@
 
 namespace bx {
 
+// A path as libobs and FFmpeg take it: they split it on '/'. On Linux it already is.
+inline std::string forward_slashes(std::string path) {
+#ifdef _WIN32
+  for (char& c : path) {
+    if (c == '\\') c = '/';
+  }
+#endif
+  return path;
+}
+
 // A path with Windows' own separator everywhere. The engine mixes the two: libobs builds `/` paths and the
 // library joins its own with `\`, so a clip's path reaches a shell API as `C:/…/clips\Display Capture\x.mp4`.
 // Explorer and ShellExecute accept that, but SHCreateItemFromParsingName - the Recycle Bin's way in - refuses

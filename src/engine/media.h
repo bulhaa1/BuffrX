@@ -46,18 +46,17 @@ int send_video_packet(AVCodecContext* decoder, const AVPacket* packet, bool fix)
 // format is known afterwards.
 bool learn_video_format(AVFormatContext* format, int stream_index);
 
-// The graphics card's decoder through Windows' own video interface (D3D11VA), which every vendor's driver
-// offers. A ready decoder, or null when no card here takes the stream. It never switches to the processor by
+// The graphics card's decoder through the system's own video interface (media_card.h). A ready decoder, or null when no card here takes the stream. It never switches to the processor by
 // itself: what the card cannot decode is an error, and the caller starts over in software.
-AVCodecContext* open_d3d11_decoder(const AVCodecParameters* parameters, AVRational time_base);
-bool decodes_on_d3d11(const AVCodecContext* decoder);
-// Copies a frame that is still on a card (CUDA or D3D11) into ordinary memory. `software` is reused.
+AVCodecContext* open_card_decoder(const AVCodecParameters* parameters, AVRational time_base);
+bool decodes_on_card(const AVCodecContext* decoder);
+// Copies a frame that is still on a card (CUDA or media_card.h's) into ordinary memory. `software` is reused.
 bool read_back_frame(const AVFrame* card, AVFrame* software);
 
 // True when an encoder that has just been opened will write a file that plays: its stream header is there
 // when the container needs one, and it does not pad the picture by more than AV1's two rows at 1080.
 bool encoder_is_usable(const AVCodecContext* encoder);
-// Gives an encoder that takes its pictures from the card (Direct3D 12) somewhere to put them. False when
+// Gives an encoder that takes its pictures from the card (Direct3D 12, VA-API) somewhere to put them. False when
 // this PC has no such device. `pixels` is an FFmpeg AVPixelFormat; it is an int so this header stays free of
 // FFmpeg headers. The device is made once: every part of a join and every copy opens an encoder.
 bool give_card_frames(AVCodecContext* encoder, int pixels);

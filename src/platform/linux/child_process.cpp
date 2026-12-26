@@ -130,7 +130,7 @@ void PipedChild::cancel_read() {
 }
 
 // posix_spawn, never fork: the engine holds gigabytes of clip in memory, and a fork makes every page of it copy on its next write.
-ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_ms) {
+ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_ms, bool low_priority) {
   ChildResult result;
   if (command.empty()) return result;
   std::vector<char*> arguments;
@@ -152,7 +152,7 @@ ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_
   posix_spawn_file_actions_destroy(&files);
   if (failed) return result;
   result.started = true;
-  setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 5);  // below the game and the engine
+  if (low_priority) setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 5);  // below the game and the engine
 
   const uint64_t until = uptime_ms() + timeout_ms;
   int status = 0;

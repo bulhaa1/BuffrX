@@ -40,6 +40,8 @@ bool cpu_has_efficiency_cores();
 bool apply_process_tuning(const TuningSet& set);         // eco and below, once at start
 bool apply_gpu_priority(void* d3d11_device, int priority);  // after every video reset: it makes a new device
 bool begin_background_io();                              // on the calling thread (the trim worker)
+void set_thread_background(bool background);            // the same for the calling thread, on or off, without a log line
+void lower_thread_priority();                           // the calling thread, one step below the usual
 
 }  // namespace buffrx
 

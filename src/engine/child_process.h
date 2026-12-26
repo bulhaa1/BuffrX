@@ -35,9 +35,9 @@ struct ChildResult {
   bool timed_out = false;  // it outlived its time and was ended
   int exit_code = -1;      // -1 when it was ended by a crash or a signal
 };
-// Runs a program at a low priority with no window and no output, and waits for it. `command` is the program and its arguments, each
+// Runs a program, at a low priority unless told otherwise, with no window and no output, and waits for it. `command` is the program and its arguments, each
 // one whole: nothing splits them at a space.
-ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_ms);
+ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_ms, bool low_priority = true);
 #ifdef _WIN32
 std::string child_command_line(const std::vector<std::string>& command);  // the same as the one line Windows takes
 #endif

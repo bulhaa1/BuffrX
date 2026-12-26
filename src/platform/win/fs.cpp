@@ -236,6 +236,28 @@ bool make_dirs(const std::string& path) {
   return is_dir(path);
 }
 
+SharedReader::SharedReader(const std::string& path)
+    : file_(CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_EXISTING, 0, nullptr)) {}
+SharedReader::~SharedReader() {
+  if (ok()) CloseHandle(file_);
+}
+bool SharedReader::ok() const { return file_ != INVALID_HANDLE_VALUE; }
+int64_t SharedReader::size() const {
+  LARGE_INTEGER bytes{};
+  return GetFileSizeEx(file_, &bytes) ? bytes.QuadPart : 0;
+}
+int64_t SharedReader::read(void* out, size_t bytes) const {
+  DWORD got = 0;
+  return ReadFile(file_, out, static_cast<DWORD>(bytes), &got, nullptr) ? static_cast<int64_t>(got) : -1;
+}
+
+std::string executable_path() {
+  std::vector<wchar_t> path(32768);
+  const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+  return length < path.size() ? wide_to_utf8(std::wstring(path.data(), length)) : std::string();
+}
+
 std::string executable_dir() {
   char buffer[MAX_PATH] = {0};
   const std::string path(buffer, GetModuleFileNameA(nullptr, buffer, MAX_PATH));
@@ -276,6 +298,12 @@ namespace bx {
 
 void sleep_ms(unsigned milliseconds) { Sleep(milliseconds); }
 uint32_t process_id() { return GetCurrentProcessId(); }
+
+size_t read_standard_input(char* out, size_t size) {
+  DWORD got = 0;
+  return ReadFile(GetStdHandle(STD_INPUT_HANDLE), out, static_cast<DWORD>(size), &got, nullptr) ? got : 0;
+}
+
 
 std::tm local_now() {
   SYSTEMTIME now{};
@@ -318,6 +346,8 @@ std::string time_of_day_text(const std::tm& at) {
 }
 
 uint64_t uptime_ms() { return GetTickCount64(); }
+uint32_t tick_ms() { return GetTickCount(); }
+size_t read_env(const char* name, char* out, size_t size) { return GetEnvironmentVariableA(name, out, static_cast<DWORD>(size)); }
 uint64_t awake_ms() {
   ULONGLONG now = 0;
   QueryUnbiasedInterruptTime(&now);

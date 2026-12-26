@@ -192,7 +192,7 @@ bool write_bytes_file(const std::wstring& path, const std::vector<uint8_t>& byte
 void delete_sound_leaf(const std::string& data_root, const std::string& leaf) {
   if (!sound_leaf_valid(leaf)) return;
   const std::string path = sounds_directory(data_root) + fs::kSep + leaf;
-  DeleteFileW(wide_path(path).c_str());
+  fs::remove_file(path);
 }
 
 // One rule for a command that names footage: the index is read, and only a Timeline entry - not a clip
@@ -500,14 +500,14 @@ Protocol::Protocol(ObsHost& host, PlatformWindow& window, std::string data_root,
     if (update_install_exhausted(pending.install_attempts)) {
       update_state_ = "manual";
       update_state_error_ = pending.error.empty() ? "the update did not install after three tries" : pending.error;
-    } else if (GetFileAttributesA(update_failure_path(data_root_).c_str()) != INVALID_FILE_ATTRIBUTES) {
+    } else if (fs::exists(update_failure_path(data_root_))) {
       update_state_ = "failed";
       update_state_error_ = "The update could not be installed. Try again.";
-    } else if (GetFileAttributesA(pending.setup.c_str()) != INVALID_FILE_ATTRIBUTES && pending.error.empty()) {
+    } else if (fs::exists(pending.setup) && pending.error.empty()) {
       update_state_ = "ready";
       update_state_error_ = pending.error;
       if (kAutoUpdate) update_make_apply_marker(data_root_);
-    } else if (GetFileAttributesA(pending.setup.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    } else if (!fs::exists(pending.setup)) {
       // An interrupted or quarantined download is fetched again on this run's next update check.
       update_pending_clear(data_root_);
       update_state_ = "idle";
@@ -579,7 +579,7 @@ void Protocol::maybe_start_update_download(const Json& feed, bool force) {
       PendingUpdate ready;
       std::string ready_error;
       if (update_pending_read(data_root_, ready, ready_error) &&
-          GetFileAttributesA(ready.setup.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+          fs::exists(ready.setup)) return;
     }
     // A pending file from an earlier run decides two things: a finished download is not fetched again, and an
     // update that failed to install three times is not downloaded again (the card says why).
@@ -593,7 +593,7 @@ void Protocol::maybe_start_update_download(const Json& feed, bool force) {
         update_state_error_ = existing.error.empty() ? "the update did not install after three tries" : existing.error;
         return;
       }
-      if (GetFileAttributesA(existing.setup.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      if (fs::exists(existing.setup)) {
         // Retrying Setup keeps the verified download and its install attempts. The file is verified again before use.
         if (!existing.error.empty()) {
           existing.error.clear();
@@ -603,7 +603,7 @@ void Protocol::maybe_start_update_download(const Json& feed, bool force) {
             return;
           }
         }
-        DeleteFileA(update_failure_path(data_root_).c_str());
+        fs::remove_file(update_failure_path(data_root_));
         update_state_ = "ready";
         update_state_error_.clear();
         update_make_apply_marker(data_root_);
@@ -640,7 +640,7 @@ void Protocol::maybe_start_update_download(const Json& feed, bool force) {
 }
 
 void Protocol::run_update_download(std::string version, std::string url, std::string digest, std::string notes) {
-  CreateDirectoryA(update_dir(data_root_).c_str(), nullptr);
+  fs::make_dir(update_dir(data_root_));
   const std::string dest = update_installer_path(data_root_);
   std::string last_error;
   for (int attempt = 1; attempt <= kUpdateDownloadAttempts && !update_stop_.load(std::memory_order_relaxed); ++attempt) {
@@ -662,7 +662,7 @@ void Protocol::run_update_download(std::string version, std::string url, std::st
         last_error = "the downloaded update could not be kept";
         break;
       }
-      DeleteFileA(update_failure_path(data_root_).c_str());
+      fs::remove_file(update_failure_path(data_root_));
       update_percent_.store(100, std::memory_order_relaxed);
       set_update_state("ready");
       // A card for a window that is closed: the panel has its own toast and sheet when it is open.
@@ -703,7 +703,7 @@ bool Protocol::spawn_pending_installer(std::string& error) {
     return false;
   }
   if (!update_pending_verify(pending, error)) {
-    DeleteFileA(pending.setup.c_str());
+    fs::remove_file(pending.setup);
     error = error.empty() ? "the downloaded update did not check out" : error;
     pending.error = error;
     update_pending_write(data_root_, pending);
@@ -749,12 +749,12 @@ bool Protocol::persist(std::string& error) {
   }
   if (saved && unsaved_) BX_LOG_NOTE("the settings that could not be written are written now");
   unsaved_ = !saved;
-  unsaved_try_ms_ = GetTickCount();
+  unsaved_try_ms_ = tick_ms();
   return saved;
 }
 
 void Protocol::retry_unsaved() {
-  if (!unsaved_ || GetTickCount() - unsaved_try_ms_ < 10000) return;
+  if (!unsaved_ || tick_ms() - unsaved_try_ms_ < 10000) return;
   std::string error;
   persist(error);
 }
@@ -858,7 +858,7 @@ std::string Protocol::poll_windowed_game(uint32_t now_ms, bool other_game_runnin
     if (foreground_window(front) && !front.exe.empty() && !game_process_excluded(front.exe, config_.game_exclusions)) {
       DWORD pid = 0;
       GetWindowThreadProcessId(reinterpret_cast<HWND>(front.hwnd), &pid);
-      if (pid != 0 && pid != GetCurrentProcessId()) {
+      if (pid != 0 && pid != process_id()) {
         auto verdict = timeline_windowed_verdicts_.find(front.exe);
         if (verdict == timeline_windowed_verdicts_.end() || now_ms - verdict->second.second >= 60000) {
           const bool game = path_looks_like_game(process_image_path(pid));
@@ -898,7 +898,7 @@ bool Protocol::take_screenshot(const std::string& format, std::string& path, std
       const std::string exe = normalized_exe_name(foreground.exe);
       // A click in BuffrX moves focus away from the game; the capture detector still knows the live game.
       if (game.empty() && (exe == "buffrx-engine" || exe == "buffrx-ui") && game_capture_.capturing &&
-          active_game_alive(GetTickCount())) {
+          active_game_alive(tick_ms())) {
         game = game_capture_.active_title.empty() ? game_capture_.active_exe : game_capture_.active_title;
       }
     }
@@ -1084,7 +1084,7 @@ Json Protocol::status_json() {
   game.set("detected_title", Json(detected ? (game_capture_.capturing ? game_capture_.active_title : observed_title_) : ""));
   game.set("capturing_game", Json(game_capture_.capturing));
   game.set("auto_capture", Json(config_.auto_game_capture));
-  if (game_wait_ && !last_game_id_.empty() && GetTickCount() - last_game_seen_ms_ < 2000 &&
+  if (game_wait_ && !last_game_id_.empty() && tick_ms() - last_game_seen_ms_ < 2000 &&
       !game_process_excluded(last_game_exe_, config_.game_exclusions) &&
       (!last_game_included_windowed_ || game_only_includes(last_game_exe_))) {
     game.set("suggested_window", Json(last_game_id_));
@@ -1700,7 +1700,7 @@ void Protocol::poll_auto_audio(uint32_t now_ms) {
     }
   }
   if (!auto_watcher_.ready()) return;
-  host_.note_audible_spans(auto_watcher_.take_audible_spans(GetTickCount64()));
+  host_.note_audible_spans(auto_watcher_.take_audible_spans(uptime_ms()));
   auto_watcher_.set_metered(host_.metered_session_keys());
   const uint64_t generation = auto_watcher_.generation();
   if (generation == auto_generation_ && now_ms - auto_apply_ms_ < 2000) return;
@@ -1708,7 +1708,7 @@ void Protocol::poll_auto_audio(uint32_t now_ms) {
   auto_apply_ms_ = now_ms;
   // The watcher and the journal run on GetTickCount64: a 32-bit tick here would place every session and
   // span on a clock that wrapped after 49 days and no longer matched the entries it is compared with.
-  const uint64_t now64 = GetTickCount64();
+  const uint64_t now64 = uptime_ms();
   // Group mode keeps every session that has not expired, so a program's first sound after a pause is not lost.
   const uint32_t grace = mixer_group_audio(config_) ? 0xFFFFFFFFu : 1500u;
   const std::vector<WatchedSession> watched = auto_watcher_.sessions(now64, grace);
@@ -1937,10 +1937,10 @@ std::string reserve_staging_path(const std::string& directory, const std::string
   return bx::claim_staging_path(
       [&] {
         const std::string copy =
-            reserve_output_path(directory, save_staging_stem(stem, GetCurrentProcessId(), ++g_staging_seq), extension);
+            reserve_output_path(directory, save_staging_stem(stem, process_id(), ++g_staging_seq), extension);
         return staging_file_set(copy, join_sidecars);
       },
-      create_new_file, [](const std::string& path) { DeleteFileA(path.c_str()); });
+      create_new_file, [](const std::string& path) { fs::remove_file(path); });
 }
 
 // The labels a join wrote beside this save's staged copy follow it to the name the library lists. The
@@ -1950,9 +1950,9 @@ std::string reserve_staging_path(const std::string& directory, const std::string
 // sidecar goes with the staging name.
 void move_staged_audio_layout(const std::string& staged, const std::string& published) {
   const std::string from = staged + kAudioLayoutSuffix;
-  if (GetFileAttributesA(from.c_str()) == INVALID_FILE_ATTRIBUTES || !audio_sidecar_is_ours(staged)) return;
+  if (!fs::exists(from) || !audio_sidecar_is_ours(staged)) return;
   const std::string to = published + kAudioLayoutSuffix;
-  if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
+  if (fs::move_file(from, to, fs::Move::keep)) {
     bind_audio_layout(published);
     return;
   }
@@ -2004,7 +2004,7 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
   SessionEntry usable;
   int64_t available_end = 0;
   const auto on_disk = [](const std::string& file) {
-    return GetFileAttributesA(file.c_str()) != INVALID_FILE_ATTRIBUTES;
+    return fs::exists(file);
   };
   const auto refresh = [&](const SessionEntry& session) {
     available_end = timeline_save_view(timeline_on_session_clock(session), usable, DirListing());
@@ -2018,9 +2018,9 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
   if (live && end_ms > available_end) {
     // A refused rotation (the output could not split) still gets the splitter's own cut, at most one segment away.
     const bool rotation_asked = host_.request_timeline_rotation();
-    const uint32_t deadline = GetTickCount() + (rotation_asked ? 10000u : 9000u);
-    while (static_cast<int32_t>(GetTickCount() - deadline) < 0) {
-      Sleep(100);
+    const uint32_t deadline = tick_ms() + (rotation_asked ? 10000u : 9000u);
+    while (static_cast<int32_t>(tick_ms() - deadline) < 0) {
+      sleep_ms(100);
       SessionEntry reloaded;
       std::string reload_error;
       const uint64_t read_at = timeline_removal_seen(session_id);
@@ -2161,7 +2161,7 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
   }
   const ClipCheck verified = check_clip_file(staged);
   if (!verified.ok) {
-    DeleteFileA(staged.c_str());
+    fs::remove_file(staged);
     remove_audio_layout(staged);
     error = "the saved clip did not verify: " + verified.reason;
     BX_LOG_WARN("%s", error.c_str());
@@ -2177,7 +2177,7 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
   const bx::SavePublishResult published = bx::publish_staged_clip(
       staged, [&] { return claim_save_path(clips_dir + fs::kSep + timeline_save_folder(entry), stem, "." + container, name_claim); },
       [](const std::string& from, const std::string& to, unsigned long* move_error) {
-        if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+        if (fs::move_file(from, to, fs::Move::keep)) return true;
         if (move_error) *move_error = GetLastError();
         return false;
       });
@@ -2299,7 +2299,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     last_game_title_ = sample.title;
     last_game_exclusive_ = sample.exclusive;
     last_game_included_windowed_ = included_windowed;
-    last_game_seen_ms_ = GetTickCount();
+    last_game_seen_ms_ = tick_ms();
   } else if (!wanted && game_wait_ && config_.game_only && config_.auto_game_capture) {
     // A windowed game may open behind the panel. The idle sample rate also bounds this window scan.
     for (const WindowInfo& window : enumerate_game_windows(config_.game_inclusions)) {
@@ -2309,7 +2309,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
       last_game_title_ = window.label;
       last_game_exclusive_ = false;
       last_game_included_windowed_ = window.included_windowed;
-      last_game_seen_ms_ = GetTickCount();
+      last_game_seen_ms_ = tick_ms();
       break;
     }
   }
@@ -2441,7 +2441,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     input.crash_policy = host_.hook_crash_policy(buffrx::hook_exe_of(exe));
     input.elevation_mismatch = bx::elevation_mismatch(bx::process_is_elevated(), host_.target_elevation());
     const buffrx::HookDecision decision = buffrx::decide_game_capture(input);
-    const uint32_t started = GetTickCount();
+    const uint32_t started = tick_ms();
     if (!decision.inject) {
       std::string reason = buffrx::hook_block_reason(decision.block, hook_miss_anticheat_);
       if (decision.borderless_notice) reason += " " + buffrx::hook_block_reason(buffrx::HookBlock::exclusive_fullscreen);
@@ -2469,7 +2469,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
       BX_LOG_WARN("game %s: the capture source could not be built; no capturing notice", was_capturing ? "hand-over" : "detected");
     } else {
       BX_LOG_INFO("game %s: capturing \"%s\" (%s), switched in %u ms", was_capturing ? "hand-over" : "detected",
-                  sample.title.c_str(), exe.c_str(), GetTickCount() - started);
+                  sample.title.c_str(), exe.c_str(), tick_ms() - started);
       mark("game.capture", sample.title);
       if (notifier) notifier("Capturing " + media_folder_name(sample.title), "Clips go to its own folder");
     }
@@ -2527,7 +2527,7 @@ void Protocol::ask_timeline_preview_to_close() {
   if (!timeline_process_ || timeline_close_asked_ms_ != 0) return;
   // Asked politely first: the page clears its player and exits by itself; poll_timeline_preview ends it if
   // it has not within two seconds.
-  timeline_close_asked_ms_ = GetTickCount() == 0 ? 1 : GetTickCount();
+  timeline_close_asked_ms_ = tick_ms() == 0 ? 1 : tick_ms();
   if (broadcaster) broadcaster(make_event("timeline.close", Json::object()));
 }
 
@@ -2567,7 +2567,7 @@ bool Protocol::open_timeline_preview(const std::string& session, std::string& er
   timeline_close_asked_ms_ = 0;
   timeline_restore_hwnd_ = game_in_front ? in_front.hwnd : 0;
   timeline_overlay_hwnd_ = timeline_overlay_probe_wanted(game_in_front, explained) ? in_front.hwnd : 0;
-  timeline_overlay_due_ms_ = timeline_overlay_hwnd_ ? GetTickCount() + kTimelineOverlayProbeMs : 0;
+  timeline_overlay_due_ms_ = timeline_overlay_hwnd_ ? tick_ms() + kTimelineOverlayProbeMs : 0;
   if (timeline_overlay_hwnd_) {
     timeline_overlay_exe_ = in_front.exe;
     timeline_overlay_title_ = media_folder_name(in_front.title);
@@ -2675,7 +2675,7 @@ bool Protocol::toggle_buffer(std::string& error) {
     return true;
   }
   if (wait_for_game_instead(start_on_running_game())) return true;
-  poll_audio(GetTickCount());  // the Current game slot's target is ready when the pipeline is built
+  poll_audio(tick_ms());  // the Current game slot's target is ready when the pipeline is built
   host_.allow_video_init_now();  // a press may try the graphics device once, even inside the backoff
   std::string start_error;
   // A start only waiting for its first frame is accepted, as buffer.start does.
@@ -2704,7 +2704,7 @@ void Protocol::update_performance_for_game() {
 
 bool Protocol::start_on_running_game(const WindowInfo* chosen) {
   if (!config_.auto_game_capture) return false;
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   const bool games_only = config_.game_only && config_.auto_game_capture;
   bool revalidating_game = false;
   bool dead_captured_game = false;
@@ -2997,7 +2997,7 @@ buffrx::GameOnlyAction Protocol::game_only_tick(uint32_t now_ms) {
   }
   // A game is here while it is captured and alive, or the detector found an eligible game recently.
   const bool here = (game_capture_.capturing && active_game_alive(now_ms)) ||
-                    (last_game_seen_ms_ != 0 && GetTickCount() - last_game_seen_ms_ < 2000 &&
+                    (last_game_seen_ms_ != 0 && tick_ms() - last_game_seen_ms_ < 2000 &&
                      (!last_game_included_windowed_ || game_only_includes(last_game_exe_)));
   if (game_only_notice_pending_) {
     if (!config_.game_only || !config_.auto_game_capture || !game_capture_.capturing || !host_.buffer_wanted() || game_wait_) {
@@ -3083,7 +3083,7 @@ bool Protocol::resume_for_game(std::string& error, const WindowInfo* chosen) {
     BX_LOG_NOTE("games only: resume ignored because the buffer is no longer waiting");
     return true;
   }
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   const bool enabled = config_.game_only && config_.auto_game_capture;
   const bool game_found = start_on_running_game(chosen);
   const buffrx::GameOnlyResume action = buffrx::game_only_resume_decide(game_wait_, enabled, game_found);
@@ -3134,8 +3134,8 @@ void Protocol::follow_library_paths(const Config& before) {
   // The library lists, guards and deletes by these paths, and sessions live under the recordings folder:
   // a moved folder has to move them too, or the library keeps showing the old one.
   library_init(library_paths_from(config_, data_root_));
-  CreateDirectoryA(config_.clips_dir.c_str(), nullptr);
-  CreateDirectoryA(config_.screenshots_dir.c_str(), nullptr);
+  fs::make_dir(config_.clips_dir);
+  fs::make_dir(config_.screenshots_dir);
   // A session being recorded keeps its index beside its chunks; the host moves the store when it ends.
   if (host_.current_session_id().empty()) session_store_init(sessions_dir(config_));
   if (broadcaster) broadcaster(make_event("library.changed", Json::object()));
@@ -3250,7 +3250,7 @@ bool Protocol::write_profiles(const Json& profiles, std::string& error) {
 
 Json Protocol::profiles_json() {
   Json profiles;
-  const bool exists = GetFileAttributesA(profiles_path_.c_str()) != INVALID_FILE_ATTRIBUTES;
+  const bool exists = fs::exists(profiles_path_);
   if (exists && read_profiles(profiles) && profiles.is_array()) return profiles;
   // First run: four starting points, as Rewind shipped them (buffer, frame rate, quality), so the
   // panel's 1-4 chips mean something before anyone has saved a profile.
@@ -3315,7 +3315,7 @@ std::string Protocol::handle(const std::string& payload) {
 
   std::string error;
   Json data;
-  const uint32_t asked = GetTickCount();
+  const uint32_t asked = tick_ms();
   uint32_t locked = asked;
   const bool needs_lock = command_needs_engine_lock(command);
   try {
@@ -3325,7 +3325,7 @@ std::string Protocol::handle(const std::string& payload) {
     if (needs_lock && update_shutting_down() && command == "recording.start") {
       error = "BuffrX is restarting to install an update";
     }
-    locked = GetTickCount();
+    locked = tick_ms();
     if (!error.empty()) {
       data = Json::object();
     } else if (needs_lock) {
@@ -3341,7 +3341,7 @@ std::string Protocol::handle(const std::string& payload) {
   // panel freezing. Written down with its name: "the app stopped responding for a second" then has a
   // cause in the log instead of a guess. A folder picker waits for the person, not the engine.
   const uint32_t waited = locked - asked;
-  const uint32_t ran = GetTickCount() - locked;
+  const uint32_t ran = tick_ms() - locked;
   if (command != "app.pick_folder" && command != "app.pick_file" && (waited > 750 || (needs_lock && ran > 750) || ran > 5000)) {
     BX_LOG_WARN("slow command %s: waited %u ms for the engine, ran %u ms%s", command.c_str(), waited, ran,
                 needs_lock ? " holding it" : "");
@@ -3659,7 +3659,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       if (broadcaster) broadcaster(make_event("status", status_json()));
       return status_json();
     }
-    poll_audio(GetTickCount());  // the Current game slot's target is ready when the pipeline is built
+    poll_audio(tick_ms());  // the Current game slot's target is ready when the pipeline is built
     host_.allow_video_init_now();  // a press may try the graphics device once, even inside the backoff
     host_.retry_refused_encoders();
     // A start that is only waiting for its first frame is accepted: the intent is recorded and the
@@ -4026,7 +4026,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     SessionEntry entry;
     if (!load_timeline_entry(id, entry, error, "has a poster")) return Json::object();
     const auto on_disk = [](const std::string& file) {
-      return GetFileAttributesA(file.c_str()) != INVALID_FILE_ATTRIBUTES;
+      return fs::exists(file);
     };
     const std::vector<size_t> playable = timeline_playable_chunks(entry, DirListing());
     const std::vector<TimelineThumbSpan> spans = timeline_thumb_spans(entry, playable);
@@ -4043,7 +4043,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       return Json::object();
     }
     const std::string directory = session_thumbs_dir(entry.id);
-    CreateDirectoryA(directory.c_str(), nullptr);
+    fs::make_dir(directory);
     const TimelineThumb& thumb = plan.front();
     const std::string file = directory + fs::kSep + thumb.name;
     bool ready = on_disk(file);  // the cache is the picture: a repeat is this stat and nothing else
@@ -4135,7 +4135,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     SessionEntry entry;
     if (!load_timeline_entry(id, entry, error, "opens this way")) return Json::object();
     for (const SessionChunk& chunk : entry.chunks) {
-      if (chunk.published && GetFileAttributesA(chunk.file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      if (chunk.published && !fs::exists(chunk.file)) {
         error = "a timeline chunk is no longer on disk: " + chunk.file;
         return Json::object();
       }
@@ -4227,7 +4227,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     // Only a published chunk that is still on disk may be decoded: an unpublished one is being written, and
     // a missing one has nothing to read. A gap between two chunks names no picture.
     const auto on_disk = [](const std::string& file) {
-      return GetFileAttributesA(file.c_str()) != INVALID_FILE_ATTRIBUTES;
+      return fs::exists(file);
     };
     const std::vector<size_t> playable = timeline_playable_chunks(entry, DirListing());
     const std::vector<TimelineThumbSpan> spans = timeline_thumb_spans(entry, playable);
@@ -4236,7 +4236,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     const std::vector<TimelineThumb> plan = timeline_thumb_plan(spans, times, span_start, span_end);
     const std::string directory = session_thumbs_dir(entry.id);
     // Its parent is the session's own folder, which exists: one level, never a tree invented somewhere else.
-    if (!plan.empty()) CreateDirectoryA(directory.c_str(), nullptr);
+    if (!plan.empty()) fs::make_dir(directory);
     size_t made = 0;
     Json list = Json::array();
     for (const TimelineThumb& thumb : plan) {
@@ -4282,7 +4282,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     SessionEntry entry;
     if (!load_timeline_entry(session_id, entry, error, "has levels")) return Json::object();
     const auto on_disk = [](const std::string& file) {
-      return GetFileAttributesA(file.c_str()) != INVALID_FILE_ATTRIBUTES;
+      return fs::exists(file);
     };
     std::vector<size_t> playable = timeline_playable_chunks(entry, DirListing());
     // The page asks for the stretch it is drawing (and a view of margin either side), not the whole session: a two-hour
@@ -4298,7 +4298,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
                      playable.end());
     }
     const std::string directory = session_thumbs_dir(entry.id);
-    if (!playable.empty()) CreateDirectoryA(directory.c_str(), nullptr);
+    if (!playable.empty()) fs::make_dir(directory);
     size_t made = 0, pending = 0;
     Json list = Json::array();
     std::vector<int64_t> starts;
@@ -4315,7 +4315,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
         levels.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         have = !levels.empty();
         // An empty cache is what a full disk or a crash left: read again rather than trusted for ever.
-        if (!have) DeleteFileA(cache.c_str());
+        if (!have) fs::remove_file(cache);
       }
       if (!have && made < kTimelineLoudnessPerCall) {
         ++made;
@@ -4496,21 +4496,21 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
         }
         if (host_.timeline_writer_active() && host_.current_session_id() == target) {
           BX_LOG_INFO("timeline erase stops the writer on %s", target.c_str());
-          host_.close_timeline(GetTickCount());
+          host_.close_timeline(tick_ms());
         }
         timeline_erasing_ = target;
       }
       // A stop the writer answered releases its file in the muxer's own time; the session's index closes
       // with it. Wait for that moment, then delete - retried, because Windows holds a file until it lets go.
-      const uint32_t settle_deadline = GetTickCount() + 4000;
-      while (host_.current_session_id() == target && static_cast<int32_t>(GetTickCount() - settle_deadline) < 0) {
-        Sleep(100);
+      const uint32_t settle_deadline = tick_ms() + 4000;
+      while (host_.current_session_id() == target && static_cast<int32_t>(tick_ms() - settle_deadline) < 0) {
+        sleep_ms(100);
       }
       std::vector<std::string> locked;
       std::string erase_error;
       bool erased = session_store_erase_timeline(target, locked, erase_error, &erasing);
       for (int attempt = 0; !erased && !locked.empty() && attempt < 8; ++attempt) {
-        Sleep(250);
+        sleep_ms(250);
         erased = session_store_erase_timeline(target, locked, erase_error, &erasing);
       }
       {
@@ -4749,12 +4749,12 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
         }
         if (!media_concat({staged}, remuxed, 0.0, 1e9, error, nullptr, nullptr, false, audio_map)) {
           if (error.empty()) error = "the re-encoded range's audio tracks could not be remuxed";
-          DeleteFileA(remuxed.c_str());
+          fs::remove_file(remuxed);
           return false;
         }
-        if (!MoveFileExA(remuxed.c_str(), staged.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (!fs::move_file(remuxed, staged, fs::Move::replace)) {
           const unsigned long move_error = GetLastError();
-          DeleteFileA(remuxed.c_str());
+          fs::remove_file(remuxed);
           error = "the re-encoded range's audio tracks could not be moved into place (" +
                   std::to_string(move_error) + ")";
           return false;
@@ -4767,7 +4767,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       BX_LOG_WARN("range export from %s failed: %s; re-encoding the range", id.c_str(), error.c_str());
       error.clear();
       if (!reencode_range()) {
-        DeleteFileA(staged.c_str());
+        fs::remove_file(staged);
         remove_audio_layout(staged);
         BX_LOG_WARN("range export from %s could not be re-encoded: %s", id.c_str(), error.c_str());
         return Json::object();
@@ -4779,7 +4779,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
                   verified.reason.c_str());
       error.clear();
       if (!reencode_range()) {
-        DeleteFileA(staged.c_str());
+        fs::remove_file(staged);
         remove_audio_layout(staged);
         BX_LOG_WARN("range export from %s could not be re-encoded: %s", id.c_str(), error.c_str());
         return Json::object();
@@ -4787,7 +4787,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       verified = check_clip_file(staged);
     }
     if (!verified.ok) {
-      DeleteFileA(staged.c_str());
+      fs::remove_file(staged);
       remove_audio_layout(staged);
       error = "the exported clip did not verify: " + verified.reason;
       BX_LOG_WARN("%s (file: %s)", error.c_str(), staged.c_str());
@@ -4812,7 +4812,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     const bx::SavePublishResult published = bx::publish_staged_clip(
         staged, [&] { return claim_save_path(clips_dir + fs::kSep + timeline_save_folder(entry), stem, extension, name_claim); },
         [](const std::string& from, const std::string& to, unsigned long* move_error) {
-          if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+          if (fs::move_file(from, to, fs::Move::keep)) return true;
           if (move_error) *move_error = GetLastError();
           return false;
         });
@@ -5176,7 +5176,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     const std::string key = sound_event_key(event);
     const std::string stem = sound_leaf_stem(path);
     const std::string directory = sounds_directory(data_root_);
-    CreateDirectoryW(wide_path(directory).c_str(), nullptr);
+    fs::make_dir(directory);
     std::string leaf;
     std::string final_path;
     bool written = false;
@@ -5189,17 +5189,17 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       leaf = key + "-" + stem + "-" + suffix + ".wav";
       final_path = directory + fs::kSep + leaf;
       const std::string temp_path = final_path + ".tmp";
-      if (GetFileAttributesW(wide_path(final_path).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+      if (fs::exists(final_path)) continue;
       if (!write_bytes_file(wide_path(temp_path), wav)) {
-        DeleteFileW(wide_path(temp_path).c_str());
+        fs::remove_file(temp_path);
         error = "The sound could not be saved.";
         return Json::object();
       }
-      if (MoveFileExW(wide_path(temp_path).c_str(), wide_path(final_path).c_str(), MOVEFILE_WRITE_THROUGH)) {
+      if (fs::move_file(temp_path, final_path, fs::Move::keep)) {
         written = true;
       } else {
         const DWORD move_error = GetLastError();
-        DeleteFileW(wide_path(temp_path).c_str());
+        fs::remove_file(temp_path);
         if (move_error != ERROR_FILE_EXISTS && move_error != ERROR_ALREADY_EXISTS) {
           error = "The sound could not be saved.";
           return Json::object();
@@ -5224,7 +5224,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       applied = apply_patch(patch, error);
     }
     if (!error.empty()) {
-      DeleteFileW(wide_path(final_path).c_str());
+      fs::remove_file(final_path);
       return Json::object();
     }
     if (!previous.empty() && previous != leaf && sound_leaf_valid(previous)) delete_sound_leaf(data_root_, previous);
@@ -5787,7 +5787,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     std::string verify_error;
     if (!update_pending_verify(pending, verify_error)) {
       error = verify_error.empty() ? "the downloaded update did not check out" : verify_error;
-      DeleteFileA(pending.setup.c_str());
+      fs::remove_file(pending.setup);
       update_pending_clear(data_root_);
       set_update_state("failed", error + ". Try again to download it again.");
       return Json::object();
@@ -5812,7 +5812,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     // A folder that does not exist yet (Recordings is made by the first recording) is created first: ShellExecute on a
     // missing path opens Explorer on the engine's own working directory instead.
     const auto open_made = [](const std::string& path) {
-      CreateDirectoryA(path.c_str(), nullptr);
+      fs::make_dir(path);
       open_folder(path);
     };
     if (kind == "clips") open_made(config_.clips_dir);

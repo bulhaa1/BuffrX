@@ -303,8 +303,8 @@ bool write_compat_report(const std::string& data_root, const CompatFacts& facts,
     return false;
   }
   // The two files an earlier build wrote: one report is the point now.
-  DeleteFileA((data_root + fs::kSep + "compat-report.json").c_str());
-  DeleteFileA((data_root + fs::kSep + "compat-report.txt").c_str());
+  fs::remove_file(data_root + fs::kSep + "compat-report.json");
+  fs::remove_file(data_root + fs::kSep + "compat-report.txt");
   return true;
 }
 

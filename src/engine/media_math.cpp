@@ -460,17 +460,19 @@ bool join_audio_overlapped(int64_t pts, int64_t duration, int64_t written_end) {
 }
 
 std::vector<std::string> video_encoder_candidates(const std::string& source_codec, bool held) {
+#ifdef _WIN32
+  constexpr const char* kVendors[] = {"_nvenc", "_amf", "_d3d12va", "_mf"};
+#else
+  constexpr const char* kVendors[] = {"_nvenc", "_vaapi"};
+#endif
   std::vector<std::string> candidates;
   // A share fit is an H.264 file: that is what a Discord player takes without a thought.
-  if (!held) {
-    if (source_codec == "av1") candidates = {"av1_nvenc", "av1_amf", "av1_d3d12va", "av1_mf"};
-    else if (source_codec == "hevc") candidates = {"hevc_nvenc", "hevc_amf", "hevc_d3d12va", "hevc_mf"};
-    else if (source_codec == "h264") candidates = {"h264_nvenc", "h264_amf", "h264_d3d12va", "h264_mf"};
+  if (!held && (source_codec == "av1" || source_codec == "hevc")) {
+    for (const char* vendor : kVendors) candidates.push_back(source_codec + vendor);
   }
   // The floor every machine can reach, in vendor order, so a codec with no encoder of its own still saves.
-  for (const char* h264 : {"h264_nvenc", "h264_amf", "h264_d3d12va", "h264_mf", "libx264"}) {
-    if (std::find(candidates.begin(), candidates.end(), h264) == candidates.end()) candidates.emplace_back(h264);
-  }
+  for (const char* vendor : kVendors) candidates.push_back(std::string("h264") + vendor);
+  candidates.emplace_back("libx264");
   return candidates;
 }
 

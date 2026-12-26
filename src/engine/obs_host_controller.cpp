@@ -1,7 +1,5 @@
 // The host's side of the dynamic encoder controller (plan 008, encoder_controller.h): the level table for the encoder that runs, the readings the
 // controller is fed, the move itself (ObsHost::swap_encoder), what a move says to the person, and what the machine remembers between runs.
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -78,7 +76,7 @@ void ObsHost::controller_prepare() {
   int start = 0;
   if (!governor_disabled_ && !speed_check_mode_) start = capacity_read_step(capacity_path_, controller_key_);
   start = std::clamp(start, 0, std::max(0, static_cast<int>(controller_levels_.size()) - 1));
-  buffrx::controller_start(controller_, controller_levels_.size(), start, GetTickCount(), kControllerStartGraceMs);
+  buffrx::controller_start(controller_, controller_levels_.size(), start, tick_ms(), kControllerStartGraceMs);
   controller_remembered_ = start;
   controller_pending_move_ = -1;
   if (start > 0) BX_LOG_NOTE("this PC held level %d (%s) for %s last time: starting there", start,
@@ -98,7 +96,7 @@ void ObsHost::controller_prepare() {
     governor_step_ = 0;
     frame_divisor_ = 1;
     if (build_video_encoder(encoder_id_, effective_config(), error)) {
-      buffrx::controller_start(controller_, controller_levels_.size(), 0, GetTickCount(), kControllerStartGraceMs);
+      buffrx::controller_start(controller_, controller_levels_.size(), 0, tick_ms(), kControllerStartGraceMs);
       controller_remembered_ = 0;
     }
   }
@@ -145,7 +143,7 @@ void ObsHost::controller_tick(uint32_t now_ms) {
     if (!looked) {
       looked = true;
       char text[512] = {0};
-      if (GetEnvironmentVariableA("BUFFRX_TEST_ENCODER_RATIO", text, sizeof(text)) > 0 && text[0] == '@') std::snprintf(path, sizeof(path), "%s", text + 1);
+      if (read_env("BUFFRX_TEST_ENCODER_RATIO", text, sizeof(text)) > 0 && text[0] == '@') std::snprintf(path, sizeof(path), "%s", text + 1);
     }
     if (path[0]) {
       static double faked = 0.0;
@@ -200,7 +198,7 @@ bool ObsHost::apply_controller_move(std::string& error) {
   const int from = controller_.level;
   const buffrx::EncoderLevel& target = controller_levels_[static_cast<size_t>(to)];
   const buffrx::EncoderLevel& previous = controller_levels_[static_cast<size_t>(from)];
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   const bool ok = swap_encoder(target.effort, target.divisor, error);
   if (!ok) {
     // A vendor whose encoder will not take a divisor has no frame-rate levels: the table is made again without them, and the run goes on from here.
@@ -243,7 +241,7 @@ void ObsHost::controller_reset() {
   controller_remembered_ = 0;
   if (controller_.level != 0 && video_encoder_ && !controller_levels_.empty()) {
     controller_pending_move_ = 0;
-    controller_pending_since_ = GetTickCount();
+    controller_pending_since_ = tick_ms();
     controller_pending_reason_ = "full speed asked for";
     controller_move_due_ = true;
   }

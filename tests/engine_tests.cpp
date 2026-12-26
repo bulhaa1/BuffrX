@@ -3633,12 +3633,17 @@ void test_media_math() {
       check(std::none_of(names.begin(), names.end(), [](const std::string& name) { return name.ends_with("_qsv"); }),
             "no encoder is named that this FFmpeg does not have");
       check(!names.empty() && names.back() == "libx264", "every chain ends in the processor's encoder");
-      check(std::find(names.begin(), names.end(), "h264_d3d12va") != names.end(),
-            "H.264 has the vendor-neutral card encoder");
-      check(std::find(names.begin(), names.end(), "h264_mf") != names.end(),
-            "H.264 has the Media Foundation card encoder");
+#ifdef _WIN32
+      const char* const any_card[] = {"h264_d3d12va", "h264_mf"};
+#else
+      const char* const any_card[] = {"h264_vaapi"};
+#endif
+      for (const char* name : any_card) {
+        check(std::find(names.begin(), names.end(), name) != names.end(), "H.264 has the vendor-neutral card encoders");
+      }
     }
   }
+#ifdef _WIN32
   check(bx::video_encoder_candidates("hevc", false).at(2) == "hevc_d3d12va",
         "an HEVC clip tries the vendor-neutral card encoder after the vendors' own");
   check(bx::video_encoder_candidates("hevc", false).at(3) == "hevc_mf",
@@ -3649,6 +3654,11 @@ void test_media_math() {
         "and Media Foundation keeps the clip AV1 where it has a hardware encoder");
   check(bx::video_encoder_candidates("h264", false).at(2) == "h264_d3d12va",
         "H.264 prefers the vendor-neutral card encoder over the processor");
+#else
+  check(bx::video_encoder_candidates("hevc", false).at(1) == "hevc_vaapi" &&
+            bx::video_encoder_candidates("av1", false).at(1) == "av1_vaapi",
+        "a clip keeps its codec on an AMD or Intel card too");
+#endif
   check(bx::video_encoder_candidates("hevc", true).front() == "h264_nvenc", "a share fit of an HEVC clip is still H.264");
   check(bx::amf_av1_size(1920, 1080) == std::make_pair(1920, 1080), "1080p is left alone");
   check(bx::amf_av1_size(2560, 1440) == std::make_pair(2560, 1440), "1440p is whole blocks already");
@@ -6933,6 +6943,18 @@ void test_file_finality() {
   check(!bx::file_writer_closed(path), "a file some writer still holds is not final");
   writer.release();
   check(bx::file_writer_closed(path), "a file nobody holds any more is final");
+  {
+    std::FILE* more = std::fopen(path.c_str(), "ab");
+    bx::fs::SharedReader reader(path);
+    char bytes[64];
+    const int64_t before = reader.size();
+    while (reader.read(bytes, sizeof(bytes)) > 0) {
+    }
+    check(reader.ok() && reader.read(bytes, sizeof(bytes)) == 0, "a reader waits at the end of a file still being written");
+    std::fputs("more", more);
+    std::fclose(more);
+    check(reader.size() == before + 4 && reader.read(bytes, sizeof(bytes)) == 4, "and reads on when the writer adds to it");
+  }
   check(!bx::file_writer_closed(temp_directory() + here("\\finality\\missing.bin")), "a missing file is not final");
 }
 
@@ -12588,7 +12610,7 @@ void test_hook_fallback_policy() {
   // The clock belongs to an attached source: an idle engine (sources released) keeps the last attach's clock and must not fall
   // back, or record a miss, on the first tick after the release. Checked on the text before the clock is read.
   const size_t fallback_at = host.find("void ObsHost::check_game_fallback() {");
-  const size_t fallback_clock = host.find("const uint32_t now = GetTickCount();", fallback_at);
+  const size_t fallback_clock = host.find("const uint32_t now = tick_ms();", fallback_at);
   check(fallback_at != std::string::npos && fallback_clock != std::string::npos &&
             host.substr(fallback_at, fallback_clock - fallback_at).find("if (!capture_item_) return;") != std::string::npos,
         "the fallback runs only for an attached source, so an idle engine never falls back on a stale clock");
@@ -12632,7 +12654,7 @@ void test_capture_update_in_place() {
             host.find("rebuilding outputs.\";\r\n    return refuse();") != std::string::npos,
         "a settings change refused while recording or saving puts the Auto HDR verdict back");
   const size_t verdict_kept = host.find("const bool auto_failed_before = hdr_auto_failed_;");
-  check(verdict_kept != std::string::npos && verdict_kept < host.find("refresh_hdr_auto_screen(config, GetTickCount());"),
+  check(verdict_kept != std::string::npos && verdict_kept < host.find("refresh_hdr_auto_screen(config, tick_ms());"),
         "the Auto HDR verdict is kept before the asked settings can clear it");
 }
 
