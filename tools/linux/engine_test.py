@@ -6,7 +6,7 @@
 It uses its own data folder, socket and clips folder and no microphone. The picture is whatever the desktop shows, so it wants a
 desktop that moves (CI: Xvfb with glxgears). Exits 0 when every line says ok.
 """
-import json, os, pathlib, shutil, signal, socket, struct, subprocess, sys, time
+import json, os, pathlib, select, shutil, signal, socket, struct, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 failures = []
@@ -43,6 +43,14 @@ class Client:
             reply = json.loads(self.read(struct.unpack("<I", self.read(4))[0]))
             if reply.get("id") == self.last_id and "event" not in reply:
                 return reply
+
+
+    def rest(self, seconds):
+        """Waits, and reads the events meanwhile: the engine drops a client that stops reading."""
+        limit = time.monotonic() + seconds
+        while (left := limit - time.monotonic()) > 0:
+            if select.select([self.socket], [], [], left)[0]:
+                self.read(struct.unpack("<I", self.read(4))[0])
 
 
 def wait(seconds, ready):
@@ -135,15 +143,18 @@ def main():
         check(status.get("buffer_state") == "on", "the buffer runs", f"{status.get('buffer_state')} {status.get('encoder')} {status.get('last_error')}")
         displays = ask("sources.displays")
         check(displays.get("ok") and displays.get("data"), "displays are listed", json.dumps(displays.get("data"))[:200])
-        for command in ("sources.windows", "devices.list", "encoder.properties", "clips.list", "storage.usage", "hotkeys.get", "game.state"):
+        windows = ask("sources.windows")
+        gears = next((w for w in windows.get("data") or [] if w["exe"] == "glxgears"), None)
+        check(gears, "open windows are listed", json.dumps(windows.get("data"))[:300])
+        for command in ("devices.list", "encoder.properties", "clips.list", "storage.usage", "hotkeys.get", "game.state"):
             reply = ask(command)
             check(reply.get("ok"), command, str(reply.get("error", ""))[:120])
 
-        time.sleep(8)
+        client.rest(8)
         known = set(clips.rglob("*"))
         reply = ask("buffer.save", {"seconds": 5})
         clip = wait(30, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
-        time.sleep(3)
+        client.rest(3)
         kinds, length = streams(clip) if clip else ({}, 0)
         moving = pictures(clip) if clip else 0
         check("video" in kinds and 4 <= length <= 8, "a clip is saved", f"{length:.1f} s {kinds.get('video')} {reply.get('error', '')}")
@@ -151,10 +162,10 @@ def main():
 
         known = set(clips.rglob("*"))
         reply = ask("recording.start")
-        time.sleep(6)
+        client.rest(6)
         stopped = ask("recording.stop")
         film = wait(20, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
-        time.sleep(3)
+        client.rest(3)
         kinds, length = streams(film) if film else ({}, 0)
         check("video" in kinds and 4 <= length <= 9, "a recording is saved", f"{length:.1f} s {reply.get('error', '')} {stopped.get('error', '')}")
 
@@ -162,6 +173,34 @@ def main():
         reply = ask("screenshot.take")
         shot = wait(15, lambda: new_file(clips, known, ".png")) if reply.get("ok") else None
         check(shot and shot.read_bytes()[:4] == b"\x89PNG", "a screenshot is saved", str(reply.get("error", "")))
+
+        # One window by itself, then a game that fills the screen and is found without being asked for.
+        def picture_of(what, expected):
+            seen = wait(20, lambda: (s := ask("status.get")["data"]).get("capture_ready") and expected in json.dumps(s) and s)
+            client.rest(7)
+            known = set(clips.rglob("*"))
+            reply = ask("buffer.save", {"seconds": 4})
+            clip = wait(30, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
+            client.rest(3)
+            moving = pictures(clip) if clip else 0
+            check(seen and moving > 45, what, f"{moving} pictures, {clip and clip.relative_to(clips)} {reply.get('error', '')}")
+            return clip
+
+        if gears:
+            reply = ask("capture.set", {"mode": "window", "window_id": gears["id"], "window_name": gears["name"]})
+            check(reply.get("ok"), "a window is chosen", str(reply.get("error", "")))
+            picture_of("one window is captured", "window")
+            ask("capture.set", {"mode": "display"})
+            game = out / "test-game"
+            shutil.copy(shutil.which("glxgears"), game)
+            players.append(subprocess.Popen([str(game), "-fullscreen"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            ask("config.set", {"auto_game_capture": True})
+            clip = picture_of("a game is found and captured", "test-game")
+            check(clip and "gears" in str(clip.relative_to(clips)).lower(), "its clip is in its own folder", str(clip))
+            players.pop().kill()
+            ask("config.set", {"auto_game_capture": False})
+            back = wait(20, lambda: ask("config.get")["data"]["capture_mode"] == "display")
+            check(back, "the screen is captured again when it closes")
 
         # Two programs play; only one is chosen, and only it may be in the clip.
         paplay = shutil.which("paplay")
@@ -171,18 +210,17 @@ def main():
                 shutil.copy(paplay, program)
                 subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", f"sine=frequency={pitch}:sample_rate=48000:duration=60", "-ac", "2", str(sound)])
                 players.append(subprocess.Popen([str(program), str(sound)]))
-            time.sleep(2)
+            client.rest(2)
             sessions = ask("audio.sessions")
             check("tone-wanted" in json.dumps(sessions), "programs with sound are listed", json.dumps(sessions.get("data"))[:300])
-            source = dict(id="app-1", kind="app", device_id="", exe="tone-wanted", window="", name="tone-wanted", enabled=True, muted=False,
-                          volume=1.0, threshold_db=-60, track=-1)
-            reply = ask("config.set", {"mixer_enabled": True, "audio_sources": [source]})
+            app = dict(window="", exe="tone-wanted", title="tone-wanted", kind="", track=-1, volume=1.0, muted=False)
+            reply = ask("audio.set", {"audio_capture_mode": "apps", "apps": [app]})
             check(reply.get("ok"), "one program is chosen for the sound", str(reply.get("error", "")))
-            time.sleep(12)
+            client.rest(12)
             known = set(clips.rglob("*"))
             reply = ask("buffer.save", {"seconds": 5})
             clip = wait(30, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
-            time.sleep(3)
+            client.rest(3)
             level = loudness(clip) if clip else -99
             check(level > -30, "the clip has that program's sound", f"{level} dB")
             if clip:

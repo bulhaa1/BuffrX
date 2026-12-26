@@ -109,7 +109,7 @@ int record(const std::string& prefix, const std::string& output, const std::stri
                            "linux-pipewire", "linux-pulseaudio"}) {
     obs_module_t* module = nullptr;
     const std::string binary = prefix + "/lib/obs-modules/core/" + name + ".so";
-    const std::string data = prefix + "/share/obs/obs-plugins/" + name + "/";
+    const std::string data = prefix + "/share/obs/obs-modules/core/" + name + "/";
     const int code = obs_open_module(&module, binary.c_str(), data.c_str());
     // A module may decline on a machine without its hardware; one that cannot be opened is a broken build.
     if (code != MODULE_SUCCESS) return failed(std::string(name) + " could not be opened: " + std::to_string(code));

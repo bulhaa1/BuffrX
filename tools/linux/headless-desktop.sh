@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs a command on a desktop nobody sees: an X server with something moving on it, a session bus and PipeWire with one output.
+# Runs a command on a desktop nobody sees: an X server with a window manager and something moving on it, a session bus and PipeWire with one output.
 #
 #   tools/linux/headless-desktop.sh <command> [arguments]
 set -euo pipefail
@@ -20,6 +20,8 @@ pipewire-pulse & jobs+=($!)
 for _ in $(seq 40); do pactl info >/dev/null 2>&1 && break; sleep 0.25; done
 pactl load-module module-null-sink sink_name=buffrx_test sink_properties=device.description=Test >/dev/null
 pactl set-default-sink buffrx_test
+openbox >/dev/null 2>&1 & jobs+=($!)
+sleep 1
 glxgears -geometry 900x600+100+50 >/dev/null 2>&1 & jobs+=($!)
 sleep 1
 "$@"

@@ -32,7 +32,7 @@ inline constexpr const char* kShareHelperName = "buffrx-share";
 inline std::string runtime_core_data(const std::string& root) { return root + "/share/obs/libobs/"; }
 inline std::string runtime_graphics_module(const std::string& root) { return root + "/lib/libobs-opengl.so"; }
 inline std::string runtime_module_file(const std::string& root, const std::string& name) { return root + "/lib/obs-modules/core/" + name + ".so"; }
-inline std::string runtime_module_data(const std::string& root, const std::string& name) { return root + "/share/obs/obs-plugins/" + name + "/"; }
+inline std::string runtime_module_data(const std::string& root, const std::string& name) { return root + "/share/obs/obs-modules/core/" + name + "/"; }
 // Both captures are optional: a Wayland desktop needs the PipeWire one, an X11 desktop the other.
 inline std::vector<RuntimeModule> runtime_modules() {
   return {{"linux-pipewire", false}, {"linux-capture", false}, {"linux-pulseaudio", true}, {"obs-ffmpeg", true}, {"obs-nvenc", false},
