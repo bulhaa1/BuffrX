@@ -55,6 +55,8 @@ class X11Keys final : public GlobalKeys {
       held_.push_back(Held{code, modifiers, binding.action});
     }
     settled_(std::move(settled));
+    // A press that came in between the questions above is in xcb's own queue, where the descriptor does not show it.
+    if (alive && watch_) on_ready(0, G_IO_IN, this);
   }
 
   void let_go() override {

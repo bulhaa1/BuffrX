@@ -143,9 +143,8 @@ static std::string source_root() {
 #include "../src/engine/export_job_json.h"
 #include "../src/engine/stitch_plan.h"
 #include "../src/engine/platform.h"
-#ifdef _WIN32
 #include "../src/engine/platform_window.h"
-#endif
+#include "../src/engine/tray_menu.h"
 #include "../src/engine/hotkey_chord.h"
 #include "../src/engine/protocol_commands.h"
 #include "../src/engine/rec_mark_math.h"
@@ -2387,6 +2386,30 @@ void test_gamepad_triggers() {
     for (const char* action : {"save_replay", "quick_clip", "screenshot", "toggle_record", "toggle_ui", "view_clip", "add_marker"})
       check(!bx::action_switch(action).empty() && bx::switch_action(bx::action_switch(action)) == action, "each action has a command line of its own");
     check(bx::switch_action("--show").empty() && bx::action_switch("quit").empty(), "and nothing else has");
+  }
+  {
+    // The tray menu, the same rows on every system (tray_menu.h).
+    bx::TrayMenuState state;
+    const auto row = [&](const std::string& text) {
+      for (const bx::TrayRow& one : bx::tray_rows(state))
+        if (one.text == text) return one;
+      return bx::TrayRow{-1, bx::TrayRow::item, "", "", false, false, false};
+    };
+    state.quick_seconds = 0;
+    check(row("BuffrX").right == "Buffer off" && !row("Buffer").checked && row("Record").command == bx::PlatformWindow::kMenuToggleRecording,
+          "an engine at rest has a menu that says so");
+    for (const bx::TrayRow& one : bx::tray_rows(state)) check(one.text.rfind("Quick clip", 0) != 0, "no quick clip longer than the buffer is offered");
+    state.buffer_state = "waiting";
+    state.quick_seconds = 15;
+    check(row("BuffrX").right == "Waiting for a game" && row("Buffer").checked && row("Quick clip \xC2\xB7 15s").command == bx::PlatformWindow::kMenuQuickClip,
+          "a buffer that waits for a game is on");
+    state.recording = true;
+    state.running_seconds = 65.9;
+    check(row("BuffrX").right == "Rec 1:05" && row("BuffrX").hot && row("Stop recording").right == "1:05" && row("Record").command == -1,
+          "a recording shows its clock and how to stop it");
+    std::vector<uint32_t> icon(32 * 32, 0);
+    bx::lay_tray_dot(icon.data(), 32, bx::tray_dot_color(2));
+    check(icon[23 * 32 + 23] == 0xFFFF3B4Au && icon[0] == 0 && icon[10 * 32 + 10] == 0, "the dot sits in the lower right corner and covers no more");
   }
   {
     // The kernel's controller events in XInput's terms (platform/linux/pad_events.h).

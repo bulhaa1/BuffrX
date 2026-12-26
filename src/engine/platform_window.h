@@ -112,7 +112,7 @@ private:
   // The themed tray menu: owner-drawn, so its colours are the theme's. The entries live here while the menu is up.
   struct MenuEntry {
     int command = 0;
-    int kind = 0;  // 0 item, 1 separator, 2 header, 3 switch
+    int kind = 0;  // TrayRow::Kind
     std::wstring text, right;
     bool checked = false, live = false, hot = false;  // live: the red square; hot: the right-hand text is in the recording colour
   };
@@ -121,7 +121,6 @@ private:
   };
   void measure_menu_item(MEASUREITEMSTRUCT* item);
   void draw_menu_item(DRAWITEMSTRUCT* item);
-  std::string chord_of(const std::string& action) const;
   std::vector<MenuEntry> menu_entries_;
   MenuPalette menu_colors_;
   HFONT menu_font_ = nullptr, menu_bold_ = nullptr;

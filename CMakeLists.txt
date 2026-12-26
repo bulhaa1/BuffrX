@@ -67,7 +67,7 @@ else()
   list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
   set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image hook_files machine_facts media_card pad_reader play_sound
     process_audio_worker rec_mark sleep_patch toast
-    desktop desktop_bus graphics_display hotkeys picked_screens platform_window pulse pulse_streams ui_host)
+    desktop desktop_bus graphics_display hotkeys picked_screens platform_window pulse pulse_streams tray ui_host)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
 endif()

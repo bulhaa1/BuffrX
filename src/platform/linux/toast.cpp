@@ -84,10 +84,10 @@ void Toast::show(ToastKind kind, const std::string& title, const std::string& de
   g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(through ? 2 : 1));
   g_variant_builder_add(&hints, "{sv}", "transient", g_variant_new_boolean(kind != ToastKind::warning));  // not kept in the list
   g_variant_builder_add(&hints, "{sv}", "suppress-sound", g_variant_new_boolean(TRUE));                   // it has its own
-  g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string("buffrx"));
+  g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string(kDesktopId));
   const gint32 hold_ms = compact ? 1200 : kind == ToastKind::update ? 6000 : kind == ToastKind::warning ? 3400 : 1900;  // as on Windows
   g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
-                         g_variant_new("(susssasa{sv}i)", "BuffrX", g_shown.load(), "buffrx", title.c_str(), detail.c_str(), &actions,
+                         g_variant_new("(susssasa{sv}i)", "BuffrX", g_shown.load(), kDesktopId, title.c_str(), detail.c_str(), &actions,
                                        &hints, hold_ms),
                          G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, on_shown, nullptr);
 }

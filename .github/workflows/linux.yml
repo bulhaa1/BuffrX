@@ -51,7 +51,7 @@ jobs:
           libx11-xcb-dev libxcb-composite0-dev libxcb-randr0-dev libxcb-res0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev
           libxcb-xinput-dev libxkbcommon-dev nasm ninja-build patchelf pkg-config uthash-dev uuid-dev zlib1g-dev
           libegl-mesa0 libgl1-mesa-dri xauth xvfb
-          dbus mesa-utils openbox pipewire pipewire-pulse pulseaudio-utils wireplumber xdotool
+          dbus mesa-utils openbox pipewire pipewire-pulse pulseaudio-utils python3-gi wireplumber xdotool
       - id: cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:

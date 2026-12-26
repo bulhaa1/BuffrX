@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "platform_window.h"
+#include "tray_menu.h"
 
 #include <thread>
 
@@ -444,7 +445,7 @@ namespace {
 
 // `base` with a dot in its lower right corner: the icon's own pixels read back, the dot laid over them with a dark rim so it
 // shows on any taskbar, and a new icon made from the result. Null if anything fails (the plain icon then stays).
-HICON icon_with_dot(HICON base, COLORREF color) {
+HICON icon_with_dot(HICON base, uint32_t rgb) {
   ICONINFO info{};
   if (!GetIconInfo(base, &info)) return nullptr;
   BITMAP bitmap{};
@@ -464,16 +465,7 @@ HICON icon_with_dot(HICON base, COLORREF color) {
     const int rows = GetDIBits(dc, info.hbmColor, 0, static_cast<UINT>(size), pixels.data(), &header, DIB_RGB_COLORS);
     ReleaseDC(nullptr, dc);
     if (rows == size) {
-      const float radius = size * 0.26f;
-      const float cx = size - radius - 0.5f, cy = size - radius - 0.5f;
-      const uint32_t dot = 0xFF000000u | (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
-      for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-          const float distance = std::sqrt((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
-          uint32_t& pixel = pixels[static_cast<size_t>(y) * size + x];
-          if (distance <= radius + 1.2f) pixel = distance <= radius ? dot : 0xFF0B0C0Du;  // the dot, then its rim
-        }
-      }
+      lay_tray_dot(pixels.data(), size, rgb);
       HBITMAP color_bitmap = CreateBitmap(size, size, 1, 32, pixels.data());
       ICONINFO made{};
       made.fIcon = TRUE;
@@ -495,7 +487,7 @@ void PlatformWindow::set_tray_activity(int level) {
   tray_level_ = level;
   if (!tray_added_ || !tray_base_icon_) return;
   HICON next = tray_base_icon_;
-  HICON dotted = level == 0 ? nullptr : icon_with_dot(tray_base_icon_, level == 2 ? RGB(0xff, 0x3b, 0x4a) : RGB(0x3d, 0xd6, 0x6b));
+  HICON dotted = level == 0 ? nullptr : icon_with_dot(tray_base_icon_, tray_dot_color(level));
   if (dotted) next = dotted;
   NOTIFYICONDATAW data{};
   data.cbSize = sizeof(data);
@@ -523,14 +515,6 @@ void PlatformWindow::set_tray_state(const TrayMenuState& state) {
   tray_state_ = state;
 }
 
-std::string PlatformWindow::chord_of(const std::string& action) const {
-  std::lock_guard<std::mutex> lock(bindings_mutex_);
-  for (const HotkeyBinding& binding : bindings_) {
-    if (binding.action == action && binding.valid) return binding.chord;
-  }
-  return std::string();
-}
-
 namespace {
 
 COLORREF colorref(uint32_t rgb) { return RGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff); }
@@ -538,13 +522,6 @@ COLORREF colorref(uint32_t rgb) { return RGB((rgb >> 16) & 0xff, (rgb >> 8) & 0x
 std::wstring upper(std::wstring text) {
   if (!text.empty()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
   return text;
-}
-
-std::wstring clock_text(double seconds) {
-  const int total = static_cast<int>(seconds < 0 ? 0 : seconds);
-  wchar_t buffer[24];
-  swprintf(buffer, 24, L"%d:%02d", total / 60, total % 60);
-  return buffer;
 }
 
 }  // namespace
@@ -558,7 +535,6 @@ void PlatformWindow::show_tray_menu() {
     std::lock_guard<std::mutex> lock(tray_state_mutex_);
     state = tray_state_;
   }
-  const bool running = state.recording;
   const ThemeColors& theme = theme_colors(state.theme);
   menu_colors_ = {colorref(theme.ground), colorref(theme.tile), colorref(theme.raised), colorref(theme.line), colorref(theme.fg),
                   colorref(theme.muted),  colorref(theme.acc),  colorref(theme.on),     colorref(theme.rec)};
@@ -581,49 +557,18 @@ void PlatformWindow::show_tray_menu() {
   menu_bold_ = CreateFontW(-scaled(12), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"JetBrains Mono NL");
 
-  const auto entry = [&](int command, const std::string& text, const std::string& action = std::string(), int kind = 0) {
-    MenuEntry e;
-    e.command = command;
-    e.kind = kind;
-    e.text = upper(wide_path(text));
-    if (!action.empty()) e.right = upper(wide_path(chord_of(action)));
-    return e;
-  };
-  const auto separator = [&] {
-    MenuEntry e;
-    e.kind = 1;
-    return e;
-  };
   menu_entries_.clear();
-  MenuEntry header = entry(0, "BuffrX", "", 2);
-  header.right = running ? L"REC " + clock_text(state.running_seconds)
-                         : upper(wide_path(state.buffer_state == "on" ? "buffer on" : state.buffer_state == "off" ? "buffer off" : state.buffer_state == "waiting" ? "waiting for a game" : state.buffer_state));
-  header.hot = running;
-  menu_entries_.push_back(header);
-  menu_entries_.push_back(entry(kMenuOpenUi, "Expand BuffrX"));
-  menu_entries_.push_back(entry(kMenuOpenEditor, "Open editor"));
-  menu_entries_.push_back(separator());
-  menu_entries_.push_back(entry(kMenuSaveClip, "Save clip"));
-  // No row at all when the buffer is too short for the shortest quick clip: a length it cannot keep would be a lie.
-  if (state.quick_seconds > 0) {
-    menu_entries_.push_back(entry(kMenuQuickClip, "Quick clip \xC2\xB7 " + std::to_string(state.quick_seconds) + "s"));
+  for (const TrayRow& row : tray_rows(state)) {
+    MenuEntry e;
+    e.command = row.command;
+    e.kind = row.kind;
+    e.text = upper(wide_path(row.text));
+    e.right = upper(wide_path(row.right));
+    e.checked = row.checked;
+    e.live = row.live;
+    e.hot = row.hot;
+    menu_entries_.push_back(e);
   }
-  menu_entries_.push_back(entry(kMenuScreenshot, "Screenshot"));
-  MenuEntry record = entry(kMenuToggleRecording, running ? "Stop recording" : "Record");
-  record.live = true;  // the red square
-  if (running) {
-    record.right = clock_text(state.running_seconds);
-    record.hot = true;
-  }
-  menu_entries_.push_back(record);
-  menu_entries_.push_back(entry(kMenuTimeline, "Timeline"));
-  menu_entries_.push_back(separator());
-  MenuEntry buffer = entry(kMenuToggleBuffer, "Buffer", "", 3);
-  buffer.checked = state.buffer_state == "on" || state.buffer_state == "starting" || state.buffer_state == "waiting";
-  menu_entries_.push_back(buffer);
-  menu_entries_.push_back(separator());
-  menu_entries_.push_back(entry(kMenuOpenClipsFolder, "Open clips folder"));
-  menu_entries_.push_back(entry(kMenuQuit, "Quit"));
 
   // The widest line sets the menu's width.
   HDC dc = GetDC(window_);
@@ -650,7 +595,7 @@ void PlatformWindow::show_tray_menu() {
   for (size_t i = 0; i < menu_entries_.size(); ++i) {
     const MenuEntry& e = menu_entries_[i];
     UINT flags = MF_OWNERDRAW;
-    if (e.kind == 1 || e.kind == 2) flags |= MF_GRAYED;  // a header and a seam are not for choosing
+    if (e.kind == TrayRow::separator || e.kind == TrayRow::header) flags |= MF_GRAYED;  // a header and a seam are not for choosing
     AppendMenuW(menu, flags, static_cast<UINT_PTR>(e.command), reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(i)));
   }
   POINT cursor{};
@@ -674,7 +619,7 @@ void PlatformWindow::measure_menu_item(MEASUREITEMSTRUCT* item) {
   const int kind = index < menu_entries_.size() ? menu_entries_[index].kind : 0;
   const auto scaled = [&](int value) { return static_cast<UINT>(MulDiv(value, menu_dpi_, 96)); };
   item->itemWidth = static_cast<UINT>(menu_width_);
-  item->itemHeight = kind == 1 ? scaled(7) : kind == 2 ? scaled(28) : scaled(25);
+  item->itemHeight = kind == TrayRow::separator ? scaled(7) : kind == TrayRow::header ? scaled(28) : scaled(25);
 }
 
 void PlatformWindow::draw_menu_item(DRAWITEMSTRUCT* item) {
@@ -685,19 +630,19 @@ void PlatformWindow::draw_menu_item(DRAWITEMSTRUCT* item) {
   const auto scaled = [&](int value) { return MulDiv(value, menu_dpi_, 96); };
   const HDC dc = item->hDC;
   const RECT r = item->rcItem;
-  const bool selected = (item->itemState & ODS_SELECTED) != 0 && e.kind != 1 && e.kind != 2;
+  const bool selected = (item->itemState & ODS_SELECTED) != 0 && e.kind != TrayRow::separator && e.kind != TrayRow::header;
   const auto fill = [&](const RECT& area, COLORREF color) {
     HBRUSH brush = CreateSolidBrush(color);
     FillRect(dc, &area, brush);
     DeleteObject(brush);
   };
-  fill(r, selected ? c.acc : e.kind == 2 ? c.ground : c.tile);
-  if (e.kind == 1) {
+  fill(r, selected ? c.acc : e.kind == TrayRow::header ? c.ground : c.tile);
+  if (e.kind == TrayRow::separator) {
     const int mid = r.top + (r.bottom - r.top) / 2;
     fill(RECT{r.left + scaled(12), mid, r.right - scaled(12), mid + 1}, c.line);
     return;
   }
-  if (e.kind == 2) fill(RECT{r.left, r.bottom - 1, r.right, r.bottom}, c.line);
+  if (e.kind == TrayRow::header) fill(RECT{r.left, r.bottom - 1, r.right, r.bottom}, c.line);
   SetBkMode(dc, TRANSPARENT);
   const COLORREF text_color = selected ? c.on : c.fg;
   const COLORREF quiet = selected ? c.on : c.muted;
@@ -706,7 +651,7 @@ void PlatformWindow::draw_menu_item(DRAWITEMSTRUCT* item) {
   const int left_pad = scaled(12);
   const int left = r.left + left_pad;
   const int cy = (r.top + r.bottom) / 2;
-  if (e.kind == 3) {
+  if (e.kind == TrayRow::toggle) {
     if (e.checked) {
       fill(RECT{left, cy - box / 2, left + box, cy + box / 2}, selected ? c.on : c.acc);
     } else {
@@ -724,8 +669,8 @@ void PlatformWindow::draw_menu_item(DRAWITEMSTRUCT* item) {
   } else if (e.kind == 0 && e.live) {
     fill(RECT{r.left + left_pad, cy - box / 2, r.left + left_pad + box, cy + box / 2}, selected ? c.on : c.rec);
   }
-  HGDIOBJ old = SelectObject(dc, e.kind == 2 ? menu_bold_ : menu_font_);
-  RECT text_area{r.left + (e.kind == 2 ? left_pad : scaled(32)), r.top, r.right - scaled(14), r.bottom};
+  HGDIOBJ old = SelectObject(dc, e.kind == TrayRow::header ? menu_bold_ : menu_font_);
+  RECT text_area{r.left + (e.kind == TrayRow::header ? left_pad : scaled(32)), r.top, r.right - scaled(14), r.bottom};
   const UINT flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
   SetTextColor(dc, text_color);
   DrawTextW(dc, e.text.c_str(), static_cast<int>(e.text.size()), &text_area, flags | DT_LEFT);

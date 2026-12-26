@@ -1,5 +1,5 @@
 // The part of the engine the desktop talks to on Linux: the end of the session, sleep, the lock screen, the global hotkeys
-// (hotkeys.h) and the tray icon.
+// (hotkeys.h) and the tray icon (tray.h).
 #include "../../engine/platform_window.h"
 
 #include <gio/gio.h>
@@ -15,6 +15,7 @@
 #include "desktop_bus.h"
 #include "graphics_display.h"
 #include "hotkeys.h"
+#include "tray.h"
 
 namespace bx {
 namespace {
@@ -27,6 +28,7 @@ struct Listener {
 };
 Listener g_listener;  // one PlatformWindow in a process
 std::unique_ptr<GlobalKeys> g_keys;
+std::unique_ptr<TrayIcon> g_tray;
 
 // The session is ending, or somebody asked the engine to stop: accepted saves are written first (kMenuQuitNow).
 gboolean on_end(gpointer) {
@@ -83,6 +85,7 @@ void on_window_thread(std::function<void()> work) {
 }  // namespace
 
 PlatformWindow::~PlatformWindow() {
+  remove_tray_icon();
   g_keys.reset();
   g_listener = Listener();
 }
@@ -110,6 +113,8 @@ bool PlatformWindow::create(const std::string&, ActionHandler on_action, Command
   } else {
     BX_LOG_WARN("there is no system bus: sleep and the lock screen will not reach BuffrX");
   }
+  const std::vector<HotkeyBinding> chosen = hotkeys();  // the settings are read before this window exists
+  if (!chosen.empty()) apply_hotkeys(chosen);
   return true;
 }
 
@@ -157,15 +162,20 @@ std::vector<HotkeyBinding> PlatformWindow::hotkeys() const {
   return bindings_;
 }
 
-void PlatformWindow::add_tray_icon(const std::string& tooltip) { tooltip_ = tooltip; }
-void PlatformWindow::update_tray_tooltip(const std::string& tooltip) { tooltip_ = tooltip; }
-void PlatformWindow::remove_tray_icon() {}
-void PlatformWindow::show_tray_menu() {}
+void PlatformWindow::add_tray_icon(const std::string& tooltip) { g_tray = open_tray_icon(tooltip, on_command_); }
+void PlatformWindow::update_tray_tooltip(const std::string& tooltip) {
+  if (g_tray) g_tray->tooltip(tooltip);
+}
+void PlatformWindow::remove_tray_icon() { g_tray.reset(); }
+void PlatformWindow::show_tray_menu() {}  // the desktop opens it
 void PlatformWindow::notify(const std::string&, const std::string&, bool) {}
-void PlatformWindow::set_tray_activity(int level) { tray_level_ = level; }
+void PlatformWindow::set_tray_activity(int level) {
+  if (g_tray) g_tray->activity(level);
+}
 void PlatformWindow::set_tray_state(const TrayMenuState& state) {
-  std::lock_guard<std::mutex> lock(tray_state_mutex_);
-  tray_state_ = state;
+  on_window_thread([state] {
+    if (g_tray) g_tray->state(state);
+  });
 }
 
 // Wayland tells an application nothing about input that is not its own, so nobody is ever taken for idle.

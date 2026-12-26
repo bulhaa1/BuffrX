@@ -6,7 +6,7 @@
 It uses its own data folder, socket and clips folder and no microphone. The picture is whatever the desktop shows, so it wants a
 desktop that moves (CI: Xvfb with glxgears). Exits 0 when every line says ok.
 """
-import json, os, pathlib, select, shutil, signal, socket, struct, subprocess, sys, time
+import json, os, pathlib, queue, shutil, signal, socket, struct, subprocess, sys, threading, time, traceback
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 failures = []
@@ -20,11 +20,14 @@ def check(ok, what, detail=""):
 
 
 class Client:
+    """Reads all the time on its own thread: the engine drops a client that leaves its events lying."""
+
     def __init__(self, path):
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.socket.settimeout(30)
         self.socket.connect(path)
         self.last_id = 0
+        self.replies = queue.Queue()
+        threading.Thread(target=self.listen, daemon=True).start()
 
     def read(self, count):
         data = b""
@@ -35,22 +38,25 @@ class Client:
             data += part
         return data
 
+    def listen(self):
+        try:
+            while True:
+                message = json.loads(self.read(struct.unpack("<I", self.read(4))[0]))
+                if "event" not in message:
+                    self.replies.put(message)
+        except OSError as error:
+            self.replies.put({"error": str(error)})
+
     def ask(self, command, args=None):
         self.last_id += 1
         request = json.dumps({"id": self.last_id, "cmd": command, "args": args or {}}).encode()
         self.socket.sendall(struct.pack("<I", len(request)) + request)
         while True:
-            reply = json.loads(self.read(struct.unpack("<I", self.read(4))[0]))
-            if reply.get("id") == self.last_id and "event" not in reply:
+            reply = self.replies.get(timeout=30)
+            if reply.get("id") == self.last_id:
                 return reply
-
-
-    def rest(self, seconds):
-        """Waits, and reads the events meanwhile: the engine drops a client that stops reading."""
-        limit = time.monotonic() + seconds
-        while (left := limit - time.monotonic()) > 0:
-            if select.select([self.socket], [], [], left)[0]:
-                self.read(struct.unpack("<I", self.read(4))[0])
+            if "id" not in reply:
+                raise OSError(reply["error"])
 
 
 def wait(seconds, ready):
@@ -127,6 +133,16 @@ def main():
     log = open(out / "engine.out", "wb")
     process = subprocess.Popen([engine], env=env, cwd=prefix / "bin", stdout=log, stderr=log)
     players = []
+    desktop = None
+    if own_desktop:
+        desktop = subprocess.Popen(["/usr/bin/python3", str(ROOT / "tools/linux/fake_desktop.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        players.append(desktop)
+
+    def on_desktop(command):
+        desktop.stdin.write(json.dumps(command) + "\n")
+        desktop.stdin.flush()
+        return json.loads(desktop.stdout.readline() or "null")
+
     try:
         client = None
 
@@ -157,11 +173,11 @@ def main():
             reply = ask(command)
             check(reply.get("ok"), command, str(reply.get("error", ""))[:120])
 
-        client.rest(8)
+        time.sleep(8)
         known = set(clips.rglob("*"))
         reply = ask("buffer.save", {"seconds": 5})
         clip = wait(30, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
-        client.rest(3)
+        time.sleep(3)
         kinds, length = streams(clip) if clip else ({}, 0)
         moving = pictures(clip) if clip else 0
         check("video" in kinds and 4 <= length <= 8, "a clip is saved", f"{length:.1f} s {kinds.get('video')} {reply.get('error', '')}")
@@ -169,10 +185,10 @@ def main():
 
         known = set(clips.rglob("*"))
         reply = ask("recording.start")
-        client.rest(6)
+        time.sleep(6)
         stopped = ask("recording.stop")
         film = wait(20, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
-        client.rest(3)
+        time.sleep(3)
         kinds, length = streams(film) if film else ({}, 0)
         check("video" in kinds and 4 <= length <= 9, "a recording is saved", f"{length:.1f} s {reply.get('error', '')} {stopped.get('error', '')}")
 
@@ -189,14 +205,34 @@ def main():
             subprocess.run(["xdotool", "key", "ctrl+shift+F10"])
             check(wait(15, lambda: new_file(clips, known, ".png")), "so does its hotkey", json.dumps(ask("hotkeys.get")["data"].get("problems")))
 
+        if desktop:
+            icon = wait(10, lambda: on_desktop("tray")) or {}
+            rows = {row.get("label", "").split("  ")[0]: row for row in icon.get("rows", [])}
+            check(icon.get("sizes") == [64, 48, 40, 32, 24, 20, 16] and icon.get("whole"), "the tray has its icon", json.dumps({k: v for k, v in icon.items() if k != "rows"}))
+            check(icon.get("dot") == [255, 0x3d, 0xd6, 0x6b], "with the green dot of a running buffer", str(icon.get("dot")))
+            check(rows.get("Buffer", {}).get("toggle-state") == 1 and "Quit" in rows and rows["BuffrX"]["enabled"] is False, "and its menu", ", ".join(rows))
+            if rows:
+                known = set(clips.rglob("*"))
+                on_desktop({"press": rows["Screenshot"]["id"]})
+                check(wait(15, lambda: new_file(clips, known, ".png")), "a menu row does its work")
+                ask("recording.start")
+                time.sleep(3)
+                check((on_desktop("tray") or {}).get("dot") == [255, 0xff, 0x3b, 0x4a], "the dot is red while it records")
+                on_desktop({"press": rows["Quit"]["id"]})
+                asked = wait(10, lambda: on_desktop({"answer": "keep"}))
+                time.sleep(2)
+                check(asked and process.poll() is None and ask("status.get")["data"].get("recording"), "Quit asks first while it records", str(asked))
+                ask("recording.stop")
+                time.sleep(2)
+
         # One window by itself, then a game that fills the screen and is found without being asked for.
         def picture_of(what, expected):
             seen = wait(20, lambda: (s := ask("status.get")["data"]).get("capture_ready") and expected in json.dumps(s) and s)
-            client.rest(7)
+            time.sleep(7)
             known = set(clips.rglob("*"))
             reply = ask("buffer.save", {"seconds": 4})
             clip = wait(30, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
-            client.rest(3)
+            time.sleep(3)
             moving = pictures(clip) if clip else 0
             check(seen and moving > 45, what, f"{moving} pictures, {clip and clip.relative_to(clips)} {reply.get('error', '')}")
             return clip
@@ -225,18 +261,18 @@ def main():
                 shutil.copy(paplay, program)
                 subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", f"sine=frequency={pitch}:sample_rate=48000:duration=60", "-ac", "2", str(sound)])
                 players.append(subprocess.Popen([str(program), str(sound)]))
-            client.rest(2)
+            time.sleep(2)
             sessions = ask("audio.sessions")
             check("tone-wanted" in json.dumps(sessions), "programs with sound are listed", json.dumps(sessions.get("data"))[:300])
             sound = dict(id="desktop-1", kind="desktop", device_id="default", exe="", window="", name="Sound", enabled=True, muted=False,
                          volume=1.0, threshold_db=-60, track=-1)
             reply = ask("audio.set", {"audio_sources": [sound], "audio_app_prefs": {"tone-other": {"excluded": True}}})
             check(reply.get("ok"), "one program is left out of the sound", str(reply.get("error", "")))
-            client.rest(12)
+            time.sleep(12)
             known = set(clips.rglob("*"))
             reply = ask("buffer.save", {"seconds": 5})
             clip = wait(30, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
-            client.rest(3)
+            time.sleep(3)
             level = loudness(clip) if clip else -99
             check(level > -30, "the clip has the other program's sound", f"{level} dB")
             if clip:
@@ -247,13 +283,25 @@ def main():
         else:
             print("skip  no sound server: sound per program is not tested")
 
+        def ended(what):
+            try:
+                code = process.wait(30)
+            except subprocess.TimeoutExpired:
+                code = None
+            check(code == 0, what, f"exit {code}")
+            check(not (data / "engine.running").exists(), "and leaves no crash marker")
+
+        if desktop and rows:
+            on_desktop({"press": rows["Quit"]["id"]})
+            ended("Quit in the tray ends it")
+            process = subprocess.Popen([engine], env=env, cwd=prefix / "bin", stdout=log, stderr=log)
+            wait(30, connect)
+            time.sleep(3)
         process.send_signal(signal.SIGTERM)
-        try:
-            code = process.wait(30)
-        except subprocess.TimeoutExpired:
-            code = None
-        check(code == 0, "it ends by itself when asked", f"exit {code}")
-        check(not (data / "engine.running").exists(), "and leaves no crash marker")
+        ended("it ends by itself when asked")
+    except Exception:
+        check(False, "the test runs to its end", f"the engine: {process.poll()}")
+        traceback.print_exc(file=sys.stdout)
     finally:
         for player in players:
             player.kill()

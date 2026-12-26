@@ -133,7 +133,7 @@ void fatal_notice(const std::string& text, const std::string& url) {
   const std::string body = url.empty() ? text : text + "\n\n" + url;
   GVariant* shown = g_dbus_connection_call_sync(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                                                 "org.freedesktop.Notifications", "Notify",
-                                                g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, "buffrx", "BuffrX", body.c_str(), &actions,
+                                                g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, kDesktopId, "BuffrX", body.c_str(), &actions,
                                                               &hints, -1),
                                                 nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr);
   if (shown) g_variant_unref(shown);
