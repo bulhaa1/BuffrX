@@ -45,7 +45,8 @@ struct PipedChild::Impl {
 
 PipedChild::PipedChild() : impl_(new Impl) {}
 
-std::unique_ptr<PipedChild> PipedChild::start(const std::string& exe) {
+std::unique_ptr<PipedChild> PipedChild::start(const std::vector<std::string>& command, bool errors_too) {
+  if (command.empty()) return nullptr;
   std::unique_ptr<PipedChild> child(new PipedChild());
   int in[2] = {-1, -1}, out[2] = {-1, -1};
   // Close-on-exec, all of it: a muxer started in the same moment must not hold the helper's stdin open.
@@ -61,10 +62,13 @@ std::unique_ptr<PipedChild> PipedChild::start(const std::string& exe) {
   posix_spawn_file_actions_init(&files);
   posix_spawn_file_actions_adddup2(&files, in[0], 0);
   posix_spawn_file_actions_adddup2(&files, out[1], 1);
-  posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0);
-  char* const arguments[] = {const_cast<char*>(exe.c_str()), nullptr};
+  if (errors_too) posix_spawn_file_actions_adddup2(&files, out[1], 2);
+  else posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0);
+  std::vector<char*> arguments;
+  for (const std::string& argument : command) arguments.push_back(const_cast<char*>(argument.c_str()));
+  arguments.push_back(nullptr);
   pid_t pid = -1;
-  const int failed = posix_spawn(&pid, exe.c_str(), &files, nullptr, arguments, environ);
+  const int failed = posix_spawn(&pid, arguments[0], &files, nullptr, arguments.data(), environ);
   posix_spawn_file_actions_destroy(&files);
   close(in[0]);
   close(out[1]);
@@ -124,6 +128,11 @@ size_t PipedChild::read(char* buffer, size_t capacity) {
     if (bytes < 0 && errno == EINTR) continue;
     return bytes > 0 ? static_cast<size_t>(bytes) : 0;
   }
+}
+
+void PipedChild::end() {
+  std::lock_guard<std::mutex> lock(impl_->pid_mutex);
+  if (impl_->pid > 0) kill(impl_->pid, SIGKILL);
 }
 
 void PipedChild::cancel_read() {

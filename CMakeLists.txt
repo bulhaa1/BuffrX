@@ -51,19 +51,20 @@ set(BUFFRX_SHARED_SOURCES
 )
 # What the shared code asks of the system, once per system: files and clocks, web requests, hashes, child processes, window lists.
 # src/engine keeps the rules, src/platform/<system> the calls.
-set(BUFFRX_PLATFORM_UNITS fs capture_enum gpu child_process clean_restart crash_log process_tuning processes ring_disk sha256 update_http update_installer)
+set(BUFFRX_PLATFORM_UNITS fs capture_enum gpu child_process clean_restart crash_log https_upload process_tuning processes ring_disk sha256 update_http update_installer)
 if(WIN32)
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/win/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/engine/platform.cpp)
   # The engine only: the tests are built without libobs and FFmpeg.
-  set(BUFFRX_ENGINE_PLATFORM_SOURCES src/platform/win/displays.cpp src/platform/win/media_card.cpp src/platform/win/play_sound.cpp)
+  set(BUFFRX_ENGINE_PLATFORM_SOURCES src/platform/win/displays.cpp src/platform/win/encode_image.cpp src/platform/win/media_card.cpp
+      src/platform/win/play_sound.cpp)
 else()
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
   set(BUFFRX_ENGINE_PLATFORM_SOURCES src/platform/linux/displays.cpp src/platform/linux/graphics_display.cpp
-      src/platform/linux/media_card.cpp src/platform/linux/play_sound.cpp)
+      src/platform/linux/encode_image.cpp src/platform/linux/media_card.cpp src/platform/linux/play_sound.cpp)
 endif()
 
 # ---------------------------------------------------------------- interface library

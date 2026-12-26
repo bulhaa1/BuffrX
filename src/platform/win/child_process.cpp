@@ -18,7 +18,7 @@ struct PipedChild::Impl {
 
 PipedChild::PipedChild() : impl_(new Impl) {}
 
-std::unique_ptr<PipedChild> PipedChild::start(const std::string& exe) {
+std::unique_ptr<PipedChild> PipedChild::start(const std::vector<std::string>& arguments, bool errors_too) {
   SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
   HANDLE in_read = nullptr, in_write = nullptr, out_read = nullptr, out_write = nullptr;
   if (!CreatePipe(&in_read, &in_write, &inherit, 0)) return nullptr;
@@ -31,16 +31,16 @@ std::unique_ptr<PipedChild> PipedChild::start(const std::string& exe) {
   SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
   SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
   HANDLE nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
-  STARTUPINFOA startup{};
+  STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
   startup.dwFlags = STARTF_USESTDHANDLES;
   startup.hStdInput = in_read;
   startup.hStdOutput = out_write;
-  startup.hStdError = nul;
-  std::string command = "\"" + exe + "\"";
+  startup.hStdError = errors_too ? out_write : nul;
+  std::wstring command = utf8_to_wide(child_command_line(arguments));
   PROCESS_INFORMATION process{};
   // Suspended until it is in the job: killed with the engine, whatever way the engine ends.
-  const BOOL started = CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE,
+  const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
                                       CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
                                       nullptr, &startup, &process);
   CloseHandle(in_read);
@@ -99,6 +99,10 @@ void PipedChild::finish(int wait_ms) {
 size_t PipedChild::read(char* buffer, size_t capacity) {
   DWORD bytes = 0;
   return ReadFile(impl_->out, buffer, static_cast<DWORD>(capacity), &bytes, nullptr) ? bytes : 0;
+}
+
+void PipedChild::end() {
+  if (impl_->process) TerminateProcess(impl_->process, 1);
 }
 
 void PipedChild::cancel_read() { CancelIoEx(impl_->out, nullptr); }

@@ -13,7 +13,9 @@ namespace bx {
 // it is in a job that ends with the engine, on Linux its stdin closes with the engine and that is its signal to leave.
 class PipedChild {
 public:
-  static std::unique_ptr<PipedChild> start(const std::string& exe);  // null when it could not be started
+  // `command` is the program and its arguments, as in run_child. With `errors_too` what it writes to stderr arrives in between, else
+  // it goes nowhere. Null when it could not be started.
+  static std::unique_ptr<PipedChild> start(const std::vector<std::string>& command, bool errors_too = false);
   ~PipedChild();                                                     // ends it when it is still running
   PipedChild(const PipedChild&) = delete;
   PipedChild& operator=(const PipedChild&) = delete;
@@ -23,6 +25,7 @@ public:
   bool running() const;
   void finish(int wait_ms);                      // waits this long for it to leave, then ends it
   size_t read(char* buffer, size_t capacity);    // blocks; 0 when its output ended or the read was cancelled
+  void end();                                    // at once, from any thread
   void cancel_read();                            // the read in progress returns 0
 
 private:

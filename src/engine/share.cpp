@@ -2,8 +2,6 @@
 #define BX_LOG_AREA "share"
 #include "share.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -12,8 +10,10 @@
 #include <vector>
 
 #include "../shared/files.h"
+#include "../shared/fs.h"
 #include "../shared/log.h"
 #include "audio_layout.h"
+#include "child_process.h"
 #include "discord_webhook.h"
 #include "library.h"
 #include "media.h"
@@ -24,9 +24,8 @@ namespace bx {
 namespace {
 
 int64_t file_size(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!GetFileAttributesExW(utf8_to_wide(path).c_str(), GetFileExInfoStandard, &data)) return 0;
-  return (static_cast<int64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+  fs::Info info;
+  return fs::info(path, info) ? info.size : 0;
 }
 
 std::string stem_of(const std::string& path) {
@@ -39,16 +38,12 @@ std::string stem_of(const std::string& path) {
 // A job folder holds only what the job wrote (the fitted file, its .part, the job file): every file in
 // it goes, then the folder. Never recursive, never outside the cache.
 void remove_job_folder(const std::string& folder) {
-  WIN32_FIND_DATAW found{};
-  HANDLE search = FindFirstFileW(utf8_to_wide(folder + fs::kSep + "*").c_str(), &found);
-  if (search != INVALID_HANDLE_VALUE) {
-    do {
-      if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-      fs::remove_file(folder + fs::kSep + wide_to_utf8(found.cFileName));
-    } while (FindNextFileW(search, &found));
-    FindClose(search);
+  std::vector<fs::Entry> found;
+  fs::list(folder, found);
+  for (const fs::Entry& entry : found) {
+    if (!entry.dir) fs::remove_file(folder + fs::kSep + entry.name);
   }
-  RemoveDirectoryW(utf8_to_wide(folder).c_str());
+  fs::remove_dir(folder);
 }
 
 std::string read_text(const std::string& path) {
@@ -101,7 +96,7 @@ struct ShareService::Job {
   int expected_audio_streams = 0;  // the fitted file must carry this many audio streams (0 or 1)
   bool used = false;        // copied or posted: the file must outlive the sheet
   std::atomic<bool> cancel{false};
-  HANDLE process = nullptr; // the export while it runs, guarded by the service's mutex
+  PipedChild* process = nullptr;  // the export while it runs, guarded by the service's mutex
 };
 
 ShareService::ShareService(std::string data_root, std::string engine_exe)
@@ -114,21 +109,12 @@ ShareService::~ShareService() { shutdown(); }
 
 void ShareService::clean_cache() {
   // Anything a day old is gone: a clip copied yesterday has been pasted by now.
-  FILETIME now_file{};
-  GetSystemTimeAsFileTime(&now_file);
-  const uint64_t now = (static_cast<uint64_t>(now_file.dwHighDateTime) << 32) | now_file.dwLowDateTime;
-  const uint64_t day = 24ull * 3600ull * 10000000ull;
-  WIN32_FIND_DATAW found{};
-  HANDLE search = FindFirstFileW(utf8_to_wide(cache_root_ + fs::kSep + "*").c_str(), &found);
-  if (search == INVALID_HANDLE_VALUE) return;
-  do {
-    if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-    const std::string name = wide_to_utf8(found.cFileName);
-    if (name == "." || name == "..") continue;
-    const uint64_t written = (static_cast<uint64_t>(found.ftLastWriteTime.dwHighDateTime) << 32) | found.ftLastWriteTime.dwLowDateTime;
-    if (now > written && now - written > day) remove_job_folder(cache_root_ + fs::kSep + name);
-  } while (FindNextFileW(search, &found));
-  FindClose(search);
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  std::vector<fs::Entry> found;
+  fs::list(cache_root_, found);
+  for (const fs::Entry& entry : found) {
+    if (entry.dir && !entry.link && now - entry.modified_ms > 24ll * 3600 * 1000) remove_job_folder(cache_root_ + fs::kSep + entry.name);
+  }
 }
 
 Json ShareService::job_json_locked(const Job& job) const {
@@ -421,42 +407,22 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
       break;
     }
 
-    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    HANDLE read_end = nullptr, write_end = nullptr;
-    if (!CreatePipe(&read_end, &write_end, &inherit, 0)) {
+    // Below the usual priority: a fit runs while a game may still be running, and the game comes first.
+    const std::unique_ptr<PipedChild> process = PipedChild::start({engine_exe_, "--media-export", spec_path}, true);
+    if (!process) {
       fail("the export could not be started");
       break;
     }
-    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdOutput = write_end;
-    startup.hStdError = write_end;
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    std::wstring command = L"\"" + utf8_to_wide(engine_exe_) + L"\" --media-export \"" + utf8_to_wide(spec_path) + L"\"";
-    PROCESS_INFORMATION process{};
-    // Below normal: a fit runs while a game may still be running, and the game comes first.
-    const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
-                                        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &startup, &process);
-    CloseHandle(write_end);
-    if (!started) {
-      CloseHandle(read_end);
-      fail("the export could not be started");
-      break;
-    }
-    CloseHandle(process.hThread);
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      job->process = process.hProcess;
-      if (job->cancel) TerminateProcess(process.hProcess, 1);
+      job->process = process.get();
+      if (job->cancel) process->end();
     }
     std::string pending, failure;
     bool exported = false;
     double reported = -1.0;
     char buffer[512];
-    DWORD read = 0;
-    while (ReadFile(read_end, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+    while (const size_t read = process->read(buffer, sizeof(buffer))) {
       pending.append(buffer, read);
       size_t newline = 0;
       while ((newline = pending.find('\n')) != std::string::npos) {
@@ -482,13 +448,11 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
         }
       }
     }
-    CloseHandle(read_end);
-    WaitForSingleObject(process.hProcess, 10000);
     {
       std::lock_guard<std::mutex> lock(mutex_);
       job->process = nullptr;
     }
-    CloseHandle(process.hProcess);
+    process->finish(10000);
     if (job->cancel) return;  // the sheet closed: cancel() cleans up
     if (!exported) {
       if (remux_attempt && prepare_reencode("the remux did not finish")) continue;
@@ -679,7 +643,7 @@ bool ShareService::cancel(const std::string& id, std::string& error) {
     // fit's export process is stopped with.
     job->cancel = true;
     jobs_.erase(found);
-    if (job->process) TerminateProcess(job->process, 1);
+    if (job->process) job->process->end();
   }
   if (job->used || job->folder.empty()) return true;
   // A file nobody used goes now. A running fit or post is stopped first; its thread may still hold the
@@ -827,7 +791,7 @@ void ShareService::shutdown() {
   stopped_ = true;
   for (auto& [id, job] : jobs_) {
     job->cancel = true;
-    if (job->process) TerminateProcess(job->process, 1);
+    if (job->process) job->process->end();
   }
   if (!idle_.wait_for(lock, std::chrono::seconds(10), [this] { return running_ == 0; })) {
     BX_LOG_WARN("%d share jobs were still running at shutdown", running_);

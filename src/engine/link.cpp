@@ -523,7 +523,7 @@ bool LinkService::start_helper_locked(std::string& error) {
       error = "the sharing helper is missing from this install";
       return false;
     }
-    child_ = PipedChild::start(helper_exe_);
+    child_ = PipedChild::start({helper_exe_});
     if (!child_) {
       error = "the sharing helper could not be started";
       return false;

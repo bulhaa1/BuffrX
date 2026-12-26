@@ -2675,7 +2675,7 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
             std::lock_guard<std::mutex> lock(requests_mutex_);
             path = capture_.path;
           }
-          ok = encode_image_wic(pixels.data(), static_cast<int>(description.Width), static_cast<int>(description.Height), path,
+          ok = encode_image(pixels.data(), static_cast<int>(description.Width), static_cast<int>(description.Height), path,
                                 false, error);
         } else {
           error = "the frame could not be read back";

@@ -621,7 +621,7 @@ bool media_thumbnail(const std::string& path, const std::string& output_path, in
   int out_width = 0, out_height = 0;
   if (!decode_frame_bgra(path, at_seconds, width, pixels, out_width, out_height, error)) return false;
   // WIC writes the JPEG: the same encoder the screenshot path uses, so there is one image writer.
-  return encode_image_wic(pixels.data(), out_width, out_height, output_path, true, error);
+  return encode_image(pixels.data(), out_width, out_height, output_path, true, error);
 }
 
 bool media_loudness(const std::string& path, std::vector<float>& rms_per_second, std::string& error) {
