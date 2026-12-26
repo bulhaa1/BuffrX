@@ -93,7 +93,7 @@ std::vector<EncoderSetting> encoder_tier_defaults(EncoderFamily family, const st
       break;
     }
     case EncoderFamily::X264: {
-      const bool performance = t == "performance";
+      const bool performance = t == "performance" || traits.x264_stands_in;
       const bool quality = t == "quality";
       put(out, "preset", Json(performance ? "veryfast" : quality ? "slow" : "medium"));
       put(out, "profile", Json("high"));

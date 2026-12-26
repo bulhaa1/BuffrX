@@ -10,6 +10,17 @@ std::string encoder_codec(const std::string& identifier) {
   return "h264";
 }
 
+std::vector<std::string> without_dead_quick_sync(const std::vector<std::string>& available) {
+  std::vector<std::string> out;
+  for (const std::string& id : available) {
+    const bool works = id.find("qsv") == std::string::npos || std::any_of(available.begin(), available.end(), [&](const std::string& other) {
+                         return other.find("vaapi") != std::string::npos && encoder_codec(other) == encoder_codec(id);
+                       });
+    if (works) out.push_back(id);
+  }
+  return out;
+}
+
 std::vector<std::string> encoder_candidates(const std::vector<std::string>& available, const std::string& codec,
                                             const std::string& encoder, const std::string& preferred_vendor) {
   // An id the codec does not name is H.264, as before: the same rule the host uses to read the running encoder.
@@ -40,7 +51,9 @@ std::vector<std::string> encoder_candidates(const std::vector<std::string>& avai
     else if (identifier.find("qsv") != std::string::npos) vendor = "qsv";
     else if (vaapi) vendor = "vaapi";
     if (encoder != "auto" && encoder != vendor) continue;
-    const int rank = vendor == "nvenc" ? 0 : vendor == "amf" ? 1 : vendor == "qsv" ? 2 : vendor == "vaapi" ? 3 : 4;
+    // VA-API before Quick Sync: both are the same Intel hardware, but Quick Sync needs a runtime most distributions do not install,
+    // and OBS lists it all the same.
+    const int rank = vendor == "nvenc" ? 0 : vendor == "amf" ? 1 : vendor == "vaapi" ? 2 : vendor == "qsv" ? 3 : 4;
     const bool texture = identifier.find("_tex") != std::string::npos;
     const bool is_preferred = (preferred_vendor == "nvidia" && vendor == "nvenc") ||
                               (preferred_vendor == "amd" && (vendor == "amf" || vaapi)) ||

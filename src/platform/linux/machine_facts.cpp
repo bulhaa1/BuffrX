@@ -1,6 +1,8 @@
 // Reading the machine on Linux: /proc, os-release and the sound server.
 #include "../../engine/machine_facts.h"
 
+#include "../../engine/gpu_policy.h"
+
 #include <sys/utsname.h>
 
 #include <fstream>
@@ -49,6 +51,9 @@ std::string system_name() {
 }
 
 int windows_build() { return 0; }
+std::string encode_driver_advice_here(const std::string& vendor) {
+  return encode_driver_advice(first_value("/etc/os-release", "ID=") + " " + first_value("/etc/os-release", "ID_LIKE="), vendor);
+}
 std::string hags_state() { return "unknown"; }
 std::string processor_name() { return first_value("/proc/cpuinfo", "model name"); }
 

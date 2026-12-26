@@ -38,6 +38,9 @@ struct EncoderTraits {
   // driver's own probe says the GPU supports it). Ada and Blackwell keep the measured table.
   bool nvenc_pre_ada = false;
   bool amf_quality_extras = kAmfQualityExtrasProven;
+  // x264 stands in for a graphics card that cannot encode, which nobody chose: its lightest useful preset, so a game keeps the processor.
+  // Linux only, where a distribution's video driver may lack H.264.
+  bool x264_stands_in = false;
 };
 
 // The tier's family-correct defaults. Only quality-shaping keys live here; the rate's size and the keyframe interval are

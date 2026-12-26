@@ -149,10 +149,7 @@ Json ObsHost::hardware_json() const {
   // The vendors whose encoders libobs registered: a plugin registers its encoders only when its driver and hardware are present
   // (obs-nvenc probes the driver, AMF needs AMD's runtime, QSV an Intel adapter), so the Encoder list can grey the rest.
   bool vendor_present[4] = {false, false, false, false};  // nvenc, amf, qsv, vaapi
-  for (size_t index = 0;; ++index) {
-    const char* id = nullptr;
-    if (!obs_enum_encoder_types(index, &id) || !id) break;
-    if (obs_get_encoder_type(id) != OBS_ENCODER_VIDEO) continue;
+  for (const std::string& id : registered_encoders()) {
     const EncoderFamily family = encoder_family(id);
     if (family != EncoderFamily::Nvenc && family != EncoderFamily::Amf && family != EncoderFamily::Qsv && family != EncoderFamily::Vaapi) continue;
     const std::string codec = encoder_codec(id);
@@ -181,7 +178,16 @@ Json ObsHost::hardware_json() const {
   out.set("codecs", card);
   out.set("available_codecs", any);
   if (h264_too_wide()) out.set("h264_locked", Json(buffrx::kH264WideReason));
-  out.set("driver_notes", driver_notes_json(gpu_driver_policy_notes(vendor, driver)));
+  std::vector<GpuDriverPolicyNote> notes = gpu_driver_policy_notes(vendor, driver);
+  if (const std::string advice = seen_card[0] ? std::string() : encode_driver_advice_here(vendor); !advice.empty()) {
+    GpuDriverPolicyNote note;
+    note.code = "no_h264_encoder";
+    note.vendor = vendor;
+    note.codecs = {"h264", "hevc"};
+    note.message = advice;
+    notes.push_back(note);
+  }
+  out.set("driver_notes", driver_notes_json(notes));
   // What the driver did to the preset BuffrX asked for (AMF lowers it at init and says so only in its settings block).
   if (video_encoder_) {
     out.set("running_id", Json(encoder_id_));

@@ -17,6 +17,10 @@ std::string encoder_codec(const std::string& identifier);
 // `preferred_vendor` is the vendor ("nvidia", "amd", "intel", or empty) whose card libobs renders on. Its
 // encoder comes first; a texture encoder from another vendor comes after that vendor's system-memory variant.
 // Empty keeps the old order: vendor rank, then texture before its plain twin.
+// Linux: `available` without the Quick Sync encoders of a codec the Intel driver itself cannot encode. OBS lists them all the same, and each
+// one costs seconds of failed starts. Quick Sync sits on the VA-API driver there, so a codec without a VA-API encoder has no working one.
+std::vector<std::string> without_dead_quick_sync(const std::vector<std::string>& available);
+
 std::vector<std::string> encoder_candidates(const std::vector<std::string>& available, const std::string& codec,
                                             const std::string& encoder, const std::string& preferred_vendor = "");
 

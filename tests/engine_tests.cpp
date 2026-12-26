@@ -4690,10 +4690,18 @@ void test_encoder_candidates() {
         "an AMD card on Linux encodes H.264 through VA-API before anything else");
   check(bx::encoder_candidates(linux_ids, "av1", "vaapi", "amd") == std::vector<std::string>{"av1_ffmpeg_vaapi_tex", "av1_ffmpeg_vaapi"},
         "VA-API AV1 is the card's, not a software encoder's");
-  check(bx::encoder_candidates(linux_ids, "h264", "auto", "intel").front() == "obs_qsv11_v2" &&
-            bx::encoder_candidates(linux_ids, "h264", "auto", "intel")[2] == "ffmpeg_vaapi_tex" &&
-            bx::encoder_candidates({"obs_x264", "ffmpeg_vaapi", "ffmpeg_vaapi_tex"}, "h264", "auto", "intel").front() == "ffmpeg_vaapi_tex",
-        "an Intel card uses Quick Sync, and VA-API where the driver has none");
+  check(bx::encoder_candidates(linux_ids, "h264", "auto", "intel") ==
+            std::vector<std::string>{"ffmpeg_vaapi_tex", "ffmpeg_vaapi", "obs_qsv11_v2", "obs_qsv11_soft_v2", "obs_x264"},
+        "an Intel card on Linux tries VA-API before Quick Sync, whose runtime is often missing");
+  check(bx::without_dead_quick_sync({"obs_x264", "obs_qsv11_v2", "obs_qsv11_hevc", "hevc_ffmpeg_vaapi"}) ==
+            std::vector<std::string>{"obs_x264", "obs_qsv11_hevc", "hevc_ffmpeg_vaapi"},
+        "Quick Sync is dropped for a codec the Linux driver cannot encode");
+  check(bx::encode_driver_advice("fedora ", "amd") == "Install mesa-va-drivers-freeworld from RPM Fusion to use the graphics card." &&
+            bx::encode_driver_advice("nobara fedora", "intel").find("intel-media-driver from RPM Fusion") != std::string::npos &&
+            bx::encode_driver_advice("linuxmint ubuntu debian", "intel").find("intel-media-va-driver-non-free") != std::string::npos &&
+            bx::encode_driver_advice("cachyos arch", "intel").find("intel-media-driver") != std::string::npos &&
+            bx::encode_driver_advice("fedora", "nvidia").empty() && !bx::encode_driver_advice("gentoo ", "amd").empty(),
+        "a driver without H.264 is answered with the package that has it");
   check(bx::encoder_candidates(linux_ids, "hevc", "auto", "nvidia").front() == "hevc_ffmpeg_vaapi",
         "another vendor's card gets its pictures through system memory");
   check(buffrx::encoder_vendor_of("hevc_ffmpeg_vaapi_tex") == "vaapi" && buffrx::encoder_is_system_memory("ffmpeg_vaapi") &&
@@ -9718,6 +9726,11 @@ void test_encoder_settings() {
 
   const auto amf = bx::encoder_tier_defaults(EncoderFamily::Amf, "performance", config);
   check(bx::encoder_setting_value(amf, "preset").as_string() == "speed", "amf performance uses the speed preset");
+  bx::EncoderTraits stands_in;
+  stands_in.x264_stands_in = true;
+  check(bx::encoder_setting_value(bx::encoder_tier_defaults(EncoderFamily::X264, "balanced", config, stands_in), "preset").as_string() == "veryfast" &&
+            bx::encoder_setting_value(bx::encoder_tier_defaults(EncoderFamily::X264, "balanced", config), "preset").as_string() == "medium",
+        "x264 in place of a card's encoder is light; a chosen x264 keeps its tier");
 
   // QSV's target usage is numbered TU1..TU7 (QSV_Encoder.h:89), not named, so the words written here
   // before were refused and the Intel tier never applied either.

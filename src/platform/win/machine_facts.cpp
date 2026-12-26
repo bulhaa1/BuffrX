@@ -22,6 +22,8 @@ int windows_build() {
   return std::atoi(text);
 }
 
+std::string encode_driver_advice_here(const std::string&) { return std::string(); }
+
 std::string hags_state() {
   DWORD mode = 0;
   DWORD size = sizeof(mode);

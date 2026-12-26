@@ -1005,6 +1005,7 @@ private:
   // clip verified and filed (finish_save), or the bytes kept in the clips folder when filing was refused.
   void salvage_buffer(const char* reason, bool wait_for_file = false, bool at_once = false);
   // Every encoder that fits the config's codec and vendor, best first (NVENC, AMF, QSV, then software).
+  std::vector<std::string> registered_encoders() const;
   std::vector<std::string> choose_encoder_ids(const Config& config) const;
   // What the registered encoders say about this machine (older NVENC, AMD extras): read from libobs, never from a card's name.
   EncoderTraits encoder_traits() const;

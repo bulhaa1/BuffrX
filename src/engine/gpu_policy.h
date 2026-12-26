@@ -102,6 +102,19 @@ struct GpuDriverPolicyNote {
   std::string message;
 };
 
+// Several distributions ship AMD's and Intel's drivers without H.264 and HEVC, for the patents, and put the full one elsewhere.
+// What to install there, for a card whose driver encodes no H.264. `os` is ID and ID_LIKE of /etc/os-release, in small letters.
+inline std::string encode_driver_advice(const std::string& os, const std::string& vendor) {
+  const bool amd = vendor == "amd";
+  if (!amd && vendor != "intel") return std::string();
+  const auto is = [&os](const char* name) { return (" " + os + " ").find(std::string(" ") + name + " ") != std::string::npos; };
+  if (is("fedora")) return std::string("Install ") + (amd ? "mesa-va-drivers-freeworld" : "intel-media-driver") + " from RPM Fusion to use the graphics card.";
+  if (is("suse") || is("opensuse")) return std::string("Install ") + (amd ? "Mesa-libva" : "intel-media-driver") + " from Packman to use the graphics card.";
+  if (is("debian") || is("ubuntu")) return std::string("Install ") + (amd ? "mesa-va-drivers" : "intel-media-va-driver-non-free") + " to use the graphics card.";
+  if (is("arch")) return std::string("Install ") + (amd ? "mesa" : "intel-media-driver") + " to use the graphics card.";
+  return "Install your distribution's full VA-API driver to use the graphics card.";
+}
+
 // AMD and Intel have no numeric rows: OBS 33.0.1 probes their runtime capabilities and states no source minimum.
 inline std::vector<GpuDriverPolicyNote> gpu_driver_policy_notes(const std::string& vendor, const std::string& driver) {
   std::vector<GpuDriverPolicyNote> notes;

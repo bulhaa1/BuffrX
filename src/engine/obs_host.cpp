@@ -3,6 +3,7 @@
 #include "app_paths.h"
 #include "sleep_patch.h"
 #include "libobs_guard.h"
+#include "machine_facts.h"
 #include "gpu.h"
 #include "ring_output.h"
 #include "speed_probe.h"
@@ -1821,7 +1822,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     error = !offered && std::strcmp(source_id, "window_capture") == 0
                 ? std::string("this desktop shares whole screens only, not one window: choose a display")
             : !offered && !captures_window_by_id()
-                ? std::string("this desktop gives programs no way to record the screen: install xdg-desktop-portal and your desktop's own part of it, then start BuffrX again")
+                ? std::string("This desktop gives programs no way to record the screen: install xdg-desktop-portal and your desktop's own part of it, then start BuffrX again")
             : inject_fail ? std::string("test: injection failed for ") + source_id
                         : std::string("capture source could not be created: ") + source_id;
     return false;
@@ -4534,19 +4535,29 @@ EncoderTraits ObsHost::encoder_traits() const {
   }
   EncoderTraits traits;
   traits.nvenc_pre_ada = nvenc && !nvenc_av1;
+#ifndef _WIN32
+  traits.x264_stands_in = config_.encoder != "software";
+#endif
   return traits;
+}
+
+std::vector<std::string> ObsHost::registered_encoders() const {
+  std::vector<std::string> available;
+  for (size_t index = 0;; ++index) {
+    const char* id = nullptr;
+    if (!obs_enum_encoder_types(index, &id) || !id) break;
+    if (obs_get_encoder_type(id) == OBS_ENCODER_VIDEO) available.emplace_back(id);
+  }
+#ifndef _WIN32
+  available = without_dead_quick_sync(available);
+#endif
+  return available;
 }
 
 std::vector<std::string> ObsHost::choose_encoder_ids(const Config& config) const {
   // Which encoder to prefer is a decision about settings and names, so it lives in encoder_choice.cpp where
   // it is checked without libobs. All this owns is the list libobs reports.
-  std::vector<std::string> available;
-  for (size_t index = 0;; ++index) {
-    const char* id = nullptr;
-    if (!obs_enum_encoder_types(index, &id) || !id) break;
-    available.emplace_back(id);
-  }
-  return encoder_candidates(available, config.codec, config.encoder, render_vendor());
+  return encoder_candidates(registered_encoders(), config.codec, config.encoder, render_vendor());
 }
 
 // The vendor of the card libobs draws on, empty when it is not known or not one of the three. Read once per card: it is asked on
@@ -5550,6 +5561,8 @@ void ObsHost::note_processor_recording() {
   if (ladder_rung_now() == buffrx::kMaxLadderRung) return;
   pending_notice_title_ = "Recording on the processor";
   pending_notice_detail_ = "BuffrX found no working video encoder on this graphics card. Games may run slower.";
+  const std::string advice = encode_driver_advice_here(vendor);
+  if (!advice.empty()) pending_notice_detail_ = "Games may run slower. " + advice;
 }
 
 // After an encode error on the texture path libobs's encode thread waits for itself and never marks the encoder inactive
