@@ -85,6 +85,8 @@ static std::string source_root() {
 #include "../src/engine/dir_listing.h"
 #include "../src/engine/file_final.h"
 #include "../src/engine/gamepad.h"
+#include "../src/platform/linux/key_names.h"
+#include "../src/platform/linux/pad_events.h"
 #include "../src/engine/game_only.h"
 #include "../src/engine/idle_policy.h"
 #include "../src/engine/link_idle.h"
@@ -2370,6 +2372,59 @@ void test_gamepad_fire() {
 }
 
 void test_gamepad_triggers() {
+  {
+    // Every chord the recorder can make has a key on Linux: X11 grabs it and the shortcuts portal is told its name.
+    const char* const chords[] = {"Alt+C", "Ctrl+Shift+F10", "F8", "Alt+4", "Ctrl+Num5", "NumDot", "PageUp", "Alt+PrintScreen", "Win+LBracket", "Ctrl+Space", "Pause"};
+    const char* const triggers[] = {"ALT+c", "CTRL+SHIFT+F10", "F8", "ALT+4", "CTRL+KP_5", "KP_Decimal", "Page_Up", "ALT+Print", "LOGO+bracketleft", "CTRL+space", "Pause"};
+    for (size_t i = 0; i < std::size(chords); ++i) {
+      uint32_t modifiers = 0, virtual_key = 0;
+      std::string problem;
+      const bool parsed = bx::parse_chord(chords[i], modifiers, virtual_key, problem);
+      const std::string label = std::string("the portal's name for ") + chords[i];
+      check(parsed && bx::portal_trigger(modifiers, virtual_key) == triggers[i] && bx::linux_key(virtual_key).keysym != 0, label.c_str());
+    }
+    check(bx::portal_trigger(bx::mod::alt, 0xFF).empty(), "a key with no name there is left for the person to choose");
+    for (const char* action : {"save_replay", "quick_clip", "screenshot", "toggle_record", "toggle_ui", "view_clip", "add_marker"})
+      check(!bx::action_switch(action).empty() && bx::switch_action(bx::action_switch(action)) == action, "each action has a command line of its own");
+    check(bx::switch_action("--show").empty() && bx::action_switch("quit").empty(), "and nothing else has");
+  }
+  {
+    // The kernel's controller events in XInput's terms (platform/linux/pad_events.h).
+    bx::PadEvents xbox;
+    xbox.set_range(0x02, 0, 1023);
+    xbox.set_range(0x05, 0, 1023);
+    xbox.button(0x130, true);
+    xbox.button(0x133, true);
+    xbox.axis(0x05, 1023);
+    xbox.axis(0x10, -1);
+    check(xbox.reading().buttons == (0x1000 | 0x4000 | 0x0004) && xbox.reading().right_trigger == 255 && xbox.reading().left_trigger == 0,
+          "a pad's buttons, trigger and cross are read from the kernel's events");
+    const uint32_t packet = xbox.reading().packet;
+    xbox.button(0x139, true);  // the same trigger as a button
+    xbox.axis(0x00, 300);      // a stick
+    check(xbox.reading().packet == packet, "a stick and a trigger said twice change nothing");
+    xbox.axis(0x05, 0);
+    xbox.axis(0x10, 0);
+    xbox.button(0x133, false);
+    check(xbox.reading().buttons == 0x1000 && xbox.reading().right_trigger == 0 && xbox.reading().packet != packet, "and are let go");
+
+    bx::PadEvents sony(0x054c);
+    sony.button(0x133, true);
+    check(sony.reading().buttons == 0x8000, "triangle is where Y is, though the kernel gives it the number of an Xbox pad's X");
+
+    bx::PadEvents bluetooth;
+    bluetooth.has_gas_and_brake();
+    bluetooth.set_range(0x02, 0, 65535);
+    bluetooth.set_range(0x09, 0, 1023);
+    bluetooth.axis(0x02, 65535);
+    check(bluetooth.reading().left_trigger == 0, "the right stick of a pad with gas and brake is not a trigger");
+    bluetooth.axis(0x09, 512);
+    check(bluetooth.reading().right_trigger == 127, "its gas is");
+
+    bx::PadEvents digital;
+    digital.button(0x138, true);
+    check(digital.reading().left_trigger == 255, "a trigger that is only a button is pressed all the way");
+  }
   std::printf("controller triggers\n");
   check(!(bx::pad_mask_from_xinput(0, 29, 0, 0) & bx::pad_lt), "a trigger under 30 is not pressed");
   check((bx::pad_mask_from_xinput(0, 30, 0, 0) & bx::pad_lt), "a trigger at 30 is pressed");

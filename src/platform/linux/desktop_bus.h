@@ -8,6 +8,8 @@
 
 namespace bx {
 
+inline constexpr char kDesktopId[] = "app.buffrx.BuffrX";  // the name of the package's desktop file
+
 GDBusConnection* session_bus();  // kept for the run; null when this session has none
 GDBusConnection* system_bus();
 

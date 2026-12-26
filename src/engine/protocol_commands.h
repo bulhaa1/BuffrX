@@ -116,6 +116,7 @@ inline constexpr CommandSpec kProtocolCommands[] = {
     {"sounds.preview", true},
     {"library.notify", true},
     {"hotkeys.suspend", false},
+    {"hotkeys.press", false},
     {"hotkeys.capture", false},
     {"pad.navigate", false},
     {"share.prepare", true},

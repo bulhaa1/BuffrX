@@ -168,4 +168,23 @@ std::string format_chord(uint32_t modifiers, uint32_t virtual_key) {
   return out;
 }
 
+namespace {
+constexpr const char* kSwitches[][2] = {{"save_replay", "--save"}, {"quick_clip", "--quick"}, {"screenshot", "--screenshot"}, {"toggle_record", "--record"},
+                                        {"toggle_ui", "--panel"}, {"view_clip", "--timeline"}, {"add_marker", "--marker"}};
+}  // namespace
+
+std::string action_switch(const std::string& action) {
+  for (const auto& [name, argument] : kSwitches) {
+    if (action == name) return argument;
+  }
+  return std::string();
+}
+
+std::string switch_action(const std::string& argument) {
+  for (const auto& [name, text] : kSwitches) {
+    if (argument == text) return name;
+  }
+  return std::string();
+}
+
 }  // namespace bx

@@ -57,7 +57,7 @@ if(WIN32)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/engine/platform.cpp)
   # The engine only: the tests are built without libobs and FFmpeg.
-  set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image gamepad_poll hook_files machine_facts media_card play_sound
+  set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image hook_files machine_facts media_card pad_reader play_sound
     process_audio_worker rec_mark sleep_patch toast)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/win/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
@@ -65,9 +65,9 @@ else()
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
-  set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image gamepad_poll hook_files machine_facts media_card play_sound
+  set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image hook_files machine_facts media_card pad_reader play_sound
     process_audio_worker rec_mark sleep_patch toast
-    desktop desktop_bus graphics_display picked_screens platform_window pulse pulse_streams ui_host)
+    desktop desktop_bus graphics_display hotkeys picked_screens platform_window pulse pulse_streams ui_host)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
 endif()
@@ -89,6 +89,7 @@ set(BUFFRX_ENGINE_SOURCES
   src/engine/encoder_settings.cpp
   src/engine/file_final.cpp
   src/engine/gamepad.cpp
+  src/engine/gamepad_poll.cpp
   src/engine/hotkey_chord.cpp
   src/engine/gpu.cpp
   src/engine/library.cpp

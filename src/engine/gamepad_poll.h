@@ -1,9 +1,10 @@
-// Polls XInput for the controller hotkeys. One thread, only while a pad binding exists or the recorder
+// Polls the controllers (pad_reader.h) for their hotkeys. One thread, only while a pad binding exists or the recorder
 // is capturing: 16 ms while a pad is connected, 2 s while none is. It never takes the engine lock and
 // never touches the window thread; an action goes to the same queue the window's hotkeys use.
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -50,6 +51,8 @@ class PadPoller {
  private:
   void ensure_started();
   void stop_if_idle();
+  void end_thread();  // lifecycle_mutex_ held
+  void rest(uint32_t ms);
   void run();
 
   mutable std::mutex mutex_;  // bindings_, capturing_, paused_, sinks
@@ -66,7 +69,7 @@ class PadPoller {
   std::mutex lifecycle_mutex_;
   std::thread thread_;
   std::atomic<bool> quit_{false};
-  void* wake_ = nullptr;  // HANDLE: ends a wait at once
+  std::condition_variable wake_;  // with mutex_: ends a wait at once
   std::atomic<int> connected_{0};
   std::atomic<bool> available_{false};
 };

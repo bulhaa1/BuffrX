@@ -77,7 +77,13 @@ def main():
     (data / "config.json").write_text(json.dumps(settings), "utf-8")
     pipe = str(out / "engine.sock")
     env = {k: v for k, v in os.environ.items() if not k.startswith("BUFFRX_")}
-    env.update(BUFFRX_DATA_ROOT=str(data), BUFFRX_PIPE=pipe, BUFFRX_RUNTIME_ROOT=str(prefix), BUFFRX_NO_HOTKEYS="1",
+    own_desktop = "BUFFRX_TEST_DESKTOP" in os.environ  # headless-desktop.sh: nobody else's keys are here to be taken
+    if own_desktop:
+        settings = json.loads((data / "config.json").read_text("utf-8")) | dict(hotkey_screenshot="Ctrl+Shift+F10")
+        (data / "config.json").write_text(json.dumps(settings), "utf-8")
+    else:
+        env.update(BUFFRX_NO_HOTKEYS="1")
+    env.update(BUFFRX_DATA_ROOT=str(data), BUFFRX_PIPE=pipe, BUFFRX_RUNTIME_ROOT=str(prefix),
                BUFFRX_TEST_NO_DIALOGS="1", BUFFRX_UPDATE_FEED="http://127.0.0.1:9/none")
 
     def run(*args, seconds=90):
@@ -105,7 +111,8 @@ def main():
         return next((float(line.split("max_volume:")[1].split()[0]) for line in text.splitlines() if "max_volume:" in line), -99.0)
 
     def new_file(folder, known, suffix):
-        found = [p for p in folder.rglob("*" + suffix) if p not in known and p.stat().st_size > 0]
+        # A file at the top is one the engine is still writing: a finished one is in its folder.
+        found = [p for p in folder.rglob("*" + suffix) if p not in known and p.parent != clips and p.stat().st_size > 0]
         return found[0] if found else None
 
     code, text = run("--version")
@@ -144,7 +151,7 @@ def main():
         displays = ask("sources.displays")
         check(displays.get("ok") and displays.get("data"), "displays are listed", json.dumps(displays.get("data"))[:200])
         windows = ask("sources.windows")
-        gears = next((w for w in windows.get("data") or [] if w["exe"] == "glxgears"), None)
+        gears = next((w for w in windows.get("data") or [] if w["exe"].startswith("glxgears")), None)
         check(gears, "open windows are listed", json.dumps(windows.get("data"))[:300])
         for command in ("devices.list", "encoder.properties", "clips.list", "storage.usage", "hotkeys.get", "game.state"):
             reply = ask(command)
@@ -173,6 +180,14 @@ def main():
         reply = ask("screenshot.take")
         shot = wait(15, lambda: new_file(clips, known, ".png")) if reply.get("ok") else None
         check(shot and shot.read_bytes()[:4] == b"\x89PNG", "a screenshot is saved", str(reply.get("error", "")))
+
+        known = set(clips.rglob("*"))
+        code, text = run("--screenshot")
+        check(code == 0 and wait(15, lambda: new_file(clips, known, ".png")), "buffrx --screenshot reaches the engine that runs", text.strip()[-200:])
+        if own_desktop and shutil.which("xdotool"):
+            known = set(clips.rglob("*"))
+            subprocess.run(["xdotool", "key", "ctrl+shift+F10"])
+            check(wait(15, lambda: new_file(clips, known, ".png")), "so does its hotkey", json.dumps(ask("hotkeys.get")["data"].get("problems")))
 
         # One window by itself, then a game that fills the screen and is found without being asked for.
         def picture_of(what, expected):
@@ -213,21 +228,22 @@ def main():
             client.rest(2)
             sessions = ask("audio.sessions")
             check("tone-wanted" in json.dumps(sessions), "programs with sound are listed", json.dumps(sessions.get("data"))[:300])
-            app = dict(window="", exe="tone-wanted", title="tone-wanted", kind="", track=-1, volume=1.0, muted=False)
-            reply = ask("audio.set", {"audio_capture_mode": "apps", "apps": [app]})
-            check(reply.get("ok"), "one program is chosen for the sound", str(reply.get("error", "")))
+            sound = dict(id="desktop-1", kind="desktop", device_id="default", exe="", window="", name="Sound", enabled=True, muted=False,
+                         volume=1.0, threshold_db=-60, track=-1)
+            reply = ask("audio.set", {"audio_sources": [sound], "audio_app_prefs": {"tone-other": {"excluded": True}}})
+            check(reply.get("ok"), "one program is left out of the sound", str(reply.get("error", "")))
             client.rest(12)
             known = set(clips.rglob("*"))
             reply = ask("buffer.save", {"seconds": 5})
             clip = wait(30, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
             client.rest(3)
             level = loudness(clip) if clip else -99
-            check(level > -30, "the clip has that program's sound", f"{level} dB")
+            check(level > -30, "the clip has the other program's sound", f"{level} dB")
             if clip:
                 rest = subprocess.run([ffmpeg, "-hide_banner", "-i", str(clip), "-map", "0:a:0", "-af", "highpass=f=2000:p=2,highpass=f=2000:p=2,volumedetect",
                                        "-f", "null", "-"], capture_output=True, text=True).stderr
                 other = next((float(line.split("max_volume:")[1].split()[0]) for line in rest.splitlines() if "max_volume:" in line), 0.0)
-                check(other < level - 25, "and not the other one's", f"{other} dB above 2 kHz")
+                check(other < level - 25, "and nothing of the one left out", f"{other} dB above 2 kHz")
         else:
             print("skip  no sound server: sound per program is not tested")
 

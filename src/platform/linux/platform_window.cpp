@@ -1,14 +1,20 @@
-// The part of the engine the desktop talks to on Linux: the end of the session, sleep and the lock screen. The tray icon and the
-// global hotkeys join it with the interface, milestone M4.
+// The part of the engine the desktop talks to on Linux: the end of the session, sleep, the lock screen, the global hotkeys
+// (hotkeys.h) and the tray icon.
 #include "../../engine/platform_window.h"
 
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <signal.h>
 
+#include <algorithm>
+#include <cstring>
+#include <memory>
+
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
 #include "desktop_bus.h"
+#include "graphics_display.h"
+#include "hotkeys.h"
 
 namespace bx {
 namespace {
@@ -20,6 +26,7 @@ struct Listener {
   std::function<void(bool)> on_power;
 };
 Listener g_listener;  // one PlatformWindow in a process
+std::unique_ptr<GlobalKeys> g_keys;
 
 // The session is ending, or somebody asked the engine to stop: accepted saves are written first (kMenuQuitNow).
 gboolean on_end(gpointer) {
@@ -63,9 +70,22 @@ std::string session_path(GDBusConnection* bus) {
   return path;
 }
 
+void on_window_thread(std::function<void()> work) {
+  g_main_context_invoke_full(
+      nullptr, G_PRIORITY_DEFAULT,
+      [](gpointer data) -> gboolean {
+        (*static_cast<std::function<void()>*>(data))();
+        return G_SOURCE_REMOVE;
+      },
+      new std::function<void()>(std::move(work)), [](gpointer data) { delete static_cast<std::function<void()>*>(data); });
+}
+
 }  // namespace
 
-PlatformWindow::~PlatformWindow() { g_listener = Listener(); }
+PlatformWindow::~PlatformWindow() {
+  g_keys.reset();
+  g_listener = Listener();
+}
 
 bool PlatformWindow::create(const std::string&, ActionHandler on_action, CommandHandler on_command) {
   on_action_ = std::move(on_action);
@@ -93,17 +113,45 @@ bool PlatformWindow::create(const std::string&, ActionHandler on_action, Command
   return true;
 }
 
-// shortcut: kept and shown as not registered until the GlobalShortcuts portal and X11 grabs are here (M4).
+// Any thread may ask; the keys themselves belong to the window thread.
 void PlatformWindow::apply_hotkeys(const std::vector<HotkeyBinding>& bindings) {
-  std::lock_guard<std::mutex> lock(bindings_mutex_);
-  bindings_ = bindings;
-  for (HotkeyBinding& binding : bindings_) {
-    binding.registered = false;
-    if (binding.valid) binding.problem = "global hotkeys are not in this Linux build yet";
+  {
+    std::lock_guard<std::mutex> lock(bindings_mutex_);
+    bindings_ = bindings;
+    for (HotkeyBinding& binding : bindings_) binding.registered = false;
   }
+  char off[8] = {0};
+  if (!on_action_ || read_env("BUFFRX_NO_HOTKEYS", off, sizeof(off)) > 0) return;  // a test engine never takes the person's keys
+  on_window_thread([this] {
+    if (suspended_) return;
+    if (!g_keys) {
+      g_keys = open_global_keys(std::string(graphics_display_kind()) == "wayland", on_action_, [this](std::vector<HotkeyBinding> settled) {
+        std::lock_guard<std::mutex> lock(bindings_mutex_);
+        bindings_ = std::move(settled);
+      });
+      BX_LOG_NOTE("global hotkeys come from: %s", g_keys->name());
+    }
+    g_keys->take(hotkeys());
+  });
 }
-void PlatformWindow::retry_pending() {}
-void PlatformWindow::suspend_hotkeys(bool suspended) { suspended_ = suspended; }
+
+void PlatformWindow::retry_pending() {
+  if (!suspended_ && std::strcmp(g_keys ? g_keys->name() : "", "X11") == 0) {
+    const std::vector<HotkeyBinding> bindings = hotkeys();
+    if (std::any_of(bindings.begin(), bindings.end(), [](const HotkeyBinding& b) { return b.valid && !b.registered; })) g_keys->take(bindings);
+  }
+  if (suspended_ && uptime_ms() - suspended_at_ > 120000) suspend_hotkeys(false);
+}
+
+void PlatformWindow::suspend_hotkeys(bool suspended) {
+  suspended_ = suspended;
+  suspended_at_ = static_cast<uint32_t>(uptime_ms());
+  on_window_thread([this, suspended] {
+    if (!g_keys) return;
+    if (suspended) g_keys->let_go();
+    else g_keys->take(hotkeys());
+  });
+}
 std::vector<HotkeyBinding> PlatformWindow::hotkeys() const {
   std::lock_guard<std::mutex> lock(bindings_mutex_);
   return bindings_;

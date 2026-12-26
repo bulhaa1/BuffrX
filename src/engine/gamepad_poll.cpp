@@ -1,51 +1,18 @@
-﻿#include "../../engine/gamepad_poll.h"
-
-#include <windows.h>
+#include "gamepad_poll.h"
 
 #include <chrono>
 
-#include "../../shared/log.h"
+#include "../shared/log.h"
+#include "pad_reader.h"
 
 namespace bx {
 namespace {
 
-// XInput's own layouts. Declared here so the poller needs no xinput header and loads whichever
-// version the machine has.
-struct XInputGamepad {
-  uint16_t buttons;
-  uint8_t left_trigger;
-  uint8_t right_trigger;
-  int16_t thumb_lx;
-  int16_t thumb_ly;
-  int16_t thumb_rx;
-  int16_t thumb_ry;
-};
-
-struct XInputState {
-  uint32_t packet;
-  XInputGamepad pad;
-};
-
-using XInputGetStateFn = DWORD(WINAPI*)(DWORD index, XInputState* state);
-
-constexpr size_t kPads = 4;
-constexpr DWORD kConnectedWaitMs = 16;
+constexpr uint32_t kConnectedWaitMs = 16;
 // While the pad drives the interface the poll doubles its rate: an edge reaches a frame about 8 ms sooner.
-constexpr DWORD kNavWaitMs = 4;
-constexpr DWORD kScanWaitMs = 2000;
-constexpr DWORD kPausedWaitMs = 250;
-
-XInputGetStateFn load_xinput() {
-  const char* const names[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
-  for (const char* name : names) {
-    HMODULE module = LoadLibraryA(name);
-    if (!module) continue;
-    FARPROC address = GetProcAddress(module, "XInputGetState");
-    if (address) return reinterpret_cast<XInputGetStateFn>(address);
-    FreeLibrary(module);
-  }
-  return nullptr;
-}
+constexpr uint32_t kNavWaitMs = 4;
+constexpr uint32_t kScanWaitMs = 2000;
+constexpr uint32_t kPausedWaitMs = 250;
 
 uint64_t now_ms() {
   using namespace std::chrono;
@@ -105,21 +72,23 @@ void PadPoller::set_paused(bool paused) {
 
 void PadPoller::shutdown() {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-  if (!thread_.joinable()) {
-    if (wake_) {
-      CloseHandle(static_cast<HANDLE>(wake_));
-      wake_ = nullptr;
-    }
-    return;
+  end_thread();
+}
+
+void PadPoller::end_thread() {
+  if (!thread_.joinable()) return;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);  // or the thread could look at quit_ just before this and sleep just after
+    quit_ = true;
   }
-  quit_ = true;
-  if (wake_) SetEvent(static_cast<HANDLE>(wake_));
+  wake_.notify_all();
   thread_.join();
   quit_ = false;
-  if (wake_) {
-    CloseHandle(static_cast<HANDLE>(wake_));
-    wake_ = nullptr;
-  }
+}
+
+void PadPoller::rest(uint32_t ms) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  wake_.wait_for(lock, std::chrono::milliseconds(ms), [this] { return quit_.load(); });
 }
 
 void PadPoller::ensure_started() {
@@ -129,10 +98,6 @@ void PadPoller::ensure_started() {
   }
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
   if (thread_.joinable()) return;
-  if (!wake_) wake_ = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-  if (!wake_) return;
-  // The event stays set from the last stop; a new thread would spin on it.
-  ResetEvent(static_cast<HANDLE>(wake_));
   quit_ = false;
   thread_ = std::thread([this] { run(); });
 }
@@ -143,17 +108,13 @@ void PadPoller::stop_if_idle() {
     if (!bindings_.empty() || capturing_ || navigating_) return;
   }
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-  if (!thread_.joinable()) return;
-  quit_ = true;
-  if (wake_) SetEvent(static_cast<HANDLE>(wake_));
-  thread_.join();
-  quit_ = false;
+  end_thread();
 }
 
 void PadPoller::run() {
-  XInputGetStateFn get_state = load_xinput();
-  available_ = get_state != nullptr;
-  if (!get_state) BX_LOG_WARN("controller hotkeys are unavailable: XInput could not be loaded");
+  const std::unique_ptr<PadReader> reader = open_pad_reader();
+  available_ = reader != nullptr;
+  if (!reader) BX_LOG_WARN("controller hotkeys are unavailable: XInput could not be loaded");
 
   PadRouter router;
   bool pad_connected[kPads] = {};
@@ -195,7 +156,7 @@ void PadPoller::run() {
       // No edges from a stale hold: the interface lets go of what it held when it turns navigation off.
       for (size_t i = 0; i < kPads; ++i) nav_last_[i] = 0;
       last_capture = 0;
-      WaitForSingleObject(static_cast<HANDLE>(wake_), kPausedWaitMs);
+      rest(kPausedWaitMs);
       continue;
     }
 
@@ -205,13 +166,12 @@ void PadPoller::run() {
 
     const uint64_t now = now_ms();
     bool any_connected = connected > 0;
-    if (get_state) {
-      for (DWORD index = 0; index < kPads; ++index) {
+    if (reader) {
+      for (size_t index = 0; index < kPads; ++index) {
         if (!pad_connected[index] && any_connected && now < next_scan[index]) continue;
 
-        XInputState state = {};
-        const DWORD result = get_state(index, &state);
-        if (result == ERROR_SUCCESS) {
+        PadReading state;
+        if (reader->read(index, state)) {
           if (!pad_connected[index]) {
             pad_connected[index] = true;
             packet[index] = state.packet;
@@ -222,8 +182,8 @@ void PadPoller::run() {
           }
           if (state.packet != packet[index]) {
             packet[index] = state.packet;
-            const uint32_t mask = pad_mask_from_xinput(state.pad.buttons, state.pad.left_trigger,
-                                                        state.pad.right_trigger, router.pads[index].held);
+            const uint32_t mask = pad_mask_from_xinput(state.buttons, state.left_trigger,
+                                                        state.right_trigger, router.pads[index].held);
             const uint32_t pressed = mask & ~nav_last_[index];
             const uint32_t released = nav_last_[index] & ~mask;
             nav_last_[index] = mask;
@@ -268,9 +228,9 @@ void PadPoller::run() {
     }
 
     // With the panel in front, a pad is looked for often enough that plugging one in feels immediate.
-    const DWORD wait_ms = any_connected ? (navigating ? kNavWaitMs : kConnectedWaitMs)
+    const uint32_t wait_ms = any_connected ? (navigating ? kNavWaitMs : kConnectedWaitMs)
                                         : (navigating ? kPausedWaitMs : kScanWaitMs);
-    WaitForSingleObject(static_cast<HANDLE>(wake_), wait_ms);
+    rest(wait_ms);
   }
 
   connected_ = 0;

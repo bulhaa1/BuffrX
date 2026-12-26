@@ -83,4 +83,8 @@ enum class LoneKeyKind { none, function, idle, insert, editing, keypad, characte
 LoneKeyKind lone_key_kind(uint32_t virtual_key);
 std::string format_chord(uint32_t modifiers, uint32_t virtual_key);
 
+// The command line that presses an action's key: "buffrx --save". Both are empty for what is not one.
+std::string action_switch(const std::string& action);
+std::string switch_action(const std::string& argument);
+
 }  // namespace bx

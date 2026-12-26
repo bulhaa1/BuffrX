@@ -32,7 +32,17 @@ void on_response(GDBusConnection*, const gchar*, const gchar*, const gchar*, con
 }  // namespace
 
 GDBusConnection* session_bus() {
-  static GDBusConnection* const bus = connect(G_BUS_TYPE_SESSION);
+  static GDBusConnection* const bus = [] {
+    GDBusConnection* made = connect(G_BUS_TYPE_SESSION);
+    // Who is asking, said before the first portal question: the dialogs name BuffrX, and the desktop remembers the answers under it.
+    // Refused by an older portal, inside a Flatpak (which is known already) and without the package's desktop file; all three work on.
+    GVariant* told = made ? g_dbus_connection_call_sync(made, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                                        "org.freedesktop.host.portal.Registry", "Register",
+                                                        g_variant_new("(sa{sv})", kDesktopId, nullptr), nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr)
+                          : nullptr;
+    if (told) g_variant_unref(told);
+    return made;
+  }();
   return bus;
 }
 

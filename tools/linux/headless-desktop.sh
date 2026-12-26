@@ -11,6 +11,7 @@ if [ -z "${BUFFRX_HEADLESS:-}" ]; then
   exit
 fi
 unset BUFFRX_HEADLESS
+export BUFFRX_TEST_DESKTOP=1
 jobs=()
 trap 'kill "${jobs[@]}" 2>/dev/null || true' EXIT
 pipewire & jobs+=($!)

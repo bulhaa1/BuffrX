@@ -128,6 +128,25 @@ int main(int argc, char** argv) {
     std::error_code ignored;
     std::filesystem::current_path(std::filesystem::path(reinterpret_cast<const char8_t*>(executable_directory().c_str())), ignored);
   }
+  // "buffrx --save" and the like press a hotkey of the engine that runs: for scripts, and for desktops that give apps no hotkeys.
+  if (argc == 2) {
+    const std::string action = switch_action(argv[1]);
+    if (!action.empty()) {
+      Json args = Json::object();
+      args.set("action", Json(action));
+      Json request = Json::object();
+      request.set("id", Json(1));
+      request.set("cmd", Json("hotkeys.press"));
+      request.set("args", args);
+      PipeClient client;
+      std::string reply, problem;
+      Json answer;
+      if (client.connect(pipe_name(), 3000) && client.send(request.dump()) && client.receive(reply) && Json::parse(reply, answer, problem) &&
+          answer["ok"].as_bool(false)) return 0;
+      std::fprintf(stderr, "BuffrX is not running\n");
+      return 1;
+    }
+  }
   CleanRestartArgs clean;
   const bool clean_restart = has_argument(argc, argv, "--clean-restart");
   if (clean_restart) {

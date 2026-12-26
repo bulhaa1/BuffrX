@@ -60,9 +60,12 @@ bool encode_image(const uint8_t* bgra, int width, int height, const std::string&
   if (scaled < 0) return failed("convert", scaled);
   if (const int code = avcodec_send_frame(encoder.get(), frame.get()); code < 0) return failed("send", code);
   if (const int code = avcodec_receive_packet(encoder.get(), packet.get()); code < 0) return failed("receive", code);
-  if (write_file_atomic(path, std::string(reinterpret_cast<const char*>(packet->data), static_cast<size_t>(packet->size)))) return true;
-  error = "could not open the output file";
-  return false;
+  if (!write_file_atomic(path, std::string(reinterpret_cast<const char*>(packet->data), static_cast<size_t>(packet->size)))) {
+    error = "could not open the output file";
+    return false;
+  }
+  error.clear();
+  return true;
 }
 
 }  // namespace bx

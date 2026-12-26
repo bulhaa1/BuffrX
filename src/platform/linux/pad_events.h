@@ -1,0 +1,100 @@
+// The kernel's controller events as XInput's buttons and triggers. Pure, with the kernel's numbers written out, so every system's
+// tests check it.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+
+#include "../../engine/pad_reader.h"
+
+namespace bx {
+
+class PadEvents {
+ public:
+  // Sony's and Nintendo's drivers name the two upper buttons by where they are; the Xbox ones, and all that behave like them, by the
+  // letter on an Xbox pad, which the kernel then gives the other's number.
+  explicit PadEvents(uint16_t vendor = 0) : by_place_(vendor == 0x054c || vendor == 0x057e) {}
+
+  void set_range(uint16_t axis, int least, int most) {
+    if (axis < 32 && most > least) {
+      least_[axis] = least;
+      most_[axis] = most;
+    }
+  }
+  // Triggers are the brake and gas axes on a pad that has them; its Z axes are then the right stick.
+  void has_gas_and_brake() { left_axis_ = 0x0a, right_axis_ = 0x09; }
+
+  void button(uint16_t code, bool down) {
+    switch (code) {
+      case 0x138: digital_left_ = down; break;   // BTN_TL2
+      case 0x139: digital_right_ = down; break;  // BTN_TR2
+      default: set(bit_of(code), down); return;
+    }
+    triggers();
+  }
+  void axis(uint16_t code, int value) {
+    if (code == 0x10) {  // ABS_HAT0X
+      set(0x0004, value < 0);
+      set(0x0008, value > 0);
+    } else if (code == 0x11) {  // ABS_HAT0Y
+      set(0x0001, value < 0);
+      set(0x0002, value > 0);
+    } else if (code == left_axis_) {
+      left_ = scaled(code, value);
+      triggers();
+    } else if (code == right_axis_) {
+      right_ = scaled(code, value);
+      triggers();
+    }
+  }
+  const PadReading& reading() const { return reading_; }
+
+ private:
+  uint16_t bit_of(uint16_t code) const {
+    switch (code) {
+      case 0x130: return 0x1000;                      // BTN_SOUTH: A
+      case 0x131: return 0x2000;                      // BTN_EAST: B
+      case 0x133: return by_place_ ? 0x8000 : 0x4000;  // BTN_NORTH: Y by its place, X by its letter
+      case 0x134: return by_place_ ? 0x4000 : 0x8000;  // BTN_WEST
+      case 0x136: return 0x0100;                      // BTN_TL
+      case 0x137: return 0x0200;                      // BTN_TR
+      case 0x13a: return 0x0020;                      // BTN_SELECT
+      case 0x13b: return 0x0010;                      // BTN_START
+      case 0x13d: return 0x0040;                      // BTN_THUMBL
+      case 0x13e: return 0x0080;                      // BTN_THUMBR
+      case 0x220: return 0x0001;                      // BTN_DPAD_UP
+      case 0x221: return 0x0002;
+      case 0x222: return 0x0004;
+      case 0x223: return 0x0008;
+      default: return 0;
+    }
+  }
+  void set(uint16_t bit, bool on) {
+    const auto next = static_cast<uint16_t>(on ? reading_.buttons | bit : reading_.buttons & ~bit);
+    if (next == reading_.buttons) return;
+    reading_.buttons = next;
+    ++reading_.packet;
+  }
+  uint8_t scaled(uint16_t axis, int value) const {
+    const int range = most_[axis] - least_[axis];
+    return range <= 0 ? 0 : static_cast<uint8_t>(std::clamp<int64_t>((static_cast<int64_t>(value) - least_[axis]) * 255 / range, 0, 255));
+  }
+  // Some pads have the trigger as an axis, some as a button, some as both: the axis counts where it says anything.
+  void triggers() {
+    const uint8_t left = left_ ? left_ : digital_left_ && most_[left_axis_] <= least_[left_axis_] ? 255 : 0;
+    const uint8_t right = right_ ? right_ : digital_right_ && most_[right_axis_] <= least_[right_axis_] ? 255 : 0;
+    if (left == reading_.left_trigger && right == reading_.right_trigger) return;
+    reading_.left_trigger = left;
+    reading_.right_trigger = right;
+    ++reading_.packet;
+  }
+
+  bool by_place_;
+  uint16_t left_axis_ = 0x02, right_axis_ = 0x05;  // ABS_Z, ABS_RZ
+  int least_[32] = {}, most_[32] = {};
+  uint8_t left_ = 0, right_ = 0;
+  bool digital_left_ = false, digital_right_ = false;
+  PadReading reading_;
+};
+
+}  // namespace bx

@@ -129,6 +129,7 @@ their handlers and use isolated test state rather than invoking the list blindly
 | `sounds.preview` | No |
 | `library.notify` | No |
 | `hotkeys.suspend` | Yes |
+| `hotkeys.press` | Yes |
 | `hotkeys.capture` | Yes |
 | `pad.navigate` | Yes |
 | `share.prepare` | No |
