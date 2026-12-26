@@ -53,7 +53,7 @@ jobs:
           libegl-mesa0 libgl1-mesa-dri xauth xvfb
           dbus mesa-utils openbox pipewire pipewire-pulse pulseaudio-utils python3-gi sway wireplumber wl-clipboard xclip xdg-desktop-portal xdg-desktop-portal-wlr
           xdotool xwayland
-          gstreamer1.0-libav gstreamer1.0-plugins-base gstreamer1.0-plugins-good libgtk-3-dev libwebkit2gtk-4.1-dev
+          gstreamer1.0-libav gstreamer1.0-plugins-base gstreamer1.0-plugins-good libgbm-dev libgtk-3-dev libinih-dev libsystemd-dev libwebkit2gtk-4.1-dev meson
       - id: cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -106,10 +106,29 @@ jobs:
       - run: npm ci --prefix ui && npm run build --prefix ui
       - run: cd src-tauri && cargo build --locked && cp target/debug/buffrx-ui ../runtime-linux/bin/
       - run: cd src-tauri && cargo test --locked
+      # The helper that sends and receives BuffrX links.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: src-share/target
+          key: share-linux-${{ hashFiles('src-share/Cargo.lock') }}
+      - run: cd src-share && cargo build --locked && cargo test --locked && cp target/debug/buffrx-share ../runtime-linux/bin/
       # The product itself, on a desktop nobody sees: it buffers, saves, records, takes a screenshot and hears one program.
       - run: bash tools/linux/headless-desktop.sh python3 tools/linux/engine_test.py runtime-linux "$RUNNER_TEMP/engine-test/x11"
+      - id: portal
+        if: success() || failure()
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: test-portal
+          key: test-portal-${{ hashFiles('tools/linux/build-test-portal.sh', 'tools/linux/build-common.sh') }}
+      - if: (success() || failure()) && steps.portal.outputs.cache-hit != 'true'
+        run: bash tools/linux/build-test-portal.sh "$RUNNER_TEMP/portal-work" test-portal
       - if: success() || failure()
+        env:
+          BUFFRX_TEST_PORTAL: ${{ github.workspace }}/test-portal/libexec/xdg-desktop-portal-wlr
+          BUFFRX_TEST_PORTAL_LOG: ${{ runner.temp }}/portal.log
         run: bash tools/linux/headless-desktop.sh --wayland python3 tools/linux/engine_test.py runtime-linux "$RUNNER_TEMP/engine-test/wayland"
+      - if: failure()
+        run: tail -n 200 "$RUNNER_TEMP/portal.log" || true
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

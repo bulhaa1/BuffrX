@@ -294,8 +294,12 @@ def main():
 
         if gears:
             reply = ask("capture.set", {"mode": "window", "window_id": gears["id"], "window_name": gears["name"]})
-            check(reply.get("ok"), "a window is chosen", str(reply.get("error", "")))
-            picture_of("one window is captured", "window")
+            if own_desktop == "wayland":
+                # sway's portal shares whole screens only: the engine says so and goes on with what it had.
+                check(not reply.get("ok") and "whole screens" in str(reply.get("error", "")), "one window by itself is refused with a reason", json.dumps(reply)[:200])
+            else:
+                check(reply.get("ok"), "a window is chosen", str(reply.get("error", "")))
+                picture_of("one window is captured", "window")
             ask("capture.set", {"mode": "display"})
             game = out / "test-game"
             shutil.copy(shutil.which("glxgears"), game)
@@ -307,6 +311,18 @@ def main():
             ask("config.set", {"auto_game_capture": False})
             back = wait(20, lambda: ask("config.get")["data"]["capture_mode"] == "display")
             check(back, "the screen is captured again when it closes")
+
+        # The Timeline keeps the screen on the disk in pieces, and a clip is cut out of them.
+        ask("config.set", {"timeline_minutes": 30, "timeline_everywhere": True})
+        kept = wait(60, lambda: (t := ask("timeline.get")["data"]).get("chunks") and len(t["chunks"]) >= 2 and t) or {}
+        pieces = kept.get("chunks", [])
+        check(len(pieces) >= 2 and all(pathlib.Path(p["file"]).is_file() for p in pieces), "the Timeline keeps its footage", json.dumps(pieces[:2] or ask("timeline.get").get("data"))[:400])
+        if len(pieces) >= 2:
+            start = pieces[0]["start_ms"] + 1000
+            reply = ask("timeline.save", {"session": kept["session"], "start_ms": start, "end_ms": pieces[1]["end_ms"] - 500})
+            made = reply.get("data", {}).get("file", "")
+            check(made and pictures(made) > 30, "a clip is cut out of it", f"{made} {reply.get('error', '')}")
+        ask("config.set", {"timeline_minutes": 0})
 
         # Two programs play; only one is chosen, and only it may be in the clip.
         paplay = shutil.which("paplay")

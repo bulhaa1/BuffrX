@@ -1789,13 +1789,18 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
   // same cleanup as a source libobs could not create, with a name that says it was injected.
   const bool inject_fail = hook_test_mode_ == buffrx::HookTestMode::inject_fail &&
                            std::strcmp(source_id, "game_capture") == 0;
-  obs_source_t* candidate = simulate_failure || inject_fail
+  // libobs hands out an empty stand-in for a type nobody registered, which would be waited for without end. The Linux
+  // desktops whose portal shares only whole screens register no window capture.
+  const bool offered = stitched || obs_get_source_output_flags(source_type(source_id)) != 0;
+  obs_source_t* candidate = simulate_failure || inject_fail || !offered
                                 ? nullptr
                                 : stitched ? stitched : create_source(source_id, "BuffrX capture", settings);
   if (settings) obs_data_release(settings);
   if (!candidate) {
     if (stitched) obs_source_release(stitched);
-    error = inject_fail ? std::string("test: injection failed for ") + source_id
+    error = !offered && std::strcmp(source_id, "window_capture") == 0
+                ? std::string("this desktop shares whole screens only, not one window: choose a display")
+            : inject_fail ? std::string("test: injection failed for ") + source_id
                         : std::string("capture source could not be created: ") + source_id;
     return false;
   }
@@ -8178,7 +8183,7 @@ void ObsHost::process_saved_replay() {
   }
   // Until it is trimmed and filed, the library neither lists nor opens it (library_hold).
   std::string held = path;
-  std::replace(held.begin(), held.end(), '/', '\\');
+  std::replace(held.begin(), held.end(), '/', fs::kSep);
   library_hold(held);
   // Off the tick, and the tick never waits for it: a trim reads and writes the whole clip, and the
   // worker below takes one at a time. Joining here (as this used to) froze the tick — and so the
@@ -9988,7 +9993,7 @@ void ObsHost::on_recording_file_changed(void* data, calldata* call) {
     const char* next = calldata_string(call, "next_file");
     if (!next || !*next) return;
     std::string file = next;
-    std::replace(file.begin(), file.end(), '/', '\\');
+    std::replace(file.begin(), file.end(), '/', fs::kSep);
     const uint32_t at_ms = tick_ms();
     std::lock_guard<std::mutex> lock(self->split_mutex_);
     // A session writes one file every few seconds, so a queue this long means the tick has stopped: dropping

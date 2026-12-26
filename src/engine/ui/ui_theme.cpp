@@ -116,10 +116,10 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
                  std::vector<ImWchar>& extra_ranges,
                  Fonts& fonts) {
   atlas->Clear();
-  const std::string regular = font_dir + "\\JetBrainsMonoNL-Regular.ttf";
-  const std::string medium = font_dir + "\\JetBrainsMonoNL-Medium.ttf";
-  const std::string bold = font_dir + "\\JetBrainsMonoNL-Bold.ttf";
-  const std::string heavy = font_dir + "\\JetBrainsMonoNL-ExtraBold.ttf";
+  const std::string regular = font_dir + fs::kSep + "JetBrainsMonoNL-Regular.ttf";
+  const std::string medium = font_dir + fs::kSep + "JetBrainsMonoNL-Medium.ttf";
+  const std::string bold = font_dir + fs::kSep + "JetBrainsMonoNL-Bold.ttf";
+  const std::string heavy = font_dir + fs::kSep + "JetBrainsMonoNL-ExtraBold.ttf";
   if (!fs::exists(regular) || !fs::exists(medium) || !fs::exists(bold) || !fs::exists(heavy)) return false;
 
   // Latin, Latin-1, Latin Extended-A, Greek, Cyrillic, general punctuation (… · – " "), arrows, the

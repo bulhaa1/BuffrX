@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs a command on a desktop nobody sees, with something moving on it, a session bus and PipeWire with one output.
 #
-#   tools/linux/headless-desktop.sh [--wayland] <command> [arguments]
+#   tools/linux/headless-desktop.sh [--wayland] <command> [arguments]     (BUFFRX_TEST_PORTAL=<program> replaces the system's portal)
 #
 # X11: Xvfb with openbox. --wayland: sway without a screen, with XWayland and a portal that hands out the one screen unasked.
 set -euo pipefail
@@ -47,6 +47,8 @@ if [ "$desktop" = wayland ]; then
   export WAYLAND_DISPLAY="$(basename "$socket")"
   for x in /tmp/.X11-unix/X*; do [ -S "$x" ] && export DISPLAY=":${x##*X}"; done
   dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_CONFIG_HOME XDG_RUNTIME_DIR
+  # build-test-portal.sh made it: it answers for the one the system would start.
+  if [ -n "${BUFFRX_TEST_PORTAL:-}" ]; then "$BUFFRX_TEST_PORTAL" -l DEBUG > "${BUFFRX_TEST_PORTAL_LOG:-/dev/null}" 2>&1 & jobs+=($!); fi
 else
   openbox >/dev/null 2>&1 & jobs+=($!)
 fi
