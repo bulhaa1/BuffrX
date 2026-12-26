@@ -6,6 +6,7 @@
 
 #include "ui_format.h"
 #include "../update_policy.h"
+#include "../../shared/fs.h"
 
 namespace bx::ui {
 

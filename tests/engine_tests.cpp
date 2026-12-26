@@ -181,9 +181,7 @@ static std::string source_root() {
 #include "../src/engine/ui/ui_pad_nav.h"
 #include "../src/shared/json.h"
 #include "../src/shared/log.h"
-#ifdef _WIN32
 #include "../src/shared/pipe.h"
-#endif
 #include "../src/engine/crash_ring.h"
 #include "../src/engine/hdr_policy.h"
 #include "../src/engine/hdr_encoder.h"
@@ -4669,7 +4667,6 @@ void test_save_filing() {
   remove_tree(root);
 }
 
-#ifdef _WIN32
 void test_pipe_server() {
   std::printf("pipe server\n");
   const std::string name = "\\\\.\\pipe\\buffrx-tests-" + std::to_string(process_id());
@@ -4842,6 +4839,42 @@ void test_pipe_client_leaves() {
   server.stop();
 }
 
+#ifndef _WIN32
+// What a socket's file adds to the Windows pipe: it stays behind when its server is killed, and it has permissions.
+void test_pipe_socket_file() {
+  std::printf("pipe socket file\n");
+  const std::string name = "buffrx-tests-file-" + std::to_string(process_id());
+  const std::string path = bx::pipe_address(name);
+  const auto nothing = [](int, const std::string&) {};
+  bx::PipeServer server;
+  check(server.start(name, nothing, [](int) {}), "the server starts");
+  struct stat found{};
+  check(::lstat(path.c_str(), &found) == 0 && S_ISSOCK(found.st_mode) && (found.st_mode & 0777) == 0600,
+        "its socket is for this account alone");
+  bx::PipeServer second;
+  check(!second.start(name, nothing, [](int) {}), "a second server cannot take a name in use");
+  bx::PipeClient client;
+  check(client.connect(name, 2000), "and the first one still answers to it");
+  client.disconnect();
+  server.stop();
+  check(::lstat(path.c_str(), &found) != 0, "the file goes with the server");
+
+  // A server that was killed: the file is there and nobody listens.
+  const int dead = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  sockaddr_un address;
+  check(bx::socket_address(path, address) && ::bind(dead, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0,
+        "a leftover socket is made");
+  ::close(dead);
+  check(!client.connect(name, 100), "nobody answers on it");
+  bx::PipeServer next;
+  check(next.start(name, nothing, [](int) {}) && client.connect(name, 2000), "the next server takes its place");
+  client.disconnect();
+  next.stop();
+
+  check(bx::pipe_address("../x").empty() && bx::pipe_address("").empty(), "a name is a name, never a path of its own");
+  bx::PipeServer refused;
+  check(!refused.start("buffrx-" + std::string(200, 'n'), nothing, [](int) {}), "a name too long for a socket is refused, not cut");
+}
 #endif
 
 // Window enumeration now runs on Win32 alone ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â no temporary libobs capture source, which is the
@@ -7712,12 +7745,11 @@ void test_pipe_and_interface_guards() {
   const size_t slot_end = slot == std::string::npos ? std::string::npos : pipe_source.find("\n  }", slot);
   const std::string slot_body =
       slot == std::string::npos || slot_end == std::string::npos ? std::string() : pipe_source.substr(slot, slot_end - slot);
-  const size_t close_at = slot_body.find("close_pipe(*client);");
+  const size_t close_at = slot_body.find("client->line.close();");
   const size_t close_lock =
       slot_body.rfind("std::lock_guard<std::mutex> write_lock(client->write_mutex);", close_at);
   check(close_at != std::string::npos && close_lock != std::string::npos && close_lock < close_at,
         "the slot closes its handle under the write lock");
-  check(slot_body.find("close_events(*client);", close_at) != std::string::npos, "and its events with it");
 
   // C2: a reply over the frame limit becomes a small refusal under the request's own id, never a dropped client.
   check(main_source.find("if (response.size() > kMaxFrameBytes)") != std::string::npos &&
@@ -9259,7 +9291,8 @@ void test_recordings_listing() {
   listed = false;
   for (const bx::MediaItem& item : bx::list_clips()) listed = listed || item.file == in_flight;
   check(listed && !bx::library_is_held(in_flight), "a released replay is listed again");
-  bx::library_hold(root + "/2026-10-19 12-58-27.MP4");
+  // The same file in another spelling: on Linux a name in another case is another file.
+  bx::library_hold(fs::kSep == '/' ? in_flight : root + "/2026-10-19 12-58-27.MP4");
   listed = false;
   for (const bx::MediaItem& item : bx::list_clips()) listed = listed || item.file == in_flight;
   check(!listed, "a hold matches whatever the slashes and case");
@@ -13016,8 +13049,13 @@ void test_library_layout() {
   check(rebase_path("C:\\Videos\\BuffrX\\sessions\\S 1\\media\\a.mp4", "C:\\Videos\\BuffrX\\sessions", "C:\\Videos\\BuffrX\\Timeline", out) &&
             out == "C:\\Videos\\BuffrX\\Timeline\\S 1\\media\\a.mp4",
         "a chunk path is written under the new folder");
+#ifdef _WIN32
   check(rebase_path("c:/videos/buffrx/SESSIONS/S/media/a.mp4", "C:\\Videos\\BuffrX\\sessions\\", "D:\\T", out) && out == "D:\\T/S/media/a.mp4",
         "case, slash direction and a trailing slash do not matter");
+#else
+  check(rebase_path("/v/sessions/S/a.mp4", "/v/sessions/", "/t", out) && out == "/t/S/a.mp4", "a trailing slash does not matter");
+  check(!rebase_path("/v/SESSIONS/S/a.mp4", "/v/sessions", "/t", out), "a folder in another case is another folder");
+#endif
   check(!rebase_path("C:\\Videos\\BuffrX\\sessions-old\\S\\a.mp4", "C:\\Videos\\BuffrX\\sessions", "C:\\X", out), "a folder that only starts the same is not inside it");
   check(!rebase_path("C:\\elsewhere\\a.mp4", "C:\\Videos\\BuffrX\\sessions", "C:\\X", out) && !rebase_path("a", "", "C:\\X", out), "a path outside is left alone");
 
@@ -13165,10 +13203,10 @@ void test_library_layout() {
   check(layout_has(clips + fs::kSep + "loose.mp4"), "a loose clip stays where it is");
   check(layout_has(clips + here("\\Screenshots\\Shot.png")) && layout_has(clips + here("\\Screenshots\\Shot-edit.png")) && !layout_has(clips + here("\\Edits\\Shot-edit.png")),
         "a screenshot's edit joined its screenshot");
-  const std::string new_chunk = clips + "\\Timeline\\" + session_id + here("\\media\\chunk.mp4");
+  const std::string new_chunk = clips + here("\\Timeline\\") + session_id + here("\\media\\chunk.mp4");
   check(layout_has(new_chunk) && !layout_has(clips + fs::kSep + "sessions"), "sessions became Timeline");
   {
-    FILE* file = std::fopen((clips + "\\Timeline\\" + session_id + fs::kSep + "index.json").c_str(), "rb");
+    FILE* file = std::fopen((clips + here("\\Timeline\\") + session_id + fs::kSep + "index.json").c_str(), "rb");
     std::string text;
     char buffer[4096];
     size_t read = 0;
@@ -18018,11 +18056,12 @@ test_card_title();
   g_failures += test_ring_save_result();
   g_failures += test_ring_save_parts();
   g_failures += test_save_publish();
-#ifdef _WIN32
   test_pipe_server();
   test_pipe_queue_bounded();
   test_pipe_long_lane();
   test_pipe_client_leaves();
+#ifndef _WIN32
+  test_pipe_socket_file();
 #endif
   test_capture_enum();
   test_validate_capture_target();

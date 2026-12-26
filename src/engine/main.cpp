@@ -83,7 +83,7 @@ int run_video_probe(const std::string& runtime_root, const std::string& data_roo
 
 namespace {
 
-const char* kPipeName = "\\\\.\\pipe\\buffrx";
+const char* kPipeName = "buffrx";
 
 bool has_argument(int argc, char** argv, const char* name) {
   for (int i = 1; i < argc; ++i) {
@@ -102,8 +102,7 @@ std::string environment(const char* name) {
 // never answers to - or writes into - the engine the person is actually using.
 std::string pipe_name() {
   const std::string chosen = environment("BUFFRX_PIPE");
-  if (chosen.empty()) return kPipeName;
-  return chosen.rfind("\\\\.\\pipe\\", 0) == 0 ? chosen : "\\\\.\\pipe\\" + chosen;
+  return bx::pipe_address(chosen.empty() ? kPipeName : chosen);
 }
 
 // A display that powers off and back on without a sleep does not send PBT_APMRESUME*, so the sleep handler

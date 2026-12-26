@@ -18,7 +18,6 @@
 #include <utility>
 #include <vector>
 
-#include "../shared/fs.h"
 #include "../shared/json.h"
 
 namespace buffrx {
@@ -341,7 +340,7 @@ HookFilesResult hook_files_check_with(const HookFileDirs& dirs, Inspect inspect,
     const std::string& root = item.dir == HookInventoryItem::Dir::shared
                                   ? dirs.shared
                                   : (item.dir == HookInventoryItem::Dir::staged ? dirs.staged : dirs.module);
-    HookFileEvidence evidence = inspect(root + bx::fs::kSep + item.name);
+    HookFileEvidence evidence = inspect(root + "\\" + item.name);
     if (!evidence.present) evidence.problem = HookFileProblem::missing;
     if (item.manifest) {
       // A manifest is not a signed PE: it is allowed when present and parsed, whatever WinTrust said of it. A lock,
@@ -355,7 +354,7 @@ HookFilesResult hook_files_check_with(const HookFileDirs& dirs, Inspect inspect,
     } else if (!item.versioned && evidence.problem == HookFileProblem::unreadable_version) {
       evidence.problem = HookFileProblem::none;
     }
-    HookReportFile file = describe(item.role, root + bx::fs::kSep + item.name, evidence);
+    HookReportFile file = describe(item.role, root + "\\" + item.name, evidence);
     file.manifest = item.manifest;
     file.parsed = item.manifest && evidence.present && evidence.parsed;
     result.report.push_back(file);
