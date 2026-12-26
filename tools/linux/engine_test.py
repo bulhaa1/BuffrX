@@ -131,8 +131,8 @@ def main():
         now = ask("config.get")["data"]
         if not check(pathlib.Path(now["clips_dir"]) == clips and not now["mic_enabled"], "it runs with the test's settings"):
             return
-        status = wait(30, lambda: (s := ask("status.get")["data"]).get("buffer_state") == "running" and s) or ask("status.get")["data"]
-        check(status.get("buffer_state") == "running", "the buffer runs", f"{status.get('buffer_state')} {status.get('encoder')} {status.get('last_error')}")
+        status = wait(30, lambda: (s := ask("status.get")["data"]).get("buffer_state") == "on" and s) or ask("status.get")["data"]
+        check(status.get("buffer_state") == "on", "the buffer runs", f"{status.get('buffer_state')} {status.get('encoder')} {status.get('last_error')}")
         displays = ask("sources.displays")
         check(displays.get("ok") and displays.get("data"), "displays are listed", json.dumps(displays.get("data"))[:200])
         for command in ("sources.windows", "devices.list", "encoder.properties", "clips.list", "storage.usage", "hotkeys.get", "game.state"):
