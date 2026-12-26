@@ -1,0 +1,29 @@
+# Maintainer: BuffrX <noreply@buffrx.app>
+pkgname=buffrx-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Keeps the last moments of your game and saves them as a clip"
+arch=('x86_64')
+url="https://buffrx.app"
+license=('GPL-2.0-or-later')
+depends=('webkit2gtk-4.1' 'gst-plugins-base' 'gst-plugins-good' 'gst-plugins-bad' 'gst-libav' 'gst-plugin-va' 'curl' 'gnutls' 'glib2' 'libpulse'
+         'libpipewire' 'libva' 'libx11' 'libxrandr' 'libxcb' 'wayland' 'libdrm' 'mesa' 'libglvnd' 'pciutils' 'jansson' 'libxkbcommon')
+optdepends=('xdg-desktop-portal: screen capture on Wayland' 'pipewire-pulse: audio from PipeWire')
+provides=('buffrx')
+conflicts=('buffrx')
+options=('!strip' '!debug')
+source=("https://github.com/bulhaa1/BuffrX/releases/download/v${pkgver}/BuffrX-${pkgver}-linux-x86_64.tar.zst")
+sha256sums=('@TAR_SHA256@')
+
+package() {
+  local src="$srcdir/BuffrX-${pkgver}-linux-x86_64"
+  install -d "$pkgdir/usr/lib/buffrx" "$pkgdir/usr/bin" "$pkgdir/usr/share/applications" \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps" "$pkgdir/usr/share/metainfo" "$pkgdir/usr/share/licenses/buffrx"
+  cp -a "$src"/{bin,lib,share,data,licenses} "$pkgdir/usr/lib/buffrx/"
+  printf 'arch\n' > "$pkgdir/usr/lib/buffrx/package"
+  install -m644 "$src/app.buffrx.BuffrX.desktop" "$src/app.buffrx.BuffrX.link.desktop" "$pkgdir/usr/share/applications/"
+  install -m644 "$src/app.buffrx.BuffrX.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/"
+  install -m644 "$src/app.buffrx.BuffrX.metainfo.xml" "$pkgdir/usr/share/metainfo/"
+  cp -a "$src/licenses/." "$pkgdir/usr/share/licenses/buffrx/"
+  ln -s /usr/lib/buffrx/bin/buffrx-engine "$pkgdir/usr/bin/buffrx"
+}

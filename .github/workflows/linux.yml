@@ -114,6 +114,7 @@ jobs:
         with:
           name: packages
           path: ${{ runner.temp }}/packages
+          include-hidden-files: true
           compression-level: 0
           retention-days: 7
       - run: (cd src-tauri && cargo test --locked) && (cd src-share && cargo test --locked)
@@ -155,16 +156,17 @@ jobs:
           path: ${{ runner.temp }}/engine-test
           retention-days: 7
 
-  # What a person installs, on the distributions themselves: every library is found, libobs starts, the AppImage runs.
+  # What a person installs, on the distributions themselves: the archive, the AppImage, and each distribution's own package.
+  # Linux Mint 22 is based on Ubuntu 24.04 and uses the same package names, so ubuntu:24.04 covers it.
   distributions:
     needs: runtime
     if: always() && needs.runtime.outputs.packaged == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        image: ['ubuntu:24.04', 'debian:13', 'fedora:latest', 'archlinux:latest', 'opensuse/tumbleweed:latest']
+        image: ['ubuntu:24.04', 'ubuntu:26.04', 'debian:13', 'registry.fedoraproject.org/fedora:45', 'registry.fedoraproject.org/fedora:44', 'archlinux:latest', 'opensuse/tumbleweed:latest']
     name: runs on ${{ matrix.image }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

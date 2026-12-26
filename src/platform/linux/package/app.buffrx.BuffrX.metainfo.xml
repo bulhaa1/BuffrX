@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.buffrx.BuffrX</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-2.0-or-later</project_license>
+  <name>BuffrX</name>
+  <summary>Keeps the last moments of your game and saves them as a clip</summary>
+  <description>
+    <p>BuffrX keeps the last moments of your game and saves them as a clip.</p>
+  </description>
+  <launchable type="desktop-id">app.buffrx.BuffrX.desktop</launchable>
+  <url type="homepage">https://buffrx.app</url>
+  <developer id="app.buffrx">
+    <name>BuffrX</name>
+  </developer>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Recorder</category>
+    <category>Game</category>
+  </categories>
+  <provides>
+    <binary>buffrx</binary>
+  </provides>
+</component>
