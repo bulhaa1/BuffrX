@@ -15,13 +15,26 @@ namespace {
 
 // The card on screen, which the next one replaces.
 std::atomic<uint32_t> g_shown{0};
+guint g_closing = 0;  // the window thread's timer that takes it away
 
-void on_shown(GObject* bus, GAsyncResult* result, gpointer) {
+// A desktop leaves a "critical" card up until someone clicks it away, so BuffrX takes its own card back.
+gboolean on_time_up(gpointer) {
+  g_closing = 0;
+  if (GDBusConnection* bus = session_bus())
+    g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                           "CloseNotification", g_variant_new("(u)", g_shown.exchange(0)), nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
+                           nullptr, nullptr);
+  return G_SOURCE_REMOVE;
+}
+
+void on_shown(GObject* bus, GAsyncResult* result, gpointer hold_ms) {
   GVariant* answer = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, nullptr);
   if (!answer) return;
   guint32 id = 0;
   g_variant_get(answer, "(u)", &id);
   g_shown = id;
+  if (g_closing) g_source_remove(g_closing);
+  g_closing = g_timeout_add(GPOINTER_TO_UINT(hold_ms), on_time_up, nullptr);
   g_variant_unref(answer);
 }
 
@@ -85,11 +98,12 @@ void Toast::show(ToastKind kind, const std::string& title, const std::string& de
   g_variant_builder_add(&hints, "{sv}", "transient", g_variant_new_boolean(kind != ToastKind::warning));  // not kept in the list
   g_variant_builder_add(&hints, "{sv}", "suppress-sound", g_variant_new_boolean(TRUE));                   // it has its own
   g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string(kDesktopId));
-  const gint32 hold_ms = compact ? 1200 : kind == ToastKind::update ? 6000 : kind == ToastKind::warning ? 3400 : 1900;  // as on Windows
+  // Longer than on Windows: a desktop slides its cards in and out, and a warning is whole sentences.
+  const gint32 hold_ms = compact ? 2500 : kind == ToastKind::update ? 8000 : kind == ToastKind::warning ? 10000 : 3500;
   g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
                          g_variant_new("(susssasa{sv}i)", "BuffrX", g_shown.load(), kDesktopId, title.c_str(), detail.c_str(), &actions,
                                        &hints, hold_ms),
-                         G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, on_shown, nullptr);
+                         G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, on_shown, GUINT_TO_POINTER(hold_ms));
 }
 
 }  // namespace bx

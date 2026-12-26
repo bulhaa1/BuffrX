@@ -170,7 +170,7 @@ std::string format_chord(uint32_t modifiers, uint32_t virtual_key) {
 
 namespace {
 constexpr const char* kSwitches[][2] = {{"save_replay", "--save"}, {"quick_clip", "--quick"}, {"screenshot", "--screenshot"}, {"toggle_record", "--record"},
-                                        {"toggle_ui", "--panel"}, {"view_clip", "--timeline"}, {"add_marker", "--marker"}};
+                                        {"toggle_ui", "--panel"}, {"view_clip", "--timeline"}, {"add_marker", "--marker"}, {"quit", "--quit"}};
 }  // namespace
 
 std::string action_switch(const std::string& action) {

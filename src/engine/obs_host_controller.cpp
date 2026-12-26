@@ -224,12 +224,13 @@ bool ObsHost::apply_controller_move(std::string& error) {
   // A card only when the frame rate changes, because that is what the person can see in the clip: effort is quiet.
   if (on_notice && target.divisor != previous.divisor) {
     const int fps = std::max(1, controller_fps_ / std::max(1, target.divisor));
+    const std::string part = encoder_id_ == "obs_x264" ? "processor" : "GPU";
     if (target.divisor > previous.divisor) {
       on_notice("Clips at " + std::to_string(fps) + " fps",
-                "Your GPU cannot encode " + std::to_string(controller_fps_) + " fps in real time right now, so clips are made at " + std::to_string(fps) +
-                    " fps. The buffer keeps what it had. It goes back by itself when the GPU can.");
+                "Your " + part + " cannot encode " + std::to_string(controller_fps_) + " fps in real time right now, so clips are made at " + std::to_string(fps) +
+                    " fps. The buffer keeps what it had. It goes back by itself when the " + part + " can.");
     } else {
-      on_notice("Clips back at " + std::to_string(fps) + " fps", "The GPU keeps up again.");
+      on_notice("Clips back at " + std::to_string(fps) + " fps", "The " + part + " keeps up again.");
     }
   }
   return true;

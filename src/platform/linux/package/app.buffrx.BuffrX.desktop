@@ -10,3 +10,20 @@ Categories=AudioVideo;Recorder;Game;
 Keywords=clip;replay;recording;capture;screen;
 StartupNotify=false
 StartupWMClass=app.buffrx.BuffrX
+Actions=save;record;timeline;quit;
+
+[Desktop Action save]
+Name=Save clip
+Exec=buffrx --save
+
+[Desktop Action record]
+Name=Start or stop recording
+Exec=buffrx --record
+
+[Desktop Action timeline]
+Name=Timeline
+Exec=buffrx --timeline
+
+[Desktop Action quit]
+Name=Quit BuffrX
+Exec=buffrx --quit

@@ -22,12 +22,16 @@ inline std::string desktop_entry_for(const std::string& packaged, const std::str
   std::string plain;
   for (const char c : program) plain += c == '\\' ? "\\\\" : std::string(1, c);
   std::string out;
+  bool first = true;  // the entries of its right-click menu have an Exec each, and no TryExec
   for (size_t at = 0; at < packaged.size();) {
     const size_t end = packaged.find('\n', at);
     std::string line = packaged.substr(at, end == std::string::npos ? std::string::npos : end - at);
     at = end == std::string::npos ? packaged.size() : end + 1;
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.rfind("Exec=buffrx", 0) == 0) line = "TryExec=" + plain + "\nExec=" + desktop_quoted(program) + line.substr(11);
+    if (line.rfind("Exec=buffrx", 0) == 0) {
+      line = (first ? "TryExec=" + plain + "\n" : std::string()) + "Exec=" + desktop_quoted(program) + line.substr(11);
+      first = false;
+    }
     out += line + "\n";
   }
   return out;

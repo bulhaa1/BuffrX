@@ -5276,7 +5276,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   // The same as the key: for a desktop that gives apps no hotkeys, where the person binds `buffrx --save` in its own settings.
   if (command == "hotkeys.press") {
     const std::string action = args["action"].as_string();
-    if (!hotkey_field_for(action)) error = "there is no action called " + action;
+    if (!hotkey_field_for(action) && action != "quit") error = "there is no action called " + action;
     else if (!action_queue || !action_queue(QueuedAction{action, false, true})) error = "too many actions are waiting";
     return Json::object();
   }

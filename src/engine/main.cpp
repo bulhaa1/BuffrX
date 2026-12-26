@@ -14,6 +14,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <chrono>
+#include <future>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -1020,6 +1022,7 @@ int main(int argc, char** argv) {
   uint32_t editor_hello_at = 0;
   std::vector<PendingEditor> editor_pending;
   std::atomic<bool> clean_restart_quit{false};
+  std::atomic<bool> quit_asked{false};  // "buffrx --quit": the window thread quits, because it may ask first
   protocol.editor_router = [&](const std::vector<std::string>& files, bool preview) {
     std::scoped_lock lock(roles_mutex, editor_mutex);
     if (protocol.restarting()) return true;
@@ -1200,6 +1203,10 @@ int main(int argc, char** argv) {
   bool close_editor_told = false;
   auto run_action = [&](const QueuedAction& job) {
     const std::string& action = job.name;
+    if (action == "quit") {
+      quit_asked = true;
+      return;
+    }
     if (action == "screenshot") {
       // take_screenshot holds the engine lock only for its capture phase and its saved callback
       // and encodes outside it, so it cannot run under the lock this worker otherwise takes for
@@ -1730,12 +1737,27 @@ int main(int argc, char** argv) {
     }
   }
 
+  // A command-line run has no message loop, and on Wayland the desktop's answer about the screen comes through one.
+  auto rest_and_tick = [&] {
+    sleep_ms(250);
+#ifndef _WIN32
+    run_messages();
+#endif
+    host.tick();
+  };
+
   if (has_argument(argc, argv, "--compat-report")) {
     // Plan 009: the same report as the Settings button, for a tester who cannot open the panel. Starts the buffer first when the
     // settings say so (the 10 s speed sample needs it) and exits with 0 once both files are written.
     Json report = Json::object();
     std::string report_error;
+#ifdef _WIN32
     const bool ok = protocol.diagnostics_report(report, report_error);
+#else
+    std::future<bool> written = std::async(std::launch::async, [&] { return protocol.diagnostics_report(report, report_error); });
+    while (written.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) run_messages();
+    const bool ok = written.get();
+#endif
     if (ok) std::printf("BUFFRX_COMPAT_REPORT_OK\n");
     else std::printf("BUFFRX_COMPAT_REPORT_FAIL %s\n", report_error.c_str());
     server.stop();
@@ -1764,8 +1786,7 @@ int main(int argc, char** argv) {
     const int window = options.seconds - options.settle_seconds;
     BX_LOG_INFO("benchmark: discarding %d s, measuring %d s", options.settle_seconds, window);
     for (int i = 0; i < options.settle_seconds * 4; ++i) {
-      sleep_ms(250);
-      host.tick();
+      rest_and_tick();
     }
     BenchmarkSample start;
     sample(start);
@@ -1773,8 +1794,7 @@ int main(int argc, char** argv) {
     // happened while nobody was looking.
     for (int second = 0; second < window; ++second) {
       for (int slice = 0; slice < 4; ++slice) {
-        sleep_ms(250);
-        host.tick();
+        rest_and_tick();
         if (host.device_reset_recovery_due()) actions.push(QueuedAction{"recover_capture_device"});
       }
       if ((second + 1) % 60 == 0) {
@@ -1817,8 +1837,7 @@ int main(int argc, char** argv) {
     std::set<std::string> existing;
     for (const auto& clip : list_clips()) existing.insert(clip.file);
     for (int i = 0; i < 24; ++i) {
-      sleep_ms(250);
-      host.tick();
+      rest_and_tick();
       if (i % 4 == 3) {
         const EngineStats stats = host.stats();
         BX_LOG_INFO("smoke t=%ds ready=%d %dx%d fps=%.1f frames=%llu dropped=%llu | %s", (i + 1) / 4,
@@ -1838,8 +1857,7 @@ int main(int argc, char** argv) {
     int64_t last_size = -1;
     int stable_polls = 0;
     for (int i = 0; i < 120 && saved_path.empty(); ++i) {
-      sleep_ms(250);
-      host.tick();
+      rest_and_tick();
       for (const auto& clip : list_clips()) {
         if (clip.size <= 0 || existing.find(clip.file) != existing.end()) continue;
         std::string held = clip.file;
@@ -2356,6 +2374,7 @@ int main(int argc, char** argv) {
   while (!quit) {
     // An update was told to restart the app (`update.install`): the same clean stop and quit as the tray's
     // Quit, plus the installer behind it. Checked here, on the window thread, where quit_app belongs.
+    if (quit_asked.exchange(false)) run_command(PlatformWindow::kMenuQuit);
     if (clean_restart_quit.exchange(false) || protocol.take_update_quit()) {
       emit(Protocol::make_event("app.quit", Json::object()));
       quit_app();

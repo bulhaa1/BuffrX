@@ -2419,11 +2419,14 @@ void test_gamepad_triggers() {
     check(bx::desktop_entry_for("[Desktop Entry]\nExec=buffrx --open-link %u\nIcon=x\n", "/a b/100%/$c") ==
               "[Desktop Entry]\nTryExec=/a b/100%/$c\nExec=\"/a b/100%%/\\\\$c\" --open-link %u\nIcon=x\n",
           "a desktop entry of our own names this copy, whatever its folder is called");
+    check(bx::desktop_entry_for("Exec=buffrx --show\n[Desktop Action quit]\nExec=buffrx --quit\n", "/a") ==
+              "TryExec=/a\nExec=\"/a\" --show\n[Desktop Action quit]\nExec=\"/a\" --quit\n",
+          "and so do the entries of its right-click menu");
     check(bx::hyprland_keywords({keys[0]}, {keys[1]}, "app") == "[[BATCH]]/keyword unbind ALT,F8;/keyword bind ,F9,global,app:screenshot;",
           "an older Hyprland lets go of the last key before it takes the next");
-    for (const char* action : {"save_replay", "quick_clip", "screenshot", "toggle_record", "toggle_ui", "view_clip", "add_marker"})
+    for (const char* action : {"save_replay", "quick_clip", "screenshot", "toggle_record", "toggle_ui", "view_clip", "add_marker", "quit"})
       check(!bx::action_switch(action).empty() && bx::switch_action(bx::action_switch(action)) == action, "each action has a command line of its own");
-    check(bx::switch_action("--show").empty() && bx::action_switch("quit").empty(), "and nothing else has");
+    check(bx::switch_action("--show").empty() && bx::action_switch("show").empty(), "and nothing else has");
   }
   {
     // The tray menu, the same rows on every system (tray_menu.h).

@@ -148,6 +148,8 @@ their handlers and use isolated test state rather than invoking the list blindly
 | `link.answer` | No |
 | `link.cancel` | No |
 
+`hotkeys.press` takes `{ "action": "<name>" }`, one of the hotkey actions or `quit`, and runs it as if its key was pressed. `buffrx --save`, `--quick`, `--screenshot`, `--record`, `--panel`, `--timeline`, `--marker` and `--quit` send it to the running engine.
+
 `engine.restart` queues a clean process restart and returns `{ "accepted": true }` when queued. The connection temporarily closes; clients should reconnect. The replay ring is cleared. Restart is refused while a recording, Timeline write, or save is active, or while another restart is in progress. The worker rechecks safety and refuses if work has started or an editor is connected or launching; a queued request can therefore still be declined with a notification.
 
 Display recovery can independently request a clean successor when the current graphics device cannot serve the selected display. It waits for protected work, saves, recordings and the editor; a Timeline write may end at a session boundary. The ring is cleared and clients reconnect. This recovery remains bounded across successors; choosing a display explicitly starts a new recovery episode.
