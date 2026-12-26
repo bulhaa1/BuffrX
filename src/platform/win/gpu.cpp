@@ -21,6 +21,10 @@ GpuLuid gpu_device_luid(void* raw) {
   return result;
 }
 
+long gpu_device_removed_reason(void* device) {
+  return device ? static_cast<ID3D11Device*>(device)->GetDeviceRemovedReason() : static_cast<HRESULT>(DXGI_ERROR_DEVICE_REMOVED);
+}
+
 bool gpu_adapter(uint32_t& vendor_id, std::string& name) {
   IDXGIFactory1* factory = nullptr;
   if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {

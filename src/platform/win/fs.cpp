@@ -298,6 +298,10 @@ namespace bx {
 
 void sleep_ms(unsigned milliseconds) { Sleep(milliseconds); }
 uint32_t process_id() { return GetCurrentProcessId(); }
+void end_process_now(int code) {
+  TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+  std::abort();  // never reached; the compiler cannot know
+}
 
 size_t read_standard_input(char* out, size_t size) {
   DWORD got = 0;

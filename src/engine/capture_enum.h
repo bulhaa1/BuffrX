@@ -68,8 +68,17 @@ struct ForegroundWindow {
 };
 // Cheap enough to call every tick: the process name is read once per window and process, not per call.
 bool foreground_window(ForegroundWindow& out);
+uint32_t foreground_pid();  // the process of that window; 0 when there is none or it cannot be known
 // Whether that window still exists (it may have been recreated, so a caller falls back to its executable).
 bool window_still_exists(uintptr_t hwnd);
+uint32_t window_pid(uintptr_t hwnd);  // 0 when it is gone
+// Whether it is minimized or hidden: some exclusive games hide their window rather than minimize it when another takes the display.
+bool window_left_screen(uintptr_t hwnd);
+// Puts a window that left the screen back in front. False when it had not left, or is gone.
+bool put_window_back(uintptr_t hwnd);
+// Where a process's program lives, from the least access the system has: enough to read the path, never its memory. Empty when it
+// cannot be read.
+std::string process_image_path(uint32_t pid);
 
 // A configured id still resolves to a live, capturable window.
 bool window_id_exists(const std::string& id);

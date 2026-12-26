@@ -237,6 +237,44 @@ std::vector<WindowInfo> enumerate(bool games_only, const std::vector<std::string
 
 }  // namespace
 
+uint32_t window_pid(uintptr_t hwnd) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(reinterpret_cast<HWND>(hwnd), &pid);
+  return pid;
+}
+
+bool window_left_screen(uintptr_t hwnd) {
+  if (!window_still_exists(hwnd)) return false;
+  const HWND window = reinterpret_cast<HWND>(hwnd);
+  return IsIconic(window) != FALSE || IsWindowVisible(window) == FALSE;
+}
+
+// SW_RESTORE also activates, which is what a minimized game needs; SetForegroundWindow is the belt for one that only hid.
+bool put_window_back(uintptr_t hwnd) {
+  if (!window_left_screen(hwnd)) return false;
+  const HWND window = reinterpret_cast<HWND>(hwnd);
+  ShowWindow(window, SW_RESTORE);
+  SetForegroundWindow(window);
+  return true;
+}
+
+std::string process_image_path(uint32_t pid) {
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) return std::string();
+  char path[MAX_PATH * 2] = {0};
+  DWORD length = sizeof(path);
+  std::string out;
+  if (QueryFullProcessImageNameA(process, 0, path, &length) && length > 0) out.assign(path, length);
+  CloseHandle(process);
+  return out;
+}
+
+uint32_t foreground_pid() {
+  DWORD pid = 0;
+  if (const HWND front = GetForegroundWindow()) GetWindowThreadProcessId(front, &pid);
+  return pid;
+}
+
 bool window_still_exists(uintptr_t hwnd) { return hwnd != 0 && IsWindow(reinterpret_cast<HWND>(hwnd)) != FALSE; }
 
 bool foreground_window(ForegroundWindow& out) {

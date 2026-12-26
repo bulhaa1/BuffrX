@@ -21,6 +21,13 @@
 #endif
 #include <windows.h>
 #include <dxgi1_6.h>
+#else
+// The colour spaces the rules ask about, by the names and numbers Windows gives them.
+enum DXGI_COLOR_SPACE_TYPE : uint32_t {
+  DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 = 0,
+  DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 = 12,
+  DXGI_COLOR_SPACE_CUSTOM = 0xFFFFFFFF,
+};
 #endif
 
 // The engine build has libobs on its include path; buffrx-tests does not. The pure rules below
@@ -317,6 +324,9 @@ inline HdrDisplayResult query_selected_display_hdr(const std::string& selected_d
   }
   return result;
 }
+#else
+// shortcut: a Wayland desktop says it over the color-management protocol; ask it when HDR capture is built (milestone M3).
+inline HdrDisplayResult query_selected_display_hdr(const std::string&, GpuLuid = {}) { return {}; }
 #endif
 
 #if BUFFRX_HDR_SOURCE_HAS_LIBOBS

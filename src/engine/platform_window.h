@@ -4,7 +4,9 @@
 // depend on a window being open.
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdint>
 #include <functional>
@@ -81,7 +83,9 @@ public:
   void set_power_handler(PowerHandler handler) { power_handler_ = std::move(handler); }
   void set_modal_heartbeat(ModalHeartbeat handler) { modal_heartbeat_ = std::move(handler); }
 
+#ifdef _WIN32
   HWND handle() const { return window_; }
+#endif
 
   // The alpha's tray menu commands.
   enum MenuCommand {
@@ -101,6 +105,7 @@ public:
   };
 
 private:
+#ifdef _WIN32
   static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
   LRESULT handle_message(UINT message, WPARAM wparam, LPARAM lparam);
 
@@ -122,12 +127,15 @@ private:
   HFONT menu_font_ = nullptr, menu_bold_ = nullptr;
   int menu_dpi_ = 96;
   int menu_width_ = 0;
-  std::string menu_font_dir_;
   bool menu_fonts_added_ = false;
+  HWND window_ = nullptr;
+  HICON tray_base_icon_ = nullptr, tray_dot_icon_ = nullptr;
+  DWORD thread_ = 0;                  // the thread that owns window_ (and so the hotkeys)
+#endif
+  std::string menu_font_dir_;
   mutable std::mutex tray_state_mutex_;
   TrayMenuState tray_state_;
 
-  HWND window_ = nullptr;
   ActionHandler on_action_;
   CommandHandler on_command_;
   PowerHandler power_handler_;
@@ -135,10 +143,8 @@ private:
   std::vector<HotkeyBinding> bindings_;
   bool tray_added_ = false;
   int tray_level_ = 0;
-  HICON tray_base_icon_ = nullptr, tray_dot_icon_ = nullptr;
   bool suspended_ = false;
   uint32_t suspended_at_ = 0;  // a suspension the interface never ended (it closed) lapses after 2 min
-  DWORD thread_ = 0;                  // the thread that owns window_ (and so the hotkeys)
   mutable std::mutex bindings_mutex_;  // bindings_ is read by pipe threads
   std::string tooltip_;
 };

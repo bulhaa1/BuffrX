@@ -175,16 +175,34 @@ bool on_battery_power() {
   return battery && !mains;
 }
 
-int64_t system_free_memory_mb() {
+namespace {
+long long meminfo_kb(const char* format) {
   FILE* file = std::fopen("/proc/meminfo", "re");
   if (!file) return -1;
   char line[256];
   long long kilobytes = -1;
   while (kilobytes < 0 && std::fgets(line, sizeof(line), file)) {
-    if (std::sscanf(line, "MemAvailable: %lld kB", &kilobytes) != 1) kilobytes = -1;
+    if (std::sscanf(line, format, &kilobytes) != 1) kilobytes = -1;
   }
   std::fclose(file);
+  return kilobytes;
+}
+}  // namespace
+
+int64_t system_free_memory_mb() {
+  const long long kilobytes = meminfo_kb("MemAvailable: %lld kB");
   return kilobytes < 0 ? -1 : kilobytes / 1024;
+}
+
+uint64_t system_memory_bytes() { return static_cast<uint64_t>(std::max(0ll, meminfo_kb("MemTotal: %lld kB"))) * 1024; }
+
+double process_memory_mb() {
+  FILE* file = std::fopen("/proc/self/statm", "re");
+  if (!file) return 0.0;
+  long long whole = 0, resident = 0;
+  const bool read = std::fscanf(file, "%lld %lld", &whole, &resident) == 2;
+  std::fclose(file);
+  return read ? static_cast<double>(resident) * static_cast<double>(::sysconf(_SC_PAGESIZE)) / (1024.0 * 1024.0) : 0.0;
 }
 
 bool process_loopback_supported() { return true; }  // every PipeWire stream is a node of its own

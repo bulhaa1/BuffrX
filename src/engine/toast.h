@@ -20,7 +20,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "notice.h"
@@ -31,11 +30,6 @@ namespace bx {
 // take such a game out of independent flip, and the stutter shows in the game and in every clip. The
 // notification card and the recording mark stay away then (a chime a notice asked for still plays).
 bool fullscreen_app_running();
-
-// Plays one complete in-memory WAV asynchronously; keeps its bytes alive until the next play.
-void play_sound(const SoundBytes& wav);
-// The GetTickCount64 window of the last sound play_sound started: {0, 0} before the first.
-std::pair<uint64_t, uint64_t> own_sound_window();
 
 class Toast {
 public:

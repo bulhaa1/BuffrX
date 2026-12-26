@@ -15,6 +15,8 @@ struct GpuLuid {
 };
 // Caller owns the graphics context and device lifetime.
 GpuLuid gpu_device_luid(void* device);
+// Why the driver took the device away, as the negative HRESULT it gives; 0 or more while the device works.
+long gpu_device_removed_reason(void* device);
 std::string gpu_luid_text(GpuLuid luid);
 inline bool same_gpu_luid(GpuLuid a, GpuLuid b) {
   return a.known && b.known && a.low == b.low && a.high == b.high;

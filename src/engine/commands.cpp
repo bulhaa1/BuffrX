@@ -8,9 +8,6 @@
 #include "update_policy.h"
 #include "public_links.h"
 
-#include <windows.h>
-#include <bcrypt.h>
-#include <shellapi.h>
 
 #include <cctype>
 #include <chrono>
@@ -21,7 +18,6 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
-#include <psapi.h>
 #include <set>
 #include <vector>
 
@@ -68,7 +64,7 @@
 #include "recovery_policy.h"
 #include "sound_sets.h"
 #include "platform_window.h"
-#include "toast.h"
+#include "play_sound.h"
 
 namespace bx {
 namespace {
@@ -85,9 +81,9 @@ void update_download_progress(void* context, int64_t received, int64_t total) {
 }
 
 bool update_space_available(const std::string& directory) {
-  ULARGE_INTEGER free_bytes{};
-  if (!GetDiskFreeSpaceExA(directory.c_str(), &free_bytes, nullptr, nullptr)) return true;
-  return free_bytes.QuadPart >= static_cast<ULONGLONG>(kUpdateMinFreeBytes);
+  const int64_t free = fs::free_bytes(directory);
+  // 0 is a full disk, or a folder that cannot be asked: only the second lets the download try.
+  return free >= static_cast<int64_t>(kUpdateMinFreeBytes) || (free == 0 && !fs::is_dir(directory));
 }
 
 // The cards the panel can show at once, which is how many thumbnails a listing decodes up front. The
@@ -169,7 +165,7 @@ std::string sound_leaf_stem(const std::string& path) {
 
 std::string random_hex6() {
   unsigned char bytes[3] = {};
-  if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return std::string();
+  if (!random_bytes(bytes, sizeof(bytes))) return std::string();
   static const char digits[] = "0123456789abcdef";
   std::string out;
   out.reserve(6);
@@ -180,8 +176,8 @@ std::string random_hex6() {
   return out;
 }
 
-bool write_bytes_file(const std::wstring& path, const std::vector<uint8_t>& bytes) {
-  FILE* file = _wfopen(path.c_str(), L"wb");
+bool write_bytes_file(const std::string& path, const std::vector<uint8_t>& bytes) {
+  FILE* file = std::fopen(path.c_str(), "wb");
   if (!file) return false;
   const bool written = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
   const bool flushed = std::fflush(file) == 0;
@@ -802,18 +798,6 @@ static bool game_fullscreen_alive(const std::string& exe) {
   return false;
 }
 
-// Where a process's program lives, from the least access Windows has: enough to read the path, never its memory. Empty when it cannot be read.
-static std::string process_image_path(DWORD pid) {
-  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-  if (!process) return std::string();
-  char path[MAX_PATH * 2] = {0};
-  DWORD length = sizeof(path);
-  std::string out;
-  if (QueryFullProcessImageNameA(process, 0, path, &length) && length > 0) out.assign(path, length);
-  CloseHandle(process);
-  return out;
-}
-
 void Protocol::poll_anticheat(uint32_t now_ms) {
   // Only while a manual recording runs: the recording dot is the one thing of ours drawn over a game.
   if (!host_.recording_busy()) {
@@ -828,8 +812,7 @@ void Protocol::poll_anticheat(uint32_t now_ms) {
     const std::string key = normalized_exe_name(front.exe);
     auto cached = anticheat_by_exe_.find(key);
     if (cached == anticheat_by_exe_.end() || now_ms - cached->second.second >= 600000) {
-      DWORD pid = 0;
-      GetWindowThreadProcessId(reinterpret_cast<HWND>(front.hwnd), &pid);
+      const uint32_t pid = window_pid(front.hwnd);
       cached = anticheat_by_exe_.insert_or_assign(key, std::make_pair(anticheat_near(process_image_path(pid)), now_ms)).first;
     }
     found = cached->second.first;
@@ -856,8 +839,7 @@ std::string Protocol::poll_windowed_game(uint32_t now_ms, bool other_game_runnin
     timeline_windowed_scan_ms_ = now_ms;
     ForegroundWindow front;
     if (foreground_window(front) && !front.exe.empty() && !game_process_excluded(front.exe, config_.game_exclusions)) {
-      DWORD pid = 0;
-      GetWindowThreadProcessId(reinterpret_cast<HWND>(front.hwnd), &pid);
+      const uint32_t pid = window_pid(front.hwnd);
       if (pid != 0 && pid != process_id()) {
         auto verdict = timeline_windowed_verdicts_.find(front.exe);
         if (verdict == timeline_windowed_verdicts_.end() || now_ms - verdict->second.second >= 60000) {
@@ -1598,9 +1580,8 @@ void Protocol::poll_timeline(uint32_t now_ms) {
     // Windows, so a game being played with a pad must never be paused for it.
     facts.everywhere = config_.timeline_everywhere;
     if (facts.everywhere && !facts.game_running && config_.timeline_idle_minutes > 0) {
-      LASTINPUTINFO last_input{};
-      last_input.cbSize = sizeof(last_input);
-      if (GetLastInputInfo(&last_input)) facts.idle = timeline_idle_due(last_input.dwTime, now_ms, config_.timeline_idle_minutes);
+      uint32_t last_input = 0;
+      if (last_input_tick(last_input)) facts.idle = timeline_idle_due(last_input, now_ms, config_.timeline_idle_minutes);
     }
     // The shared-encoder manual output runs beside Timeline. Only the separate-encoder fallback owns this slot.
     facts.manual_owns_output = host_.recording_blocks_timeline();
@@ -1852,9 +1833,7 @@ void Protocol::poll_audio(uint32_t now_ms) {
 // not by window title: a title is the game's or the preview's to change.
 bool Protocol::timeline_preview_is_foreground() const {
   if (timeline_preview_pid_ == 0 || foreground_.hwnd == 0) return false;
-  DWORD pid = 0;
-  GetWindowThreadProcessId(reinterpret_cast<HWND>(foreground_.hwnd), &pid);
-  return pid == timeline_preview_pid_;
+  return window_pid(foreground_.hwnd) == timeline_preview_pid_;
 }
 
 namespace {
@@ -1896,14 +1875,13 @@ std::string claim_save_path(const std::string& directory, const std::string& ste
 // another never ask for one name. The name itself is still reserved on disk (reserve_output_path below).
 std::atomic<unsigned long long> g_staging_seq{0};
 
-// A file created by this save or by nobody: CreateFileA with CREATE_NEW fails when anything holds the name, so the
+// A file created by this save or by nobody: "x" fails when anything holds the name, so the
 // creation itself is the claim. Asking reserve_output_path whether a name exists is not one - another writer could
 // create it before the join truncated it - and a cleanup that only knew a path could then delete that writer's file.
 bool create_new_file(const std::string& path) {
-  HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return false;
-  CloseHandle(file);
+  FILE* file = std::fopen(path.c_str(), "wbx");
+  if (!file) return false;
+  std::fclose(file);
   return true;
 }
 
@@ -2178,7 +2156,7 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
       staged, [&] { return claim_save_path(clips_dir + fs::kSep + timeline_save_folder(entry), stem, "." + container, name_claim); },
       [](const std::string& from, const std::string& to, unsigned long* move_error) {
         if (fs::move_file(from, to, fs::Move::keep)) return true;
-        if (move_error) *move_error = GetLastError();
+        if (move_error) *move_error = fs::last_error();
         return false;
       });
   if (published.path.empty()) {
@@ -2429,9 +2407,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     // The runtime exclusivity of this game is kept with the source, not read from a UI flag. The shared decision
     // refuses injection only for a real block; an allowed exclusive game hooks just as OBS hooks it.
     host_.set_runtime_exclusive(sample.exclusive);
-    DWORD game_pid = 0;
-    GetWindowThreadProcessId(reinterpret_cast<HWND>(sample.hwnd), &game_pid);
-    host_.set_target_pid(game_pid);
+    host_.set_target_pid(window_pid(sample.hwnd));
     // OBS parity: the anti-cheat hint decides which process reads the engine makes for this game (ObsHost::target_elevation).
     host_.set_target_anticheat(!hook_miss_anticheat_.empty());
     buffrx::HookDecisionInput input;
@@ -2503,24 +2479,6 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
 
 namespace {
 
-// A game window the preview took off the screen: minimized, or hidden (some exclusive games hide their
-// window rather than minimize it when another takes the display).
-bool window_left_screen(uintptr_t hwnd) {
-  if (!window_still_exists(hwnd)) return false;
-  const HWND window = reinterpret_cast<HWND>(hwnd);
-  return IsIconic(window) != FALSE || IsWindowVisible(window) == FALSE;
-}
-
-// Puts a game back the way the preview found it. SW_RESTORE also activates, which is what a minimized game
-// needs; SetForegroundWindow is the belt for one that only hid.
-bool put_game_back(uintptr_t hwnd) {
-  if (!window_left_screen(hwnd)) return false;
-  const HWND window = reinterpret_cast<HWND>(hwnd);
-  ShowWindow(window, SW_RESTORE);
-  SetForegroundWindow(window);
-  return true;
-}
-
 }  // namespace
 
 void Protocol::ask_timeline_preview_to_close() {
@@ -2546,7 +2504,7 @@ bool Protocol::open_timeline_preview(const std::string& session, std::string& er
     return false;
   }
   void* process = nullptr;
-  DWORD pid = 0;
+  unsigned long pid = 0;
   // The window that is about to lose the foreground, read before the preview takes it. A game in exclusive
   // fullscreen cannot be covered, and nothing says which kind it is until it is tried (timeline_overlay.h).
   // Read here, never from `foreground_`, which is sampled only while automatic game capture is off. Every
@@ -2606,14 +2564,14 @@ void Protocol::timeline_pressed() {
 
 void Protocol::end_timeline_preview() {
   if (timeline_process_) {
-    CloseHandle(static_cast<HANDLE>(timeline_process_));
+    release_helper(timeline_process_);
     timeline_process_ = nullptr;
   }
   timeline_preview_pid_ = 0;
   timeline_close_asked_ms_ = 0;
   // The preview may have taken the game off the screen before it was known to be exclusive: ending it gives
   // the game back, so the person never lands on the desktop.
-  const bool put_back = put_game_back(timeline_restore_hwnd_);
+  const bool put_back = put_window_back(timeline_restore_hwnd_);
   BX_LOG_NOTE("timeline preview: closed, game back %d (hwnd 0x%llx, still off screen %d)", static_cast<int>(put_back), static_cast<unsigned long long>(timeline_restore_hwnd_), static_cast<int>(window_left_screen(timeline_restore_hwnd_)));
   timeline_restore_hwnd_ = 0;
   timeline_overlay_hwnd_ = 0;
@@ -2624,8 +2582,7 @@ void Protocol::end_timeline_preview() {
 
 void Protocol::poll_timeline_preview(uint32_t now_ms) {
   if (!timeline_process_) return;
-  HANDLE process = static_cast<HANDLE>(timeline_process_);
-  if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+  if (!helper_running(timeline_process_)) {
     BX_LOG_INFO("timeline preview: closed");
     end_timeline_preview();
     return;
@@ -2652,7 +2609,7 @@ void Protocol::poll_timeline_preview(uint32_t now_ms) {
   }
   if (timeline_close_asked_ms_ != 0 && now_ms - timeline_close_asked_ms_ > 2000) {
     BX_LOG_WARN("timeline preview: it did not close when asked; ending it");
-    TerminateProcess(process, 0);
+    end_helper(timeline_process_);
     end_timeline_preview();
   }
 }
@@ -2735,7 +2692,7 @@ bool Protocol::start_on_running_game(const WindowInfo* chosen) {
   }
   std::string id, exe, title;
   uintptr_t hwnd = 0;
-  DWORD game_pid = 0;  // live target only; a remembered game has no process to query
+  uint32_t game_pid = 0;  // live target only; a remembered game has no process to query
   bool exclusive = false;
   bool selected = false;
   bool included_windowed = false;
@@ -2748,16 +2705,15 @@ bool Protocol::start_on_running_game(const WindowInfo* chosen) {
     exe = chosen->exe;
     title = chosen->label;
     hwnd = chosen->hwnd;
-    GetWindowThreadProcessId(reinterpret_cast<HWND>(hwnd), &game_pid);
+    game_pid = window_pid(hwnd);
     if (!buffrx::game_only_window_target_valid(hwnd != 0, game_pid)) return false;
     exclusive = have_front && foreground.hwnd == hwnd && foreground.exclusive;
     included_windowed = !(have_front && foreground.hwnd == hwnd && foreground.fullscreen);
     selected = true;
   } else if (have_front && (foreground.fullscreen || include_front) &&
              !game_process_excluded(foreground.exe, config_.game_exclusions)) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(reinterpret_cast<HWND>(foreground.hwnd), &pid);
-    if (!games_only || buffrx::game_only_window_target_valid(foreground.hwnd != 0, static_cast<uint32_t>(pid))) {
+    const uint32_t pid = window_pid(foreground.hwnd);
+    if (!games_only || buffrx::game_only_window_target_valid(foreground.hwnd != 0, pid)) {
       id = foreground.id;
       exe = foreground.exe;
       title = foreground.title;
@@ -2777,11 +2733,10 @@ bool Protocol::start_on_running_game(const WindowInfo* chosen) {
                             (!last_game_included_windowed_ || game_only_includes(last_game_exe_));
       std::vector<WindowInfo> eligible;
       std::vector<buffrx::GameOnlyWindowRef> refs;
-      std::vector<DWORD> pids;
+      std::vector<uint32_t> pids;
       for (const WindowInfo& window : enumerate_game_windows(config_.game_inclusions)) {
         if (game_process_excluded(window.exe, config_.game_exclusions)) continue;
-        DWORD pid = 0;
-        if (window.hwnd != 0) GetWindowThreadProcessId(reinterpret_cast<HWND>(window.hwnd), &pid);
+        const uint32_t pid = window.hwnd != 0 ? window_pid(window.hwnd) : 0;
         eligible.push_back(window);
         buffrx::GameOnlyWindowRef ref;
         ref.id = window.title;
@@ -2821,7 +2776,7 @@ bool Protocol::start_on_running_game(const WindowInfo* chosen) {
         id = window.title;
         exe = window.exe;
         title = window.label;
-        GetWindowThreadProcessId(reinterpret_cast<HWND>(window.hwnd), &game_pid);
+        game_pid = window_pid(window.hwnd);
         // An enumerated window is exclusive only if Windows also reports the foreground presentation for that window.
         exclusive = have_front && foreground.exclusive && foreground.hwnd == window.hwnd;
         selected = true;
@@ -4105,7 +4060,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       data.set("forwarded", Json(true));
       return data;
     }
-    DWORD pid = 0;
+    unsigned long pid = 0;
     if (!launch_editor(files, data_root_, pid, false)) {
       // The lease keeps this session's chunks pinned for its ten minutes, and its owner is how it is freed:
       // an editor that never opened must not leave the footage locked against erase.
@@ -4170,7 +4125,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       data.set("forwarded", Json(true));
       return data;
     }
-    DWORD pid = 0;
+    unsigned long pid = 0;
     if (!launch_editor(files, data_root_, pid, true)) {
       error = "the preview could not be started";
       return Json::object();
@@ -4753,7 +4708,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
           return false;
         }
         if (!fs::move_file(remuxed, staged, fs::Move::replace)) {
-          const unsigned long move_error = GetLastError();
+          const unsigned long move_error = fs::last_error();
           fs::remove_file(remuxed);
           error = "the re-encoded range's audio tracks could not be moved into place (" +
                   std::to_string(move_error) + ")";
@@ -4813,7 +4768,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
         staged, [&] { return claim_save_path(clips_dir + fs::kSep + timeline_save_folder(entry), stem, extension, name_claim); },
         [](const std::string& from, const std::string& to, unsigned long* move_error) {
           if (fs::move_file(from, to, fs::Move::keep)) return true;
-          if (move_error) *move_error = GetLastError();
+          if (move_error) *move_error = fs::last_error();
           return false;
         });
     if (published.path.empty()) {
@@ -5157,15 +5112,12 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       return Json::object();
     }
     const std::string path = args["path"].as_string();
-    const std::wstring wide = wide_path(path);
-    WIN32_FILE_ATTRIBUTE_DATA file{};
-    if (path.empty() || !GetFileAttributesExW(wide.c_str(), GetFileExInfoStandard, &file) ||
-        (file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    fs::Info file;
+    if (path.empty() || !fs::info(path, file) || file.dir) {
       error = "The file was not found.";
       return Json::object();
     }
-    const uint64_t file_size = (static_cast<uint64_t>(file.nFileSizeHigh) << 32) | file.nFileSizeLow;
-    if (file_size > 64ull * 1024ull * 1024ull) {
+    if (file.size > 64ll * 1024 * 1024) {
       error = "The file is too large.";
       return Json::object();
     }
@@ -5190,7 +5142,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       final_path = directory + fs::kSep + leaf;
       const std::string temp_path = final_path + ".tmp";
       if (fs::exists(final_path)) continue;
-      if (!write_bytes_file(wide_path(temp_path), wav)) {
+      if (!write_bytes_file(temp_path, wav)) {
         fs::remove_file(temp_path);
         error = "The sound could not be saved.";
         return Json::object();
@@ -5198,9 +5150,9 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       if (fs::move_file(temp_path, final_path, fs::Move::keep)) {
         written = true;
       } else {
-        const DWORD move_error = GetLastError();
+        const unsigned long move_error = fs::last_error();
         fs::remove_file(temp_path);
-        if (move_error != ERROR_FILE_EXISTS && move_error != ERROR_ALREADY_EXISTS) {
+        if (!fs::error_is_exists(move_error)) {
           error = "The sound could not be saved.";
           return Json::object();
         }
@@ -5342,8 +5294,8 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       }
     } else {
       if (!chord.empty()) {
-        UINT modifiers = 0;
-        UINT key = 0;
+        uint32_t modifiers = 0;
+        uint32_t key = 0;
         std::string problem;
         if (!parse_chord(chord, modifiers, key, problem)) {
           error = problem;
@@ -5683,7 +5635,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       data.set("forwarded", Json(true));
       return data;
     }
-    DWORD pid = 0;
+    unsigned long pid = 0;
     if (!launch_editor(files, data_root_, pid, preview)) {
       error = "the editor could not be started";
       return Json::object();
@@ -5700,7 +5652,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       error = "that address is not a BuffrX link";
       return Json::object();
     }
-    if (reinterpret_cast<INT_PTR>(ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+    if (!open_url(url)) {
       error = "the address did not open";
       return Json::object();
     }

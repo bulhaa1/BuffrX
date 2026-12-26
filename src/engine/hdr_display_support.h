@@ -54,6 +54,12 @@ inline bool any_display_supports_hdr(bool& known) {
   }
   return hdr_display_supported_from(per_display, known);
 }
+#else
+// No screen here can be recorded in HDR yet (query_selected_display_hdr), so no setting offers it.
+inline bool any_display_supports_hdr(bool& known) {
+  known = true;
+  return false;
+}
 #endif
 
 }  // namespace bx

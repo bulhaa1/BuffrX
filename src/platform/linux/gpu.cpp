@@ -66,6 +66,7 @@ uint64_t largest_window(const std::string& device) {
 
 // The card behind the engine's OpenGL context is not a Direct3D device to ask: the engine knows it by its adapter entry.
 GpuLuid gpu_device_luid(void*) { return {}; }
+long gpu_device_removed_reason(void*) { return 0; }  // OpenGL has no such state to ask for
 
 std::vector<GpuAdapterInfo> gpu_adapters() {
   std::vector<GpuAdapterInfo> list;

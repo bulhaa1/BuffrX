@@ -18,17 +18,15 @@
 #include "audio_auto.h"
 #include "audio_meter.h"
 #include "audio_router.h"
-#include "toast.h"
 #include "process_audio_source.h"
+#include "play_sound.h"
 
+#ifdef _WIN32
 #include <windows.h>
-#include <d3d11.h>
-#include <dxgi.h>
-#include <mmdeviceapi.h>
-#include <objbase.h>
-#include <tlhelp32.h>
-
-#include <psapi.h>
+#include <tlhelp32.h>  // BUFFRX_TEST_FREEZE_VIDEO
+#else
+#include "../platform/linux/graphics_display.h"
+#endif
 
 #include <obs.h>
 #include <util/base.h>
@@ -48,7 +46,9 @@
 #include <sstream>
 
 #include "../shared/files.h"
+#include "../shared/fs.h"
 #include "../shared/log.h"
+#include "displays.h"
 #include "process_tuning.h"
 #include "clip_check.h"
 #include "encoder_choice.h"
@@ -105,38 +105,6 @@ constexpr uint32_t kSpareViewChannel = 28;  // group layout: the hidden spare co
 
 // Automatic audio or the redesigned Desktop group layout, the two modes that carry automatic lanes.
 bool auto_pipeline(const Config& c) { return mixer_group_audio(c) || c.audio_capture_mode == "auto"; }
-
-// The endpoint id Windows reports for the default render/capture device, used only to notice when a
-// "default" mixer entry and an explicit pinned entry name the same endpoint. Never substitutes a device.
-std::string default_audio_endpoint_id(bool input) {
-  const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  const bool started = SUCCEEDED(init);
-  std::string out;
-  IMMDeviceEnumerator* enumerator = nullptr;
-  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                 __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator))) &&
-      enumerator) {
-    IMMDevice* device = nullptr;
-    const EDataFlow flow = input ? eCapture : eRender;
-    const ERole role = input ? eCommunications : eConsole;
-    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, role, &device)) && device) {
-      LPWSTR raw = nullptr;
-      if (SUCCEEDED(device->GetId(&raw)) && raw) {
-        const int length = WideCharToMultiByte(CP_UTF8, 0, raw, -1, nullptr, 0, nullptr, nullptr);
-        if (length > 1) {
-          std::string text(static_cast<size_t>(length), '\0');
-          const int written = WideCharToMultiByte(CP_UTF8, 0, raw, -1, text.data(), length, nullptr, nullptr);
-          if (written == length) out.assign(text.data(), static_cast<size_t>(length - 1));
-        }
-        CoTaskMemFree(raw);
-      }
-      device->Release();
-    }
-    enumerator->Release();
-  }
-  if (started) CoUninitialize();
-  return out;
-}
 
 // Defined further down; a recording that wrote no byte at all leaves nothing to keep.
 int64_t file_size_now(const std::string& file);
@@ -245,54 +213,30 @@ std::string slashify(const std::string& path) {
 
 
 bool primary_monitor_size(int& width, int& height) {
-  struct Lookup {
-    int width = 0;
-    int height = 0;
-    bool found = false;
-  } lookup;
-  EnumDisplayMonitors(
-      nullptr, nullptr,
-      [](HMONITOR monitor, HDC, LPRECT, LPARAM parameter) -> BOOL {
-        auto* lookup = reinterpret_cast<Lookup*>(parameter);
-        MONITORINFO info{};
-        info.cbSize = sizeof(info);
-        if (!GetMonitorInfoA(monitor, &info)) return TRUE;
-        if ((info.dwFlags & MONITORINFOF_PRIMARY) == 0) return TRUE;
-        lookup->width = info.rcMonitor.right - info.rcMonitor.left;
-        lookup->height = info.rcMonitor.bottom - info.rcMonitor.top;
-        lookup->found = true;
-        return FALSE;
-      },
-      reinterpret_cast<LPARAM>(&lookup));
-  width = lookup.width;
-  height = lookup.height;
-  return lookup.found;
+  for (const Screen& screen : screens()) {
+    if (!screen.primary) continue;
+    width = screen.width;
+    height = screen.height;
+    return true;
+  }
+  width = height = 0;
+  return false;
 }
 
-// Every monitor the desktop has right now, in EnumDisplayMonitors order (the order libobs's monitor
-// list uses).
+// Every monitor the desktop has right now, in the order libobs's monitor list uses.
 std::vector<DisplayInfo> enumerate_displays() {
   std::vector<DisplayInfo> list;
-  EnumDisplayMonitors(
-      nullptr, nullptr,
-      [](HMONITOR monitor, HDC, LPRECT, LPARAM parameter) -> BOOL {
-        auto* output = reinterpret_cast<std::vector<DisplayInfo>*>(parameter);
-        MONITORINFOEXA info{};
-        info.cbSize = sizeof(info);
-        if (GetMonitorInfoA(monitor, &info)) {
-          DisplayInfo entry;
-          entry.id = static_cast<int>(output->size());
-          entry.device = info.szDevice;
-          entry.width = info.rcMonitor.right - info.rcMonitor.left;
-          entry.height = info.rcMonitor.bottom - info.rcMonitor.top;
-          entry.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
-          entry.name = entry.primary ? "Primary display" : ("Display " + std::to_string(entry.id + 1));
-          entry.name += " (" + std::to_string(entry.width) + "x" + std::to_string(entry.height) + ")";
-          output->push_back(entry);
-        }
-        return TRUE;
-      },
-      reinterpret_cast<LPARAM>(&list));
+  for (const Screen& screen : screens()) {
+    DisplayInfo entry;
+    entry.id = static_cast<int>(list.size());
+    entry.device = screen.device;
+    entry.width = screen.width;
+    entry.height = screen.height;
+    entry.primary = screen.primary;
+    entry.name = entry.primary ? "Primary display" : ("Display " + std::to_string(entry.id + 1));
+    entry.name += " (" + std::to_string(entry.width) + "x" + std::to_string(entry.height) + ")";
+    list.push_back(entry);
+  }
   return list;
 }
 
@@ -304,22 +248,9 @@ GpuLuid actual_device_luid() {
 }
 
 void snapshot_device_outputs(std::vector<std::string>& outputs, bool& known) {
-  outputs.clear();
-  struct Snapshot { std::vector<std::string>* outputs; bool ok = true; } snapshot{&outputs};
   obs_enter_graphics();
-  if (!gs_get_device_obj()) snapshot.ok = false;
-  else {
-  const BOOL enumerated = EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM param) -> BOOL {
-    auto* found = reinterpret_cast<Snapshot*>(param);
-    MONITORINFOEXA info{}; info.cbSize = sizeof(info);
-    if (!GetMonitorInfoA(monitor, &info)) { found->ok = false; return TRUE; }
-    if (gs_duplicator_get_monitor_index(monitor) >= 0) found->outputs->emplace_back(info.szDevice);
-    return TRUE;
-  }, reinterpret_cast<LPARAM>(&snapshot));
-  if (!enumerated) snapshot.ok = false;
-  }
+  known = device_screens(outputs);
   obs_leave_graphics();
-  known = snapshot.ok;
   char probe[8] = {};
   if (read_env("BUFFRX_TEST_DEVICE_OUTPUTS", probe, sizeof(probe)) && std::string(probe) == "none") {
     outputs.clear(); known = true;
@@ -356,10 +287,10 @@ std::string monitor_device_name(const Config& config, std::string* warned = null
 // The refresh rate the capture's display is running at right now, 0 when it cannot be read.
 int display_refresh_hz(const Config& config) {
   const std::string device = monitor_device_name(config);
-  DEVMODEA mode{};
-  mode.dmSize = sizeof(mode);
-  if (device.empty() || !EnumDisplaySettingsA(device.c_str(), ENUM_CURRENT_SETTINGS, &mode)) return 0;
-  return mode.dmDisplayFrequency > 1 ? static_cast<int>(mode.dmDisplayFrequency) : 0;
+  for (const Screen& screen : screens()) {
+    if (!device.empty() && screen.device == device) return screen.hz;
+  }
+  return 0;
 }
 
 // Test hook, honoured only on an isolated data root like the other BUFFRX_TEST_ switches: BUFFRX_TEST_FAKE_DISPLAYS names a
@@ -367,8 +298,8 @@ int display_refresh_hz(const Config& config) {
 // solid colour instead of capturing a screen, so the nested scene runs on a one-screen PC without recording anyone's desktop.
 // The file is read on every call, so a probe edits it to plug and unplug screens.
 bool test_fake_displays(std::vector<buffrx::mm::MonitorRect>& out) {
-  char path[MAX_PATH] = {};
-  const DWORD length = read_env("BUFFRX_TEST_FAKE_DISPLAYS", path, sizeof(path));
+  char path[1024] = {};
+  const size_t length = read_env("BUFFRX_TEST_FAKE_DISPLAYS", path, sizeof(path));
   if (length == 0 || length >= sizeof(path) || !read_env("BUFFRX_DATA_ROOT", nullptr, 0)) return false;
   out.clear();
   std::ifstream file(path);
@@ -393,8 +324,8 @@ bool test_fake_displays(std::vector<buffrx::mm::MonitorRect>& out) {
 
 // Test hook: the screen named in the file BUFFRX_TEST_STITCH_FAIL_FILE names cannot be captured while that file is not empty.
 bool test_stitch_tile_fails(const std::string& id) {
-  char path[MAX_PATH] = {};
-  const DWORD length = read_env("BUFFRX_TEST_STITCH_FAIL_FILE", path, sizeof(path));
+  char path[1024] = {};
+  const size_t length = read_env("BUFFRX_TEST_STITCH_FAIL_FILE", path, sizeof(path));
   if (length == 0 || length >= sizeof(path) || !read_env("BUFFRX_DATA_ROOT", nullptr, 0)) return false;
   std::ifstream file(path);
   std::string named;
@@ -406,26 +337,18 @@ bool test_stitch_tile_fails(const std::string& id) {
 std::vector<buffrx::mm::MonitorRect> multi_monitor_rects() {
   std::vector<buffrx::mm::MonitorRect> result;
   if (test_fake_displays(result)) return result;
-  EnumDisplayMonitors(nullptr, nullptr,
-      [](HMONITOR monitor, HDC, LPRECT, LPARAM parameter) -> BOOL {
-        auto* output = reinterpret_cast<std::vector<buffrx::mm::MonitorRect>*>(parameter);
-        MONITORINFOEXA info{};
-        info.cbSize = sizeof(info);
-        if (!GetMonitorInfoA(monitor, &info)) return TRUE;
-        DEVMODEA mode{};
-        mode.dmSize = sizeof(mode);
-        if (!EnumDisplaySettingsA(info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) return TRUE;
-        buffrx::mm::MonitorRect rect;
-        rect.id = info.szDevice;
-        rect.enum_index = static_cast<int>(output->size());
-        rect.x = info.rcMonitor.left;
-        rect.y = info.rcMonitor.top;
-        rect.width = mode.dmPelsWidth;
-        rect.height = mode.dmPelsHeight;
-        rect.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
-        output->push_back(std::move(rect));
-        return TRUE;
-      }, reinterpret_cast<LPARAM>(&result));
+  for (const Screen& screen : screens()) {
+    if (!screen.mode_width || !screen.mode_height) continue;
+    buffrx::mm::MonitorRect rect;
+    rect.id = screen.device;
+    rect.enum_index = static_cast<int>(result.size());
+    rect.x = screen.x;
+    rect.y = screen.y;
+    rect.width = screen.mode_width;
+    rect.height = screen.mode_height;
+    rect.primary = screen.primary;
+    result.push_back(std::move(rect));
+  }
   return result;
 }
 
@@ -491,7 +414,7 @@ obs_source_t* create_multi_monitor_source(const Config& config, int method, int 
         obs_data_set_int(settings, "height", monitor.height);
         if (!test_stitch_tile_fails(monitor.id)) source = obs_source_create("color_source_v3", name.c_str(), settings, nullptr);
       } else {
-        source = obs_source_create("monitor_capture", name.c_str(), settings, nullptr);
+        source = create_source("monitor_capture", name.c_str(), settings);
       }
       obs_data_release(settings);
       if (!source) {
@@ -536,9 +459,9 @@ obs_source_t* create_multi_monitor_source(const Config& config, int method, int 
 }
 
 // The window_capture and game_capture sources identify a window as "title:class:exe" (see
-// capture_enum.h for the escaping). Learning the target's size from Win32 before the capture source
+// capture_enum.h for the escaping). Learning the target's size from the desktop before the capture source
 // exists is what keeps the first (and only) obs_reset_video honest.
-bool win32_target_size(const Config& config, int& width, int& height) {
+bool desktop_target_size(const Config& config, int& width, int& height) {
   width = 0;
   height = 0;
   if (config.capture_mode == "game" && config.game_title.empty()) {
@@ -553,25 +476,22 @@ bool win32_target_size(const Config& config, int& width, int& height) {
   }
   if (config.capture_mode == "display") {
     const std::string device = monitor_device_name(config);
-    DEVMODEA mode{};
-    mode.dmSize = sizeof(mode);
-    if (device.empty() || !EnumDisplaySettingsA(device.c_str(), ENUM_CURRENT_SETTINGS, &mode)) return false;
-    width = static_cast<int>(mode.dmPelsWidth);
-    height = static_cast<int>(mode.dmPelsHeight);
-    return true;
+    for (const Screen& screen : screens()) {
+      if (device.empty() || screen.device != device || !screen.mode_width) continue;
+      width = static_cast<int>(screen.mode_width);
+      height = static_cast<int>(screen.mode_height);
+      return true;
+    }
+    return false;
   }
   // A window or game target that is not running yet: the primary monitor is the honest guess.
   return primary_monitor_size(width, height);
 }
 
 
-// The machine's memory, read once: the ring's ceiling is the user's cap, at most an eighth of this.
-uint64_t system_memory_bytes() {
-  static const uint64_t total = [] {
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    return GlobalMemoryStatusEx(&status) ? static_cast<uint64_t>(status.ullTotalPhys) : 0ull;
-  }();
+// Read once: the ring's ceiling is the user's cap, at most an eighth of this.
+uint64_t machine_memory_bytes() {
+  static const uint64_t total = system_memory_bytes();
   return total;
 }
 
@@ -748,19 +668,7 @@ std::string ObsHost::capture_monitor_device_for(const Config& config) const {
   }
   std::string device;
   if (!target.empty()) window_monitor_device(target, device);
-  return bx::hdr_captured_display(device, hdr_auto_device_, [] {
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    const HWND foreground = GetForegroundWindow();
-    if (foreground &&
-        GetMonitorInfoW(MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST), reinterpret_cast<MONITORINFO*>(&info))) {
-      char name[128] = {};
-      if (WideCharToMultiByte(CP_UTF8, 0, info.szDevice, -1, name, sizeof(name), nullptr, nullptr) > 0) {
-        return std::string(name);
-      }
-    }
-    return std::string{};
-  });
+  return bx::hdr_captured_display(device, hdr_auto_device_, foreground_screen);
 }
 
 void ObsHost::refresh_hdr_auto_screen(const Config& config, uint32_t now_ms) {
@@ -1143,6 +1051,7 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   return true;}
 
 bool ObsHost::start_obs(std::string& error) {
+#ifdef _WIN32
   // The package keeps the OBS binaries in bin/64bit, which the Windows loader does not search by
   // default: tell it once, before anything loads a DLL from there.
   const std::string binaries = runtime_root_ + fs::kSep + "bin" + fs::kSep + "64bit";
@@ -1153,6 +1062,9 @@ bool ObsHost::start_obs(std::string& error) {
   // Vulkan layer as "..\..\data\obs-plugins\win-capture\" relative to the working directory. Launched
   // from anywhere else, game capture had no hook to inject and could never capture a game.
   SetCurrentDirectoryW(wide.c_str());
+#else
+  if (!open_graphics_display(error)) return false;
+#endif
 
   // libobs's warnings reach engine.log, and its bcrash() writes its reason and a marker instead of exit(0).
   install_libobs_handlers(speed_check_mode_ ? data_root_ + fs::kSep + "speed_check_internal" : data_root_);
@@ -1236,7 +1148,7 @@ bool ObsHost::load_modules(std::string& error) {
 CanvasPlan ObsHost::plan_canvas_for(const Config& user) {
   int target_width = 0;
   int target_height = 0;
-  const bool target_known = win32_target_size(sized_for_target(user), target_width, target_height);
+  const bool target_known = desktop_target_size(sized_for_target(user), target_width, target_height);
   if (!target_known) {
     BX_LOG_WARN("capture target size not known before video initialisation; using the configured size");
   }
@@ -1881,7 +1793,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
                            std::strcmp(source_id, "game_capture") == 0;
   obs_source_t* candidate = simulate_failure || inject_fail
                                 ? nullptr
-                                : stitched ? stitched : obs_source_create(source_id, "BuffrX capture", settings, nullptr);
+                                : stitched ? stitched : create_source(source_id, "BuffrX capture", settings);
   if (settings) obs_data_release(settings);
   if (!candidate) {
     if (stitched) obs_source_release(stitched);
@@ -2249,8 +2161,7 @@ void ObsHost::check_game_fallback() {
     hook_attempt_away_ = false;
     return;
   }
-  DWORD front_pid = 0;
-  if (const HWND front = GetForegroundWindow()) GetWindowThreadProcessId(front, &front_pid);
+  const uint32_t front_pid = foreground_pid();
   if (!buffrx::hook_game_in_front(target_pid_, front_pid, hook_test_mode_ != buffrx::HookTestMode::none))
     hook_attempt_away_ = true;
   // A rebuild, a person's recording or an accepted save holds the capture gate. A swap refused here never gives up,
@@ -2427,10 +2338,10 @@ void ObsHost::check_display_present() {
   // (display_target.h).
   const bool needs_card = !all_displays && display_capture_needs_card(config_.display_method);
   char simulated_ms[32] = {};
-  const DWORD simulated_len = read_env("BUFFRX_TEST_DISPLAY_DEVICE_RESTART_MS", simulated_ms, sizeof(simulated_ms));
+  const size_t simulated_len = read_env("BUFFRX_TEST_DISPLAY_DEVICE_RESTART_MS", simulated_ms, sizeof(simulated_ms));
   const bool simulated = simulated_len > 0 && simulated_len < sizeof(simulated_ms) &&
       read_env("BUFFRX_DATA_ROOT", nullptr, 0) && needs_card &&
-      now - capture_created_ms_ >= strtoul(simulated_ms, nullptr, 10) &&
+      now - capture_created_ms_ >= std::strtoul(simulated_ms, nullptr, 10) &&
       (config_.display_method == "dxgi" ||
        (config_.display_method == "auto" && !(capture_item_ready() && capture_display_device_ == wanted)));
   if (simulated) {
@@ -2451,7 +2362,7 @@ void ObsHost::check_display_present() {
   // The mode the device serves: a followed game is the display, and the canvas was planned at the display's size.
   Config served = config_;
   if (follow_display_ && served.capture_mode == "game") served.capture_mode = "display";
-  win32_target_size(sized_for_target(served), target_width, target_height);
+  desktop_target_size(sized_for_target(served), target_width, target_height);
   const Config running = effective_config();
   const bool native_size_stale = display_native_size_needs_replan(
       target_width, target_height, canvas_width_, canvas_height_, running.output_width > 0 && running.output_height > 0,
@@ -2790,7 +2701,7 @@ bool ObsHost::update_audio_channel(obs_source*& source, obs_volmeter** meter, st
     obs_data_set_bool(settings, "looping", true);
     source = obs_source_create("ffmpeg_source", source_name, settings, nullptr);
   } else {
-    source = obs_source_create(source_id, source_name, settings, nullptr);
+    source = create_source(source_id, source_name, settings);
   }
   obs_data_release(settings);
   if (source) {
@@ -3481,7 +3392,7 @@ void ObsHost::configure_mixer_audio(const Config& config, const AudioRoutingPlan
       obs_data_t* settings = obs_data_create();
       obs_data_set_string(settings, "device_id", binding.device_id.c_str());
       obs_data_set_bool(settings, "use_device_timing", true);
-      obs_source* created = obs_source_create(source_type, label.c_str(), settings, nullptr);
+      obs_source* created = create_source(source_type, label.c_str(), settings);
       obs_data_release(settings);
       if (created) {
         channel.source = created;
@@ -5139,14 +5050,14 @@ bool ObsHost::create_outputs(std::string& error) {
   // take the whole machine (a failed allocation ends the engine); a scene that needs more than the ceiling for the whole length is
   // not something a setting can fix, and the ring then holds what the ceiling allows rather than lowering the picture.
   obs_data_set_int(settings, "max_time_sec", std::max(1, config_.buffer_seconds) + 2);
-  obs_data_set_int(settings, "max_size_mb", ring_safety_mb(system_memory_bytes()));
+  obs_data_set_int(settings, "max_size_mb", ring_safety_mb(machine_memory_bytes()));
   // The disk part (ring_spill.h): footage beyond the RAM limit goes to one reserved file, so a clip stays the length chosen. Its size comes from the
   // peak rate the encoder may reach, so it cannot be outgrown. None when the footage fits in RAM, and none with BUFFRX_NO_SPILL=1 (today's
   // behaviour exactly). BUFFRX_RING_RAM_MB shrinks the RAM limit so a test can overflow it in seconds; it is a probe, not a setting.
   spill_wanted_ = false;
   spill_problem_.clear();
   {
-    const int64_t ceiling_bytes = static_cast<int64_t>(ring_safety_mb(system_memory_bytes())) * 1024 * 1024;
+    const int64_t ceiling_bytes = static_cast<int64_t>(ring_safety_mb(machine_memory_bytes())) * 1024 * 1024;
     int64_t limit = ring_ram_limit_bytes(ceiling_bytes);
     char probe[32] = {0};
     if (read_env("BUFFRX_RING_RAM_MB", probe, sizeof(probe)) > 0 && std::atoll(probe) > 0) {
@@ -5449,7 +5360,7 @@ bool ObsHost::create_backdrop(const Config& config) {
   obs_data_set_bool(settings, "cursor", config.capture_cursor);
   obs_data_set_bool(settings, "client_area", true);
   obs_data_set_bool(settings, "force_sdr", false);  // keep the source's color signal; libobs maps it to the canvas
-  obs_source_t* source = obs_source_create("window_capture", "BuffrX standby", settings, nullptr);
+  obs_source_t* source = create_source("window_capture", "BuffrX standby", settings);
   obs_data_release(settings);
   if (!source) {
     BX_LOG_NOTE("standby window capture could not be created; the game hook has no standing window");
@@ -6187,7 +6098,7 @@ void ObsHost::finish_recording_remux(const RecordingRemux& job) {
   bool moved = false;
   if (joined && check.ok) {
     moved = fs::move_file(staged, path, fs::Move::replace);
-    if (!moved) move_error = GetLastError();
+    if (!moved) move_error = fs::last_error();
   }
   if (moved) {
     fs::remove_file(media_join_spec_path(staged));
@@ -6883,18 +6794,17 @@ void ObsHost::finish_saves_without_device() {
   drain_saves(kSalvageDrainMs);
 }
 
-HRESULT ObsHost::capture_device_removed_reason() {
-  HRESULT removed = S_OK;
+long ObsHost::capture_device_removed_reason() {
+  long removed = 0;
   if (!deep_idle_ && obs_get_video()) {
     obs_enter_graphics();
-    auto* device = static_cast<ID3D11Device*>(gs_get_device_obj());
-    removed = device ? device->GetDeviceRemovedReason() : static_cast<HRESULT>(DXGI_ERROR_DEVICE_REMOVED);
+    removed = gpu_device_removed_reason(gs_get_device_obj());
     obs_leave_graphics();
   }
   if (const char* test = std::getenv("BUFFRX_TEST_AMF_DEVICE_LOSS");
       test && (std::strcmp(test, "removed") == 0 || std::strcmp(test, "silent-removed") == 0) &&
       read_env("BUFFRX_DATA_ROOT", nullptr, 0)) {
-    removed = DXGI_ERROR_DEVICE_RESET;
+    removed = static_cast<long>(static_cast<int32_t>(0x887A0007u));  // DXGI_ERROR_DEVICE_RESET
   }
   return removed;
 }
@@ -6906,8 +6816,8 @@ bool ObsHost::take_device_probe_due() {
 void ObsHost::probe_capture_device() {
   device_probe_pending_ = false;
   device_probe_queued_ = false;
-  const HRESULT removed = capture_device_removed_reason();
-  if (!FAILED(removed)) return;
+  const long removed = capture_device_removed_reason();
+  if (removed >= 0) return;
   bx::libobs_note_device_lost();
   BX_LOG_WARN("capture device is removed (0x%08lx) after an encoder failure; checking recovery after the hold",
               static_cast<unsigned long>(removed));
@@ -6916,9 +6826,9 @@ void ObsHost::probe_capture_device() {
 bool ObsHost::capture_device_needs_restart() {
   if (!device_reset_recovery_due()) return false;
   const uint32_t report = static_cast<uint32_t>(libobs_device_lost_at_ms());
-  const HRESULT removed = capture_device_removed_reason();
+  const long removed = capture_device_removed_reason();
   device_reset_recovery_.checked(report, tick_ms());
-  capture_device_invalid_ = FAILED(removed);
+  capture_device_invalid_ = removed < 0;
   if (!capture_device_invalid_) {
     BX_LOG_NOTE("capture device recovery check passed; output starts may resume");
     return false;
@@ -7084,7 +6994,7 @@ bool ObsHost::rebuild_for_display(std::string& error) {
     // The mode the device serves: a followed game is the display, and the canvas was planned at the display's size.
     Config served = config_;
     if (follow_display_ && served.capture_mode == "game") served.capture_mode = "display";
-    return win32_target_size(sized_for_target(served), width, height);
+    return desktop_target_size(sized_for_target(served), width, height);
   };
   const auto native_size_stale = [&]() {
     int width = 0;
@@ -7107,9 +7017,9 @@ bool ObsHost::rebuild_for_display(std::string& error) {
   bool ready = capture_item_ready();
   const bool current = capture_display_device_ == wanted;
   char simulated_ms[32] = {};
-  const DWORD len = read_env("BUFFRX_TEST_DISPLAY_DEVICE_RESTART_MS", simulated_ms, sizeof(simulated_ms));
+  const size_t len = read_env("BUFFRX_TEST_DISPLAY_DEVICE_RESTART_MS", simulated_ms, sizeof(simulated_ms));
   const bool simulated = len > 0 && len < sizeof(simulated_ms) && read_env("BUFFRX_DATA_ROOT", nullptr, 0) &&
-      needs_card && tick_ms() - capture_created_ms_ >= strtoul(simulated_ms, nullptr, 10) &&
+      needs_card && tick_ms() - capture_created_ms_ >= std::strtoul(simulated_ms, nullptr, 10) &&
       (config_.display_method == "dxgi" || (config_.display_method == "auto" && !(ready && current)));
   if (simulated) {
     reachability = DeviceReachability::unreachable;
@@ -7760,7 +7670,7 @@ void ObsHost::pending_chunk_publish_locked(uint32_t now, bool settle) {
     if (now - pending.since_ms >= kPendingPublishTimeoutMs) {
       // A file that is not there has no writer to wait for: kept, it would leave the session open at shutdown.
       if (!fs::exists(pending.chunk.file) &&
-          (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) {
+          fs::error_is_missing(fs::last_error())) {
         BX_LOG_ERROR("a chunk has no file and is left out of the index: %s", pending.chunk.file.c_str());
         pending_chunks_.erase(pending_chunks_.begin() + index);
         continue;
@@ -8419,6 +8329,7 @@ namespace {
 // and it cannot be produced any other way on demand. On a thread of its own that only sleeps between the suspend
 // and the resume: the suspended thread may hold a lock everything else needs, and the resume must not wait for it.
 void start_test_freeze() {
+#ifdef _WIN32
   char text[64] = {0};
   if (read_env("BUFFRX_TEST_FREEZE_VIDEO", text, sizeof(text)) == 0) return;
   char* end = nullptr;
@@ -8458,6 +8369,7 @@ void start_test_freeze() {
     CloseHandle(graphics);
     BX_LOG_WARN("test freeze: the graphics thread runs again");
   }).detach();
+#endif
 }
 
 }  // namespace
@@ -9150,13 +9062,7 @@ EngineStats ObsHost::stats() const {
   }
   stats.bitrate_kbps = peak_kbps_for(running, canvas_width_, canvas_height_);
   stats.display_hz = display_hz_.load();
-  {
-    PROCESS_MEMORY_COUNTERS counters{};
-    counters.cb = sizeof(counters);
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) {
-      stats.process_mb = static_cast<double>(counters.WorkingSetSize) / (1024.0 * 1024.0);
-    }
-  }
+  stats.process_mb = process_memory_mb();
   stats.encoder_behind = encoder_watch_.behind;
   stats.encoder_ratio = encoder_watch_.ratio;
   stats.ring_seconds = static_cast<double>(std::max(1, config_.buffer_seconds));
@@ -9454,7 +9360,7 @@ std::vector<AudioDeviceInfo> ObsHost::audio_devices(bool inputs) {
   // that task runs is installed after it was freed. The audio thread then reads it every tick and
   // faults in obs.dll (+0x443e, should_silence_monitored_source) once the heap reuses the memory.
   obs_properties_t* properties =
-      obs_get_source_properties(inputs ? "wasapi_input_capture" : "wasapi_output_capture");
+      obs_get_source_properties(source_type(inputs ? "wasapi_input_capture" : "wasapi_output_capture"));
   obs_property_t* property = properties ? obs_properties_get(properties, "device_id") : nullptr;
   if (property) {
     const size_t count = obs_property_list_item_count(property);
@@ -9558,7 +9464,7 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   int display_target_width = 0;
   int display_target_height = 0;
   if (after_display.capture_mode == "display")
-    win32_target_size(sized_for_target(after_display), display_target_width, display_target_height);
+    desktop_target_size(sized_for_target(after_display), display_target_width, display_target_height);
   const bool after_stitched = after_display.capture_mode == "display" && stitched_capture(after_display);
   const std::string wanted_display =
       after_display.capture_mode == "display" && !after_stitched ? monitor_device_name(after_display) : std::string();
@@ -9957,7 +9863,7 @@ void ObsHost::shutdown() {
   std::thread([] {
     sleep_ms(60000);
     BX_LOG_ERROR("the teardown did not finish in 60 s (a driver call that does not return): ending the process");
-    TerminateProcess(GetCurrentProcess(), 0);
+    end_process_now(0);
   }).detach();
   prune_worker_.stop();
   reaper_.stop();
@@ -10138,14 +10044,8 @@ namespace {
 // A fresh handle sees the true size of a file another process is still writing; the directory entry
 // keeps saying zero until the writer closes it, which is why the listing must ask the file itself.
 int64_t file_size_now(const std::string& file) {
-  HANDLE handle = CreateFileA(file.c_str(), FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (handle == INVALID_HANDLE_VALUE) return 0;
-  LARGE_INTEGER size{};
-  const bool ok = GetFileSizeEx(handle, &size) != 0;
-  CloseHandle(handle);
-  return ok ? size.QuadPart : 0;
+  const fs::SharedReader reader(file);
+  return reader.ok() ? reader.size() : 0;
 }
 }  // namespace
 

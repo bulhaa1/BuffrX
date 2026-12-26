@@ -134,6 +134,7 @@ namespace bx {
 
 void sleep_ms(unsigned milliseconds);
 uint32_t process_id();
+[[noreturn]] void end_process_now(int code);  // at once: no destructor, no exit handler, nothing that could wait
 // Straight from the system: a thread blocked inside `std::cin` holds the lock that exit takes to flush the streams, and the
 // process would never end. 0 when the input is closed.
 size_t read_standard_input(char* out, size_t size);

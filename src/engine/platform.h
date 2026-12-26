@@ -18,6 +18,7 @@ void release_single_instance();
 void open_folder(const std::string& path);
 void reveal_file(const std::string& path);
 void open_file(const std::string& path);
+bool open_url(const std::string& url);  // the caller has checked that it is a web address
 
 // A failure the person has to see: a message box with the facts, and - when `url` is given - a Yes button
 // that opens the page where the missing piece is installed. A failure that stops BuffrX must never exist
@@ -35,9 +36,12 @@ void notice_editor_needs_webview2();
 // `preview`: the clip plays first (the panel draws no video); Edit turns the window into the editor.
 bool launch_editor(const std::vector<std::string>& files, const std::string& data_root, unsigned long& pid, bool preview = false, void* parent = nullptr);
 // Starts the Timeline preview (buffrx-ui.exe --timeline <session>): the on-demand replay window, its own
-// process so closing it frees the player's memory. `process` is the handle (the caller closes it) and `pid`
+// process so closing it frees the player's memory. `process` is the handle (the caller releases it) and `pid`
 // what the writer's foreground exemption compares against.
 bool launch_timeline(const std::string& session, void*& process, unsigned long& pid);
+bool helper_running(void* process);
+void end_helper(void* process);      // ends it when it did not leave by itself
+void release_helper(void* process);  // the last use of what launch_timeline gave
 
 // Puts text on the clipboard (CF_UNICODETEXT). `text` is UTF-8.
 bool copy_text_to_clipboard(const std::string& text);
@@ -68,11 +72,15 @@ std::string pick_sound(const std::string& title, const std::string& start);
 
 bool set_launch_on_startup(bool enabled, const std::string& exe_path);
 bool on_battery_power();
+// The tick_ms of the last key press or mouse move anywhere on the desktop. False when the desktop does not say.
+bool last_input_tick(uint32_t& tick);
 
 // How much physical memory the machine has free, in MB, or -1 when Windows will not say. The
 // capture needs a few hundred megabytes for its frame pool, and a machine with nothing left does
 // not fail politely: libobs faults inside the graphics device's creation.
 int64_t system_free_memory_mb();
+uint64_t system_memory_bytes();  // all of it; 0 when the system does not say
+double process_memory_mb();      // what this process holds in memory now; 0 when unknown
 // Whether process loopback is available: it needs Windows 10 version 2004 (build 19041).
 bool process_loopback_supported();
 

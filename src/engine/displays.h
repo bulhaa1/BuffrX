@@ -1,0 +1,41 @@
+// The screens of this desktop, the card's hold on them, and the sound devices the system calls default. The engine only: the
+// tests are built without libobs (src/platform/win/displays.cpp, src/platform/linux/displays.cpp).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct obs_data;
+struct obs_source;
+
+namespace bx {
+
+struct Screen {
+  std::string device;        // \\.\DISPLAY1 on Windows, the connector ("DP-1") on Linux
+  int x = 0, y = 0;          // where the desktop puts it
+  int width = 0, height = 0; // its size on the desktop
+  uint32_t mode_width = 0, mode_height = 0;  // the pixels it is sent; 0 when they could not be read
+  int hz = 0;                // rounded; 0 when unknown
+  bool primary = false;
+};
+// In the order the display capture counts them.
+std::vector<Screen> screens();
+
+// The screen under the window in front. "" when that cannot be known, as on Wayland.
+std::string foreground_screen();
+
+// The screens the running graphics device can copy from. False when the system has no such limit or did not answer. Call it
+// inside obs_enter_graphics.
+bool device_screens(std::vector<std::string>& out);
+
+// The id of the device sound goes to, or comes from, when nothing is chosen. "" when there is none.
+std::string default_audio_endpoint_id(bool input);
+
+// What libobs calls a source here. The engine's rules use Windows' names everywhere ("monitor_capture", "window_capture",
+// "wasapi_output_capture"); a name that is the same on every system is given back as it is.
+const char* source_type(const char* name);
+// obs_source_create with those names and with settings written the Windows way: what this system's source needs is added to them.
+obs_source* create_source(const char* type, const char* name, obs_data* settings);
+
+}  // namespace bx

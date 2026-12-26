@@ -5,6 +5,7 @@
 
 #include <commdlg.h>
 #include <dpapi.h>
+#include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
@@ -156,6 +157,10 @@ bool launch_timeline(const std::string& session, void*& process, DWORD& pid) {
   pid = info.dwProcessId;
   return true;
 }
+
+bool helper_running(void* process) { return WaitForSingleObject(process, 0) != WAIT_OBJECT_0; }
+void end_helper(void* process) { TerminateProcess(process, 0); }
+void release_helper(void* process) { CloseHandle(process); }
 
 PlatformWindow::~PlatformWindow() {
   if (window_) WTSUnRegisterSessionNotification(window_);
@@ -786,6 +791,10 @@ void reveal_file(const std::string& path) {
   shell_open_async("open", "explorer.exe", "/select,\"" + path + "\"");
 }
 
+bool open_url(const std::string& url) {
+  return reinterpret_cast<INT_PTR>(ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+}
+
 void open_file(const std::string& path) {
   shell_open_async("open", path, std::string());
 }
@@ -1267,6 +1276,27 @@ int64_t system_free_memory_mb() {
   status.dwLength = sizeof(status);
   if (!GlobalMemoryStatusEx(&status)) return -1;
   return static_cast<int64_t>(status.ullAvailPhys) / (1024 * 1024);
+}
+
+bool last_input_tick(uint32_t& tick) {
+  LASTINPUTINFO info{};
+  info.cbSize = sizeof(info);
+  if (!GetLastInputInfo(&info)) return false;
+  tick = info.dwTime;
+  return true;
+}
+
+uint64_t system_memory_bytes() {
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof(status);
+  return GlobalMemoryStatusEx(&status) ? static_cast<uint64_t>(status.ullTotalPhys) : 0ull;
+}
+
+double process_memory_mb() {
+  PROCESS_MEMORY_COUNTERS counters{};
+  counters.cb = sizeof(counters);
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) return 0.0;
+  return static_cast<double>(counters.WorkingSetSize) / (1024.0 * 1024.0);
 }
 
 bool process_loopback_supported() {

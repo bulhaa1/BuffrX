@@ -419,6 +419,7 @@ size_t read_standard_input(char* out, size_t size) {
   return got > 0 ? static_cast<size_t>(got) : 0;
 }
 
+void end_process_now(int code) { ::_exit(code); }
 uint32_t process_id() { return static_cast<uint32_t>(::getpid()); }
 
 std::tm local_now() {
