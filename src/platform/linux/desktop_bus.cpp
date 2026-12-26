@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 
 #include "../../shared/fs.h"
+#include "../../shared/log.h"
 
 namespace bx {
 namespace {
@@ -36,10 +38,19 @@ GDBusConnection* session_bus() {
     GDBusConnection* made = connect(G_BUS_TYPE_SESSION);
     // Who is asking, said before the first portal question: the dialogs name BuffrX, and the desktop remembers the answers under it.
     // Refused by an older portal, inside a Flatpak (which is known already) and without the package's desktop file; all three work on.
-    GVariant* told = made ? g_dbus_connection_call_sync(made, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-                                                        "org.freedesktop.host.portal.Registry", "Register",
-                                                        g_variant_new("(sa{sv})", kDesktopId, nullptr), nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr)
-                          : nullptr;
+    GError* refused = nullptr;
+    GVariant* told = nullptr;
+    // A desktop entry written a moment ago is not always seen at once.
+    for (int look = 0; made && !told && look < 5; ++look) {
+      if (look) sleep_ms(200);
+      g_clear_error(&refused);
+      told = g_dbus_connection_call_sync(made, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                         "org.freedesktop.host.portal.Registry", "Register", g_variant_new("(sa{sv})", kDesktopId, nullptr),
+                                         nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, &refused);
+      if (refused && !strstr(refused->message, "App info not found")) break;
+    }
+    if (refused) BX_LOG_NOTE("the desktop was not told BuffrX's name: %s", refused->message);
+    g_clear_error(&refused);
     if (told) g_variant_unref(told);
     return made;
   }();

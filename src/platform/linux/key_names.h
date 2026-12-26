@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../../engine/hotkey_chord.h"
 
@@ -61,6 +62,41 @@ inline std::string portal_trigger(uint32_t modifiers, uint32_t virtual_key) {
   if (modifiers & mod::shift) out += "SHIFT+";
   if (modifiers & mod::win) out += "LOGO+";
   return out + name;
+}
+
+// "CTRL ALT", and the key after it as `between` has it: Hyprland's Lua writes "CTRL + ALT + F8", its older language "CTRL ALT,F8".
+inline std::string hyprland_chord(uint32_t modifiers, uint32_t virtual_key, const char* plus, const char* between) {
+  const std::string name = linux_key(virtual_key).name;
+  if (name.empty()) return std::string();
+  std::string out;
+  const auto add = [&](uint32_t one, const char* word) {
+    if (modifiers & one) out += (out.empty() ? "" : plus) + std::string(word);
+  };
+  add(mod::control, "CTRL");
+  add(mod::alt, "ALT");
+  add(mod::shift, "SHIFT");
+  add(mod::win, "SUPER");
+  return out + (out.empty() && std::string(between) == plus ? "" : between) + name;
+}
+
+// One command that swaps the binds BuffrX made before for these. Hyprland forgets the list with the binds when it reloads.
+inline std::string hyprland_lua(const std::vector<HotkeyBinding>& bindings, const std::string& app) {
+  std::string out = "/eval for _, k in ipairs(buffrx_keys or {}) do pcall(k.remove, k) end buffrx_keys = {";
+  for (const HotkeyBinding& binding : bindings) {
+    const std::string chord = binding.valid ? hyprland_chord(binding.modifiers, binding.virtual_key, " + ", " + ") : std::string();
+    if (!chord.empty()) out += "hl.bind(\"" + chord + "\", hl.dsp.global(\"" + app + ":" + binding.action + "\")),";
+  }
+  return out + "}";
+}
+
+inline std::string hyprland_keywords(const std::vector<HotkeyBinding>& before, const std::vector<HotkeyBinding>& bindings, const std::string& app) {
+  std::string out = "[[BATCH]]";
+  const auto chord = [](const HotkeyBinding& b) { return b.valid ? hyprland_chord(b.modifiers, b.virtual_key, " ", ",") : std::string(); };
+  for (const HotkeyBinding& binding : before)
+    if (const std::string keys = chord(binding); !keys.empty()) out += "/keyword unbind " + keys + ";";
+  for (const HotkeyBinding& binding : bindings)
+    if (const std::string keys = chord(binding); !keys.empty()) out += "/keyword bind " + keys + ",global," + app + ":" + binding.action + ";";
+  return out;
 }
 
 }  // namespace bx

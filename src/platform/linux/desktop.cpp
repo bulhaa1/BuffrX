@@ -5,6 +5,7 @@
 #include <spawn.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <gio/gdesktopappinfo.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
 #include "desktop_bus.h"
+#include "desktop_entry.h"
 
 extern char** environ;
 
@@ -192,8 +194,53 @@ void release_helper(void* process) {
   delete helper;
 }
 
-// shortcut: the packages' own desktop file brings buffrx:// links (M6); a program does not take them over by itself here.
+// The desktop entries bring buffrx:// links: join_desktop below.
 bool register_link_scheme(const std::string&) { return true; }
+
+// A desktop knows a program by its .desktop file: the menu shows it, the portals give hotkeys and remember what may be recorded under
+// its name, and buffrx:// links find it. A system package brings the files; an archive or an AppImage puts them in the person's own
+// folder here, again when it has moved. The name is said right after, before libobs asks the portal anything over the same connection:
+// a name said later is refused.
+void join_desktop(bool own_files) {
+  const std::string id = kDesktopId;
+  const auto installed = [&id] {
+    for (const gchar* const* folder = g_get_system_data_dirs(); *folder; ++folder)
+      if (fs::exists(std::string(*folder) + "/applications/" + id + ".desktop")) return true;
+    return false;
+  };
+  if (own_files && !installed()) {
+    const std::string from = std::filesystem::path(fs::executable_path()).parent_path().parent_path().string() + "/";
+    const std::string data = g_get_user_data_dir();
+    const std::string menu = data + "/applications/", icons = data + "/icons/hicolor/256x256/apps/";
+    const auto read = [](const std::string& path) {
+      gchar* text = nullptr;
+      gsize size = 0;
+      std::string out;
+      if (g_file_get_contents(path.c_str(), &text, &size, nullptr)) out.assign(text, size);
+      g_free(text);
+      return out;
+    };
+    const auto put = [&read](const std::string& folder, const std::string& name, const std::string& text) {
+      if (text.empty() || read(folder + name) == text) return false;
+      fs::make_dirs(folder);
+      if (write_file_atomic(folder + name, text)) return true;
+      BX_LOG_WARN("%s could not be written: the desktop may not give BuffrX its hotkeys", (folder + name).c_str());
+      return false;
+    };
+    put(icons, id + ".png", read(from + id + ".png"));
+    bool added = false;
+    for (const std::string& name : {id + ".desktop", id + ".link.desktop"})
+      if (const std::string text = read(from + name); !text.empty()) added |= put(menu, name, desktop_entry_for(text, fs::launch_path()));
+    if (added) BX_LOG_NOTE("BuffrX was added to the desktop's menu");
+    if (GAppInfo* const has = g_app_info_get_default_for_uri_scheme("buffrx")) {
+      g_object_unref(has);
+    } else if (GDesktopAppInfo* const link = g_desktop_app_info_new((id + ".link.desktop").c_str())) {
+      g_app_info_set_as_default_for_type(G_APP_INFO(link), "x-scheme-handler/buffrx", nullptr);
+      g_object_unref(link);
+    }
+  }
+  session_bus();
+}
 
 std::string pick_folder(const std::string& title, const std::string& start) { return pick(title, start, true, "", {}); }
 std::string pick_executable(const std::string& title, const std::string& start) { return pick(title, start, false, "", {}); }
@@ -206,18 +253,11 @@ bool set_launch_on_startup(bool enabled, const std::string& exe_path) {
   const std::string folder = std::string(g_get_user_config_dir()) + "/autostart";
   const std::string file = folder + "/buffrx.desktop";
   if (!enabled) return !fs::exists(file) || fs::remove_file(file);
-  std::string command = "\"";
-  for (const char c : exe_path) {
-    if (c == '"' || c == '`' || c == '$' || c == '\\') command += "\\\\";  // a backslash is itself escaped once in this file
-    command += c;
-    if (c == '\\') command += '\\';
-    if (c == '%') command += '%';
-  }
-  command += "\" --autostart";
+  const std::string command = desktop_quoted(exe_path) + " --autostart";
   std::error_code failed;
   std::filesystem::create_directories(folder, failed);
   return write_file_atomic(file, "[Desktop Entry]\nType=Application\nName=BuffrX\nComment=Keeps the last moments of your game\nExec=" + command +
-                                     "\nIcon=buffrx\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
+                                     "\nIcon=app.buffrx.BuffrX\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
 }
 
 unsigned long relaunch_as_administrator() { return kElevationDeclined; }  // kAdministratorStart is false: nothing asks

@@ -753,6 +753,7 @@ int main(int argc, char** argv) {
     }
     return result == kElevationStarted || result == kElevationDeclined ? 0 : 2;
   }
+  if (!utility) join_desktop(environment("BUFFRX_DATA_ROOT").empty());
   // Validate the saved source and keep a temporarily missing pinned window selected.
   {
     std::string target_reason;

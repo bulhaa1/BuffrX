@@ -63,6 +63,10 @@ bool unprotect_secret(const std::string& sealed, std::string& secret);
 // BuffrX link starts it with "--open-link <url>". Rewritten only when it differs.
 bool register_link_scheme(const std::string& engine_exe);
 
+// Before the engine starts libobs: makes this program known to the desktop, with menu and link entries of its own when `own_files`.
+// Nothing on Windows, where the installer does it.
+void join_desktop(bool own_files);
+
 // The system folder picker; "" when cancelled. Paths are UTF-8.
 std::string pick_folder(const std::string& title, const std::string& start);
 // The system picker for one program: only *.exe, "" when cancelled.

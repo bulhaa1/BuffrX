@@ -239,7 +239,9 @@ void UiHost::apply_scale(bool first) {
     window.frame_us = static_cast<int64_t>(1e6f / mode->refresh_rate);
   SDL_Rect work{0, 0, 1920, 1080};
   SDL_GetDisplayUsableBounds(screen, &work);
-  const long work_w = std::lround(work.w * density), work_h = std::lround(work.h * density);
+  // Wayland does not say how much of the screen the desktop's bars and title bars take: some is left for them.
+  const float room = std::strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0 ? 0.9f : 1.0f;
+  const long work_w = std::lround(work.w * density * room), work_h = std::lround(work.h * density * room);
   const float wanted = window_scale(window.tray, static_cast<unsigned>(std::lround(96.0f * display)), ui_scale_percent_);
   const float scale = window.tray ? wanted : panel_scale_to_fit(wanted, work_w, work_h);
   if (!first && std::fabs(scale - window.scale) < 0.0001f && density == window.density) return;
@@ -271,7 +273,8 @@ void UiHost::apply_scale(bool first) {
   const auto points = [density](long pixels) { return std::max(1, static_cast<int>(std::lround(pixels / density))); };
   SDL_SetWindowMinimumSize(window.sdl, 1, 1);  // the old floor may be over the new ceiling
   SDL_SetWindowMaximumSize(window.sdl, points(max_w), points(max_h));
-  SDL_SetWindowMinimumSize(window.sdl, points(min_w), points(min_h));
+  window.least_w = points(min_w), window.least_h = points(min_h);
+  if (!window.placing) SDL_SetWindowMinimumSize(window.sdl, window.least_w, window.least_h);
   SDL_SetWindowSize(window.sdl, points(w), points(h));
   // By the tray's corner, or in the middle, where the desktop lets a window say so (X11).
   if (first && window.tray) SDL_SetWindowPosition(window.sdl, work.x + work.w - points(w) - 12, work.y + work.h - points(h) - 12);
@@ -292,6 +295,14 @@ void UiHost::show_window(bool tray) {
     window_->digest_valid = false;
     std::lock_guard<std::mutex> lock(stats_mutex_);
     frame_stats_.opened(now_us());
+  }
+  if (!window_->visible && !fullscreen_) {
+    // Some Wayland desktops give a new window a size of their own and centre that, but none goes under a window's smallest size: it opens
+    // with the size it wants as its smallest.
+    int width = 0, height = 0;
+    SDL_GetWindowSize(window_->sdl, &width, &height);
+    SDL_SetWindowMinimumSize(window_->sdl, width, height);
+    window_->placing = 10;
   }
   SDL_ShowWindow(window_->sdl);
   if (SDL_GetWindowFlags(window_->sdl) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(window_->sdl);
@@ -758,6 +769,7 @@ bool UiHost::render(bool for_capture, std::string& error) {
       SDL_DestroySurface(read);
     }
     SDL_RenderPresent(window.renderer);
+    if (window.placing && !--window.placing) SDL_SetWindowMinimumSize(window.sdl, window.least_w, window.least_h);
   }
   window.digest = digest;
   window.digest_valid = !for_capture;

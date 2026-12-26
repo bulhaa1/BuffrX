@@ -392,6 +392,7 @@ def main():
                 print("\n".join(name.read_text("utf-8", "replace").splitlines()[-250:]))
 
 
-main()
-print(f"{len(failures)} failed" if failures else "ENGINE_OK")
-sys.exit(1 if failures else 0)
+if __name__ == "__main__":
+    main()
+    print(f"{len(failures)} failed" if failures else "ENGINE_OK")
+    sys.exit(1 if failures else 0)

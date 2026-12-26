@@ -8,7 +8,7 @@ set -euo pipefail
 if [ -z "${BUFFRX_HEADLESS:-}" ]; then
   export XDG_RUNTIME_DIR="$(mktemp -d)" BUFFRX_HEADLESS=x11
   chmod 700 "$XDG_RUNTIME_DIR"
-  trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+  trap 'fusermount3 -uz "$XDG_RUNTIME_DIR/doc" 2>/dev/null || true; rm -rf "$XDG_RUNTIME_DIR" || true' EXIT
   if [ "$1" = --wayland ]; then
     shift
     unset DISPLAY

@@ -830,6 +830,8 @@ bool set_class_value(const std::wstring& key, const wchar_t* name, const std::ws
 
 }  // namespace
 
+void join_desktop(bool) {}
+
 bool register_link_scheme(const std::string& engine_exe) {
   const int length = MultiByteToWideChar(CP_UTF8, 0, engine_exe.c_str(), -1, nullptr, 0);
   std::wstring exe(static_cast<size_t>(std::max(0, length - 1)), L'\0');

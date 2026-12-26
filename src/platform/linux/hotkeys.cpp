@@ -12,6 +12,7 @@
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
 #include "desktop_bus.h"
+#include "hyprland_keys.h"
 #include "key_names.h"
 
 namespace bx {
@@ -196,6 +197,7 @@ class PortalKeys final : public GlobalKeys {
   PortalKeys(GDBusConnection* bus, Pressed pressed, Settled settled) : bus_(bus), pressed_(std::move(pressed)), settled_(std::move(settled)) {
     heard_ = g_dbus_connection_signal_subscribe(bus_, kPortal, kShortcuts, "Activated", kPortalPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, on_activated,
                                                 this, nullptr);
+    if (HyprlandKeys::here()) hyprland_ = std::make_unique<HyprlandKeys>();
   }
   ~PortalKeys() override {
     g_dbus_connection_signal_unsubscribe(bus_, heard_);
@@ -208,8 +210,10 @@ class PortalKeys final : public GlobalKeys {
   void take(const std::vector<HotkeyBinding>& bindings) override {
     held_ = true;
     if (std::equal(bindings.begin(), bindings.end(), asked_.begin(), asked_.end(),
-                   [](const HotkeyBinding& a, const HotkeyBinding& b) { return a.action == b.action && a.chord == b.chord; }))
+                   [](const HotkeyBinding& a, const HotkeyBinding& b) { return a.action == b.action && a.chord == b.chord; })) {
+      if (hyprland_ && !asking_) hyprland_->hold(asked_);
       return;  // taken back after a pause: the desktop still has them
+    }
     if (asking_) {
       next_ = bindings;
       return;
@@ -230,7 +234,10 @@ class PortalKeys final : public GlobalKeys {
     }).detach();
   }
   // The desktop keeps them while the interface records a new one; a press is left unanswered.
-  void let_go() override { held_ = false; }
+  void let_go() override {
+    held_ = false;
+    if (hyprland_) hyprland_->hold({});
+  }
 
  private:
   struct Answer {
@@ -255,6 +262,7 @@ class PortalKeys final : public GlobalKeys {
     self.asking_ = false;
     self.session_ = answer->session;
     self.settled_(answer->bindings);
+    if (self.hyprland_ && self.held_) self.hyprland_->hold(answer->bindings);
     if (!self.next_.empty()) {
       const std::vector<HotkeyBinding> next = std::exchange(self.next_, {});
       self.take(next);
@@ -318,7 +326,8 @@ class PortalKeys final : public GlobalKeys {
     }
     for (HotkeyBinding& binding : answer.bindings) {
       const auto found = given.find(binding.action);
-      binding.registered = found != given.end();
+      // A name without a key does nothing when the key is pressed. On Hyprland that is every name: hyprland_keys.h binds them.
+      binding.registered = found != given.end() && (!binding.valid || !found->second.empty() || HyprlandKeys::here());
       // The key is the desktop's to choose, so one it changed is what the row shows.
       if (binding.registered) binding.problem = found->second;
       else if (binding.valid) binding.problem = error.empty() ? "the desktop gave it no key" : "the desktop gave no hotkeys: " + error;
@@ -339,6 +348,7 @@ class PortalKeys final : public GlobalKeys {
   guint heard_ = 0;
   std::string session_;
   std::vector<HotkeyBinding> asked_, next_;
+  std::unique_ptr<HyprlandKeys> hyprland_;
   bool held_ = true, asking_ = false;
   const std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

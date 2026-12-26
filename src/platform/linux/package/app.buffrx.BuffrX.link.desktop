@@ -2,7 +2,7 @@
 Type=Application
 Name=BuffrX link
 Exec=buffrx --open-link %u
-Icon=buffrx
+Icon=app.buffrx.BuffrX
 Terminal=false
 NoDisplay=true
 MimeType=x-scheme-handler/buffrx;

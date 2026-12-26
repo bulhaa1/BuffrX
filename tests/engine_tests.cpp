@@ -86,6 +86,7 @@ static std::string source_root() {
 #include "../src/engine/file_final.h"
 #include "../src/engine/gamepad.h"
 #include "../src/platform/linux/clipboard_offer.h"
+#include "../src/platform/linux/desktop_entry.h"
 #include "../src/platform/linux/key_names.h"
 #include "../src/platform/linux/pad_events.h"
 #include "../src/engine/game_only.h"
@@ -2384,6 +2385,21 @@ void test_gamepad_triggers() {
       check(parsed && bx::portal_trigger(modifiers, virtual_key) == triggers[i] && bx::linux_key(virtual_key).keysym != 0, label.c_str());
     }
     check(bx::portal_trigger(bx::mod::alt, 0xFF).empty(), "a key with no name there is left for the person to choose");
+    std::vector<bx::HotkeyBinding> keys(4);
+    const char* const held[] = {"Alt+F8", "F9", "Ctrl+Shift+Win+C", ""};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      keys[i].action = i == 0 ? "save_replay" : "screenshot";
+      keys[i].valid = bx::parse_chord(held[i], keys[i].modifiers, keys[i].virtual_key, keys[i].problem);
+    }
+    const std::string lua = bx::hyprland_lua(keys, "app");
+    check(lua.find("buffrx_keys = {hl.bind(\"ALT + F8\", hl.dsp.global(\"app:save_replay\")),hl.bind(\"F9\", hl.dsp.global(\"app:screenshot\")),"
+                   "hl.bind(\"CTRL + SHIFT + SUPER + c\", hl.dsp.global(\"app:screenshot\")),}") != std::string::npos,
+          "Hyprland is given each chosen key, and none for a row without one");
+    check(bx::desktop_entry_for("[Desktop Entry]\nExec=buffrx --open-link %u\nIcon=x\n", "/a b/100%/$c") ==
+              "[Desktop Entry]\nTryExec=/a b/100%/$c\nExec=\"/a b/100%%/\\\\$c\" --open-link %u\nIcon=x\n",
+          "a desktop entry of our own names this copy, whatever its folder is called");
+    check(bx::hyprland_keywords({keys[0]}, {keys[1]}, "app") == "[[BATCH]]/keyword unbind ALT,F8;/keyword bind ,F9,global,app:screenshot;",
+          "an older Hyprland lets go of the last key before it takes the next");
     for (const char* action : {"save_replay", "quick_clip", "screenshot", "toggle_record", "toggle_ui", "view_clip", "add_marker"})
       check(!bx::action_switch(action).empty() && bx::switch_action(bx::action_switch(action)) == action, "each action has a command line of its own");
     check(bx::switch_action("--show").empty() && bx::action_switch("quit").empty(), "and nothing else has");

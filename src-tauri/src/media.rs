@@ -240,9 +240,14 @@ fn still_being_written(path: &Path) -> bool {
     const F_SETSIG: libc::c_int = 10;  // the libc crate does not name it for glibc
     // Somebody opening the file while the lease is held makes the kernel signal us. The default SIGIO would end the process;
     // SIGURG is ignored by default.
-    let leased = unsafe {
+    let lease = || unsafe {
         libc::fcntl(file.as_raw_fd(), F_SETSIG, libc::SIGURG) == 0
             && libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) == 0
+    };
+    // A child process being started holds a copy of a file its parent has just closed, for a moment: hence the second look.
+    let leased = lease() || {
+        std::thread::sleep(Duration::from_millis(30));
+        lease()
     };
     if leased {
         unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
@@ -275,24 +280,46 @@ fn is_live_copy(data_root: &Path, path: &Path) -> bool {
 
 /// `http://media.localhost/<percent-encoded absolute path>`: the file, honouring a byte range so a
 /// clip of any size streams into <video> and seeking works.
+/// The file a page's address names, if the page may read it now; otherwise the status that says why not.
+pub fn open_for_page(data_root: &Path, address: &str) -> Result<(std::fs::File, PathBuf), u16> {
+    let named = percent_decode(address.trim_start_matches('/'));
+    // The slash a Linux path starts with is the address's own when the page did not encode it.
+    let path = PathBuf::from(if cfg!(windows) { named.replace('/', "\\") } else { format!("/{}", named.trim_start_matches('/')) });
+    if !is_allowed_to_read(data_root, &path) {
+        return Err(403);
+    }
+    // A Timeline chunk is read while its writer still holds it: Live tails it and trims to whole fragments itself
+    // (player.ts completePrefix). Everything else a writer holds stays refused.
+    if !is_timeline_chunk(&path) && !is_live_copy(data_root, &path) && still_being_written(&path) {
+        return Err(409);
+    }
+    std::fs::File::open(&path).map(|file| (file, path)).map_err(|_| 404)
+}
+
+/// The first and last byte a Range header asks for. The last may lie past the end of the file.
+pub fn wanted_range(header: &str, size: u64) -> Option<(u64, u64)> {
+    let (start, end) = header.strip_prefix("bytes=")?.split_once('-')?;
+    if start.trim().is_empty() {
+        // A suffix range (bytes=-500) asks for the file's tail, not its head: a media reader
+        // that opens a clip by its last bytes must get those bytes.
+        let length: u64 = end.trim().parse().ok()?;
+        if length == 0 || size == 0 {
+            return Some((size, 0));
+        }
+        return Some((size.saturating_sub(length), size - 1));
+    }
+    Some((start.trim().parse().ok()?, end.trim().parse().unwrap_or(u64::MAX)))
+}
+
 pub fn serve(data_root: &Path, request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
     let respond = |status: u16| tauri::http::Response::builder()
         .status(status)
         .header("Access-Control-Allow-Origin", "*")
         .body(Vec::new()).unwrap();
-    let raw = request.uri().path().trim_start_matches('/');
-    let named = percent_decode(raw);
-    // The slash a Linux path starts with is the address's own when the page did not encode it.
-    let path = PathBuf::from(if cfg!(windows) { named.replace('/', "\\") } else { format!("/{}", named.trim_start_matches('/')) });
-    if !is_allowed_to_read(data_root, &path) {
-        return respond(403);
-    }
-    // A Timeline chunk is read while its writer still holds it: Live tails it and trims to whole fragments itself
-    // (player.ts completePrefix). Everything else a writer holds stays refused.
-    if !is_timeline_chunk(&path) && !is_live_copy(data_root, &path) && still_being_written(&path) {
-        return respond(409);
-    }
-    let Ok(mut file) = std::fs::File::open(&path) else { return respond(404) };
+    let (mut file, path) = match open_for_page(data_root, request.uri().path()) {
+        Ok(opened) => opened,
+        Err(status) => return respond(status),
+    };
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     // A query piece is a simple CORS request; a Range header is not, and the custom scheme has no
     // preflight answer. The Timeline reader asks this way; <video> still sends Range.
@@ -309,22 +336,7 @@ pub fn serve(data_root: &Path, request: &tauri::http::Request<Vec<u8>>) -> tauri
         .headers()
         .get("range")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("bytes="))
-        .and_then(|v| {
-            let (start, end) = v.split_once('-')?;
-            if start.trim().is_empty() {
-                // A suffix range (bytes=-500) asks for the file's tail, not its head: a media reader
-                // that opens a clip by its last bytes must get those bytes.
-                let length: u64 = end.trim().parse().ok()?;
-                if length == 0 || size == 0 {
-                    return Some((size, 0));
-                }
-                return Some((size.saturating_sub(length), size - 1));
-            }
-            let start: u64 = start.trim().parse().ok()?;
-            let end: u64 = end.trim().parse().unwrap_or(u64::MAX);
-            Some((start, end))
-        });
+        .and_then(|v| wanted_range(v, size));
     // A whole small file in one answer; anything larger in pieces, as a media element asks for them.
     const PIECE: u64 = 8 * 1024 * 1024;
     let (start, end, partial) = if let Some(start) = piece {

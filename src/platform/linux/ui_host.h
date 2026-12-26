@@ -24,6 +24,8 @@ struct UiWindow : UiSurface {
   SDL_Renderer* renderer = nullptr;
   float density = 1.0f;     // the window's pixels for one of the desktop's points: 1 on X11, the scale on Wayland
   int64_t frame_us = 16667;  // the display's refresh
+  int least_w = 1, least_h = 1;  // the smallest the person may make it, in points
+  int placing = 0;               // frames until that holds: see show_window
 };
 
 class UiHost final : public UiCore {

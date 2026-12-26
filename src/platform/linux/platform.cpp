@@ -4,7 +4,8 @@
 #include "../../engine/platform.h"
 
 #include <fcntl.h>
-#include <openssl/evp.h>
+#include <gnutls/crypto.h>
+#include <gnutls/gnutls.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -69,7 +70,15 @@ bool secret_key(unsigned char (&key)[kKeyBytes]) {
   return false;
 }
 
-using Cipher = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
+// GnuTLS, not OpenSSL: its library has one name on every distribution, and OpenSSL's changed again with version 4.
+using Cipher = std::unique_ptr<std::remove_pointer_t<gnutls_aead_cipher_hd_t>, decltype(&gnutls_aead_cipher_deinit)>;
+Cipher open_cipher(unsigned char (&key)[kKeyBytes]) {
+  const gnutls_datum_t datum{key, kKeyBytes};
+  gnutls_aead_cipher_hd_t cipher = nullptr;
+  if (gnutls_aead_cipher_init(&cipher, GNUTLS_CIPHER_CHACHA20_POLY1305, &datum) < 0) cipher = nullptr;
+  gnutls_memset(key, 0, kKeyBytes);
+  return Cipher(cipher, gnutls_aead_cipher_deinit);
+}
 
 }  // namespace
 
@@ -78,17 +87,10 @@ std::string protect_secret(const std::string& secret) {
   // The nonce, the sealed text, the tag.
   std::vector<uint8_t> sealed(kNonceBytes + secret.size() + kTagBytes);
   if (!secret_key(key) || !random_bytes(sealed.data(), kNonceBytes)) return std::string();
-  const Cipher cipher(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
-  int length = 0;
-  uint8_t* const text = sealed.data() + kNonceBytes;
-  const bool ok = cipher && EVP_EncryptInit_ex(cipher.get(), EVP_chacha20_poly1305(), nullptr, key, sealed.data()) == 1 &&
-                  EVP_EncryptUpdate(cipher.get(), nullptr, &length, reinterpret_cast<const unsigned char*>(kSealContext),
-                                    sizeof(kSealContext)) == 1 &&
-                  EVP_EncryptUpdate(cipher.get(), text, &length, reinterpret_cast<const unsigned char*>(secret.data()),
-                                    static_cast<int>(secret.size())) == 1 &&
-                  EVP_EncryptFinal_ex(cipher.get(), text + length, &length) == 1 &&
-                  EVP_CIPHER_CTX_ctrl(cipher.get(), EVP_CTRL_AEAD_GET_TAG, kTagBytes, text + secret.size()) == 1;
-  OPENSSL_cleanse(key, sizeof(key));
+  const Cipher cipher = open_cipher(key);
+  size_t length = secret.size() + kTagBytes;
+  const bool ok = cipher && gnutls_aead_cipher_encrypt(cipher.get(), sealed.data(), kNonceBytes, kSealContext, sizeof(kSealContext), kTagBytes,
+                                                       secret.data(), secret.size(), sealed.data() + kNonceBytes, &length) == 0;
   return ok ? base64url_encode(sealed) : std::string();
 }
 
@@ -100,19 +102,12 @@ bool unprotect_secret(const std::string& sealed, std::string& secret) {
   if (!secret_key(key)) return false;
   const size_t size = bytes.size() - kNonceBytes - kTagBytes;
   std::string text(size, '\0');
-  const Cipher cipher(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
-  int length = 0;
-  unsigned char tail[16];
-  const bool ok = cipher && EVP_DecryptInit_ex(cipher.get(), EVP_chacha20_poly1305(), nullptr, key, bytes.data()) == 1 &&
-                  EVP_DecryptUpdate(cipher.get(), nullptr, &length, reinterpret_cast<const unsigned char*>(kSealContext),
-                                    sizeof(kSealContext)) == 1 &&
-                  EVP_DecryptUpdate(cipher.get(), reinterpret_cast<unsigned char*>(text.data()), &length,
-                                    bytes.data() + kNonceBytes, static_cast<int>(size)) == 1 &&
-                  EVP_CIPHER_CTX_ctrl(cipher.get(), EVP_CTRL_AEAD_SET_TAG, kTagBytes, bytes.data() + kNonceBytes + size) == 1 &&
-                  EVP_DecryptFinal_ex(cipher.get(), tail, &length) == 1;
-  OPENSSL_cleanse(key, sizeof(key));
+  const Cipher cipher = open_cipher(key);
+  size_t length = size;
+  const bool ok = cipher && gnutls_aead_cipher_decrypt(cipher.get(), bytes.data(), kNonceBytes, kSealContext, sizeof(kSealContext), kTagBytes,
+                                                       bytes.data() + kNonceBytes, size + kTagBytes, text.data(), &length) == 0;
   if (ok) secret = text;
-  OPENSSL_cleanse(text.data(), text.size());
+  gnutls_memset(text.data(), 0, text.size());
   return ok;
 }
 

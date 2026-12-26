@@ -5,19 +5,19 @@
 set -euo pipefail
 . /etc/os-release
 echo "== $PRETTY_NAME"
-case "$ID $ID_LIKE" in
-  *fedora*) dnf install -yq libcurl openssl-libs glib2 pulseaudio-libs pipewire-libs libva libX11 libX11-xcb libXrandr libxcb libwayland-client libwayland-egl \
-              libdrm mesa-libEGL mesa-libGL mesa-dri-drivers libglvnd-opengl pciutils-libs jansson libxkbcommon webkit2gtk4.1 xorg-x11-server-Xvfb dbus-daemon tar zstd >/dev/null ;;
-  *arch*) pacman -Syu --noconfirm --quiet curl openssl glib2 libpulse libpipewire libva libx11 libxrandr libxcb wayland libdrm mesa libglvnd pciutils jansson \
-              libxkbcommon webkit2gtk-4.1 xorg-server-xvfb dbus tar zstd >/dev/null ;;
-  *suse*) zypper -nq install libcurl4 libopenssl3 libgio-2_0-0 libpulse0 libpulse-mainloop-glib0 libpipewire-0_3-0 libva2 libva-drm2 libX11-6 libX11-xcb1 libXrandr2 libxcb-composite0 \
+case "$ID ${ID_LIKE:-}" in
+  *fedora*) dnf install -yq libcurl gnutls glib2 pulseaudio-libs pipewire-libs libva libX11 libX11-xcb libXrandr libxcb libwayland-client libwayland-egl \
+              libdrm mesa-libEGL mesa-libGL mesa-dri-drivers libglvnd-opengl pciutils-libs jansson libxkbcommon webkit2gtk4.1 xorg-x11-server-Xvfb dbus-daemon tar zstd >/tmp/install.txt 2>&1 || { tail -20 /tmp/install.txt; exit 1; } ;;
+  *arch*) pacman -Syu --noconfirm --quiet curl gnutls glib2 libpulse libpipewire libva libx11 libxrandr libxcb wayland libdrm mesa libglvnd pciutils jansson \
+              libxkbcommon webkit2gtk-4.1 xorg-server-xvfb dbus tar zstd >/tmp/install.txt 2>&1 || { tail -20 /tmp/install.txt; exit 1; } ;;
+  *suse*) zypper -nq install libcurl4 libgnutls30 libgio-2_0-0 libpulse0 libpulse-mainloop-glib0 libpipewire-0_3-0 libva2 libva-drm2 libX11-6 libX11-xcb1 libXrandr2 libxcb-composite0 \
               libxcb-randr0 libxcb-res0 libxcb-shm0 libxcb-xfixes0 libxcb-xinerama0 libxcb-xinput0 libwayland-client0 libwayland-egl1 libdrm2 Mesa-libEGL1 Mesa-libGL1 Mesa-dri \
-              libOpenGL0 libpci3 libjansson4 libxkbcommon0 libwebkit2gtk-4_1-0 xorg-x11-server-Xvfb dbus-1-daemon tar zstd >/dev/null ;;
+              libglvnd libpci3 libjansson4 libxkbcommon0 libwebkit2gtk-4_1-0 xorg-x11-server-Xvfb dbus-1-daemon tar zstd >/tmp/install.txt 2>&1 || { tail -20 /tmp/install.txt; exit 1; } ;;
   *debian*) export DEBIAN_FRONTEND=noninteractive
-            apt-get update -q >/dev/null
-            apt-get install -qy --no-install-recommends libcurl4 libssl3 libglib2.0-0 libpulse0 libpipewire-0.3-0 libva2 libva-drm2 libx11-6 libx11-xcb1 libxrandr2 \
+            apt-get update -q >/tmp/install.txt
+            apt-get install -qy --no-install-recommends libcurl4 'libgnutls30*' libglib2.0-0 libpulse0 libpipewire-0.3-0 libva2 libva-drm2 libx11-6 libx11-xcb1 libxrandr2 \
               libxcb-composite0 libxcb-randr0 libxcb-res0 libxcb-shm0 libxcb-xfixes0 libxcb-xinerama0 libxcb-xinput0 libwayland-client0 libwayland-egl1 libdrm2 libegl1 \
-              libgl1 libopengl0 libgl1-mesa-dri libpci3 libjansson4 libxkbcommon0 libwebkit2gtk-4.1-0 xvfb dbus tar zstd >/dev/null ;;
+              libgl1 libopengl0 libgl1-mesa-dri libpci3 libjansson4 libxkbcommon0 libwebkit2gtk-4.1-0 xvfb dbus tar zstd >/tmp/install.txt 2>&1 || { tail -20 /tmp/install.txt; exit 1; } ;;
   *) echo "no package list for $ID" >&2; exit 1 ;;
 esac
 mkdir /buffrx

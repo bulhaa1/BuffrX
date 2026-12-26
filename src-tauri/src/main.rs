@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(unix)]
+mod loopback;
 mod media;
 mod pipe;
 mod pool;
@@ -295,6 +297,18 @@ fn run_self_test() {
     }
     println!("SELF_TEST_OK {}", String::from_utf8_lossy(&buf));
     std::process::exit(0);
+}
+
+/// Where the page finds the person's files when the system's page player cannot play them from a scheme.
+#[cfg(unix)]
+fn files_script(data_root: &std::path::Path) -> String {
+    match loopback::start(data_root.to_path_buf()) {
+        Ok(base) => format!("window.__BUFFRX_FILES={base:?};"),
+        Err(error) => {
+            pipe::write_log(data_root, &format!("shell: no server for the page's files, so videos cannot play: {error}"));
+            String::new()
+        }
+    }
 }
 
 fn view_script(view: &str) -> String {
@@ -599,7 +613,19 @@ fn main() {
             }
             #[cfg(unix)]
             {
-                editor = editor.min_inner_size(min.0, min.1).max_inner_size(max.0, max.1);
+                // The page grows with the desktop's text size, so its window does too. A Wayland desktop does not say how much of
+                // the screen its bars and title bars take: some is left for them.
+                let text = gtk::prelude::GtkSettingsExt::gtk_xft_dpi(&gtk::Settings::default().unwrap()) as f64 / 1024.0 / 96.0;
+                let text = if (0.5..=4.0).contains(&text) { text } else { 1.0 };
+                let room = |wanted: f64, limit: f64, least: f64| (wanted * text).min(limit * 0.9).max(least);
+                let start = (room(EDITOR_SIZE.0, max.0, min.0), room(EDITOR_SIZE.1, max.1, min.1));
+                // Some desktops give a new window a size of their own, but none goes under a window's smallest size: it opens with
+                // the size it wants as its smallest, and gets the real one once it is on screen (`settle` below).
+                editor = editor
+                    .inner_size(start.0, start.1)
+                    .min_inner_size(start.0, start.1)
+                    .max_inner_size(max.0, max.1)
+                    .initialization_script(&files_script(&data));
             }
             // A probe drives the page over the DevTools protocol instead of guessing at pixels: the port is opened
             // only when the variable is set, so a packaged BuffrX never listens for one.
@@ -621,20 +647,36 @@ fn main() {
                 square_window_corners(hwnd.0 as isize);
             }
             // The monitor the window actually landed on, which is not always the primary one.
-            if launch.parent == 0 { clamp_editor(
-                editor.label(),
-                editor.current_monitor().ok().flatten().as_ref(),
-                editor.inner_size().ok().map(|size| (size.width, size.height)),
-                |width, height| {
-                    let _ = editor.set_min_size(Some(tauri::LogicalSize::new(width, height)));
-                },
-                |width, height| {
-                    let _ = editor.set_max_size(Some(tauri::LogicalSize::new(width, height)));
-                },
-                |width, height| {
-                    let _ = editor.set_size(tauri::LogicalSize::new(width, height));
-                },
-            ); }
+            let window = editor.clone();
+            let settle = move || {
+                clamp_editor(
+                    window.label(),
+                    window.current_monitor().ok().flatten().as_ref(),
+                    window.inner_size().ok().map(|size| (size.width, size.height)),
+                    |width, height| {
+                        let _ = window.set_min_size(Some(tauri::LogicalSize::new(width, height)));
+                    },
+                    |width, height| {
+                        let _ = window.set_max_size(Some(tauri::LogicalSize::new(width, height)));
+                    },
+                    |width, height| {
+                        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+                    },
+                )
+            };
+            #[cfg(windows)]
+            if launch.parent == 0 {
+                settle();
+            }
+            #[cfg(unix)]
+            {
+                let settle = std::cell::Cell::new(Some(settle));
+                gtk::prelude::WidgetExt::connect_map(&editor.gtk_window()?, move |_| {
+                    if let Some(settle) = settle.take() {
+                        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(300), settle);
+                    }
+                });
+            }
             // The editor is drawn at the page's own size (the owner asked for it larger than the panel's text). It is a
             // zoom, so pointer positions and element rectangles stay in step and the trim and crop handles still land.
             let _ = editor.set_zoom(1.0);
@@ -704,6 +746,10 @@ fn run_timeline(launch: Launch) {
                 // Transparent: the page paints a blurred copy of the screen behind it (timeline_backdrop).
                 .transparent(true)
                 .visible(false);
+            #[cfg(unix)]
+            {
+                preview = preview.initialization_script(&files_script(&data));
+            }
             // Same dev-only door as the editor's: a probe drives this page over the DevTools protocol, and a
             // packaged BuffrX never listens for one.
             #[cfg(windows)]

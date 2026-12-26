@@ -24,6 +24,8 @@ for library in avcodec avdevice avfilter avformat avutil obs obs-opengl swresamp
   done
 done
 install -m755 "$runtime/lib/libobs-opengl.so" "$stage/lib/"  # loaded by this name
+# Not on every desktop, and needed before anything starts (libobs's noise filter).
+install -m755 "$(ldconfig -p | sed -n 's/.*libspeexdsp\.so\.1 .*x86-64.* => //p' | head -1)" "$stage/lib/libspeexdsp.so.1"
 cp -r "$runtime/lib/obs-modules/." "$stage/lib/obs-modules/"
 cp -r "$runtime/share/obs/." "$stage/share/obs/"
 cp -r "$runtime/data" "$stage/"
@@ -34,7 +36,7 @@ patchelf --set-rpath '$ORIGIN' "$stage"/lib/*.so*
 patchelf --set-rpath '$ORIGIN/../..' "$stage"/lib/obs-modules/core/*.so
 
 cp "$root/src/platform/linux/package/"*.desktop "$stage/"
-cp "$root/src-tauri/icons/icon.png" "$stage/buffrx.png"
+cp "$root/src-tauri/icons/icon.png" "$stage/app.buffrx.BuffrX.png"
 ln -s bin/buffrx-engine "$stage/buffrx"
 
 # The texts of everything inside, at the revisions tools/linux/build-*.sh pins. The Rust crates' and the page's own notices are
@@ -49,6 +51,7 @@ licence SDL-Zlib https://raw.githubusercontent.com/libsdl-org/SDL/release-3.4.22
 licence libvpl-MIT https://raw.githubusercontent.com/intel/libvpl/v2.14.0/LICENSE
 licence aom-BSD-2 https://aomedia.googlesource.com/aom/+/refs/tags/v3.13.1/LICENSE?format=TEXT
 base64 -d "$stage/licenses/aom-BSD-2.txt" > "$out/download/aom" && mv "$out/download/aom" "$stage/licenses/aom-BSD-2.txt"
+cp /usr/share/doc/libspeexdsp1/copyright "$stage/licenses/SpeexDSP-BSD-3.txt"
 licence SVT-AV1-BSD-3 https://gitlab.com/AOMediaCodec/SVT-AV1/-/raw/v2.3.0/LICENSE.md
 
 # Built on this system, so this is the oldest C library the result runs on: said out loud, because it decides who can use it.
@@ -57,7 +60,7 @@ objdump -T "$stage"/bin/* "$stage"/lib/*.so* 2>/dev/null | grep -o 'GLIBC_[0-9.]
 tar -C "$out" --sort=name --owner=0 --group=0 -caf "$out/$name.tar.zst" "$name"
 
 ln -s bin/buffrx-engine "$stage/AppRun"
-ln -s buffrx.png "$stage/.DirIcon"
+ln -s app.buffrx.BuffrX.png "$stage/.DirIcon"
 start="$out/download/runtime"
 curl -fL --retry 3 --silent --show-error https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 -o "$start"
 echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $start" | sha256sum -c -

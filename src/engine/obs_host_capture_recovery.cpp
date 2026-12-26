@@ -1,4 +1,5 @@
 #include "obs_host.h"
+#include "displays.h"
 #include "libobs_guard.h"
 #include "../shared/log.h"
 
@@ -7,7 +8,11 @@
 
 namespace bx {
 namespace {
-constexpr const char* kRecoveryMessage = "Capture is unavailable. Check the selected display or window, then retry capture.";
+const char* recovery_message() {
+  // A Wayland desktop asks the person itself, and there is no picture until they answer.
+  return captures_window_by_id() ? "Capture is unavailable. Check the selected display or window, then retry capture."
+                : "Choose what to record in the window your desktop opened. If it is closed, retry capture.";
+}
 
 bool supports_wgc(const char* id) {
   obs_properties_t* props = obs_get_source_properties(id);
@@ -73,7 +78,7 @@ CaptureRecoveryStatus ObsHost::capture_recovery_status() const {
   status.pending = capture_recovery_.pending();
   status.current_ready = f.ready;
   status.exhausted = f.wanted && f.awake && f.available && !f.native_hook && !f.ready && capture_recovery_.exhausted(f);
-  if (status.exhausted) status.message = kRecoveryMessage;
+  if (status.exhausted) status.message = recovery_message();
   return status;
 }
 
@@ -89,11 +94,11 @@ void ObsHost::observe_capture_recovery() {
   const auto status = capture_recovery_status();
   if (status.exhausted && tick_ms() - capture_created_ms_ >= 5000 && !capture_recovery_noticed_) {
     capture_recovery_noticed_ = true;
-    if (last_error_.empty()) last_error_ = kRecoveryMessage;
-    if (on_notice) on_notice("Capture unavailable", kRecoveryMessage);
+    if (last_error_.empty()) last_error_ = recovery_message();
+    if (on_notice) on_notice("Capture unavailable", recovery_message());
   }
   if (f.ready) {
-    if (last_error_ == kRecoveryMessage) last_error_.clear();
+    if (last_error_ == recovery_message()) last_error_.clear();
     capture_recovery_noticed_ = false;
   }
 }
