@@ -1800,6 +1800,8 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     if (stitched) obs_source_release(stitched);
     error = !offered && std::strcmp(source_id, "window_capture") == 0
                 ? std::string("this desktop shares whole screens only, not one window: choose a display")
+            : !offered && !captures_window_by_id()
+                ? std::string("this desktop gives programs no way to record the screen: install xdg-desktop-portal and your desktop's own part of it, then start BuffrX again")
             : inject_fail ? std::string("test: injection failed for ") + source_id
                         : std::string("capture source could not be created: ") + source_id;
     return false;

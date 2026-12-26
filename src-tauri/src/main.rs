@@ -299,6 +299,17 @@ fn run_self_test() {
     std::process::exit(0);
 }
 
+/// How much larger than usual the person has made text. WebKit would grow the letters alone, out of their places: the desktop's
+/// setting is taken from it here, and the windows zoom their whole page, as far as it still has the room its layout is made for.
+#[cfg(unix)]
+fn take_text_scale() -> f64 {
+    use gtk::prelude::GtkSettingsExt;
+    let Some(settings) = gtk::Settings::default() else { return 1.0 };
+    let scale = settings.gtk_xft_dpi() as f64 / 1024.0 / 96.0;
+    settings.set_gtk_xft_dpi(96 * 1024);
+    if (0.5..=4.0).contains(&scale) { scale } else { 1.0 }
+}
+
 /// Where the page finds the person's files when the system's page player cannot play them from a scheme.
 #[cfg(unix)]
 fn files_script(data_root: &std::path::Path) -> String {
@@ -373,6 +384,9 @@ static EDITOR_MIN_SET: std::sync::OnceLock<std::sync::Mutex<Option<(u64, u32, u3
 /// While the preview is fullscreen the window owns the monitor; the editor's design max must not
 /// shrink it back. Set by the preview's own command, cleared when it leaves.
 static PREVIEW_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+/// The editor is on screen with its first size. Until then a move says nothing about where it will be.
+static EDITOR_PLACED: AtomicBool = AtomicBool::new(false);
 
 /// Fits the editor to the monitor it is on. Called when it opens, and again when it moves to another
 /// monitor or its scale changes: a window carries the minimum it was given on the first, so one moved
@@ -549,7 +563,7 @@ fn main() {
                 }
             }
             // Another monitor, or another scale on this one: the window and its minimum follow it.
-            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } if window.app_handle().try_state::<Arc<Shared>>().map(|s| s.launch.parent == 0).unwrap_or(true) => clamp_editor(
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } if EDITOR_PLACED.load(Ordering::Relaxed) && window.app_handle().try_state::<Arc<Shared>>().map(|s| s.launch.parent == 0).unwrap_or(true) => clamp_editor(
                 window.label(),
                 window.current_monitor().ok().flatten().as_ref(),
                 window.inner_size().ok().map(|size| (size.width, size.height)),
@@ -592,8 +606,12 @@ fn main() {
                 .primary_monitor()
                 .ok()
                 .flatten()
+                // Wayland names no primary monitor: a size that fits the smallest fits wherever the window lands.
+                .or_else(|| app.available_monitors().ok()?.into_iter().min_by_key(|monitor| monitor.size().width as u64 * monitor.size().height as u64))
                 .map(|monitor| editor_sizes((monitor.work_area().size.width, monitor.work_area().size.height), monitor.scale_factor()))
                 .unwrap_or((EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
+            #[allow(unused_mut)]
+            let mut zoom = 1.0;
             let mut editor = WebviewWindowBuilder::new(app, "editor", WebviewUrl::App("index.html".into()))
                 .title(if launch.view == "preview" { "BuffrX Preview" } else { "BuffrX Editor" })
                 .inner_size(start.0, start.1)
@@ -615,10 +633,10 @@ fn main() {
             {
                 // The page grows with the desktop's text size, so its window does too. A Wayland desktop does not say how much of
                 // the screen its bars and title bars take: some is left for them.
-                let text = gtk::prelude::GtkSettingsExt::gtk_xft_dpi(&gtk::Settings::default().unwrap()) as f64 / 1024.0 / 96.0;
-                let text = if (0.5..=4.0).contains(&text) { text } else { 1.0 };
+                let text = take_text_scale();
                 let room = |wanted: f64, limit: f64, least: f64| (wanted * text).min(limit * 0.9).max(least);
                 let start = (room(EDITOR_SIZE.0, max.0, min.0), room(EDITOR_SIZE.1, max.1, min.1));
+                zoom = text.min(start.0 / 1400.0).min(start.1 / 880.0).max(1.0);
                 // Some desktops give a new window a size of their own, but none goes under a window's smallest size: it opens with
                 // the size it wants as its smallest, and gets the real one once it is on screen (`settle` below).
                 editor = editor
@@ -649,6 +667,7 @@ fn main() {
             // The monitor the window actually landed on, which is not always the primary one.
             let window = editor.clone();
             let settle = move || {
+                EDITOR_PLACED.store(true, Ordering::Relaxed);
                 clamp_editor(
                     window.label(),
                     window.current_monitor().ok().flatten().as_ref(),
@@ -679,7 +698,7 @@ fn main() {
             }
             // The editor is drawn at the page's own size (the owner asked for it larger than the panel's text). It is a
             // zoom, so pointer positions and element rectangles stay in step and the trim and crop handles still land.
-            let _ = editor.set_zoom(1.0);
+            let _ = editor.set_zoom(zoom);
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -748,7 +767,8 @@ fn run_timeline(launch: Launch) {
                 .visible(false);
             #[cfg(unix)]
             {
-                preview = preview.initialization_script(&files_script(&data));
+                // GTK holds a window that cannot be resized to its first size, on a full screen too.
+                preview = preview.resizable(true).initialization_script(&files_script(&data));
             }
             // Same dev-only door as the editor's: a probe drives this page over the DevTools protocol, and a
             // packaged BuffrX never listens for one.
@@ -767,6 +787,15 @@ fn run_timeline(launch: Launch) {
                 }
             }
             let window = preview.build()?;
+            #[cfg(unix)]
+            {
+                let screen = window.current_monitor().ok().flatten().or_else(|| window.available_monitors().ok()?.into_iter().next());
+                let room = screen.map_or(1.0, |screen| {
+                    let size = screen.size().to_logical::<f64>(screen.scale_factor());
+                    (size.width / 1440.0).min(size.height / 900.0)
+                });
+                let _ = window.set_zoom(take_text_scale().min(room).max(1.0));
+            }
             #[cfg(windows)]
             if let Ok(hwnd) = window.hwnd() {
                 // Three quarters of the monitor under the game, dropped onto the top of it: the frame removed, the

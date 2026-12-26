@@ -95,7 +95,7 @@ void ObsHost::observe_capture_recovery() {
   if (status.exhausted && tick_ms() - capture_created_ms_ >= 5000 && !capture_recovery_noticed_) {
     capture_recovery_noticed_ = true;
     if (last_error_.empty()) last_error_ = recovery_message();
-    if (on_notice) on_notice("Capture unavailable", recovery_message());
+    if (on_notice) on_notice(captures_window_by_id() ? "Capture unavailable" : "What should BuffrX record?", recovery_message());
   }
   if (f.ready) {
     if (last_error_ == recovery_message()) last_error_.clear();

@@ -1,0 +1,20 @@
+#!/bin/sh
+# What an AppImage starts. Its files are a mount that ends with the session, before BuffrX has finished what it is saving, and when a new
+# version takes the file's place. So BuffrX runs from a copy in its own data folder, made once for each version.
+here=$(dirname "$(readlink -f "$0")")
+all="${XDG_DATA_HOME:-$HOME/.local/share}/buffrx/program"
+own="$all/$(stat -c '%s-%Y' "${APPIMAGE:-/nowhere}" 2>/dev/null)"
+if [ -n "$APPIMAGE" ] && [ -f "$APPIMAGE" ]; then
+  if [ ! -x "$own/bin/buffrx-engine" ] && mkdir -p "$all" && new=$(mktemp -d "$all/new.XXXXXX"); then
+    # Another start may have been quicker: its copy is as good.
+    { cp -a "$here/." "$new/" && mv -T "$new" "$own"; } 2>/dev/null || rm -rf "$new"
+  fi
+  if [ -x "$own/bin/buffrx-engine" ]; then
+    for old in "$all"/*; do
+      [ "$old" = "$own" ] || ls -l /proc/[0-9]*/exe 2>/dev/null | grep -qF "$old/" || rm -rf "$old"
+    done
+    export APPDIR="$own"
+    exec "$own/bin/buffrx-engine" "$@"
+  fi
+fi
+exec "$here/bin/buffrx-engine" "$@"

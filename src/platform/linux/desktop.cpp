@@ -31,6 +31,49 @@ bool open_with_desktop(const std::string& what) {
   return false;
 }
 
+// A notice of its own; one that `stays` is there until the person closes it. Its number, or 0.
+guint32 say_on_desktop(GDBusConnection* bus, const std::string& body, bool stays) {
+  GVariantBuilder actions, hints;
+  g_variant_builder_init(&actions, G_VARIANT_TYPE_STRING_ARRAY);
+  g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(stays ? 2 : 1));
+  guint32 number = 0;
+  if (GVariant* shown = g_dbus_connection_call_sync(
+          bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
+          g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, kDesktopId, "BuffrX", body.c_str(), &actions, &hints, -1), G_VARIANT_TYPE("(u)"),
+          G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr)) {
+    g_variant_get(shown, "(u)", &number);
+    g_variant_unref(shown);
+  }
+  return number;
+}
+
+// A portal whose picker is still open for a program that has ended answers nobody (Hyprland's, 1.5.0). libobs asks it once, when it
+// starts, and without an answer has no screen to record: BuffrX waits here, and says what it waits for.
+void wait_for_portal() {
+  GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+  if (!bus) return;
+  guint32 notice = 0;
+  for (const gint64 started = g_get_monotonic_time(); g_get_monotonic_time() - started < 600 * G_TIME_SPAN_SECOND;) {
+    GError* failed = nullptr;
+    GVariant* answer = g_dbus_connection_call_sync(bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                                   "org.freedesktop.DBus.Properties", "GetAll", g_variant_new("(s)", "org.freedesktop.portal.ScreenCast"),
+                                                   nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &failed);
+    const bool busy = failed && g_error_matches(failed, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+    if (answer) g_variant_unref(answer);
+    g_clear_error(&failed);
+    if (!busy) break;
+    if (!notice) {
+      BX_LOG_WARN("the desktop's portal does not answer: waiting for it");
+      notice = say_on_desktop(bus, "Your desktop still asks what to share. Choose or close it, then BuffrX starts.", false);
+    }
+  }
+  if (notice)
+    g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                           "CloseNotification", g_variant_new("(u)", notice), nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr, nullptr);
+  g_object_unref(bus);
+}
+
 std::string file_uri(const std::string& path) {
   gchar* uri = g_filename_to_uri(path.c_str(), nullptr, nullptr);
   const std::string text = uri ? uri : "";
@@ -124,19 +167,7 @@ void fatal_notice(const std::string& text, const std::string& url) {
   std::fprintf(stderr, "BuffrX: %s\n%s%s", text.c_str(), url.c_str(), url.empty() ? "" : "\n");
   char quiet[2] = {0};
   if (read_env("BUFFRX_TEST_NO_DIALOGS", quiet, sizeof(quiet)) > 0) return;
-  GDBusConnection* bus = session_bus();
-  if (!bus) return;
-  GVariantBuilder actions, hints;
-  g_variant_builder_init(&actions, G_VARIANT_TYPE_STRING_ARRAY);
-  g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
-  g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(2));  // it stays until it is closed
-  const std::string body = url.empty() ? text : text + "\n\n" + url;
-  GVariant* shown = g_dbus_connection_call_sync(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-                                                "org.freedesktop.Notifications", "Notify",
-                                                g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, kDesktopId, "BuffrX", body.c_str(), &actions,
-                                                              &hints, -1),
-                                                nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr);
-  if (shown) g_variant_unref(shown);
+  if (GDBusConnection* bus = session_bus()) say_on_desktop(bus, url.empty() ? text : text + "\n\n" + url, true);
 }
 
 // The editor's page is drawn by WebKitGTK, which the packages ask for: what can be missing is the editor itself.
@@ -239,6 +270,7 @@ void join_desktop(bool own_files) {
       g_object_unref(link);
     }
   }
+  wait_for_portal();
   session_bus();
 }
 

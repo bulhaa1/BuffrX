@@ -59,7 +59,7 @@ objdump -T "$stage"/bin/* "$stage"/lib/*.so* 2>/dev/null | grep -o 'GLIBC_[0-9.]
 
 tar -C "$out" --sort=name --owner=0 --group=0 -caf "$out/$name.tar.zst" "$name"
 
-ln -s bin/buffrx-engine "$stage/AppRun"
+install -m755 "$root/tools/linux/AppRun" "$stage/AppRun"
 ln -s app.buffrx.BuffrX.png "$stage/.DirIcon"
 start="$out/download/runtime"
 curl -fL --retry 3 --silent --show-error https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 -o "$start"
