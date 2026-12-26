@@ -30,13 +30,15 @@ install -m755 "$runtime/lib/libobs-opengl.so" "$stage/lib/"  # loaded by this na
 install -m755 "$(ldconfig -p | sed -n 's/.*libspeexdsp\.so\.1 .*x86-64.* => //p' | head -1)" "$stage/lib/libspeexdsp.so.1"
 cp -r "$runtime/lib/obs-modules/." "$stage/lib/obs-modules/"
 cp -r "$runtime/lib/game" "$stage/lib/"  # what a game started with buffrx-game loads (game_layer.cpp)
+cp -r "$runtime/lib/gstreamer-1.0" "$stage/lib/"  # H.264 and HEVC for the page on systems without them (src-tauri main.rs)
 cp -r "$runtime/share/obs/." "$stage/share/obs/"
 cp -r "$runtime/data" "$stage/"
 
-strip --strip-unneeded "$stage"/bin/* "$stage"/lib/*.so* "$stage"/lib/obs-modules/core/*.so "$stage"/lib/game/*.so
+strip --strip-unneeded "$stage"/bin/* "$stage"/lib/*.so* "$stage"/lib/obs-modules/core/*.so "$stage"/lib/game/*.so "$stage"/lib/gstreamer-1.0/*.so
 patchelf --set-rpath '$ORIGIN/../lib' "$stage"/bin/buffrx-engine "$stage"/bin/obs-ffmpeg-mux "$stage"/bin/obs-nvenc-test
 patchelf --set-rpath '$ORIGIN' "$stage"/lib/*.so*
 patchelf --set-rpath '$ORIGIN/../..' "$stage"/lib/obs-modules/core/*.so
+patchelf --set-rpath '$ORIGIN/..' "$stage"/lib/gstreamer-1.0/*.so
 
 cp "$root/src/platform/linux/package/"*.desktop "$stage/"
 cp "$root/src/platform/linux/package/app.buffrx.BuffrX.metainfo.xml" "$stage/"
@@ -50,6 +52,7 @@ licence() { curl -fL --retry 3 --silent --show-error "$2" -o "$stage/licenses/$1
 licence OBS-GPL-2.0 https://raw.githubusercontent.com/obsproject/obs-studio/33.0.1/COPYING
 licence FFmpeg-GPL-2.0 https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.1.2/COPYING.GPLv2
 licence FFmpeg-LGPL-2.1 https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.1.2/COPYING.LGPLv2.1
+licence gst-libav-LGPL-2.1 https://raw.githubusercontent.com/GStreamer/gst-libav/1.19.2/COPYING
 licence SDL-Zlib https://raw.githubusercontent.com/libsdl-org/SDL/release-3.4.22/LICENSE.txt
 licence libvpl-MIT https://raw.githubusercontent.com/intel/libvpl/v2.14.0/LICENSE
 licence aom-BSD-2 https://aomedia.googlesource.com/aom/+/refs/tags/v3.13.1/LICENSE?format=TEXT

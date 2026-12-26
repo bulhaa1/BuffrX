@@ -33,6 +33,7 @@ std::unique_ptr<TrayIcon> g_tray;
 
 // The session is ending, or somebody asked the engine to stop: accepted saves are written first (kMenuQuitNow).
 gboolean on_end(gpointer) {
+  BX_LOG_NOTE("a signal asked BuffrX to end");
   if (g_listener.on_command) g_listener.on_command(PlatformWindow::kMenuQuitNow);
   return G_SOURCE_CONTINUE;
 }

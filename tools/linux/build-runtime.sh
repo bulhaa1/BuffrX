@@ -34,12 +34,16 @@ cmake --install "$work/obs-build" --component Development
 echo "== game layer"
 bash "$root/tools/linux/build-game-layer.sh" "$work" "$prefix"
 
+echo "== web decoder"
+bash "$root/tools/linux/build-web-decoder.sh" "$work" "$prefix"
+
 echo "== check"
 # Every file looks for its libraries where the package keeps them, wherever it is unpacked.
 find "$prefix/lib" -maxdepth 1 -type f -name '*.so*' -exec patchelf --set-rpath '$ORIGIN' {} +
+patchelf --set-rpath '$ORIGIN/..' "$prefix/lib/gstreamer-1.0/libgstlibav.so"
 find "$prefix/lib/obs-modules/core" -type f -name '*.so*' -exec patchelf --set-rpath '$ORIGIN/../..' {} +
 patchelf --set-rpath '$ORIGIN/../lib' "$prefix/bin/obs-ffmpeg-mux" "$prefix/bin/ffmpeg" "$prefix/bin/ffprobe"
-missing=$(for file in "$prefix"/lib/*.so "$prefix"/lib/obs-modules/core/*.so "$prefix"/bin/obs-ffmpeg-mux; do ldd "$file" | sed -n "s|\(.*\) => not found|$(basename "$file") needs\1|p"; done)
+missing=$(for file in "$prefix"/lib/*.so "$prefix"/lib/obs-modules/core/*.so "$prefix"/lib/gstreamer-1.0/*.so "$prefix"/bin/obs-ffmpeg-mux; do ldd "$file" | sed -n "s|\(.*\) => not found|$(basename "$file") needs\1|p"; done)
 [ -z "$missing" ] || { echo "$missing" >&2; exit 1; }
 for module in linux-capture linux-pipewire linux-pulseaudio obs-ffmpeg obs-nvenc obs-qsv11 obs-x264 image-source obs-filters linux-game-capture; do
   [ -f "$prefix/lib/obs-modules/core/$module.so" ] || { echo "$module was not built" >&2; exit 1; }
@@ -47,5 +51,5 @@ done
 for library in libbuffrx_game_vk.so libbuffrx_game_gl.so; do
   [ -f "$prefix/lib/game/$library" ] || { echo "game layer $library was not built" >&2; exit 1; }
 done
-printf 'obs %s\nffmpeg 8.1.2\nx264 r3106\nsvt-av1 2.3.0\naom 3.13.1\nlibvpl 2.14.0\nnv-codec-headers 13.0.19.0\nsdl 3.4.22\nimgui 1.92.9b\njetbrains-mono 2.304\ngame-layer %s\n' "$obs_version" "$(sed -n 's/^vkcapture_commit=//p' "$root/tools/linux/build-game-layer.sh")" > "$prefix/runtime-pin.txt"
+printf 'obs %s\nffmpeg 8.1.2\nx264 r3106\nsvt-av1 2.3.0\naom 3.13.1\nlibvpl 2.14.0\nnv-codec-headers 13.0.19.0\nsdl 3.4.22\ngst-libav 1.26.11\nimgui 1.92.9b\njetbrains-mono 2.304\ngame-layer %s\n' "$obs_version" "$(sed -n 's/^vkcapture_commit=//p' "$root/tools/linux/build-game-layer.sh")" > "$prefix/runtime-pin.txt"
 du -sh "$prefix"

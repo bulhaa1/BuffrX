@@ -501,6 +501,27 @@ fn start_failed(title: &str, text: &str) {
     }
 }
 
+/// WebKit plays through the system's GStreamer, and Fedora and others leave H.264 and HEVC out of theirs: the plugin beside
+/// this program has them (tools/linux/build-web-decoder.sh). GStreamer keeps its list of plugins in a file; ours is a file of
+/// its own, so no other program's list changes.
+#[cfg(target_os = "linux")]
+fn offer_own_decoders() {
+    let Some(plugins) = env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("lib/gstreamer-1.0"))).filter(|p| p.is_dir()) else {
+        return;
+    };
+    let before = env::var_os("GST_PLUGIN_PATH_1_0").or_else(|| env::var_os("GST_PLUGIN_PATH")).unwrap_or_default();
+    let all = std::iter::once(plugins).chain(env::split_paths(&before).filter(|p| !p.as_os_str().is_empty()));
+    if let Ok(path) = env::join_paths(all) {
+        env::set_var("GST_PLUGIN_PATH_1_0", path);
+    }
+    if env::var_os("GST_REGISTRY_1_0").is_none() && env::var_os("GST_REGISTRY").is_none() {
+        let folder = data_root().join("cache");
+        if fs::create_dir_all(&folder).is_ok() {
+            env::set_var("GST_REGISTRY_1_0", folder.join("gstreamer.bin"));
+        }
+    }
+}
+
 fn main() {
     // The release profile aborts on a panic: without this the window went and no log said why.
     let panic_root = data_root();
@@ -523,6 +544,8 @@ fn main() {
             )
         };
     }
+    #[cfg(target_os = "linux")]
+    offer_own_decoders();
     if args.iter().any(|a| a == "--self-test") {
         run_self_test();
         return;
