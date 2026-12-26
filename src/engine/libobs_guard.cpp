@@ -1,7 +1,5 @@
 #include "libobs_guard.h"
 
-#include <windows.h>
-
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -17,7 +15,9 @@
 #include <util/base.h>
 
 #include "../shared/files.h"
+#include "../shared/fs.h"
 #include "../shared/log.h"
+#include "child_process.h"
 #include "compat_report.h"
 #include "driver_fault.h"
 #include "game_hook.h"
@@ -114,27 +114,10 @@ bool relaunch_allowed_here() {
   return read_env("BUFFRX_DATA_ROOT", nullptr, 0) == 0;
 }
 
-void spawn_relaunch() {
-  wchar_t path[MAX_PATH * 2] = {0};
-  if (GetModuleFileNameW(nullptr, path, MAX_PATH * 2) == 0) return;
-  std::wstring directory = path;
-  const size_t slash = directory.find_last_of(L"\\/");
-  if (slash != std::wstring::npos) directory.resize(slash);
-  std::wstring command = L"\"" + std::wstring(path) + L"\" --relaunch-after " + std::to_wstring(process_id());
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  PROCESS_INFORMATION process{};
-  if (CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr,
-                     directory.c_str(), &startup, &process)) {
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-  }
-}
-
 // Never returns. Not exit(): static destructors would run on a process libobs has just declared broken.
 void crash_handler(const char* format, va_list args, void*) {
   static std::atomic<bool> entered{false};
-  if (entered.exchange(true)) TerminateProcess(GetCurrentProcess(), 5);
+  if (entered.exchange(true)) end_process_now(5);
   char message[1024];
   std::vsnprintf(message, sizeof(message), format ? format : "", args);
   size_t length = std::strlen(message);
@@ -152,22 +135,15 @@ void crash_handler(const char* format, va_list args, void*) {
   }
   write_file_atomic(g_marker_path, buffrx::crash_marker_to_json(marker).dump(2));
   BX_LOG_ERROR("libobs crashed: %s", decision.relaunch ? "BuffrX starts again" : "BuffrX does not start again by itself");
-  if (decision.relaunch) spawn_relaunch();
-  TerminateProcess(GetCurrentProcess(), 5);
+  if (decision.relaunch) start_detached({fs::executable_path(), "--relaunch-after", std::to_string(process_id())});
+  end_process_now(5);
 }
 
 // libobs asks a UI thread for some work. Running it blindly could change behaviour, so for now it is only named.
 void drop_ui_task(obs_task_t task, void*, bool) {
   static std::atomic<int> said{0};
   if (said.fetch_add(1) >= 8) return;
-  HMODULE module = nullptr;
-  char path[MAX_PATH] = "unknown";
-  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                         reinterpret_cast<LPCSTR>(task), &module))
-    GetModuleFileNameA(module, path, MAX_PATH);
-  const char* slash = std::strrchr(path, '\\');
-  BX_LOG_WARN("a libobs UI task was dropped: %s+0x%llx", slash ? slash + 1 : path,
-              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(task) - reinterpret_cast<uintptr_t>(module)));
+  BX_LOG_WARN("a libobs UI task was dropped: %s", code_location(reinterpret_cast<const void*>(task)).c_str());
 }
 
 }  // namespace
@@ -239,10 +215,7 @@ bool reserve_driver_restart(std::string& error) {
 void libobs_set_capture_wanted(bool wanted) { g_capture_wanted = wanted; }
 
 void wait_for_dying_engine(unsigned long pid) {
-  if (HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
-    WaitForSingleObject(process, 30000);
-    CloseHandle(process);
-  }
+  wait_process_exit(static_cast<uint32_t>(pid), 30000);
   // The driver has just reset: starting the graphics device on it at once is how the first start failed too.
   sleep_ms(5000);
 }

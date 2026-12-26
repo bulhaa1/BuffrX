@@ -6,12 +6,14 @@
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <csignal>
 #include <mutex>
+#include <thread>
 
 #include "../../shared/fs.h"
 
@@ -168,6 +170,40 @@ ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_
   }
   if (WIFEXITED(status)) result.exit_code = WEXITSTATUS(status);
   return result;
+}
+
+bool start_detached(const std::vector<std::string>& command) {
+  if (command.empty()) return false;
+  std::vector<char*> arguments;
+  for (const std::string& argument : command) arguments.push_back(const_cast<char*>(argument.c_str()));
+  arguments.push_back(nullptr);
+  posix_spawnattr_t attributes;
+  posix_spawnattr_init(&attributes);
+  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID);
+  pid_t pid = -1;
+  const int failed = posix_spawnp(&pid, arguments[0], nullptr, &attributes, arguments.data(), environ);
+  posix_spawnattr_destroy(&attributes);
+  if (failed) return false;
+  // Somebody has to collect it when it ends while this process still runs.
+  std::thread([pid] {
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+    }
+  }).detach();
+  return true;
+}
+
+bool wait_process_exit(uint32_t pid, unsigned timeout_ms) {
+  const int process = static_cast<int>(syscall(SYS_pidfd_open, static_cast<pid_t>(pid), 0));
+  if (process < 0) return errno == ESRCH;
+  const uint64_t until = uptime_ms() + timeout_ms;
+  int woke = -1;
+  do {
+    const uint64_t now = uptime_ms();
+    pollfd wait{process, POLLIN, 0};
+    woke = poll(&wait, 1, now < until ? static_cast<int>(until - now) : 0);
+  } while (woke < 0 && errno == EINTR);
+  close(process);
+  return woke > 0;
 }
 
 // The desktop's proxy setting reaches programs as http_proxy, which the helper reads itself.

@@ -7,7 +7,7 @@
 #include <cstring>
 #include <string>
 
-#include "../src/engine/crash_log.h"
+#include "../src/engine/crash_text.h"
 
 void test_exit_trace() {
   using namespace bx;

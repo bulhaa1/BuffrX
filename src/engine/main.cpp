@@ -1259,8 +1259,8 @@ int main(int argc, char** argv) {
     try {
       if (driver_reset && !reserve_driver_restart(restart_error)) return RestartOutcome::launch_failed;
       PendingSuccessor successor;
-      const wchar_t* exe = !override_root.empty() && !environment("BUFFRX_TEST_RESTART_SPAWN_FAIL").empty()
-                               ? L"Z:/buffrx-nonexistent-restart-test.exe" : nullptr;
+      const char* exe = !override_root.empty() && !environment("BUFFRX_TEST_RESTART_SPAWN_FAIL").empty()
+                               ? "Z:/buffrx-nonexistent-restart-test.exe" : "";
       if (launch_clean_successor(host.buffer_wanted() || protocol.game_waiting(), ui_host.any_visible(),
                                  successor, restart_error, exe, 5000, chain, record)) {
         clean_restart_quit.store(true);

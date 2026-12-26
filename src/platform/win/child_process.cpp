@@ -5,6 +5,7 @@
 
 #include "../../engine/link_math.h"
 #include "../../shared/files.h"
+#include "../../shared/fs.h"
 
 namespace bx {
 
@@ -168,6 +169,28 @@ ChildResult run_child(const std::vector<std::string>& arguments, unsigned timeou
   CloseHandle(info.hProcess);
   if (job) CloseHandle(job);
   return result;
+}
+
+bool start_detached(const std::vector<std::string>& command) {
+  std::wstring line = utf8_to_wide(child_command_line(command));
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process{};
+  if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr,
+                      utf8_to_wide(fs::executable_dir()).c_str(), &startup, &process)) {
+    return false;
+  }
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+  return true;
+}
+
+bool wait_process_exit(uint32_t pid, unsigned timeout_ms) {
+  HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (!process) return true;
+  const bool gone = WaitForSingleObject(process, timeout_ms) == WAIT_OBJECT_0;
+  CloseHandle(process);
+  return gone;
 }
 
 // Settings > Network > Proxy, or a school's or an office's policy.

@@ -2,6 +2,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <langinfo.h>
 #include <locale.h>
@@ -410,6 +411,16 @@ void sleep_ms(unsigned duration) {
   timespec left{static_cast<time_t>(duration / 1000), static_cast<long>(duration % 1000) * 1000000};
   while (::nanosleep(&left, &left) != 0 && errno == EINTR) {
   }
+}
+
+std::string code_location(const void* address) {
+  Dl_info info{};
+  if (::dladdr(address, &info) == 0 || !info.dli_fname) info = {"unknown", nullptr, nullptr, nullptr};
+  const char* slash = std::strrchr(info.dli_fname, '/');
+  char offset[24];
+  std::snprintf(offset, sizeof(offset), "+0x%llx",
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(info.dli_fbase)));
+  return (slash ? slash + 1 : info.dli_fname) + std::string(offset);
 }
 
 size_t read_standard_input(char* out, size_t size) {

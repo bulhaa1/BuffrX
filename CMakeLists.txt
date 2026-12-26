@@ -51,7 +51,7 @@ set(BUFFRX_SHARED_SOURCES
 )
 # What the shared code asks of the system, once per system: files and clocks, web requests, hashes, child processes, window lists.
 # src/engine keeps the rules, src/platform/<system> the calls.
-set(BUFFRX_PLATFORM_UNITS fs capture_enum gpu child_process process_tuning processes ring_disk sha256 update_http update_installer)
+set(BUFFRX_PLATFORM_UNITS fs capture_enum gpu child_process clean_restart crash_log process_tuning processes ring_disk sha256 update_http update_installer)
 if(WIN32)
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/win/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
@@ -89,7 +89,6 @@ target_link_libraries(buffrx-imgui PUBLIC d3d11 dxgi dcomp d3dcompiler dwmapi im
 
 # ---------------------------------------------------------------- engine
 add_executable(buffrx-engine
-  src/engine/clean_restart.cpp
   src/engine/main.cpp
   src/engine/audio_silence.cpp
   src/engine/engine.rc
@@ -136,7 +135,6 @@ add_executable(buffrx-engine
   src/engine/process_audio_source.cpp
   src/engine/profile_probe.cpp
   src/engine/rec_mark.cpp
-  src/engine/crash_log.cpp
   src/engine/libobs_guard.cpp
   src/engine/hook_files.cpp
   src/engine/screenshot.cpp
@@ -275,7 +273,6 @@ target_include_directories(buffrx-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 # The tests read ui/src/themes.css to hold the editor page to the engine's theme table.
 target_compile_definitions(buffrx-tests PRIVATE BUFFRX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" BUFFRX_TEST_HOOKS)
 if(WIN32)
-  target_sources(buffrx-tests PRIVATE src/engine/clean_restart.cpp src/engine/crash_log.cpp)
   target_link_libraries(buffrx-tests PRIVATE user32 gdi32 shell32 advapi32 ole32 comdlg32 wtsapi32 dxgi d2d1 dwrite winmm crypt32 bcrypt winhttp)
 else()
   find_package(Threads REQUIRED)

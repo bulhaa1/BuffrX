@@ -1,6 +1,7 @@
-#include "crash_log.h"
+#include "../../engine/crash_log.h"
 
-#include "../shared/log.h"
+#include "../../engine/crash_text.h"
+#include "../../shared/log.h"
 
 #include <windows.h>
 
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <string>
 
 // MinGW's TLS directory symbol; declared at global scope so it keeps external linkage.
 extern "C" IMAGE_TLS_DIRECTORY _tls_used;
@@ -53,39 +55,6 @@ bool readable(const void* address, size_t size) {
   return start + size <= reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
 }
 
-// The report is built by hand: no C runtime, no allocation, no lock. These three do the work.
-void append(char* buffer, size_t size, size_t& used, const char* text) {
-  while (*text && used + 1 < size) buffer[used++] = *text++;
-  buffer[used] = '\0';
-}
-
-void append_hex(char* buffer, size_t size, size_t& used, uintptr_t value) {
-  char digits[24] = {0};
-  int count = 0;
-  if (!value) {
-    digits[count++] = '0';
-  } else {
-    while (value && count < 20) {
-      digits[count++] = "0123456789abcdef"[value & 0xF];
-      value >>= 4;
-    }
-  }
-  char reversed[24] = {0};
-  for (int i = 0; i < count; ++i) reversed[i] = digits[count - 1 - i];
-  append(buffer, size, used, reversed);
-}
-
-void append_module_name(char* buffer, size_t size, size_t& used, const char* module, uintptr_t offset) {
-  if (!module) {
-    append(buffer, size, used, "an unknown module+0x");
-    append_hex(buffer, size, used, offset);
-    return;
-  }
-  append(buffer, size, used, module);
-  append(buffer, size, used, "+0x");
-  append_hex(buffer, size, used, offset);
-}
-
 void append_module(char* buffer, size_t size, size_t& used, void* module, uintptr_t offset) {
   if (!module) {
     append_module_name(buffer, size, used, nullptr, offset);
@@ -102,15 +71,6 @@ void append_module(char* buffer, size_t size, size_t& used, void* module, uintpt
 
 // Writes the report where it cannot be lost: the log file, opened for append, written with nothing
 // but the operating system. The tick repeats the same words in the ordinary log.
-void append_digits(char* buffer, size_t size, size_t& used, unsigned value, int width) {
-  char digits[12] = {0};
-  for (int i = width - 1; i >= 0; --i) {
-    digits[i] = static_cast<char>('0' + value % 10);
-    value /= 10;
-  }
-  append(buffer, size, used, digits);
-}
-
 void write_report(DWORD code, void* address) {
   const HANDLE report = g_report.load(std::memory_order_relaxed);
   if (report == INVALID_HANDLE_VALUE) return;
@@ -126,27 +86,9 @@ void write_report(DWORD code, void* address) {
   }
   char buffer[512] = {0};
   size_t used = 0;
-  // The same stamp as every other line: date, time to the millisecond, run.
   SYSTEMTIME at{};
   GetLocalTime(&at);
-  append(buffer, sizeof(buffer), used, "[");
-  append_digits(buffer, sizeof(buffer), used, at.wYear, 4);
-  append(buffer, sizeof(buffer), used, "-");
-  append_digits(buffer, sizeof(buffer), used, at.wMonth, 2);
-  append(buffer, sizeof(buffer), used, "-");
-  append_digits(buffer, sizeof(buffer), used, at.wDay, 2);
-  append(buffer, sizeof(buffer), used, " ");
-  append_digits(buffer, sizeof(buffer), used, at.wHour, 2);
-  append(buffer, sizeof(buffer), used, ":");
-  append_digits(buffer, sizeof(buffer), used, at.wMinute, 2);
-  append(buffer, sizeof(buffer), used, ":");
-  append_digits(buffer, sizeof(buffer), used, at.wSecond, 2);
-  append(buffer, sizeof(buffer), used, ".");
-  append_digits(buffer, sizeof(buffer), used, at.wMilliseconds, 3);
-  if (g_run_id[0]) {
-    append(buffer, sizeof(buffer), used, " ");
-    append(buffer, sizeof(buffer), used, g_run_id);
-  }
+  append_stamp(buffer, sizeof(buffer), used, {at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute, at.wSecond, at.wMilliseconds}, g_run_id);
   append(buffer, sizeof(buffer), used, "] [note] [exception] raised in the engine (code 0x");
   append_hex(buffer, sizeof(buffer), used, code);
   append(buffer, sizeof(buffer), used, ") in ");
@@ -216,26 +158,6 @@ LONG WINAPI on_fault(EXCEPTION_POINTERS* info) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
-// Called when an exception escapes every handler and the process is about to end. It is handed the
-// exception itself, so the log says what it was. A bare rethrow with no active exception is itself an
-// exception, which re-enters this handler until the stack is gone and nothing is written.
-void on_terminate() {
-  char line[512] = {0};
-  const std::exception_ptr failure = std::current_exception();
-  if (failure) {
-    try {
-      std::rethrow_exception(failure);
-    } catch (const std::exception& error) {
-      std::snprintf(line, sizeof(line), "the engine is ending: %s", error.what());
-    } catch (...) {
-      std::snprintf(line, sizeof(line), "the engine is ending with an unknown error");
-    }
-  } else {
-    std::snprintf(line, sizeof(line), "the engine is ending: std::terminate was called with no active exception");
-  }
-  BX_LOG_ERROR("%s", line);
-}
-
 // Runs at process detach even when the engine never reaches its own shutdown, so the log names the
 // caller's return addresses. Nothing here allocates, locks, or uses the C runtime.
 VOID NTAPI on_process_exit(PVOID, DWORD reason, PVOID reserved) {
@@ -287,43 +209,6 @@ __attribute__((used)) const void* const g_tls_directory = &::_tls_used;
 
 }  // namespace
 
-size_t format_exit_trace(char* buffer, size_t size, const ExitTraceTime& at, const char* run_id,
-                         bool exit_or_terminate, const ExitTraceFrame* frames, int frame_count) {
-  if (!buffer || size == 0) return 0;
-  size_t used = 0;
-  buffer[0] = '\0';
-  // The same stamp as every other line: date, time to the millisecond, run.
-  append(buffer, size, used, "[");
-  append_digits(buffer, size, used, at.year, 4);
-  append(buffer, size, used, "-");
-  append_digits(buffer, size, used, at.month, 2);
-  append(buffer, size, used, "-");
-  append_digits(buffer, size, used, at.day, 2);
-  append(buffer, size, used, " ");
-  append_digits(buffer, size, used, at.hour, 2);
-  append(buffer, size, used, ":");
-  append_digits(buffer, size, used, at.minute, 2);
-  append(buffer, size, used, ":");
-  append_digits(buffer, size, used, at.second, 2);
-  append(buffer, size, used, ".");
-  append_digits(buffer, size, used, at.millis, 3);
-  if (run_id && run_id[0]) {
-    append(buffer, size, used, " ");
-    append(buffer, size, used, run_id);
-  }
-  append(buffer, size, used, "] [note] [exit] the process is ending without BuffrX's shutdown (");
-  // An exe's TLS callback sees a null reserved argument even on ExitProcess, so null says less than it seems.
-  append(buffer, size, used, exit_or_terminate ? "the loader says the process is ending" : "ExitProcess or exit");
-  append(buffer, size, used, "), called from: ");
-  for (int i = 0; i < frame_count; ++i) {
-    if (i > 0) append(buffer, size, used, ", ");
-    const ExitTraceFrame frame = frames ? frames[i] : ExitTraceFrame{nullptr, 0};
-    append_module_name(buffer, size, used, frame.module, frame.offset);
-  }
-  append(buffer, size, used, "\r\n");
-  return used;
-}
-
 void crash_log_mark_clean_exit() {
   g_clean_exit.store(true, std::memory_order_relaxed);
 }
@@ -340,7 +225,7 @@ void install_crash_handler() {
     Log::instance().set_rotate_hook(&on_log_rotate);
   }
   AddVectoredExceptionHandler(1, on_fault);
-  std::set_terminate(on_terminate);
+  std::set_terminate(log_terminate);
 }
 
 void report_fault() {
@@ -385,7 +270,7 @@ void report_fault() {
   }
   // A warning, not an error: this is a first-chance exception, and the graphics backend raises and catches some of its own
   // on every start (one 0xe06d7363 in KERNELBASE at each launch). One that really ends the process is reported by
-  // on_terminate (an error) and by Windows' own crash log, so an error line here only made a healthy start look broken.
+  // log_terminate (an error) and by Windows' own crash log, so an error line here only made a healthy start look broken.
   if (type_name[0]) {
     BX_LOG_WARN("an exception was raised (code 0x%08lx) in %s: %s", code, where, type_name);
   } else if (code == 0xe06d7363UL) {

@@ -138,6 +138,8 @@ uint32_t process_id();
 // Straight from the system: a thread blocked inside `std::cin` holds the lock that exit takes to flush the streams, and the
 // process would never end. 0 when the input is closed.
 size_t read_standard_input(char* out, size_t size);
+// Which file a piece of code belongs to and where in it: "libobs.so+0x1234".
+std::string code_location(const void* address);
 std::tm local_now();
 std::tm local_tm(std::time_t when);
 std::string time_of_day_text(const std::tm& at);  // hours and minutes in this person's own format: "12:46 PM", "12:46"

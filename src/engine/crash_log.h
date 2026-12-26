@@ -43,8 +43,4 @@ struct ExitTraceFrame {
   uintptr_t offset;
 };
 
-// Formats the exit-trace line into buffer; returns the length written (without the terminator).
-size_t format_exit_trace(char* buffer, size_t size, const ExitTraceTime& at, const char* run_id,
-                         bool exit_or_terminate, const ExitTraceFrame* frames, int frame_count);
-
 }  // namespace bx

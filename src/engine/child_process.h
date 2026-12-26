@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -41,6 +42,11 @@ ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_
 #ifdef _WIN32
 std::string child_command_line(const std::vector<std::string>& command);  // the same as the one line Windows takes
 #endif
+
+// Starts a program that goes on after this one is gone, in this program's own folder. False when it could not be started.
+bool start_detached(const std::vector<std::string>& command);
+// Waits for a process this one did not start. False when it is still there after `timeout_ms`; true when there is no such process.
+bool wait_process_exit(uint32_t pid, unsigned timeout_ms);
 
 // The proxy this account is set to use, as one http:// address, or "" (the helper then looks at HTTP_PROXY itself).
 std::string system_proxy();

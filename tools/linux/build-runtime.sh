@@ -68,8 +68,8 @@ fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 38b88335f99e76ed89ff3c93f877fd
   --disable-network --disable-ffplay --enable-gpl --enable-version3 --enable-zlib --enable-pthreads --enable-libx264 \
   --enable-libsvtav1 --enable-libaom --enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuvid --enable-libdrm \
   --enable-vaapi || { tail -40 ffbuild/config.log; exit 1; }
-  # libobs refuses an FFmpeg that names itself after a commit.
-  export revision=8.1.2
+  # It names itself after the nearest tag, and libobs refuses one that is named after a commit.
+  git tag -f n8.1.2 > /dev/null
   make -j "$jobs" && make install)
 
 echo "== libobs"

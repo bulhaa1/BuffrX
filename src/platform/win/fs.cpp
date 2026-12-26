@@ -303,6 +303,20 @@ void end_process_now(int code) {
   std::abort();  // never reached; the compiler cannot know
 }
 
+std::string code_location(const void* address) {
+  HMODULE module = nullptr;
+  char path[MAX_PATH] = "unknown";
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCSTR>(address), &module)) {
+    GetModuleFileNameA(module, path, MAX_PATH);
+  }
+  const char* slash = std::strrchr(path, '\\');
+  char offset[24];
+  std::snprintf(offset, sizeof(offset), "+0x%llx",
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module)));
+  return (slash ? slash + 1 : path) + std::string(offset);
+}
+
 size_t read_standard_input(char* out, size_t size) {
   DWORD got = 0;
   return ReadFile(GetStdHandle(STD_INPUT_HANDLE), out, static_cast<DWORD>(size), &got, nullptr) ? got : 0;

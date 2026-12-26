@@ -1,5 +1,10 @@
-#include "clean_restart.h"
+#include "../../engine/clean_restart.h"
+
+#include <windows.h>
+
 #include <vector>
+
+#include "../../shared/files.h"
 
 namespace bx {
 namespace {
@@ -24,14 +29,14 @@ void PendingSuccessor::commit() {
   pid_ = 0;
 }
 bool launch_clean_successor(bool buffer, bool show, PendingSuccessor& out, std::string& error,
-                            const wchar_t* executable, DWORD timeout_ms, const DisplayRecoveryChain& chain, bool record) {
+                            const std::string& executable, unsigned timeout_ms, const DisplayRecoveryChain& chain, bool record) {
   if (out.handle()) return fail(error, "successor already pending", ERROR_BUSY);
   error.clear();
   if (!valid_display_recovery_chain(chain)) return fail(error, "invalid display recovery chain", ERROR_INVALID_PARAMETER);
   std::vector<wchar_t> path(32768);
   DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
   if (!length || length >= path.size()) return fail(error, "GetModuleFileNameW", GetLastError());
-  std::wstring exe = executable ? executable : path.data();
+  std::wstring exe = executable.empty() ? std::wstring(path.data()) : utf8_to_wide(executable);
   std::wstring directory(path.data(), length);
   auto slash = directory.find_last_of(L"\\/");
   if (slash == std::wstring::npos) return fail(error, "executable directory", ERROR_INVALID_NAME);
@@ -76,7 +81,7 @@ bool launch_clean_successor(bool buffer, bool show, PendingSuccessor& out, std::
   }
   return true;
 }
-bool wait_clean_predecessor(const CleanRestartArgs& args, std::string& error, DWORD timeout_ms) {
+bool wait_clean_predecessor(const CleanRestartArgs& args, std::string& error, unsigned timeout_ms) {
   error.clear();
   if (!args.pid || args.pid == GetCurrentProcessId()) return fail(error, "invalid predecessor", ERROR_INVALID_PARAMETER);
   HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, args.pid);

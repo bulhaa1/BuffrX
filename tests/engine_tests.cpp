@@ -34,15 +34,15 @@
 #include <windows.h>
 #endif
 #ifndef _WIN32
+#include <signal.h>
 #include <spawn.h>
 #include <unistd.h>
 #endif
 
 #include "test_support.h"
 #include "../src/engine/clean_restart_args.h"
-#ifdef _WIN32
 #include "../src/engine/clean_restart.h"
-#endif
+#include "../src/engine/child_process.h"
 #include "../src/engine/motion_blur.h"
 #include "../src/engine/display_recovery.h"
 
@@ -7682,7 +7682,7 @@ void test_ui_cache_and_motion_budgets() {
 void test_crash_and_mark_lifetimes() {
   std::printf("crash and mark lifetimes\n");
 #ifdef BUFFRX_SOURCE_DIR
-  const std::string crash_source = read_engine_source("/src/engine/crash_log.cpp");
+  const std::string crash_source = read_engine_source("/src/engine/crash_text.h");
   const std::string mark_source = read_engine_source("/src/engine/rec_mark.cpp");
   check(!crash_source.empty() && !mark_source.empty(), "the handlers are checked where they are written");
   check(crash_source.find("std::current_exception()") != std::string::npos,
@@ -13737,8 +13737,31 @@ std::vector<SpillOut> spill_collect(SpillStore& store, bx::SaveReport* report = 
 #include "notification_card_tests.h"
 #include "discord_fit_tests.h"
 #include "game_resume_tests.h"
-#ifdef _WIN32
 #include "exit_trace_tests.h"
+#ifndef _WIN32
+// The test program run again as a process that dies of a bad pointer: what the log then says is the whole point of the handler.
+int crash_on_purpose(const char* log) {
+  bx::Log::instance().open(log);
+  bx::install_crash_handler();
+  volatile int* volatile nowhere = nullptr;
+  return *nowhere;
+}
+void test_crash_report() {
+  std::printf("crash report\n");
+  const std::string log = temp_directory() + "/crash/engine.log";
+  bx::fs::make_dirs(temp_directory() + "/crash");
+  const bx::ChildResult child = bx::run_child({bx::fs::executable_path(), "--crash", log}, 10000);
+  check(child.started && !child.timed_out && child.exit_code == -1, "the crash still ends the process");
+  std::ifstream file(log);
+  const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  check(text.find("the engine is ending: signal 11 at address 0x0") != std::string::npos,
+        "the log names the signal");
+  check(text.find("buffrx-tests") != std::string::npos || text.find("tests(") != std::string::npos, "and the stack it came from");
+  char today[16] = {0};
+  const std::tm now = bx::local_now();
+  std::strftime(today, sizeof(today), "[%Y-%m-%d ", &now);
+  check(text.find(std::string(today)) != std::string::npos, "under the date the other lines carry");
+}
 #endif
 #include "sound_sets_tests.h"
 
@@ -16101,16 +16124,16 @@ void test_display_recovery() {
   check(bx::advance_display_recovery(chain, "fedcba9876543210") && chain.attempts == 1, "new episode resets count");
 }
 
-#ifdef _WIN32
 void test_clean_restart_process() {
   std::string error;
   bx::PendingSuccessor child;
-  check(!bx::launch_clean_successor(false, false, child, error, nullptr, 5000, {"bad", 1}), "invalid chain refuses launch");
-  check(bx::launch_clean_successor(false, false, child, error, nullptr, 5000, {"0123456789abcdef", 2}), "successor accepts serialized recovery chain");
+  check(!bx::launch_clean_successor(false, false, child, error, {}, 5000, {"bad", 1}), "invalid chain refuses launch");
+  check(bx::launch_clean_successor(false, false, child, error, {}, 5000, {"0123456789abcdef", 2}), "successor accepts serialized recovery chain");
   child.abort();
-  check(bx::launch_clean_successor(false, false, child, error, nullptr, 5000, {}, true), "successor accepts a recording to carry on");
+  check(bx::launch_clean_successor(false, false, child, error, {}, 5000, {}, true), "successor accepts a recording to carry on");
   child.abort();
   check(bx::launch_clean_successor(false, false, child, error), "successor signals readiness");
+#ifdef _WIN32
   if (child.handle()) {
     HANDLE proof = nullptr;
     check(DuplicateHandle(GetCurrentProcess(), child.handle(), GetCurrentProcess(), &proof, SYNCHRONIZE, FALSE, 0) != 0,
@@ -16124,11 +16147,16 @@ void test_clean_restart_process() {
     child.abort();
     if (proof) { check(WaitForSingleObject(proof, 5000) == WAIT_OBJECT_0, "aborted successor exits"); CloseHandle(proof); }
   }
+#else
+  const pid_t successor = static_cast<pid_t>(child.pid());
+  check(::kill(successor, 0) == 0 && !bx::wait_process_exit(child.pid(), 0), "successor waits for parent");
+  child.abort();
+  check(::kill(successor, 0) != 0 && bx::wait_process_exit(static_cast<uint32_t>(successor), 0), "aborted successor exits");
+#endif
   bx::CleanRestartArgs self{process_id(), "unused", false, false};
   check(!bx::wait_clean_predecessor(self, error, 0), "successor rejects itself");
-  check(!bx::launch_clean_successor(false, false, child, error, L"Z:\\buffrx-nonexistent.exe"), "missing executable fails launch");
+  check(!bx::launch_clean_successor(false, false, child, error, "Z:/buffrx-nonexistent.exe"), "missing executable fails launch");
 }
-#endif
 
 void test_restart_gate() {
   bx::RestartGate gate;
@@ -17853,11 +17881,12 @@ int main(int argc, char** argv) {
 #endif
   test_hdr_encoder();
   bx::CleanRestartArgs restart;
-#ifdef _WIN32
   if (argc > 1 && std::string(argv[1]) == "--clean-restart") {
     std::string error;
     return bx::parse_clean_restart_args(argc, argv, restart) && bx::wait_clean_predecessor(restart, error) ? 0 : 1;
   }
+#ifndef _WIN32
+  if (argc > 2 && std::string(argv[1]) == "--crash") return crash_on_purpose(argv[2]);
 #endif
   const std::string helper_mode = env_text("BUFFRX_LINK_TEST_HELPER");
   if (!helper_mode.empty()) return link_test_helper(helper_mode);
@@ -17966,9 +17995,7 @@ test_card_title();
   test_restart_gate();
   test_clean_restart_args();
   test_display_recovery();
-#ifdef _WIN32
   test_clean_restart_process();
-#endif
   test_engine_restart();
   test_encoder_geometry();
   test_command_policy();
@@ -18090,8 +18117,9 @@ test_card_title();
   test_log_policy();
   test_log_file();
   test_log_core();
-#ifdef _WIN32
   test_exit_trace();
+#ifndef _WIN32
+  test_crash_report();
 #endif
   test_sound_sets();
   test_crash_ring();
