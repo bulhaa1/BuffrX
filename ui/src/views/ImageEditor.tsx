@@ -11,7 +11,7 @@ import { Button, DialogBox, IconButton, Segmented, Slider, Tabs } from '../compo
 import { engine } from '../lib/api'
 import { mediaUrl, shell } from '../lib/bridge'
 import { canShareSaved, shareThenLeave } from '../lib/editor-share'
-import { copyFolder, editName } from '../lib/filename'
+import { copyFolder, editName, inFolder } from '../lib/filename'
 import { fileName, stem } from '../lib/format'
 import {
   boundsOfMark, handlesOf, markAt, moveHandle, moveMark, nextStep, paint, turnMark, turned,
@@ -412,7 +412,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
         write: async () => {
           data = await blobBase64(render(), jpeg ? 'image/jpeg' : 'image/png')
           // Beside the picture it was made from, so a game's screenshots and their edits stay together.
-          const desired = replace ? path : `${copyFolder(path, clipsDir, libraryRoots)}\\${editName(stem(path))}.${jpeg ? 'jpg' : 'png'}`
+          const desired = replace ? path : inFolder(copyFolder(path, clipsDir, libraryRoots), `${editName(stem(path))}.${jpeg ? 'jpg' : 'png'}`)
           // `bytesBase64`, not `bytes_base64`: Tauri reads a command's parameters in camelCase.
           return await shell<string>('write_image', { path: desired, bytesBase64: data, replace })
         },

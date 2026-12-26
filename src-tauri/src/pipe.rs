@@ -3,11 +3,54 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
-use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::{Mutex, oneshot};
 use tauri::{AppHandle, Emitter, Manager};
 
+#[cfg(windows)]
+type EngineStream = tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(unix)]
+type EngineStream = tokio::net::UnixStream;
+
+#[cfg(windows)]
+async fn open_engine() -> std::io::Result<EngineStream> {
+    tokio::net::windows::named_pipe::ClientOptions::new().open(pipe_name())
+}
+#[cfg(unix)]
+async fn open_engine() -> std::io::Result<EngineStream> {
+    tokio::net::UnixStream::connect(pipe_name()).await
+}
+
+/// The account's own folder for sockets and locks, as src/shared/pipe_linux.h chooses it. Without XDG_RUNTIME_DIR it is a
+/// folder under /tmp, taken only when it is ours and closed to everybody else: somebody else's folder there would be handed
+/// everything this window says.
+#[cfg(unix)]
+pub(crate) fn runtime_folder() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return Some(runtime);
+    }
+    let account = unsafe { libc::getuid() };
+    let folder = PathBuf::from(format!("/tmp/buffrx-{account}"));
+    let found = std::fs::symlink_metadata(&folder).ok()?;
+    (found.is_dir() && found.uid() == account && found.mode() & 0o077 == 0).then_some(folder)
+}
+
+/// The engine's socket: `BUFFRX_PIPE` is a name, as on Windows, or a whole path.
+#[cfg(unix)]
+pub(crate) fn pipe_name() -> String {
+    let name = std::env::var("BUFFRX_PIPE").ok().filter(|name| !name.is_empty()).unwrap_or_else(|| "buffrx".to_string());
+    if name.starts_with('/') {
+        return name;
+    }
+    let leaf = name.strip_prefix(r"\\.\pipe\").unwrap_or(&name).to_string();
+    match runtime_folder() {
+        Some(folder) if !leaf.is_empty() && !leaf.contains('/') => folder.join(format!("{leaf}.sock")).to_string_lossy().into_owned(),
+        _ => String::new(),
+    }
+}
+
 /// The engine's pipe: `buffrx`, or `BUFFRX_PIPE` when a test engine runs beside the one in use.
+#[cfg(windows)]
 pub(crate) fn pipe_name() -> String {
     match std::env::var("BUFFRX_PIPE") {
         Ok(name) if !name.is_empty() => format!(r"\\.\pipe\{name}"),
@@ -52,6 +95,7 @@ fn write_log_to(data_root: &Path, file: &str, tag: &str, msg: &str, rotate: bool
 
 /// Local time, second resolution, matching engine.log: SystemTimeToTzSpecificLocalTime does the
 /// timezone work, so no calendar or tz crate is pulled in.
+#[cfg(windows)]
 fn timestamp() -> String {
     #[repr(C)]
     struct SystemTime {
@@ -115,6 +159,21 @@ fn timestamp() -> String {
     )
 }
 
+/// Local time, second resolution, matching engine.log.
+#[cfg(unix)]
+fn timestamp() -> String {
+    let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now = since_epoch.as_secs() as libc::time_t;
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut local) }.is_null() {
+        return String::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec, since_epoch.subsec_millis()
+    )
+}
+
 pub struct PipeClient {
     app: AppHandle,
     data_root: PathBuf,
@@ -123,7 +182,7 @@ pub struct PipeClient {
     supervisor: Arc<Mutex<Supervisor>>,
     pending: Arc<Mutex<HashMap<i64, Pending>>>,
     next_id: Arc<Mutex<i64>>,
-    writer: Arc<Mutex<Option<WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>>>>,
+    writer: Arc<Mutex<Option<WriteHalf<EngineStream>>>>,
     connected: Arc<Mutex<bool>>,
 }
 
@@ -223,7 +282,7 @@ impl PipeClient {
         tauri::async_runtime::spawn(async move {
             loop {
                 if !*client.connected.lock().await {
-                    match ClientOptions::new().open(pipe_name()) {
+                    match open_engine().await {
                         Ok(pipe) => {
                             {
                                 let mut supervisor = client.supervisor.lock().await;

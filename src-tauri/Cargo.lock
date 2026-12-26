@@ -182,6 +182,8 @@ dependencies = [
 name = "buffrx-ui"
 version = "1.0.0"
 dependencies = [
+ "gtk",
+ "libc",
  "serde",
  "serde_json",
  "tauri",

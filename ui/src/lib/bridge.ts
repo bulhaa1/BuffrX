@@ -12,6 +12,8 @@
 // Frames stay exactly as the engine sends them here; lib/api.ts is the single place their field
 // names are translated.
 
+import { schemeUrl } from './scheme.ts'
+
 export type Transport = 'tauri' | 'dev' | 'mock' | 'webview'
 export type Json = Record<string, unknown>
 
@@ -218,7 +220,7 @@ function webviewMediaUrl(path: string): string {
 /** A clip or screenshot as a URL a <video>/<img> can load (streams with byte ranges). */
 export function mediaUrl(path: string): string {
   if (!path) return ''
-  if (transport === 'tauri') return `http://media.localhost/${encodeURIComponent(path)}`
+  if (transport === 'tauri') return schemeUrl('media', path)
   if (transport === 'webview') return webviewMediaUrl(path)
   if (transport === 'dev') return `/media/${encodeURIComponent(path)}`
   return ''
@@ -227,7 +229,7 @@ export function mediaUrl(path: string): string {
 /** A cached thumbnail by file name (the engine reports thumbnails by name). */
 export function thumbnailUrl(name: string): string {
   if (!name) return ''
-  if (transport === 'tauri') return `http://thumbnails.localhost/${encodeURIComponent(name)}`
+  if (transport === 'tauri') return schemeUrl('thumbnails', name)
   if (transport === 'dev') return `/thumbnails/${encodeURIComponent(name)}`
   return ''
 }

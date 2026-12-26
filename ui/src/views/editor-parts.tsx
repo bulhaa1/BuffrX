@@ -7,6 +7,7 @@ import { mediaUrl, shell } from '../lib/bridge'
 import { audioLayout, audioRoleFromEngine, elementGain, extraGain, extraTracks, monitorMode, whenPlayable, type AudioTrack } from '../lib/audio'
 import { videoColorFromEngine, type VideoColor } from '../lib/convert'
 
+import { inFolder } from '../lib/filename'
 import { cancelEngine, runEngine } from '../lib/media'
 import clsx from 'clsx'
 import { dragCrop, type Crop } from '../lib/sequence'
@@ -476,7 +477,7 @@ export function useTrackMix(
         if (gone) return
         const key = trackCacheKey(path, details.bytes, details.modified)
         for (const track of wanted) {
-          const file = `${root}\\cache\\audio\\${key}-${track}.m4a`
+          const file = inFolder(root, 'cache', 'audio', `${key}-${track}.m4a`)
           const id = `track-${++readSequence}`
           ids.push(id)
           const answer = (await runEngine(['--media-audio', path, String(track), file], id)) as { ok: boolean; error?: string }

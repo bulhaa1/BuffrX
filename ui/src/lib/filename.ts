@@ -8,6 +8,9 @@ const INVALID_CHARACTERS = /[<>:"/\\|?*\u0000-\u001f]/
 // These are devices, not files: Windows opens the device even when the name carries an extension.
 const DEVICE_NAMES = /^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$/i
 
+/** A path inside `folder`, joined the way the engine's own system writes one: a Linux path starts with a slash. */
+export const inFolder = (folder: string, ...names: string[]): string => [folder, ...names].join(folder.startsWith('/') ? '/' : '\\')
+
 export interface ExportName {
   /** The file name to save as, extension included; empty when `error` says why it cannot be used. */
   name: string
@@ -45,7 +48,7 @@ export function exportFileName(value: string): ExportName {
  * The Timeline's footage is temporary and its own, so a copy of it goes to the clips folder instead.
  */
 export function copyFolder(sourcePath: string, clipsDir: string, roots: string[] = [clipsDir]): string {
-  const folder = sourcePath.split(/[\\/]/).slice(0, -1).join('\\')
+  const folder = sourcePath.split(/[\\/]/).slice(0, -1).join(sourcePath.startsWith('/') ? '/' : '\\')
   const key = (path: string) => path.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
   // A file dropped on the editor from anywhere else (Downloads) is not in the library, and exports only go into the library's
   // folders: its copy goes to the clips folder.

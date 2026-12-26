@@ -1,7 +1,7 @@
 // The export tab's file name: one Windows name, always .mp4, never a path or a device. Run with `npm test`.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { copyFolder, editName, exportFileName } from './filename.ts'
+import { copyFolder, editName, exportFileName, inFolder } from './filename.ts'
 
 test('a plain name is saved as typed, with the extension added', () => {
   assert.deepEqual(exportFileName('Replay-edit'), { name: 'Replay-edit.mp4', error: '' })
@@ -52,6 +52,13 @@ test('a copy is saved beside the file it came from', () => {
   assert.equal(copyFolder('C:\\Videos\\BuffrX\\Counter-Strike 2\\Replay 2026-11-12 15-05-40.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX\\Counter-Strike 2')
   assert.equal(copyFolder('C:/Videos/BuffrX/Desktop/x.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX\\Desktop')
   assert.equal(copyFolder('x.mp4', 'C:\\Videos\\BuffrX'), 'C:\\Videos\\BuffrX')
+})
+
+test('a Linux path keeps its own separator', () => {
+  assert.equal(copyFolder('/home/x/Videos/BuffrX/Hades/a.mp4', '/home/x/Videos/BuffrX'), '/home/x/Videos/BuffrX/Hades')
+  assert.equal(copyFolder('/home/x/Videos/BuffrX/Timeline/s 1/media/a.mp4', '/home/x/Videos/BuffrX'), '/home/x/Videos/BuffrX')
+  assert.equal(inFolder('/home/x/data', 'cache', 'a.m4a'), '/home/x/data/cache/a.m4a')
+  assert.equal(inFolder('C:\\data', 'cache', 'a.m4a'), 'C:\\data\\cache\\a.m4a')
 })
 
 test('a file dropped from outside the library is copied into the clips folder, where exports are allowed', () => {

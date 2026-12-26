@@ -37,19 +37,27 @@ fn data_root() -> PathBuf {
         let _ = fs::create_dir_all(&p);
         return p;
     }
-    let p = if let Ok(local) = env::var("LOCALAPPDATA") {
-        if local.is_empty() { exe_dir.join("data") } else { PathBuf::from(local).join("BuffrX") }
-    } else {
-        // No profile to put it in: keep the data beside the binaries instead of resolving a relative
-        // "BuffrX" against whatever working directory the launch happened to have.
-        exe_dir.join("data")
-    };
+    // No profile to put it in: keep the data beside the binaries instead of resolving a relative
+    // "BuffrX" against whatever working directory the launch happened to have.
+    let p = account_data_root().unwrap_or_else(|| exe_dir.join("data"));
     let _ = fs::create_dir_all(&p);
     p
 }
 
+#[cfg(windows)]
+fn account_data_root() -> Option<PathBuf> {
+    env::var("LOCALAPPDATA").ok().filter(|local| !local.is_empty()).map(|local| PathBuf::from(local).join("BuffrX"))
+}
+
+/// The engine's own choice (app_data_root in src/platform/linux/fs.cpp).
+#[cfg(unix)]
+fn account_data_root() -> Option<PathBuf> {
+    let full = |name: &str| env::var_os(name).map(PathBuf::from).filter(|folder| folder.is_absolute());
+    full("XDG_DATA_HOME").or_else(|| full("HOME").map(|home| home.join(".local/share"))).map(|base| base.join("buffrx"))
+}
+
 pub(crate) fn engine_path() -> PathBuf {
-    env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default().join("buffrx-engine.exe")
+    env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default().join(format!("buffrx-engine{}", env::consts::EXE_SUFFIX))
 }
 
 /// The two schemes every window serves: media (byte ranges from the allowed root) and thumbnails (cached
@@ -133,7 +141,20 @@ fn parse_launch(args: &[String]) -> Launch {
     launch
 }
 
+/// True when this process is the first holder of `name`: a lock on an open file, which goes with the process whatever way that ends.
+#[cfg(unix)]
+fn acquire_instance(name: &str) -> bool {
+    let folder = pipe::runtime_folder().unwrap_or_else(data_root);
+    let name = name.trim_start_matches("Local\\").replace('/', "_");
+    // No place for a lock: starting is better than refusing forever.
+    let Ok(file) = fs::OpenOptions::new().write(true).create(true).truncate(false).open(folder.join(format!("{name}.lock"))) else { return true };
+    let first = !matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock));
+    std::mem::forget(file);  // the lock lasts as long as the process
+    first
+}
+
 /// True when this process is the first holder of `name`: a named mutex, one per role.
+#[cfg(windows)]
 fn acquire_instance(name: &str) -> bool {
     use std::ffi::CString;
     extern "system" {
@@ -158,12 +179,26 @@ fn acquire_timeline_instance() -> bool {
     })
 }
 
+#[cfg(windows)]
+fn open_engine() -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).write(true).open(pipe::pipe_name())
+}
+
+/// A read on this socket ends after five seconds, so a hung engine cannot hold a launch.
+#[cfg(unix)]
+fn open_engine() -> std::io::Result<std::os::unix::net::UnixStream> {
+    let socket = std::os::unix::net::UnixStream::connect(pipe::pipe_name())?;
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+    Ok(socket)
+}
+
 /// Sends one command to the engine and waits for its answer: how a second launch hands its request to
 /// the first instance.
 fn engine_once(cmd: &str, args: serde_json::Value) -> bool {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
-    let Ok(mut pipe) = fs::OpenOptions::new().read(true).write(true).open(pipe::pipe_name()) else { return false };
+    let Ok(mut pipe) = open_engine() else { return false };
     let mut send = |frame: String| -> bool {
         let bytes = frame.into_bytes();
         pipe.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok() && pipe.write_all(&bytes).is_ok()
@@ -201,6 +236,10 @@ fn engine_once(cmd: &str, args: serde_json::Value) -> bool {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    #[cfg(unix)]
+    fn ready(_pipe: &std::os::unix::net::UnixStream, _needed: usize, deadline: Instant) -> bool {
+        Instant::now() < deadline  // open_engine gave the socket its own time limit for a read
+    }
     // Read until the second answer (events may come first).
     for _ in 0..16 {
         if !ready(&pipe, 4, deadline) {
@@ -229,7 +268,7 @@ fn run_self_test() {
     use std::io::{Read, Write};
     let mut file = None;
     for _ in 0..50 {
-        if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(pipe::pipe_name()) {
+        if let Ok(f) = open_engine() {
             file = Some(f);
             break;
         }
@@ -384,7 +423,12 @@ fn hand_over_to_engine() {
 /// A failed start must not be a line in a log file only. The panel has already stepped aside for the editor, so a box is
 /// the one thing a person will still see. `BUFFRX_TEST_NO_DIALOGS=1` answers at once, so a probe never waits on a click.
 fn start_failed(title: &str, text: &str) {
-    let _ = (title, text);
+    // There is no box without a toolkit, and on Linux the toolkit is what most often failed: the panel comes back instead.
+    #[cfg(unix)]
+    {
+        eprintln!("{title}: {text}");
+        engine_once("ui.show", serde_json::json!({"view": "main"}));
+    }
     #[cfg(windows)]
     {
         if std::env::var_os("BUFFRX_TEST_NO_DIALOGS").is_some() {
@@ -551,6 +595,10 @@ fn main() {
             if launch.parent != 0 {
                 editor = editor.parent_raw(windows::Win32::Foundation::HWND(launch.parent as *mut _)).visible(false);
             } else {
+                editor = editor.min_inner_size(min.0, min.1).max_inner_size(max.0, max.1);
+            }
+            #[cfg(unix)]
+            {
                 editor = editor.min_inner_size(min.0, min.1).max_inner_size(max.0, max.1);
             }
             // A probe drives the page over the DevTools protocol instead of guessing at pixels: the port is opened
@@ -733,8 +781,13 @@ async fn timeline_ready(window: tauri::WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
         timeline_window::reveal(hwnd.0 as isize);
     }
-    #[cfg(not(windows))]
-    let _ = window;
+    // A fullscreen window is the one thing every Linux desktop puts over a fullscreen game.
+    #[cfg(unix)]
+    {
+        let _ = window.set_fullscreen(true);
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
 /// The page's arrival has started: the window fades in (it was shown at alpha 0).
@@ -795,6 +848,8 @@ fn editor_ready(window: tauri::WebviewWindow, shared: tauri::State<'_, Arc<Share
 
 #[tauri::command]
 fn editor_leaving(window: tauri::WebviewWindow, shared: tauri::State<'_, Arc<Shared>>) {
+    #[cfg(unix)]
+    let _ = (window, shared);
     #[cfg(windows)]
     if shared.launch.parent != 0 {
         extern "system" { fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32; }
@@ -805,6 +860,8 @@ fn editor_leaving(window: tauri::WebviewWindow, shared: tauri::State<'_, Arc<Sha
 
 #[tauri::command]
 fn parent_drag(shared: tauri::State<'_, Arc<Shared>>) {
+    #[cfg(unix)]
+    let _ = shared;
     #[cfg(windows)]
     if shared.launch.parent != 0 {
         extern "system" { fn ReleaseCapture() -> i32; fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32; }
@@ -814,6 +871,8 @@ fn parent_drag(shared: tauri::State<'_, Arc<Shared>>) {
 
 #[tauri::command]
 fn parent_minimise(shared: tauri::State<'_, Arc<Shared>>) {
+    #[cfg(unix)]
+    let _ = shared;
     #[cfg(windows)]
     if shared.launch.parent != 0 {
         extern "system" { fn ShowWindow(hwnd: isize, command: i32) -> i32; }
@@ -824,6 +883,8 @@ fn parent_minimise(shared: tauri::State<'_, Arc<Shared>>) {
 /// Asks the panel to fill the work area, or to go back (kEditorExpand in ui_host.cpp).
 #[tauri::command]
 fn parent_expand(shared: tauri::State<'_, Arc<Shared>>) {
+    #[cfg(unix)]
+    let _ = shared;
     #[cfg(windows)]
     if shared.launch.parent != 0 {
         extern "system" { fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32; }
@@ -943,7 +1004,7 @@ fn media_cancel(id: u64, shared: tauri::State<'_, Arc<Shared>>) {
 /// The native multi-file picker: the OS's own open dialog, many files at once, videos first. The files
 /// are added to the readable set, as a drop's are, so the page can play them at once.
 #[tauri::command]
-async fn pick_clips() -> Result<Vec<String>, String> {
+async fn pick_clips(app: AppHandle) -> Result<Vec<String>, String> {
     #[cfg(windows)]
     {
         let paths = tauri::async_runtime::spawn_blocking(open_clips_dialog)
@@ -951,17 +1012,18 @@ async fn pick_clips() -> Result<Vec<String>, String> {
             .map_err(|e| e.to_string())??;
         let list: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         media::allow_dropped(&list);
+        let _ = app;
         Ok(paths)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        Err("the file picker is only available on Windows".into())
+        pick_files(app, "Choose files", "Videos and pictures", &["mp4", "mkv", "mov", "webm", "m4v", "avi", "png", "jpg", "jpeg"], true).await
     }
 }
 
 /// One music file for the editor's soundtrack, readable the same way a picked clip is.
 #[tauri::command]
-async fn pick_music() -> Result<Option<String>, String> {
+async fn pick_music(app: AppHandle) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
         let paths = tauri::async_runtime::spawn_blocking(|| {
@@ -971,12 +1033,44 @@ async fn pick_music() -> Result<Option<String>, String> {
         .map_err(|e| e.to_string())??;
         let list: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         media::allow_dropped(&list);
+        let _ = app;
         Ok(paths.into_iter().next())
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        Err("the file picker is only available on Windows".into())
+        Ok(pick_files(app, "Choose music", "Music", &["mp3", "m4a", "wav", "ogg", "flac", "aac"], false).await?.into_iter().next())
     }
+}
+
+/// The desktop's own open dialog. Cancelled: no error and no files.
+#[cfg(unix)]
+async fn pick_files(app: AppHandle, title: &'static str, kind: &'static str, endings: &'static [&'static str], many: bool) -> Result<Vec<String>, String> {
+    use gtk::prelude::*;
+    let (sender, answer) = tokio::sync::oneshot::channel::<Vec<PathBuf>>();
+    app.run_on_main_thread(move || {
+        gtk::glib::MainContext::default().spawn_local(async move {
+            let owner = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).find(|w| w.is_active());
+            let dialog = gtk::FileChooserNative::new(Some(title), owner.as_ref(), gtk::FileChooserAction::Open, None, None);
+            dialog.set_select_multiple(many);
+            let chosen = gtk::FileFilter::new();
+            chosen.set_name(Some(kind));
+            for ending in endings {
+                chosen.add_pattern(&format!("*.{ending}"));
+                chosen.add_pattern(&format!("*.{}", ending.to_uppercase()));
+            }
+            let all = gtk::FileFilter::new();
+            all.set_name(Some("All files"));
+            all.add_pattern("*");
+            dialog.add_filter(chosen);
+            dialog.add_filter(all);
+            let picked = dialog.run_future().await == gtk::ResponseType::Accept;
+            let _ = sender.send(if picked { dialog.filenames() } else { Vec::new() });
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    let files = answer.await.map_err(|_| "the file picker went away".to_string())?;
+    media::allow_dropped(&files);
+    Ok(files.iter().map(|path| path.to_string_lossy().into_owned()).collect())
 }
 
 /// `OPENFILENAMEW`, in the order the SDK declares it: `repr(C)` gives it the same layout.

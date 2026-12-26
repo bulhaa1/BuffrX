@@ -14,7 +14,7 @@ import { unknownVideoColor } from '../lib/convert'
 import { trimTimelineAt } from '../lib/editor_timeline'
 import { canShareSaved, shareThenLeave } from '../lib/editor-share'
 import { duration, fileName, stem } from '../lib/format'
-import { copyFolder, exportFileName } from '../lib/filename'
+import { copyFolder, exportFileName, inFolder } from '../lib/filename'
 import { setFullscreen as setWindowFullscreen } from '../lib/window'
 import { mediaWork } from '../lib/media'
 import type { MediaProbe } from '../lib/media_queue'
@@ -858,7 +858,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       players.forEach((ref) => ref.current?.pause())
     }
     setDone(null)
-    const target = replace ? clips[0].path : await attempt('The export did not start', () => uniquePath(`${copyFolder(clips[0].path, clipsDir, libraryRoots)}\\${chosen.name}`))
+    const target = replace ? clips[0].path : await attempt('The export did not start', () => uniquePath(inFolder(copyFolder(clips[0].path, clipsDir, libraryRoots), chosen.name)))
     if (target === undefined) { setExportBusy(false); onExportingChange?.(false); replacingRef.current = false; setReplacing(false); return }
     const { size, ...fit } = exportShape(makeFor, clips, outSize, frame)
     if (fit.video_kbps !== undefined && fit.video_kbps < 200) {
@@ -928,7 +928,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   // The frame on screen, with its crop and colour, saved beside the other screenshots.
   const snapshot = async () => {
     const element = players[activeSlot].current
-    const folder = screenshotsDir || (clipsDir ? `${clipsDir}\\Screenshots` : '')
+    const folder = screenshotsDir || (clipsDir ? inFolder(clipsDir, 'Screenshots') : '')
     if (!element?.videoWidth || !folder) return toast('info', 'No frame to save', 'The picture is not ready yet.')
     // A preview copy can be smaller than the file: the crop is taken as the same share of what is shown.
     const k = element.videoWidth / (clip.width || element.videoWidth)
@@ -947,7 +947,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
     await attempt('The frame was not saved', async () => {
       const bytes = await blobBase64(canvas, 'image/png')
       const stamp = new Date().toLocaleString('sv').replace(/:/g, '-')
-      const path = await shell<string>('write_image', { path: `${folder}\\Screenshot ${stamp}.png`, bytesBase64: bytes, replace: false })
+      const path = await shell<string>('write_image', { path: inFolder(folder, `Screenshot ${stamp}.png`), bytesBase64: bytes, replace: false })
       toast('success', 'Screenshot saved', fileName(path))
       void engine.notifyLibrary().catch(() => undefined)
     })

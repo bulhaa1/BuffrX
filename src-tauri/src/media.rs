@@ -14,10 +14,37 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
+#[cfg(windows)]
+fn videos_folder() -> Option<PathBuf> {
+    std::env::var("USERPROFILE").map(|home| PathBuf::from(home).join("Videos")).ok()
+}
+
+/// The person's videos folder, read as the engine reads it (videos_dir in src/platform/linux/fs.cpp): the desktop writes its
+/// name in their own language.
+#[cfg(unix)]
+fn videos_folder() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok().filter(|home| !home.is_empty())?;
+    let config = std::env::var("XDG_CONFIG_HOME").ok().filter(|dir| dir.starts_with('/')).unwrap_or_else(|| format!("{home}/.config"));
+    let listed = std::fs::read_to_string(Path::new(&config).join("user-dirs.dirs")).unwrap_or_default();
+    Some(videos_in(&listed, &home).unwrap_or_else(|| PathBuf::from(&home).join("Videos")))
+}
+
+#[cfg(unix)]
+fn videos_in(user_dirs: &str, home: &str) -> Option<PathBuf> {
+    let value = user_dirs.lines().find_map(|line| line.strip_prefix("XDG_VIDEOS_DIR=\"")?.rsplit_once('"').map(|(value, _)| value))?;
+    let value = match value.strip_prefix("$HOME") {
+        Some(rest) => format!("{home}{rest}"),
+        None => value.to_string(),
+    };
+    let value = value.trim_end_matches('/');
+    // The specification turns a folder off by pointing it at the home folder itself.
+    (value.starts_with('/') && value != home).then(|| PathBuf::from(value))
+}
+
 /// The folders the page may read from and the editor may write into.
 pub fn allowed_roots(data_root: &Path) -> Vec<PathBuf> {
     let mut roots = vec![data_root.to_path_buf()];
-    let videos = std::env::var("USERPROFILE").map(|home| PathBuf::from(home).join("Videos").join("BuffrX")).ok();
+    let videos = videos_folder().map(|videos| videos.join("BuffrX"));
     let config: Value = std::fs::read_to_string(data_root.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
@@ -34,18 +61,27 @@ pub fn allowed_roots(data_root: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// The path as text for a prefix test: lower case, `/` as a separator, no trailing separator. No
+const SEPARATOR: char = std::path::MAIN_SEPARATOR;
+
+/// Windows does not tell two names apart by case; Linux does, so there a name is only itself.
+fn folded(text: &str) -> String {
+    if cfg!(windows) { text.to_lowercase() } else { text.to_string() }
+}
+
+/// The path as text for a prefix test: folded, one kind of separator, no trailing separator. No
 /// filesystem call: `exists()` on a path a page named would make Windows dial its host (and offer the
 /// user's NTLM hash) before the allow-check. A path with `..` has no text form: it is refused.
 fn lexical(path: &Path) -> Option<String> {
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return None; // no walking out with ".."
     }
-    Some(path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase())
+    let text = path.to_string_lossy();
+    let text = if cfg!(windows) { text.replace('/', "\\") } else { text.into_owned() };
+    Some(folded(text.trim_end_matches(SEPARATOR)))
 }
 
 fn path_under(target: &str, root: &str) -> bool {
-    target.len() > root.len() && target.starts_with(root) && target.as_bytes()[root.len()] == b'\\'
+    target.len() > root.len() && target.starts_with(root) && target.as_bytes()[root.len()] == SEPARATOR as u8
 }
 
 /// Whether `root` holds `path`. A local path is resolved, so a junction inside the folder cannot reach
@@ -90,7 +126,7 @@ fn normalised(path: &Path) -> Option<String> {
             std::path::Component::ParentDir => return None,
         }
     }
-    if !drive || !root {
+    if (cfg!(windows) && !drive) || !root {
         return None;
     }
     // A file or folder that does not exist yet (an export into a new Edits folder) is judged by the
@@ -105,7 +141,7 @@ fn normalised(path: &Path) -> Option<String> {
     for part in rest.iter().rev() {
         resolved.push(part);
     }
-    Some(resolved.to_string_lossy().to_lowercase())
+    Some(folded(&resolved.to_string_lossy()))
 }
 
 /// Files the user dropped on the editor: allowed for reading even outside the BuffrX folders, because
@@ -190,6 +226,38 @@ fn still_being_written(path: &Path) -> bool {
     }
 }
 
+/// The same question on Linux, asked as the engine asks it (writer_closed in src/platform/linux/fs.cpp): a read lease is
+/// refused while anyone holds the file open for writing.
+#[cfg(unix)]
+fn still_being_written(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+        Ok(file) => file,
+        // A missing file is the caller's 404, not a writer.
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    const F_SETSIG: libc::c_int = 10;  // the libc crate does not name it for glibc
+    // Somebody opening the file while the lease is held makes the kernel signal us. The default SIGIO would end the process;
+    // SIGURG is ignored by default.
+    let leased = unsafe {
+        libc::fcntl(file.as_raw_fd(), F_SETSIG, libc::SIGURG) == 0
+            && libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) == 0
+    };
+    if leased {
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
+        return false;
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN) {
+        return true;
+    }
+    // No leases here (a network folder, somebody else's file): two seconds without a write is the best evidence left.
+    file.metadata()
+        .and_then(|data| data.modified())
+        .map(|written| written.elapsed().map_or(true, |age| age < Duration::from_secs(2)))
+        .unwrap_or(true)
+}
+
 /// `<store>\Timeline\<id>\media\<chunk>` (`sessions` in a folder not yet tidied): a file of the Timeline's own store, which the Live
 /// view reads while it is written.
 fn is_timeline_chunk(path: &Path) -> bool {
@@ -213,7 +281,8 @@ pub fn serve(data_root: &Path, request: &tauri::http::Request<Vec<u8>>) -> tauri
         .header("Access-Control-Allow-Origin", "*")
         .body(Vec::new()).unwrap();
     let raw = request.uri().path().trim_start_matches('/');
-    let path = PathBuf::from(percent_decode(raw).replace('/', "\\"));
+    let named = percent_decode(raw);
+    let path = PathBuf::from(if cfg!(windows) { named.replace('/', "\\") } else { named });
     if !is_allowed_to_read(data_root, &path) {
         return respond(403);
     }
@@ -313,6 +382,7 @@ pub fn serve(data_root: &Path, request: &tauri::http::Request<Vec<u8>>) -> tauri
 fn engine_exe() -> PathBuf { crate::engine_path() }
 
 fn engine_command() -> std::process::Command {
+    #[allow(unused_mut)]
     let mut command = std::process::Command::new(engine_exe());
     #[cfg(windows)]
     {
@@ -1928,5 +1998,46 @@ mod tests {
         assert_ne!(normal, timeline);
         assert_eq!(timeline, preview_key("timeline-copy", "c:\\videos\\buffrx\\CLIP.mp4", 2048, 77));
         assert_ne!(timeline, preview_key("timeline-copy", "C:\\Videos\\BuffrX\\clip.mp4", 2049, 77));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod linux_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_holds_its_own_files_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("buffrx-shell-paths-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Clips/Hades")).unwrap();
+        std::fs::create_dir_all(root.join("Clips-old")).unwrap();
+        std::fs::create_dir_all(root.join("clips")).unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("Clips/link")).unwrap();
+        let clips = root.join("Clips");
+        assert!(within(&clips, &clips.join("Hades/a.mp4")), "a file that is not there yet counts by its folder");
+        assert!(!within(&clips, &root.join("Clips-old/a.mp4")));
+        assert!(!within(&clips, &root.join("clips/a.mp4")), "Linux tells two names apart by case");
+        assert!(!within(&clips, &clips.join("../Clips-old/a.mp4")));
+        assert!(!within(&clips, &clips.join("link/passwd")), "a link leads out of the folder");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_a_writer_holds_is_known() {
+        let path = std::env::temp_dir().join(format!("buffrx-shell-writer-{}", std::process::id()));
+        let writer = std::fs::File::create(&path).unwrap();
+        assert!(still_being_written(&path));
+        drop(writer);
+        assert!(!still_being_written(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!still_being_written(&path), "a missing file has no writer");
+    }
+
+    #[test]
+    fn the_videos_folder_has_the_name_the_desktop_gave_it() {
+        let listed = "# made by the desktop\nXDG_MUSIC_DIR=\"$HOME/Musik\"\nXDG_VIDEOS_DIR=\"$HOME/Filme/\"\n";
+        assert_eq!(videos_in(listed, "/home/x"), Some(PathBuf::from("/home/x/Filme")));
+        assert_eq!(videos_in("XDG_VIDEOS_DIR=\"/data/v\"", "/home/x"), Some(PathBuf::from("/data/v")));
+        assert_eq!(videos_in("XDG_VIDEOS_DIR=\"$HOME/\"", "/home/x"), None, "the home folder itself means there is none");
+        assert_eq!(videos_in("", "/home/x"), None);
     }
 }

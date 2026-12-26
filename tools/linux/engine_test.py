@@ -231,6 +231,35 @@ def main():
             check(reply.get("ok") and colors > 20, f"the interface draws {view}", f"{colors} colours {reply.get('error', '')}")
         ask("ui.show", {"view": "hide"})
 
+        # The editor is a program of its own. It opens on a clip, and what the screen shows is looked at.
+        shell = prefix / "bin" / "buffrx-ui"
+
+        def editors():
+            found = []
+            for entry in pathlib.Path("/proc").glob("[0-9]*/exe"):
+                try:
+                    if entry.resolve() == shell.resolve():
+                        found.append(int(entry.parent.name))
+                except OSError:
+                    pass
+            return found
+
+        with_editor = shell.exists() and own_desktop and clip
+        if with_editor:
+            reply = ask("editor.open", {"files": [str(clip)]})
+            check(reply.get("ok") and wait(10, editors), "the editor starts", str(reply.get("error", "")))
+            time.sleep(15)
+            known = set(clips.rglob("*"))
+            ask("screenshot.take")
+            seen = wait(15, lambda: new_file(clips, known, ".png"))
+            if seen:
+                shutil.copy(seen, pages / "editor.png")
+            wrote = (data / "logs" / "ui.log").read_text("utf-8", "replace") if (data / "logs" / "ui.log").exists() else ""
+            check(editors() and seen, "and stays open", wrote.strip()[-400:])
+            for pid in editors():
+                os.kill(pid, signal.SIGTERM)
+            wait(10, lambda: not editors())
+
         if desktop:
             icon = wait(10, lambda: on_desktop("tray")) or {}
             rows = {row.get("label", "").split("  ")[0]: row for row in icon.get("rows", [])}
@@ -318,8 +347,14 @@ def main():
             check(not (data / "engine.running").exists(), "and leaves no crash marker")
 
         if desktop and rows:
+            if with_editor:
+                ask("editor.open", {"files": []})
+                time.sleep(8)
+                check(editors(), "the editor opens empty")
             on_desktop({"press": rows["Quit"]["id"]})
             ended("Quit in the tray ends it")
+            if with_editor:
+                check(wait(10, lambda: not editors()), "and the editor goes with it")
             process = subprocess.Popen([engine], env=env, cwd=prefix / "bin", stdout=log, stderr=log)
             wait(30, connect)
             time.sleep(3)
