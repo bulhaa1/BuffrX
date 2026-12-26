@@ -83,9 +83,9 @@ def main():
     (data / "config.json").write_text(json.dumps(settings), "utf-8")
     pipe = str(out / "engine.sock")
     env = {k: v for k, v in os.environ.items() if not k.startswith("BUFFRX_")}
-    own_desktop = "BUFFRX_TEST_DESKTOP" in os.environ  # headless-desktop.sh: nobody else's keys are here to be taken
+    own_desktop = os.environ.get("BUFFRX_TEST_DESKTOP")  # "x11" or "wayland" from headless-desktop.sh: nobody else's keys are here to be taken
     if own_desktop:
-        settings = json.loads((data / "config.json").read_text("utf-8")) | dict(hotkey_screenshot="Ctrl+Shift+F10")
+        settings = json.loads((data / "config.json").read_text("utf-8")) | dict(hotkey_screenshot="Ctrl+Shift+F10", screenshot_clipboard=True)
         (data / "config.json").write_text(json.dumps(settings), "utf-8")
     else:
         env.update(BUFFRX_NO_HOTKEYS="1")
@@ -197,10 +197,23 @@ def main():
         shot = wait(15, lambda: new_file(clips, known, ".png")) if reply.get("ok") else None
         check(shot and shot.read_bytes()[:4] == b"\x89PNG", "a screenshot is saved", str(reply.get("error", "")))
 
+        def pasted(kind):
+            tool = ["wl-paste", "--no-newline", "--type", kind] if own_desktop == "wayland" else ["xclip", "-selection", "clipboard", "-o", "-t", kind]
+            try:
+                return subprocess.run(tool, capture_output=True, timeout=10).stdout
+            except subprocess.TimeoutExpired:
+                return b""
+
+        if own_desktop and shot:
+            got = wait(5, lambda: pasted("image/png"))
+            check(got == shot.read_bytes(), "and is on the clipboard as a picture", f"{len(got or b'')} of {shot.stat().st_size} bytes")
+            reply = ask("clips.copy", {"files": [str(clip)]}) if clip else {}
+            check(reply.get("ok") and clip.name.replace(" ", "%20").encode() in pasted("text/uri-list"), "a clip is copied as a file", str(reply.get("error", "")))
+
         known = set(clips.rglob("*"))
         code, text = run("--screenshot")
         check(code == 0 and wait(15, lambda: new_file(clips, known, ".png")), "buffrx --screenshot reaches the engine that runs", text.strip()[-200:])
-        if own_desktop and shutil.which("xdotool"):
+        if own_desktop == "x11":
             known = set(clips.rglob("*"))
             subprocess.run(["xdotool", "key", "ctrl+shift+F10"])
             check(wait(15, lambda: new_file(clips, known, ".png")), "so does its hotkey", json.dumps(ask("hotkeys.get")["data"].get("problems")))

@@ -24,6 +24,8 @@ std::atomic<bool> g_quit{false};
 }
 
 void prepare_main_thread() {
+  // Kept for the run: while nobody holds the context, g_main_context_invoke runs its work on the thread that asks instead of this one.
+  g_main_context_acquire(nullptr);
   // A job run_child started ends with the engine that waits for it (child_process.cpp names it): the kernel sees to it.
   char engine[16] = {0};
   if (read_env("BUFFRX_END_WITH", engine, sizeof(engine)) > 0) {

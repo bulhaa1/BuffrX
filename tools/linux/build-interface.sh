@@ -9,7 +9,7 @@ fetch sdl https://github.com/libsdl-org/SDL.git 4efb4a0d95e8187a77f2574d197e6843
 # Windows, the keyboard and the pointer; sound and controllers are the engine's own. X11 and Wayland are loaded when they are used.
 with_cmake sdl -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_AUDIO=OFF -DSDL_CAMERA=OFF \
   -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF -DSDL_SENSOR=OFF -DSDL_HIDAPI=OFF -DSDL_DIALOG=OFF -DSDL_GPU=OFF -DSDL_X11=ON -DSDL_WAYLAND=ON \
-  -DSDL_WAYLAND_LIBDECOR=OFF -DSDL_KMSDRM=OFF
+  -DSDL_WAYLAND_LIBDECOR=OFF -DSDL_KMSDRM=OFF -DSDL_X11_XTEST=OFF
 
 fetch imgui https://github.com/ocornut/imgui.git f1cc2ae15e53a861a874c3034aae6798fde194ab v1.92.9b
 rm -rf "$prefix/imgui"

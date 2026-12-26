@@ -93,8 +93,6 @@ pid_t start(const std::vector<std::string>& command) {
   return posix_spawn(&pid, arguments[0], nullptr, nullptr, arguments.data(), environ) == 0 ? pid : -1;
 }
 
-std::mutex g_copied_mutex;
-std::string g_copied;
 
 }  // namespace
 
@@ -192,22 +190,6 @@ void release_helper(void* process) {
   // It was ended or it left; the wait is what takes it off the process list.
   for (int i = 0; i < 50 && helper_running(process); ++i) sleep_ms(10);
   delete helper;
-}
-
-// shortcut: on Wayland only a program with a window may set the clipboard, so this comes with the interface (M4).
-bool copy_text_to_clipboard(const std::string& text) {
-  std::lock_guard<std::mutex> lock(g_copied_mutex);
-  g_copied = text;
-  return false;
-}
-std::string last_copied_text() {
-  std::lock_guard<std::mutex> lock(g_copied_mutex);
-  return g_copied;
-}
-bool copy_files_to_clipboard(const std::vector<std::string>&) { return false; }
-bool copy_screenshot_to_clipboard(const std::string&, std::string& error) {
-  error = "the clipboard is not available in this Linux build yet";
-  return false;
 }
 
 // shortcut: the packages' own desktop file brings buffrx:// links (M6); a program does not take them over by itself here.

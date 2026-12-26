@@ -85,6 +85,7 @@ static std::string source_root() {
 #include "../src/engine/dir_listing.h"
 #include "../src/engine/file_final.h"
 #include "../src/engine/gamepad.h"
+#include "../src/platform/linux/clipboard_offer.h"
 #include "../src/platform/linux/key_names.h"
 #include "../src/platform/linux/pad_events.h"
 #include "../src/engine/game_only.h"
@@ -2410,6 +2411,18 @@ void test_gamepad_triggers() {
     std::vector<uint32_t> icon(32 * 32, 0);
     bx::lay_tray_dot(icon.data(), 32, bx::tray_dot_color(2));
     check(icon[23 * 32 + 23] == 0xFFFF3B4Au && icon[0] == 0 && icon[10 * 32 + 10] == 0, "the dot sits in the lower right corner and covers no more");
+  }
+  {
+    // What a copy offers to the programs that paste it on Linux (platform/linux/clipboard_offer.h).
+    check(bx::file_address("/home/me/My clip #1 \xC3\xA9.mp4") == "file:///home/me/My%20clip%20%231%20%C3%A9.mp4", "a path is written as an address");
+    const bx::ClipboardOffer files = bx::files_offer({"/a b.mp4", "/c.mp4"});
+    check(*files.find("text/uri-list") == "file:///a%20b.mp4\r\nfile:///c.mp4\r\n" &&
+              *files.find("x-special/gnome-copied-files") == "copy\nfile:///a%20b.mp4\nfile:///c.mp4" && !files.find("text/plain"),
+          "copied files are a list for browsers and a copy for file managers");
+    const bx::ClipboardOffer picture = bx::picture_offer("/shot.png", "\x89PNG and more");
+    check(picture.forms.front().first == "image/png" && picture.find("text/uri-list") && bx::picture_offer("/shot.jpg", "\xFF\xD8").find("image/jpeg"),
+          "a screenshot is a picture first and a file too");
+    check(bx::text_offer("hi").find("UTF8_STRING") && *bx::text_offer("hi").find("text/plain;charset=utf-8") == "hi", "text comes in the old names and the new one");
   }
   {
     // The kernel's controller events in XInput's terms (platform/linux/pad_events.h).
