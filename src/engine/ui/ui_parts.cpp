@@ -1,6 +1,5 @@
 #include "ui_parts.h"
 
-#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -25,6 +24,7 @@
 #include "imgui_internal.h"
 #include "misc/cpp/imgui_stdlib.h"
 #include "ui_audio_math.h"
+#include "../../shared/fs.h"
 
 namespace bx::ui::parts {
 
@@ -489,7 +489,7 @@ bool update_badge(ViewEnv& env, bool compact, bool with_label) {
   }
   float lift = 0.0f;
   if (anim_enabled() && visible && !downloading && !installing && !failed) {
-    const UpdateBadgeMotion motion = update_badge_motion(GetTickCount64());
+    const UpdateBadgeMotion motion = update_badge_motion(uptime_ms());
     env.update_badge_redraw_ms = motion.next_ms;
     lift = px(compact ? 4 : 6) * motion.lift;
   }
@@ -1406,7 +1406,7 @@ void hotkey_recorder(ViewEnv& env) {
           if (panel.recorded_chord.empty()) panel.recorder_preview = chord_preview(ctrl, alt, shift, win);
           continue;
         }
-        if (key == VK_ESCAPE && !ctrl && !alt) {
+        if (key == key::escape && !ctrl && !alt) {
           close();
           end_dialog();
           return;
@@ -1489,11 +1489,11 @@ void hotkey_recorder(ViewEnv& env) {
     else text(fonts().small, pal().faint, "Now: " + (current.empty() ? std::string("not set") : current));
     // A lone key is allowed only for the keys lone_key_allowed names, and is saved only after the row says what it
     // costs: it fires in every app, the game included, and can take another app's own shortcut with it.
-    UINT lone_modifiers = 0, lone_key = 0;
+    uint32_t lone_modifiers = 0, lone_key = 0;
     std::string lone_problem;
     const bool lone = !controller && !panel.recorded_chord.empty() && panel.recorded_problem.empty() &&
                       parse_chord(panel.recorded_chord, lone_modifiers, lone_key, lone_problem) &&
-                      (lone_modifiers & ~MOD_NOREPEAT) == 0;
+                      (lone_modifiers & ~mod::no_repeat) == 0;
     if (lone) {
       text_wrapped(fonts().small, pal().warn, lone_key_warning(lone_key), ImGui::GetContentRegionAvail().x);
     }

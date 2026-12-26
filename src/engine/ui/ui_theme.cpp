@@ -1,6 +1,5 @@
 #include "ui_theme.h"
 
-#include <windows.h>
 
 #include <cstdio>
 #include <map>
@@ -9,20 +8,13 @@
 
 #include "../themes.h"
 #include "ui_format.h"
+#include "ui_system_font.h"
 
 namespace bx::ui {
 namespace {
 
 constexpr ImU32 rgb(unsigned value) {
   return IM_COL32((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF, 0xFF);
-}
-
-bool file_exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
-
-std::string windows_fonts() {
-  char buffer[MAX_PATH] = {0};
-  const UINT length = GetWindowsDirectoryA(buffer, MAX_PATH);
-  return std::string(buffer, length) + "\\Fonts\\";
 }
 
 // A font file's bytes, read once for the life of the process. The atlas used to read every file again
@@ -51,9 +43,9 @@ const std::vector<char>* font_bytes(const std::string& path) {
   return bytes.empty() ? nullptr : &bytes;
 }
 
-// Which fallback faces the extra characters need: a Windows font is merged only for a script that is
+// Which fallback faces the extra characters need: a system font is merged only for a script that is
 // actually there, so a Cyrillic clip name never pays for loading Chinese, Japanese and Korean fonts.
-std::vector<const char*> fallback_faces(const std::set<ImWchar>& extra) {
+std::vector<SystemFace> fallback_faces(const std::set<ImWchar>& extra) {
   bool cjk = false, kana = false, hangul = false, symbols = false, other = false;
   for (ImWchar c : extra) {
     if (c >= 0x3040 && c <= 0x30FF) kana = true;
@@ -63,12 +55,12 @@ std::vector<const char*> fallback_faces(const std::set<ImWchar>& extra) {
     else if (c >= 0x2400 && c <= 0x2BFF) symbols = true;
     else other = true;
   }
-  std::vector<const char*> faces;
-  if (other) faces.push_back("segoeui.ttf");
-  if (kana) faces.push_back("YuGothM.ttc");
-  if (hangul) faces.push_back("malgun.ttf");
-  if (cjk) faces.push_back("msyh.ttc");
-  if (symbols || other) faces.push_back("seguisym.ttf");
+  std::vector<SystemFace> faces;
+  if (other) faces.push_back(SystemFace::text);
+  if (kana) faces.push_back(SystemFace::japanese);
+  if (hangul) faces.push_back(SystemFace::korean);
+  if (cjk) faces.push_back(SystemFace::chinese);
+  if (symbols || other) faces.push_back(SystemFace::symbols);
   return faces;
 }
 
@@ -128,7 +120,7 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
   const std::string medium = font_dir + "\\JetBrainsMonoNL-Medium.ttf";
   const std::string bold = font_dir + "\\JetBrainsMonoNL-Bold.ttf";
   const std::string heavy = font_dir + "\\JetBrainsMonoNL-ExtraBold.ttf";
-  if (!file_exists(regular) || !file_exists(medium) || !file_exists(bold) || !file_exists(heavy)) return false;
+  if (!fs::exists(regular) || !fs::exists(medium) || !fs::exists(bold) || !fs::exists(heavy)) return false;
 
   // Latin, Latin-1, Latin Extended-A, Greek, Cyrillic, general punctuation (… · – " "), arrows, the
   // replacement character: what Inter covers and the interface's own words use.
@@ -143,10 +135,10 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
   }
   extra_ranges.push_back(0);
   std::vector<std::string> fallbacks;
-  const std::string system = windows_fonts();
   if (!extra.empty()) {
-    for (const char* face : fallback_faces(extra)) {
-      if (file_exists(system + face)) fallbacks.push_back(system + face);
+    for (const SystemFace face : fallback_faces(extra)) {
+      const std::string file = system_font(face);
+      if (!file.empty()) fallbacks.push_back(file);
     }
   }
 
@@ -187,8 +179,8 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
   fonts.numbers = add(heavy, 40.0f);
   fonts.big = add(heavy, 32.0f);
   // Long descriptions read better in a common face in normal case (decided with the owner, 2026-12-23).
-  const std::string verdana = system + "verdana.ttf";
-  fonts.reading = add(file_exists(verdana) ? verdana : medium, 15.0f);
+  const std::string reading = system_font(SystemFace::reading);
+  fonts.reading = add(reading.empty() ? medium : reading, 15.0f);
   return fonts.body && fonts.strong && fonts.small && fonts.tiny && fonts.label && fonts.title && fonts.display && fonts.numbers &&
          fonts.big && fonts.reading;
 }

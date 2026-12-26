@@ -7566,8 +7566,8 @@ void test_video_levels_on_reset() {
 void test_ui_host_lifetimes() {
   std::printf("ui host lifetimes\n");
 #ifdef BUFFRX_SOURCE_DIR
-  const std::string host = read_engine_source("/src/engine/ui/ui_host.cpp");
-  const std::string header = read_engine_source("/src/engine/ui/ui_host.h");
+  const std::string host = read_engine_source("/src/engine/ui/ui_host.cpp") + read_engine_source("/src/engine/ui/ui_core.cpp");
+  const std::string header = read_engine_source("/src/engine/ui/ui_host.h") + read_engine_source("/src/engine/ui/ui_core.h");
   check(!host.empty() && !header.empty(), "the native interface is checked where it is written");
   // A function's body: from its signature to the first close brace in column 0.
   auto body = [&](const char* signature) {
@@ -7639,8 +7639,8 @@ void test_ui_host_lifetimes() {
 void test_ui_preview_fullscreen_wiring() {
   std::printf("ui preview fullscreen wiring\n");
 #ifdef BUFFRX_SOURCE_DIR
-  const std::string host = read_engine_source("/src/engine/ui/ui_host.cpp");
-  const std::string header = read_engine_source("/src/engine/ui/ui_host.h");
+  const std::string host = read_engine_source("/src/engine/ui/ui_host.cpp") + read_engine_source("/src/engine/ui/ui_core.cpp");
+  const std::string header = read_engine_source("/src/engine/ui/ui_host.h") + read_engine_source("/src/engine/ui/ui_core.h");
   const std::string views = read_engine_source("/src/engine/ui/ui_views.h");
   const std::string panel = read_engine_source("/src/engine/ui/ui_panel.cpp");
   const std::string clip = read_engine_source("/src/engine/ui/web_clip.cpp");
@@ -7698,7 +7698,7 @@ void test_ui_cache_and_motion_budgets() {
 #ifdef BUFFRX_SOURCE_DIR
   const std::string images_cpp = read_engine_source("/src/engine/ui/ui_images.cpp");
   const std::string images_h = read_engine_source("/src/engine/ui/ui_images.h");
-  const std::string host = read_engine_source("/src/engine/ui/ui_host.cpp");
+  const std::string host = read_engine_source("/src/engine/ui/ui_host.cpp") + read_engine_source("/src/engine/ui/ui_core.cpp");
   const std::string panel = read_engine_source("/src/engine/ui/ui_panel.cpp");
   const std::string live = read_engine_source("/src/engine/ui/ui_live.cpp");
   const std::string views = read_engine_source("/src/engine/ui/ui_views.h");

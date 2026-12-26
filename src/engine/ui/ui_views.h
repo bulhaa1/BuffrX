@@ -16,7 +16,7 @@
 #include "ui_live_math.h"
 #include "ui_store.h"
 
-#include "web_clip.h"
+#include "clip_picture.h"
 
 #include "ui_about_math.h"
 
@@ -45,7 +45,7 @@ public:
   virtual bool pinned() const = 0;
   virtual void set_pinned(bool pinned) = 0;
   // The clip the panel plays (web_clip.h): `file` plays in `rect` (client pixels of the panel) while `covered` is false.
-  virtual ClipPicture clip_picture(const std::string& file, const RECT& rect, bool covered) = 0;
+  virtual ClipPicture clip_picture(const std::string& file, const PixelRect& rect, bool covered) = 0;
   virtual void clip_picture_close() = 0;  // the page and its browser go away
 };
 

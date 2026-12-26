@@ -1,6 +1,5 @@
 // Settings: nine pages on a numbered spine. Each page shows the few choices a player
 // makes and keeps everything else behind one Advanced disclosure (AGENTS.md: depth never in the way).
-#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -31,6 +30,7 @@
 #include "ui_parts.h"
 #include "ui_sounds.h"
 #include "ui_icons.h"
+#include "../../shared/fs.h"
 
 namespace bx::ui {
 // A section caption: a name over a hairline (ui_live.cpp), shared with the panel's audio rack.
@@ -842,7 +842,7 @@ void refresh_audio_devices(ViewEnv& env) {
   UiStore& store = env.store;
   store.bridge_call("devices.list", audio_devices_request(true), [&panel, &store](bool ok, const Json& data, const std::string&) {
     panel.devices_loading = false;
-    panel.devices_at = GetTickCount();
+    panel.devices_at = tick_ms();
     if (ok) panel.devices = data;
     else store.toast(UiToast::error, "The device list did not load", "Close BuffrX and open it again, then try once more.");
   });

@@ -16,6 +16,8 @@ obs_sha256=c8d3a8f69a0f17970ac0a8f2a2462f1bc4dacd324f6da0c4b408d442d4798913
 
 [ -f "$prefix/lib/pkgconfig/libavcodec.pc" ] || bash "$root/tools/linux/build-libraries.sh" "$work" "$prefix"
 
+[ -d "$prefix/imgui" ] || bash "$root/tools/linux/build-interface.sh" "$work" "$prefix"
+
 echo "== libobs"
 archive="$work/obs-$obs_version.tar.gz"
 [ -f "$archive" ] || curl -fL --retry 3 --silent --show-error "$obs_url" -o "$archive"
@@ -39,5 +41,5 @@ missing=$(for file in "$prefix"/lib/*.so "$prefix"/lib/obs-modules/core/*.so "$p
 for module in linux-capture linux-pipewire linux-pulseaudio obs-ffmpeg obs-nvenc obs-qsv11 obs-x264 image-source obs-filters; do
   [ -f "$prefix/lib/obs-modules/core/$module.so" ] || { echo "$module was not built" >&2; exit 1; }
 done
-printf 'obs %s\nffmpeg 8.1.2\nx264 r3106\nsvt-av1 2.3.0\naom 3.13.1\nlibvpl 2.14.0\nnv-codec-headers 13.0.19.0\n' "$obs_version" > "$prefix/runtime-pin.txt"
+printf 'obs %s\nffmpeg 8.1.2\nx264 r3106\nsvt-av1 2.3.0\naom 3.13.1\nlibvpl 2.14.0\nnv-codec-headers 13.0.19.0\nsdl 3.4.22\nimgui 1.92.9b\njetbrains-mono 2.304\n' "$obs_version" > "$prefix/runtime-pin.txt"
 du -sh "$prefix"

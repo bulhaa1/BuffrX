@@ -49,7 +49,7 @@ jobs:
           cmake extra-cmake-modules libcurl4-openssl-dev libdrm-dev libegl-dev libgl-dev libglib2.0-dev libjansson-dev libopengl-dev
           libpci-dev libpipewire-0.3-dev libpulse-dev libsimde-dev libspeexdsp-dev libssl-dev libva-dev libwayland-dev libxrandr-dev
           libx11-xcb-dev libxcb-composite0-dev libxcb-randr0-dev libxcb-res0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev
-          libxcb-xinput-dev libxkbcommon-dev nasm ninja-build patchelf pkg-config uthash-dev uuid-dev zlib1g-dev
+          libxcb-xinput-dev libxcursor-dev libxi-dev libxkbcommon-dev libxss-dev nasm ninja-build patchelf pkg-config uthash-dev uuid-dev zlib1g-dev
           libegl-mesa0 libgl1-mesa-dri xauth xvfb
           dbus mesa-utils openbox pipewire pipewire-pulse pulseaudio-utils python3-gi wireplumber xdotool
       - id: cache
@@ -91,7 +91,7 @@ jobs:
           test "$(cat moving.txt)" -gt 60
       # The product itself, on a desktop nobody sees: it buffers, saves, records, takes a screenshot and hears one program.
       - run: bash tools/linux/headless-desktop.sh python3 tools/linux/engine_test.py runtime-linux "$RUNNER_TEMP/engine-test"
-      - if: failure()
+      - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: engine-test

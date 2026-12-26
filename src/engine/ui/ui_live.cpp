@@ -2,7 +2,6 @@
 // choose and save as a clip - and the recent actions under it. Every action is the protocol's own command (timeline.get,
 // timeline.thumbs, timeline.save, timeline.preview, timeline.open). Nothing is read while the panel is hidden, the session is
 // read every 2 s while it shows, and only a slot that came into view asks for a picture (ui_live_math.h).
-#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -17,6 +16,7 @@
 #include "ui_audio_math.h"
 #include "ui_parts.h"
 #include "ui_window_math.h"
+#include "../../shared/fs.h"
 
 namespace bx::ui {
 
@@ -89,7 +89,7 @@ void read_strip(ViewEnv& env) {
   // The panel's state, never `env`: the reply runs frames later.
   env.store.bridge_call("timeline.get", args, [&strip, listed](bool ok, const Json& data, const std::string&) {
     strip.reading = false;
-    strip.read_due = GetTickCount() + (ok ? 2000 : 4000);
+    strip.read_due = tick_ms() + (ok ? 2000 : 4000);
     if (!ok) {
       strip.list_next = true;  // the session was erased, most likely: find the next one
       return;
@@ -119,7 +119,7 @@ void read_strip(ViewEnv& env) {
     if (!current.empty() && current != id) {
       // A new session began: show it now, not at the next read, so the one that stopped is not on screen inside it.
       strip.list_next = true;
-      strip.read_due = GetTickCount();
+      strip.read_due = tick_ms();
     }
     strip.lo = data["available_start_ms"].as_int();
     strip.hi = data["available_end_ms"].as_int();
@@ -139,7 +139,7 @@ void ask_thumbs(ViewEnv& env, const std::vector<int64_t>& want) {
   if (strip.thumbs_reading || strip.saving || want.empty()) return;
   // 0 is "nothing pending": the signed compare alone would read a machine whose uptime is over 24.8 days
   // (GetTickCount past 2^31) as always waiting, and the strip would never ask for a picture at all.
-  if (strip.thumbs_retry != 0 && static_cast<int32_t>(GetTickCount() - strip.thumbs_retry) < 0) return;
+  if (strip.thumbs_retry != 0 && static_cast<int32_t>(tick_ms() - strip.thumbs_retry) < 0) return;
   Json times = Json::array();
   std::vector<int64_t> requested;
   int count = 0;
@@ -178,7 +178,7 @@ void ask_thumbs(ViewEnv& env, const std::vector<int64_t>& want) {
       if (asked == strip.asked.end() || asked->second <= 0) continue;
       if (whole_reply_empty || ++strip.missed[at] <= kThumbTries) --asked->second;
     }
-    strip.thumbs_retry = made.empty() ? GetTickCount() + 2000 : 0;
+    strip.thumbs_retry = made.empty() ? tick_ms() + 2000 : 0;
   });
 }
 
@@ -673,7 +673,7 @@ void refresh_live_devices(ViewEnv& env) {
   UiStore& store = env.store;
   store.bridge_call("devices.list", audio_devices_request(true), [&panel, &store](bool ok, const Json& data, const std::string&) {
     panel.devices_loading = false;
-    panel.devices_at = GetTickCount();
+    panel.devices_at = tick_ms();
     if (ok) panel.devices = data;
     else store.toast(UiToast::error, "The device list did not load", "Close BuffrX and open it again, then try once more.");
   });
@@ -682,7 +682,7 @@ void refresh_live_devices(ViewEnv& env) {
 // The list is read once and kept; a chip press re-reads it when it is older than five seconds, so a device plugged in a
 // moment ago is there.
 void refresh_live_devices_if_old(ViewEnv& env) {
-  if (env.panel.devices.is_null() || GetTickCount() - env.panel.devices_at > 5000) refresh_live_devices(env);
+  if (env.panel.devices.is_null() || tick_ms() - env.panel.devices_at > 5000) refresh_live_devices(env);
 }
 
 void ensure_live_devices(ViewEnv& env) {
@@ -692,7 +692,7 @@ void ensure_live_devices(ViewEnv& env) {
   UiStore& store = env.store;
   store.bridge_call("devices.list", Json::object(), [&panel, &store](bool ok, const Json& data, const std::string&) {
     panel.devices_loading = false;
-    panel.devices_at = GetTickCount();
+    panel.devices_at = tick_ms();
     if (ok) panel.devices = data;
     else store.toast(UiToast::error, "The device list did not load", "Close BuffrX and open it again, then try once more.");
   });

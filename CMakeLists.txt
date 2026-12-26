@@ -58,7 +58,7 @@ if(WIN32)
   list(APPEND BUFFRX_PLATFORM_SOURCES src/engine/platform.cpp)
   # The engine only: the tests are built without libobs and FFmpeg.
   set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image hook_files machine_facts media_card pad_reader play_sound
-    process_audio_worker rec_mark sleep_patch toast)
+    process_audio_worker program_icon rec_mark sleep_patch toast)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/win/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
 else()
@@ -66,11 +66,30 @@ else()
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
   set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image hook_files machine_facts media_card pad_reader play_sound
-    process_audio_worker rec_mark sleep_patch toast
+    process_audio_worker program_icon rec_mark sleep_patch toast
     desktop desktop_bus graphics_display hotkeys picked_screens platform_window pulse pulse_streams tray ui_host)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
 endif()
+
+# ---------------------------------------------------------------- interface sources
+# The screens, the same on every system; the window they are drawn in is the system's.
+set(BUFFRX_UI_SOURCES
+  src/engine/ui/ui_audio_diagram.cpp
+  src/engine/ui/ui_bridge.cpp
+  src/engine/ui/ui_icons.cpp
+  src/engine/ui/ui_images.cpp
+  src/engine/ui/ui_live.cpp
+  src/engine/ui/ui_panel.cpp
+  src/engine/ui/ui_parts.cpp
+  src/engine/ui/ui_settings.cpp
+  src/engine/ui/ui_sounds.cpp
+  src/engine/ui/ui_store.cpp
+  src/engine/ui/ui_theme.cpp
+  src/engine/ui/ui_tray.cpp
+  src/engine/ui/ui_widgets.cpp
+  src/engine/ui/ui_core.cpp
+)
 
 # ---------------------------------------------------------------- engine sources
 # Every system's engine is these files; the window and the panel are added below, by the system that has them.
@@ -170,21 +189,9 @@ target_link_libraries(buffrx-imgui PUBLIC d3d11 dxgi dcomp d3dcompiler dwmapi im
 add_executable(buffrx-engine
   ${BUFFRX_ENGINE_SOURCES}
   src/engine/engine.rc
-  src/engine/ui/ui_bridge.cpp
+  ${BUFFRX_UI_SOURCES}
   src/engine/ui/ui_host.cpp
   src/engine/ui/web_clip.cpp
-  src/engine/ui/ui_icons.cpp
-  src/engine/ui/ui_images.cpp
-  src/engine/ui/ui_panel.cpp
-  src/engine/ui/ui_live.cpp
-  src/engine/ui/ui_parts.cpp
-  src/engine/ui/ui_audio_diagram.cpp
-  src/engine/ui/ui_settings.cpp
-  src/engine/ui/ui_sounds.cpp
-  src/engine/ui/ui_store.cpp
-  src/engine/ui/ui_theme.cpp
-  src/engine/ui/ui_tray.cpp
-  src/engine/ui/ui_widgets.cpp
 )
 
 target_include_directories(buffrx-engine PRIVATE
@@ -392,14 +399,29 @@ if(BUFFRX_LINUX_RUNTIME)
     RUNTIME_OUTPUT_DIRECTORY "${BUFFRX_LINUX_RUNTIME}/bin"
     BUILD_RPATH "${BUFFRX_LINUX_RUNTIME}/lib")
 
-  # The engine itself, without its window: a client on the pipe and the command line drive it.
+  # Dear ImGui and SDL3 (static), both pinned by tools/linux/build-interface.sh.
+  find_package(SDL3 REQUIRED CONFIG COMPONENTS SDL3-static PATHS "${BUFFRX_LINUX_RUNTIME}" NO_DEFAULT_PATH)
+  set(BUFFRX_IMGUI_ROOT "${BUFFRX_LINUX_RUNTIME}/imgui")
+  add_library(buffrx-imgui STATIC
+    ${BUFFRX_IMGUI_ROOT}/imgui.cpp
+    ${BUFFRX_IMGUI_ROOT}/imgui_draw.cpp
+    ${BUFFRX_IMGUI_ROOT}/imgui_tables.cpp
+    ${BUFFRX_IMGUI_ROOT}/imgui_widgets.cpp
+    ${BUFFRX_IMGUI_ROOT}/backends/imgui_impl_sdl3.cpp
+    ${BUFFRX_IMGUI_ROOT}/backends/imgui_impl_sdlrenderer3.cpp
+    ${BUFFRX_IMGUI_ROOT}/misc/cpp/imgui_stdlib.cpp)
+  target_include_directories(buffrx-imgui SYSTEM PUBLIC "${BUFFRX_IMGUI_ROOT}")
+  target_compile_options(buffrx-imgui PRIVATE -w)
+  target_link_libraries(buffrx-imgui PUBLIC SDL3::SDL3-static)
+
+  # The engine itself.
   pkg_check_modules(BUFFRX_DESKTOP REQUIRED IMPORTED_TARGET gio-unix-2.0 libpulse libpulse-simple libva x11 xrandr wayland-client)
-  add_executable(buffrx-engine ${BUFFRX_ENGINE_SOURCES})
+  add_executable(buffrx-engine ${BUFFRX_ENGINE_SOURCES} ${BUFFRX_UI_SOURCES})
   target_include_directories(buffrx-engine PRIVATE "${CMAKE_SOURCE_DIR}/src")
   target_include_directories(buffrx-engine SYSTEM PRIVATE "${BUFFRX_LINUX_RUNTIME}/include/obs" "${BUFFRX_LINUX_RUNTIME}/include")
   target_compile_definitions(buffrx-engine PRIVATE BUFFRX_ENGINE=1)
   target_link_directories(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib")
-  target_link_libraries(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib/libobs.so" avformat avcodec avutil swscale avfilter
+  target_link_libraries(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib/libobs.so" buffrx-imgui avformat avcodec avutil swscale avfilter
     PkgConfig::BUFFRX_DESKTOP PkgConfig::BUFFRX_X11 CURL::libcurl OpenSSL::Crypto Threads::Threads)
   set_target_properties(buffrx-engine PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${BUFFRX_LINUX_RUNTIME}/bin"

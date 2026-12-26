@@ -1,6 +1,5 @@
 #include "ui_widgets.h"
 
-#include <windows.h>
 
 #include <algorithm>
 #include <array>
@@ -12,6 +11,7 @@
 #include "ui_anim.h"
 #include "ui_format.h"
 #include "ui_icons.h"
+#include "../../shared/fs.h"
 
 namespace bx::ui {
 namespace {
@@ -1494,7 +1494,7 @@ void draw_toasts(UiStore& store, ImVec2 anchor, float width) {
     ImGui::PushID(toast.id);
     const float arrived = appear(ImGui::GetID("in"), kDurBase);
     ImGui::PopID();
-    const float leaving = std::clamp(static_cast<float>(static_cast<int32_t>(toast.until_ms - GetTickCount())) / 250.0f, 0.0f, 1.0f);
+    const float leaving = std::clamp(static_cast<float>(static_cast<int32_t>(toast.until_ms - tick_ms())) / 250.0f, 0.0f, 1.0f);
     if (leaving < 1.0f) anim_touch();
     const int toast_vertices = draw->VtxBuffer.Size;
     ImVec2 min = ImGui::GetCursorScreenPos();

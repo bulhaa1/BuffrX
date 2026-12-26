@@ -11,10 +11,9 @@
 #include <string>
 #include <vector>
 
-namespace bx::ui {
+#include "clip_picture.h"
 
-// What the picture shows now: nothing, the page still starting, the clip playing, or the page could not play it.
-enum class ClipPicture { off, loading, playing, failed };
+namespace bx::ui {
 
 class WebClip {
 public:

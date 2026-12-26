@@ -2,7 +2,6 @@
 // right) over one status strip, Settings in the same window, the screenshot preview. Every area is a
 // pane on the ground, with the gaps between them showing; the buffer's pane holds the focus border.
 // The quick panel is the tray panel: there is one small interface, not two.
-#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -2108,8 +2107,8 @@ void lightbox(ViewEnv& env) {
   if (item.clip) {
     // A clip is the page's own picture: a WebView2 child of this window, placed on this rectangle, so nothing is drawn over it.
     // A sheet over the picture hides it; a file the page cannot play says so here, with the screenshot's own way out.
-    const RECT place{static_cast<LONG>(area_min.x + 1), static_cast<LONG>(area_min.y + 1), static_cast<LONG>(area_min.x + area_size.x - 1),
-                     static_cast<LONG>(area_min.y + area_size.y - 1)};
+    const PixelRect place{static_cast<int>(area_min.x + 1), static_cast<int>(area_min.y + 1), static_cast<int>(area_min.x + area_size.x - 1),
+                     static_cast<int>(area_min.y + area_size.y - 1)};
     // A sheet or a popup that the panel draws over the picture (keys_free counts the preview itself, so it is not used here).
     const bool sheet_up = panel.share_open || panel.rename_open || panel.remove_open || panel.buffer_stop_open || panel.recorder_open ||
                           panel.keys_open || !panel.recording.empty() || !panel.link_offer.empty() ||

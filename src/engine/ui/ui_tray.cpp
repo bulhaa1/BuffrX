@@ -4,7 +4,6 @@
 // which keys do what. One window with a 2 px accent frame, as a focused window has on a tiling desktop. The window is moved by its
 // header and sized from its edges, about 30% either side of the size it opens at (ui_window_math.h); everything here lays out from
 // the width and height it is given.
-#include <windows.h>
 
 #include <algorithm>
 #include <ctime>

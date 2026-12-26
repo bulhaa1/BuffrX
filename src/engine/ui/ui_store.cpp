@@ -1,6 +1,5 @@
 #include "ui_store.h"
 
-#include <windows.h>
 
 #include <algorithm>
 
@@ -21,7 +20,7 @@ void UiStore::load() {
     loading_ = false;
     if (!ok) {
       connected = false;
-      retry_due_ = GetTickCount() + 2000;  // the engine may still be starting
+      retry_due_ = tick_ms() + 2000;  // the engine may still be starting
       return;
     }
     hello = data;
@@ -80,7 +79,7 @@ void UiStore::handle_event(const std::string& name, const Json& data) {
     connected = true;
   } else if (name == "clip.saved" || name == "screenshot.saved") {
     newest = data["file"].as_string();
-    newest_at = GetTickCount();
+    newest_at = tick_ms();
     ++pulse;
     pulse_at = newest_at;
     // The panel says so itself: the engine's card is drawn over the desktop and is skipped while a
@@ -264,13 +263,13 @@ void UiStore::adopt_config(const Json& data) {
 
 void UiStore::refresh_library(uint32_t delay_ms) {
   library_pending_ = true;
-  library_due_ = GetTickCount() + delay_ms;
+  library_due_ = tick_ms() + delay_ms;
 }
 
 void UiStore::refresh_sessions(uint32_t delay_ms) {
   if (sessions_pending_) return;  // one read in flight; the tab asks again on the next frame
   sessions_pending_ = true;
-  sessions_due_ = GetTickCount() + delay_ms;
+  sessions_due_ = tick_ms() + delay_ms;
 }
 
 void UiStore::refresh_poster(const std::string& id) {
@@ -286,7 +285,7 @@ void UiStore::refresh_poster(const std::string& id) {
 
 void UiStore::refresh_hotkeys(uint32_t delay_ms) {
   hotkeys_pending_ = true;
-  hotkeys_due_ = GetTickCount() + delay_ms;
+  hotkeys_due_ = tick_ms() + delay_ms;
 }
 
 void UiStore::refresh_profiles() {
@@ -365,7 +364,7 @@ void UiStore::attempt_once_as(const std::string& command, const std::string& key
                               std::function<void(const Json&)> on_ok) {
   // Once per key, for the whole session. A card that is still asking sixty times a second gets one
   // command; when the reply arrives the item carries its thumbnail and the question stops.
-  const uint32_t now = GetTickCount();
+  const uint32_t now = tick_ms();
   const auto retry = asked_retry.find(key);
   if (retry != asked_retry.end()) {
     if (static_cast<int32_t>(now - retry->second) < 0) return;
@@ -391,7 +390,7 @@ void UiStore::attempt_once_as(const std::string& command, const std::string& key
     const bool busy = why.find("busy") != std::string::npos;
     const uint32_t cap = busy ? 30000u : 600000u;
     const uint32_t delay = std::min<uint32_t>(cap, 2000u << std::min<uint32_t>(failures - 1, busy ? 4 : 9));
-    asked_retry[key] = GetTickCount() + delay;
+    asked_retry[key] = tick_ms() + delay;
     dirty = true;
   });
 }
@@ -402,7 +401,7 @@ void UiStore::toast(UiToast::Kind kind, const std::string& title, const std::str
   item.kind = kind;
   item.title = title;
   item.detail = detail;
-  item.until_ms = GetTickCount() + (kind == UiToast::error ? 7000 : 4000);
+  item.until_ms = tick_ms() + (kind == UiToast::error ? 7000 : 4000);
   toasts.push_back(item);
   while (toasts.size() > 4) toasts.pop_front();
   dirty = true;

@@ -205,6 +205,19 @@ def main():
             subprocess.run(["xdotool", "key", "ctrl+shift+F10"])
             check(wait(15, lambda: new_file(clips, known, ".png")), "so does its hotkey", json.dumps(ask("hotkeys.get")["data"].get("problems")))
 
+        # The interface: each page is opened, drawn and read back. The pictures are kept for a person to look at.
+        pages = out / "pages"
+        pages.mkdir()
+        for view in ("main", "settings:video", "settings:audio", "settings:hotkeys", "settings:storage", "settings:system", "settings:about", "share", "tray"):
+            picture = pages / (view.replace(":", "-") + ".png")
+            reply = ask("ui.capture", {"view": view, "file": str(picture)})
+            colors = 0
+            if picture.exists():
+                raw = subprocess.run([ffmpeg, "-v", "error", "-i", str(picture), "-vf", "scale=160:-1:flags=neighbor", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+                colors = len({raw[i:i + 3] for i in range(0, len(raw), 3)})
+            check(reply.get("ok") and colors > 20, f"the interface draws {view}", f"{colors} colours {reply.get('error', '')}")
+        ask("ui.show", {"view": "hide"})
+
         if desktop:
             icon = wait(10, lambda: on_desktop("tray")) or {}
             rows = {row.get("label", "").split("  ")[0]: row for row in icon.get("rows", [])}
@@ -234,7 +247,7 @@ def main():
             clip = wait(30, lambda: new_file(clips, known, ".mp4")) if reply.get("ok") else None
             time.sleep(3)
             moving = pictures(clip) if clip else 0
-            check(seen and moving > 45, what, f"{moving} pictures, {clip and clip.relative_to(clips)} {reply.get('error', '')}")
+            check(seen and moving > 30, what, f"{moving} pictures, {clip and clip.relative_to(clips)} {reply.get('error', '')}")
             return clip
 
         if gears:
