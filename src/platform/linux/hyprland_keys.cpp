@@ -18,11 +18,6 @@
 namespace bx {
 namespace {
 
-std::string environment(const char* name) {
-  char value[256] = {0};
-  return read_env(name, value, sizeof(value)) > 0 ? value : std::string();
-}
-
 int connect_to(const std::string& path) {
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
@@ -39,23 +34,15 @@ int connect_to(const std::string& path) {
 }
 
 std::string ask(const std::string& folder, const std::string& request) {
-  const int to = connect_to(folder + "/.socket.sock");
-  if (to < 0) return "no answer";
   std::string answer;
-  if (send(to, request.data(), request.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(request.size())) {
-    char part[1024];
-    for (ssize_t got; (got = read(to, part, sizeof(part))) > 0 && answer.size() < 65536;) answer.append(part, static_cast<size_t>(got));
-  }
-  close(to);
-  while (!answer.empty() && (answer.back() == '\n' || answer.back() == ' ')) answer.pop_back();
-  return answer;
+  return hyprland_request(folder, request, 1000, answer) ? answer : std::string("no answer");
 }
 
 }  // namespace
 
-bool HyprlandKeys::here() { return !environment("HYPRLAND_INSTANCE_SIGNATURE").empty() && !environment("XDG_RUNTIME_DIR").empty(); }
+bool HyprlandKeys::here() { return !hyprland_folder().empty(); }
 
-HyprlandKeys::HyprlandKeys() : folder_(environment("XDG_RUNTIME_DIR") + "/hypr/" + environment("HYPRLAND_INSTANCE_SIGNATURE")) {
+HyprlandKeys::HyprlandKeys() : folder_(hyprland_folder()) {
   wake_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   thread_ = std::thread([this] { run(); });
 }

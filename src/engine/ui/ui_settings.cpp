@@ -13,6 +13,8 @@
 #include <utility>
 
 #include "imgui_internal.h"
+#include "../platform.h"
+#include "../../platform/linux/game_layer.h"
 #include "../update_math.h"
 #include "../update_policy.h"
 #include "../../version.h"
@@ -558,6 +560,24 @@ void capture_section(ViewEnv& env) {
   // that a person could not see it. Ours are shown read-only because deleting one only brings it back
   // at the next launch - the engine's list is the authority, not this page.
   begin_section("##games", "Games");
+#ifndef _WIN32
+  // Linux game layer: off until asked; the engine installs or removes its files when this switches.
+  begin_row("Record games directly", "Start a game with buffrx-game. In Steam: buffrx-game %command%", 0, px(28));
+  {
+    const char* home_env = std::getenv("HOME");
+    const char* path_env = std::getenv("PATH");
+    if (button("Copy##game_layer_copy", Variant::normal, "copy", false, 0, 28)) {
+      if (!copy_text_to_clipboard(game_layer_copy_command(home_env ? home_env : "", path_env ? path_env : ""))) {
+        env.store.toast(UiToast::error, "Command not copied", "The clipboard could not be set");
+      }
+    }
+    tooltip("Some anti-cheat software may object.");
+    ImGui::SameLine(0, px(8));
+    const bool on = config["game_layer"].as_bool();
+    if (toggle("##game_layer", on)) set(env, "game_layer", Json(!on));
+  }
+  end_row();
+#endif
   {
     const Json& included = config["game_inclusions"];
     const Json& inclusion_labels = config["game_inclusion_labels"];
@@ -2501,7 +2521,14 @@ void encoder_section(ViewEnv& env) {
     begin_row("Encoder", state, pal().faint);
   }
   {
-    const char* encoders[5] = {"auto", "nvenc", "amf", "qsv", "software"};  // the engine's vendor names
+    // The engine's vendor names. AMD's own runtime is a Windows one: on Linux its cards encode through VA-API.
+#ifdef _WIN32
+    const char* encoders[5] = {"auto", "nvenc", "amf", "qsv", "software"};
+    const char* second = "AMD AMF";
+#else
+    const char* encoders[5] = {"auto", "nvenc", "vaapi", "qsv", "software"};
+    const char* second = "VA-API (AMD, Intel)";
+#endif
     int selected = 0;
     for (int i = 0; i < 5; ++i) {
       if (config["encoder"].as_string("auto") == encoders[i]) selected = i;
@@ -2517,7 +2544,7 @@ void encoder_section(ViewEnv& env) {
         missing[static_cast<size_t>(i)] = !present && i != selected;
       }
     }
-    if (select("##encoderchoice", {"Automatic", "NVIDIA NVENC", "AMD AMF", "Intel Quick Sync", "CPU (x264)"}, selected, 260, false,
+    if (select("##encoderchoice", {"Automatic", "NVIDIA NVENC", second, "Intel Quick Sync", "CPU (x264)"}, selected, 260, false,
                {}, false, {}, false, missing)) {
       set(env, "encoder", Json(encoders[selected]));
       panel.encoder = Json();
@@ -2540,7 +2567,7 @@ void encoder_section(ViewEnv& env) {
   begin_section("##encoderadv", "Advanced");
   ensure_encoder_properties(env);
   const std::string mode = config["encoder_mode"].as_string("auto");
-  {
+  if (panel.encoder["family"].as_string() != "vaapi") {  // it has no speed to set
       const char* modes[5] = {"auto", "fast", "balanced", "quality", "custom"};
       int selected = 0;
       for (int i = 0; i < 5; ++i) {
@@ -4015,6 +4042,11 @@ void about_section(ViewEnv& env) {
   // The update line, on one row: what it says, then the check and the restart.
   const float check_w = 144, restart_w = 150, gap = px(8), row_y = bar_y + (px(kAboutBar) - px(32)) / 2;
   const float restart_x = origin.x + width - pad - px(restart_w), check_x = restart_x - gap - px(check_w);
+  bool offer_page = false;
+#ifndef _WIN32
+  // A package the updater only notices cannot install itself: its button opens the release page.
+  offer_page = state == "manual" && newer;
+#endif
   draw->AddRectFilled(ImVec2(right + pad, bar_y + px(kAboutBar) / 2 - px(4)), ImVec2(right + pad + px(8), bar_y + px(kAboutBar) / 2 + px(4)),
                       ImGui::GetColorU32(dot));
   const float words_x = right + pad + px(16);
@@ -4026,6 +4058,8 @@ void about_section(ViewEnv& env) {
   if (ready) {
     const bool recording = env.store.status["recording"].as_bool();
     if (button("Restart to update##update_restart_row", Variant::primary, "refresh", recording, check_w, 32)) env.shell.install_update();
+  } else if (offer_page) {
+    if (button("Release page##update_release_row", Variant::primary, "external", false, check_w, 32)) about_open(env, kReleasesUrl);
   } else if (button(panel.update_checking ? "Checking\xE2\x80\xA6##check" : "Check updates##check", Variant::normal, "refresh",
                     panel.update_checking, check_w, 32)) {
     env.shell.check_update(true);

@@ -88,6 +88,9 @@ static std::string source_root() {
 #include "../src/platform/linux/clipboard_offer.h"
 #include "../src/platform/linux/desktop_entry.h"
 #include "../src/platform/linux/key_names.h"
+#include "../src/platform/linux/idle_watch.h"
+#include "../src/platform/linux/wayland_windows.h"
+#include "../src/platform/linux/game_layer.h"
 #include "../src/platform/linux/pad_events.h"
 #include "../src/engine/game_only.h"
 #include "../src/engine/idle_policy.h"
@@ -176,6 +179,7 @@ static std::string source_root() {
 #include "../src/engine/ui/ui_about_math.h"
 #include "../src/engine/ui/ui_anim_math.h"
 #include "../src/engine/ui/ui_frame_stats.h"
+#include "../src/platform/linux/clip_player_math.h"
 #include "../src/engine/ui/ui_icons.h"
 #include "../src/engine/ui/ui_link_math.h"
 #include "../src/engine/ui/ui_live_math.h"
@@ -2317,6 +2321,23 @@ void test_gamepad_chords() {
             !bx::pad_chords_conflict(*shot, *panel) && !bx::pad_chords_conflict(*record, *save) &&
             !bx::pad_chords_conflict(*record, *shot) && !bx::pad_chords_conflict(*record, *panel),
         "no shipped controller chord overlaps another");
+}
+
+// When the person was last at the keyboard or mouse, from the Linux idle notifications (platform/linux/idle_watch.h).
+void test_idle_watch() {
+  std::printf("idle watch\n");
+  check(bx::idle_notify_request_opcode(1) == 1 && bx::idle_notify_request_opcode(2) == 2,
+        "an older compositor gets get_idle_notification, a version 2 one counts input alone");
+  check(bx::idle_notification_input(true, 100000, 15000, 120000) == 85000,
+        "an idled event puts the last input one timeout before it, not at the time it arrived");
+  check(bx::idle_notification_input(false, 100000, 15000, 120000) == 120000,
+        "while not idle, input happened within the timeout and is never treated as long ago");
+  check(bx::idle_notification_input(true, 10000, 15000, 20000) == static_cast<uint32_t>(10000u - 15000u),
+        "the last input tick wraps with the tick clock");
+  check(bx::idle_input_from_age(1000000, 400000) == 600000, "X11 and GNOME report how long ago the last input was");
+  check(bx::idle_input_from_age(1000, 5000) == 0, "an idle time longer than the uptime never goes before zero");
+  check(bx::idle_input_from_age(5000000000ull, 1000000) == static_cast<uint32_t>(4999000000ull),
+        "the age keeps the low half of the tick clock after the uptime wraps");
 }
 
 void test_pad_nav() {
@@ -4661,6 +4682,23 @@ void test_encoder_candidates() {
   check(bx::encoder_candidates(obs_ids, "hevc", "auto", "nvidia") ==
             std::vector<std::string>{"obs_nvenc_hevc_tex", "h265_fallback_amf", "h265_texture_amf", "obs_qsv11_hevc"},
         "on an NVIDIA render card NVENC stays first and AMD's fallback comes before its texture twin");
+  // Linux: AMD's cards encode through VA-API, Intel's through either, and OBS names it ffmpeg_vaapi.
+  const std::vector<std::string> linux_ids{"obs_x264", "ffmpeg_svt_av1", "ffmpeg_vaapi", "ffmpeg_vaapi_tex", "av1_ffmpeg_vaapi", "av1_ffmpeg_vaapi_tex",
+                                           "hevc_ffmpeg_vaapi", "hevc_ffmpeg_vaapi_tex", "obs_qsv11_v2", "obs_qsv11_soft_v2"};
+  check(bx::encoder_candidates(linux_ids, "h264", "auto", "amd") ==
+            std::vector<std::string>{"ffmpeg_vaapi_tex", "ffmpeg_vaapi", "obs_qsv11_v2", "obs_qsv11_soft_v2", "obs_x264"},
+        "an AMD card on Linux encodes H.264 through VA-API before anything else");
+  check(bx::encoder_candidates(linux_ids, "av1", "vaapi", "amd") == std::vector<std::string>{"av1_ffmpeg_vaapi_tex", "av1_ffmpeg_vaapi"},
+        "VA-API AV1 is the card's, not a software encoder's");
+  check(bx::encoder_candidates(linux_ids, "h264", "auto", "intel").front() == "obs_qsv11_v2" &&
+            bx::encoder_candidates(linux_ids, "h264", "auto", "intel")[2] == "ffmpeg_vaapi_tex" &&
+            bx::encoder_candidates({"obs_x264", "ffmpeg_vaapi", "ffmpeg_vaapi_tex"}, "h264", "auto", "intel").front() == "ffmpeg_vaapi_tex",
+        "an Intel card uses Quick Sync, and VA-API where the driver has none");
+  check(bx::encoder_candidates(linux_ids, "hevc", "auto", "nvidia").front() == "hevc_ffmpeg_vaapi",
+        "another vendor's card gets its pictures through system memory");
+  check(buffrx::encoder_vendor_of("hevc_ffmpeg_vaapi_tex") == "vaapi" && buffrx::encoder_is_system_memory("ffmpeg_vaapi") &&
+            !buffrx::encoder_is_system_memory("ffmpeg_vaapi_tex") && bx::encoder_family("av1_ffmpeg_vaapi_tex") == bx::EncoderFamily::Vaapi,
+        "the ladder and the settings know the VA-API encoders");
   check(bx::encoder_candidates(obs_ids, "hevc", "amf", "intel") ==
             std::vector<std::string>{"h265_fallback_amf", "h265_texture_amf"},
         "an explicit AMD choice on an Intel render card still tries the fallback variant first");
@@ -5077,6 +5115,153 @@ void test_capture_enum() {
     UnregisterClassA("BuffrXTestCls", GetModuleHandleA(nullptr));
   }
 #endif
+}
+
+void test_wayland_windows() {
+  std::printf("wayland window answers\n");
+
+  const uintptr_t game_id = bx::wayland_window_id(0x557b0d6cb600ull);
+  check(bx::is_wayland_window_id(game_id), "a Wayland window id has the high bit set");
+  check(!bx::is_wayland_window_id(0x557b0d6cu), "a 32-bit X11 window id is never a Wayland id");
+  check(game_id != bx::wayland_window_id(0x557b0d6cb700ull), "two Hyprland addresses make different ids");
+  check((bx::wayland_window_id(0x8000000000001234ull) & ~bx::kWaylandWindowBit) == 0x1234,
+        "only the high bit separates a Wayland id from its token");
+
+  const std::vector<std::pair<int, std::string>> monitors = {{0, "eDP-1"}, {1, "HDMI-A-1"}};
+  const char* clients = R"([
+    {"address":"0x557b0d6cb600","title":"Game: Test","class":"game-app","pid":4242,"at":[10,20],"size":[1280,720],
+     "monitor":1,"xwayland":false,"hidden":false,"mapped":true,"fullscreen":2},
+    {"address":"0x557b0d6cb700","title":"X Window","class":"xapp","pid":7,"at":[0,0],"size":[100,100],
+     "monitor":0,"xwayland":true,"hidden":false,"mapped":true,"fullscreen":0},
+    {"address":"0x557b0d6cb800","title":"Small","class":"term","pid":9,"at":[3,4],"size":[800,600],
+     "monitor":0,"xwayland":false,"hidden":true,"mapped":false,"fullscreen":3}
+  ])";
+  const std::vector<bx::WaylandWindow> list = bx::parse_hyprland_clients(clients, monitors);
+  check(list.size() == 3, "every Hyprland client with an address is read");
+  if (list.size() == 3) {
+    check(list[0].id == game_id && list[0].title == "Game: Test" && list[0].app_id == "game-app",
+          "title, class and address are read");
+    check(list[0].pid == 4242 && list[0].fullscreen && !list[0].maximized && !list[0].minimized,
+          "pid and the fullscreen flag are read");
+    check(list[0].x == 10 && list[0].y == 20 && list[0].width == 1280 && list[0].height == 720,
+          "position and size are read");
+    check(list[0].monitor == "HDMI-A-1", "the monitor number is named from the monitor list");
+    check(list[1].xwayland, "the xwayland flag is read");
+    check(list[2].minimized && list[2].maximized && list[2].fullscreen,
+          "hidden or unmapped is minimized, and fullscreen 3 is both fullscreen and maximized");
+  }
+  check(bx::parse_hyprland_clients("not json", monitors).empty(), "broken JSON reads as no windows");
+  check(bx::parse_hyprland_clients("[{\"title\":\"no address\"}]", monitors).empty(), "a client without an address is skipped");
+
+  bx::WaylandWindow front;
+  const char* active = R"({"address":"0x557b0d6cb600","title":"Game: Test","class":"game-app","pid":4242,
+    "at":[10,20],"size":[1280,720],"monitor":1,"xwayland":false,"hidden":false,"mapped":true,"fullscreen":2})";
+  check(bx::parse_hyprland_active(active, monitors, front), "Hyprland's active window is read");
+  check(front.id == game_id && front.title == "Game: Test" && front.monitor == "HDMI-A-1",
+        "the active window carries its id, title and monitor");
+  check(!bx::parse_hyprland_active("{}", monitors, front), "an empty activewindow answer is no window");
+
+  std::vector<bx::AutoProcessNode> processes;
+  processes.push_back({100, 1, "game", 0});
+  processes.push_back({200, 1, "firefox", 0});
+  processes.push_back({300, 1, "nautilus", 0});
+  check(bx::wayland_app_pid("game", processes) == 100, "an app id equal to a program name finds its process");
+  check(bx::wayland_app_pid("GAME", processes) == 100, "the app id match ignores case");
+  check(bx::wayland_app_pid("org.gnome.Nautilus", processes) == 300, "the last part of a reversed-domain id finds the program");
+  check(bx::wayland_app_pid("com.example.Game", processes) == 100, "a reversed-domain game id finds its program");
+  uint32_t pid = 99;
+  check(bx::wayland_app_program("not-running", processes, &pid) == "not-running" && pid == 0,
+        "an unmatched app id is its own program name with no process id");
+  check(bx::wayland_app_program("org.gnome.Nautilus", processes, &pid) == "nautilus" && pid == 300,
+        "a matched app id takes the process name and process id");
+  std::vector<bx::AutoProcessNode> both;
+  both.push_back({1, 0, "com.example.app", 0});
+  both.push_back({2, 0, "app", 0});
+  check(bx::wayland_app_pid("com.example.app", both) == 1, "an exact app id match wins over the last domain part");
+}
+
+void test_game_layer() {
+  std::printf("game layer\n");
+  const std::string dir = "/home/player/.local/share/buffrx/game";
+  const std::string manifest = bx::game_layer_manifest_text(dir);
+  check(manifest.find("\"name\": \"VK_LAYER_BUFFRX_game_capture\"") != std::string::npos, "the layer manifest names our layer");
+  check(manifest.find("\"library_path\": \"" + dir + "/libbuffrx_game_vk.so\"") != std::string::npos,
+        "the manifest points at the copied Vulkan layer library");
+  check(manifest.find("\"enable_environment\": {\n            \"BUFFRX_GAME\": \"1\"") != std::string::npos &&
+            manifest.find("\"disable_environment\": {\n            \"BUFFRX_GAME_OFF\": \"1\"") != std::string::npos,
+        "the layer is inert unless BUFFRX_GAME=1 and can be turned off with BUFFRX_GAME_OFF");
+  check(manifest.find("OBS_VKCAPTURE") == std::string::npos && manifest.find("VK_LAYER_OBS") == std::string::npos,
+        "no OBS layer name or switch is left in the manifest");
+  check(bx::game_layer_manifest_text("/tmp/quote\"dir").find("quote\\\"dir") != std::string::npos,
+        "a path with a quote is escaped in the manifest");
+
+  const std::string script = bx::game_layer_script_text(dir);
+  check(script.rfind("#!/bin/sh\n", 0) == 0, "the launcher is a shell script");
+  check(script.find("gl_lib='" + dir + "/libbuffrx_game_gl.so'") != std::string::npos, "the launcher knows its GL preload library");
+  check(script.find("LD_PRELOAD=\"$gl_lib:$LD_PRELOAD\"") != std::string::npos && script.find("export BUFFRX_GAME=1") != std::string::npos &&
+            script.find("exec \"$@\"") != std::string::npos,
+        "the launcher prepends GL to LD_PRELOAD, sets BUFFRX_GAME=1 and execs its arguments");
+  check(bx::game_layer_script_text("/tmp/a b's").find("'/tmp/a b'\\''s/libbuffrx_game_gl.so'") != std::string::npos,
+        "a path with a space or apostrophe is safely quoted in the script");
+
+  check(bx::game_layer_path_has_local_bin("/home/player", "/usr/bin:/home/player/.local/bin:/bin"),
+        "PATH containing ~/.local/bin is found");
+  check(!bx::game_layer_path_has_local_bin("/home/player", "/usr/bin:/home/player/.local/bin2:/bin"),
+        "a longer folder name is not ~/.local/bin");
+  check(bx::game_layer_path_has_local_bin("/home/player/", "/usr/bin/:/home/player/.local/bin/"),
+        "trailing slashes on HOME or a PATH entry do not hide the folder");
+  check(bx::game_layer_copy_command("/home/player", "/usr/bin:/home/player/.local/bin") == "buffrx-game %command%",
+        "with ~/.local/bin in PATH the copied command uses the plain name");
+  check(bx::game_layer_copy_command("/home/player", "/usr/bin:/bin") == "/home/player/.local/bin/buffrx-game %command%",
+        "without ~/.local/bin in PATH the copied command uses the full path");
+  check(bx::game_layer_copy_command("", "/usr/bin") == "buffrx-game %command%", "with no HOME the plain command is copied");
+
+  std::vector<bx::GameClient> clients;
+  bx::GameClient older;
+  older.pid = 10;
+  older.connected = 1;
+  older.frames = 3;
+  older.exe = "game.exe";
+  bx::GameClient quiet;
+  quiet.pid = 20;
+  quiet.connected = 2;
+  quiet.exe = "other.exe";
+  clients = {older, quiet};
+  const bx::GameClient* picked = bx::game_layer_pick_foreground(clients);
+  check(picked && picked->pid == 10, "a delivering game outranks a newer client that delivered no frame yet");
+  bx::GameClient newer = older;
+  newer.pid = 30;
+  newer.connected = 3;
+  newer.exe = "new.exe";
+  clients.push_back(newer);
+  picked = bx::game_layer_pick_foreground(clients);
+  check(picked && picked->pid == 30, "the newest delivering game is in front");
+  bx::GameClient idle1 = quiet;
+  idle1.pid = 40;
+  idle1.connected = 4;
+  bx::GameClient idle2 = quiet;
+  idle2.pid = 50;
+  idle2.connected = 5;
+  clients = {idle1, idle2};
+  picked = bx::game_layer_pick_foreground(clients);
+  check(picked && picked->pid == 50, "before any frame arrives the newest connected game is in front");
+  check(bx::game_layer_exe_connected(clients, "OTHER.EXE") && !bx::game_layer_exe_connected(clients, "missing.exe") &&
+            !bx::game_layer_exe_connected(clients, ""),
+        "a target executable finds its connected client without case and an empty name finds none");
+  const uintptr_t handle = bx::game_layer_window_handle(7);
+  check(bx::game_layer_is_window_handle(handle) && !bx::game_layer_is_window_handle(42) &&
+            bx::game_layer_window_connected(handle) == 7 && bx::game_layer_client_by_connected(clients, 4) == &clients[0],
+        "a synthetic game window handle carries the client connection and no X11 id matches it");
+#ifndef _WIN32
+  check(bx::game_layer_clients().empty(), "the tests have no loaded game module and list no clients");
+#endif
+
+  bx::Config config;
+  check(!config.game_layer, "the game layer setting is off by default");
+  bx::Json patch = bx::Json::object();
+  patch.set("game_layer", bx::Json(true));
+  bx::config_from_json(patch, config);
+  check(config.game_layer && bx::config_to_json(config)["game_layer"].as_bool(), "the game layer setting is read and written");
 }
 
 // A persisted capture target must survive contact with reality at load: a saved window or game that
@@ -15303,6 +15488,34 @@ void test_ui_format() {
   check(bx::ui::record_hint(true).find("Stops") == 0, "the running row says it stops");
 }
 
+// The clip player's own rules: clamping, letterboxing, due/drop order, frame steps over variable frame times and the loop wrap.
+void test_clip_player_math() {
+  using namespace bx::ui;
+  check(clamp_seek_ms(-5.0, 1000.0) == 0.0 && clamp_seek_ms(1200.0, 1000.0) == 1000.0, "a seek clamps inside the clip");
+  check(clamp_seek_ms(500.0, 0.0) == 0.0 && clamp_seek_ms(std::nan(""), 1000.0) == 0.0, "an unknown span parks a seek at the start");
+  const PlayerRect wide = letterbox_rect(0, 0, 200, 200, 16, 9);
+  check(std::fabs(wide.w - 200.0) < 0.001 && std::fabs(wide.h - 112.5) < 0.001 && std::fabs(wide.y - 43.75) < 0.001,
+        "a wide picture fills the width and is centred vertically");
+  const PlayerRect tall = letterbox_rect(10, 20, 200, 100, 1, 1);
+  check(std::fabs(tall.w - 100.0) < 0.001 && std::fabs(tall.h - 100.0) < 0.001 && std::fabs(tall.x - 60.0) < 0.001,
+        "a tall picture fills the height and is centred horizontally");
+  check(letterbox_rect(0, 0, 0, 100, 16, 9).w == 0.0, "an empty area gives an empty picture");
+  check(frame_is_due(100.0, 100.0) && !frame_is_due(101.0, 100.0), "a frame is due at its presentation time");
+  check(frames_to_drop(1) == 0 && frames_to_drop(2) == 1 && frames_to_drop(4) == 3, "late due frames are dropped but the newest stays");
+  const std::vector<double> variable = {0.0, 40.0, 100.0, 101.0, 160.0};
+  check(frame_step_target_ms(variable, 100.0, 1) == 101.0, "a forward step follows a short variable frame");
+  check(frame_step_target_ms(variable, 101.0, -1) == 100.0, "a backward step follows the previous frame time");
+  check(frame_step_target_ms(variable, 100.0, -1) == 40.0 && frame_step_target_ms(variable, 50.0, 1) == 100.0,
+        "a step from between frames uses the frame on screen");
+  check(frame_step_target_ms(variable, 0.0, -1) == 0.0 && frame_step_target_ms(variable, 160.0, 1) == 160.0,
+        "frame steps clamp at both ends");
+  check(frame_step_target_ms(variable, 100.0, 5) == 160.0 && frame_step_target_ms(variable, 100.0, -5) == 0.0,
+        "a long step clamps at the clip's ends");
+  check(wrap_loop_ms(1050.0, 1000.0) == 50.0 && wrap_loop_ms(1000.0, 1000.0) == 0.0 && wrap_loop_ms(-1.0, 1000.0) == 999.0,
+        "a loop wraps at the length and stays inside it");
+  check(wrap_loop_ms(50.0, 0.0) == 0.0, "an unknown length wraps to the start");
+}
+
 // How steadily the interface draws (ui_frame_stats.h): the gaps between frames, the delay from an input to the frame that
 // shows it, and the rule that lets a paced window draw.
 // The hang detector's only source of truth about who holds the engine lock: a deadlock must name its
@@ -15528,6 +15741,9 @@ void test_frame_stats() {
   check(!animation_frame_due(500, true, 1200000, 1000000) && animation_frame_due(500, true, 1500000, 1499000),
         "an aligned animation is due when a multiple of its period has passed since the last frame, not before");
   check(!animation_frame_due(500, true, 1999000, 1500000) && animation_frame_due(500, true, 2000000, 1999000), "the blink edge is the 500 ms beat");
+  check(next_frame_slot(1000000, 16667, 1017400) == 1016667, "a frame that starts a little late keeps the display's beat");
+  check(next_frame_slot(1000000, 16667, 1016200) == 1016667, "and so does one that starts a little early");
+  check(next_frame_slot(1000000, 16667, 1500000) == 1500000, "after a rest the beat starts at the new frame");
   check(!animation_frame_due(33, false, 1032999, 1000000), "a frame 32.999 ms after the last is not yet due: the clock is not 16 ms coarse");
 
   // P1-1/P1-2 instrumentation: every presented frame is counted (a silence over 100 ms is no gap, so a window drawing twice a
@@ -17180,6 +17396,57 @@ void test_update_feed() {
   check(!parse_update_feed("not json").ok, "junk is not a release");
 }
 
+// ---------------------------------------------------------------- the Linux package and asset rules (update_math.h)
+void test_update_package() {
+  using bx::UpdatePackage;
+  using bx::parse_update_package;
+  using bx::update_checks_enabled;
+  using bx::update_linux_asset_name;
+  using bx::update_package_notice;
+  using bx::update_self_installs;
+
+  check(parse_update_package("appimage\n") == UpdatePackage::appimage, "an AppImage package word reads as appimage");
+  check(parse_update_package(" deb\r\n") == UpdatePackage::deb && parse_update_package("rpm") == UpdatePackage::rpm &&
+            parse_update_package("arch") == UpdatePackage::arch && parse_update_package("flatpak") == UpdatePackage::flatpak,
+        "every package word the packaging scripts write reads back exactly");
+  check(parse_update_package("") == UpdatePackage::archive && parse_update_package("archive") == UpdatePackage::archive,
+        "a missing package file means archive");
+  check(parse_update_package("unknown") == UpdatePackage::archive, "an unknown package word never self-replaces");
+  check(update_self_installs(UpdatePackage::appimage) && !update_self_installs(UpdatePackage::archive) &&
+            !update_self_installs(UpdatePackage::deb) && !update_self_installs(UpdatePackage::rpm) &&
+            !update_self_installs(UpdatePackage::arch) && !update_self_installs(UpdatePackage::flatpak),
+        "only an AppImage replaces itself");
+  check(!update_checks_enabled(UpdatePackage::flatpak) && update_checks_enabled(UpdatePackage::appimage) &&
+            update_checks_enabled(UpdatePackage::archive) && update_checks_enabled(UpdatePackage::deb) &&
+            update_checks_enabled(UpdatePackage::rpm) && update_checks_enabled(UpdatePackage::arch),
+        "flatpak checks nothing; the other packages check for a newer release");
+  check(update_package_notice(UpdatePackage::arch).find("system update") != std::string::npos,
+        "Arch Linux says the update comes with the system update");
+  check(update_package_notice(UpdatePackage::archive).empty() && update_package_notice(UpdatePackage::flatpak).find("software store") !=
+            std::string::npos,
+        "the other notices stay quiet or name the software store");
+
+  check(update_linux_asset_name("v0.6.0") == "BuffrX-0.6.0-linux-x86_64.AppImage" &&
+            update_linux_asset_name("0.6.0") == "BuffrX-0.6.0-linux-x86_64.AppImage",
+        "the Linux asset name drops a leading v and is exact");
+  const std::string app = "BuffrX-0.6.0-linux-x86_64.AppImage";
+  const std::string linux_asset =
+      R"({"name":"BuffrX-0.6.0-linux-x86_64.AppImage","browser_download_url":"https://example.com/app","digest":"sha256:ef01"})";
+  const std::string windows_asset =
+      R"({"name":"BuffrX-Setup.exe","browser_download_url":"https://example.com/setup","digest":"sha256:abcd"})";
+  const std::string extra = R"({"name":"BuffrX-0.6.0-linux-x86_64.tar.zst","browser_download_url":"https://example.com/t"})";
+  const auto release = [](const std::string& assets) { return R"({"tag_name":"v0.6.0","body":"notes","assets":[)" + assets + "]}"; };
+  const std::string both = release(extra + "," + windows_asset + "," + linux_asset);
+  const bx::UpdateFeed linux_feed = bx::parse_update_feed(both, app);
+  check(linux_feed.ok && linux_feed.url == "https://example.com/app" && linux_feed.digest == "sha256:ef01" && linux_feed.error.empty(),
+        "Linux picks its AppImage and that file's own digest");
+  const bx::UpdateFeed windows_feed = bx::parse_update_feed(both);
+  check(windows_feed.ok && windows_feed.url == "https://example.com/setup" && windows_feed.digest == "sha256:abcd" && windows_feed.error.empty(),
+        "Windows still picks BuffrX-Setup.exe beside the Linux files");
+  check(bx::parse_update_feed(release(windows_asset), app).url.empty(), "Linux never takes the Windows installer");
+  check(bx::parse_update_feed(release(linux_asset)).url.empty(), "Windows never takes the AppImage");
+}
+
 // ---------------------------------------------------------------- a verified download (update_download.h)
 void test_update_download() {
   using bx::digest_text_equals;
@@ -18068,6 +18335,7 @@ int main(int argc, char** argv) {
   test_gamepad_triggers();
   test_screenshot_game_title();
   test_pad_nav();
+  test_idle_watch();
   test_library_guards();
   test_library_layout();
   test_annotate_skip();
@@ -18263,6 +18531,8 @@ test_card_title();
   test_pipe_socket_file();
 #endif
   test_capture_enum();
+  test_wayland_windows();
+  test_game_layer();
   test_validate_capture_target();
   test_log_policy();
   test_log_file();
@@ -18301,12 +18571,14 @@ test_card_title();
   test_ceiling_floor();
   test_key_hash_cost();
   test_ui_format();
+  test_clip_player_math();
   test_ui_icons();
   test_about_play();
   test_update_math();
   test_retry_while_shared();
   test_update_notes();
   test_update_feed();
+  test_update_package();
   test_update_download();
   test_update_pending();
   test_config_defaults();

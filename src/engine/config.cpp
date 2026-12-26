@@ -1007,6 +1007,7 @@ Json config_to_json(const Config& input) {
   json.set("recordings_budget_gb", Json(c.recordings_budget_gb));
   json.set("min_free_gb", Json(c.min_free_gb));
   json.set("auto_game_capture", Json(c.auto_game_capture));
+  json.set("game_layer", Json(c.game_layer));
   json.set("game_only", Json(c.game_only));
   json.set("game_exclusions", strings_to_json(c.game_exclusions));
   json.set("game_inclusions", strings_to_json(c.game_inclusions));
@@ -1117,7 +1118,7 @@ void config_from_json(const Json& j, Config& c) {
     // vendor, and mean the software one; anything else is dropped instead of becoming a request no
     // candidate answers (which silently fell back to the automatic vendor).
     const std::string vendor = j["encoder"].as_string(c.encoder);
-    if (vendor == "auto" || vendor == "nvenc" || vendor == "amf" || vendor == "qsv" || vendor == "software") {
+    if (vendor == "auto" || vendor == "nvenc" || vendor == "amf" || vendor == "qsv" || vendor == "vaapi" || vendor == "software") {
       c.encoder = vendor;
     } else if (vendor == "x264") {
       c.encoder = "software";
@@ -1317,6 +1318,7 @@ void config_from_json(const Json& j, Config& c) {
         std::clamp<int64_t>(j["recordings_budget_gb"].as_int(c.recordings_budget_gb), 0, 10000));
   if (j.has("min_free_gb")) c.min_free_gb = static_cast<int>(j["min_free_gb"].as_int(c.min_free_gb));
   if (j.has("auto_game_capture")) c.auto_game_capture = j["auto_game_capture"].as_bool(c.auto_game_capture);
+  if (j.has("game_layer")) c.game_layer = j["game_layer"].as_bool(c.game_layer);
   if (j.has("game_only")) c.game_only = j["game_only"].as_bool(c.game_only);
   if (j.has("game_exclusions")) strings_from_json(j["game_exclusions"], c.game_exclusions);
   if (j["game_inclusions"].is_array()) strings_from_json(j["game_inclusions"], c.game_inclusions);

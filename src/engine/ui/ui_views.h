@@ -48,6 +48,7 @@ public:
   // The clip the panel plays (web_clip.h): `file` plays in `rect` (client pixels of the panel) while `covered` is false.
   virtual ClipPicture clip_picture(const std::string& file, const PixelRect& rect, bool covered) = 0;
   virtual bool plays_clips() const { return true; }  // false: a clip opens in a window of its own
+  virtual bool clip_owns_arrows() const { return false; }  // true: the player is part of the panel and seeks with Left and Right
   virtual void clip_picture_close() = 0;  // the page and its browser go away
 };
 

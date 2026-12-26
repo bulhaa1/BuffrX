@@ -29,13 +29,15 @@ constexpr uint32_t kEncoderDeathWindowMs = 600000;
 constexpr uint32_t kEncoderDeathGapMs = 20000;
 
 inline bool encoder_is_system_memory(const std::string& id) {
-  return id.find("_soft") != std::string::npos || id.find("fallback") != std::string::npos;
+  return id.find("_soft") != std::string::npos || id.find("fallback") != std::string::npos ||
+         (id.find("vaapi") != std::string::npos && id.find("_tex") == std::string::npos);
 }
 
 inline std::string encoder_vendor_of(const std::string& id) {
   if (id.find("nvenc") != std::string::npos) return "nvenc";
   if (id.find("amf") != std::string::npos) return "amf";
   if (id.find("qsv") != std::string::npos) return "qsv";
+  if (id.find("vaapi") != std::string::npos) return "vaapi";
   return "software";
 }
 

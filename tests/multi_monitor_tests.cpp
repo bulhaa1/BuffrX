@@ -43,6 +43,12 @@ int main() {
     const Layout l = compute_layout({mon("right", 1920, 1920, 1080), mon("left", 0, 1920, 1080)});
     check(l.tiles.size() == 2 && l.tiles[0].monitor == 1 && l.tiles[1].monitor == 0, "tiles follow desktop position");
   }
+  // Displays without a known position keep the order they were given, left to right.
+  {
+    const Layout l = compute_layout({mon("first", 0, 1920, 1080), mon("second", 0, 1920, 1080), mon("third", 0, 1920, 1080)});
+    check(l.tiles.size() == 3 && l.tiles[0].monitor == 0 && l.tiles[1].monitor == 1 && l.tiles[2].monitor == 2,
+          "displays without a position stay in the order given");
+  }
   // A smaller screen is scaled up to the tallest one's height.
   {
     const Layout l = compute_layout({mon("big", 0, 2560, 1440), mon("small", 2560, 1920, 1080)});

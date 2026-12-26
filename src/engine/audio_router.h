@@ -85,10 +85,9 @@ inline bool audio_windows_audio_host_exe(const std::string& exe) {
 
 // BuffrX's own players and helpers: a clip must never record the result playing back in this product.
 inline bool audio_own_exe(const std::string& exe) {
-  const std::string name = audio_exe_key(exe);
-  if (name.rfind("buffrx-", 0) == 0 && name.size() > 7 && name.compare(name.size() - 4, 4, ".exe") == 0)
-    return true;
-  return name == "obs-ffmpeg-mux.exe" || name == "ffmpeg-mux.exe";
+  std::string name = audio_exe_key(exe);
+  if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0) name.resize(name.size() - 4);  // Linux has none
+  return (name.rfind("buffrx-", 0) == 0 && name.size() > 7) || name == "obs-ffmpeg-mux" || name == "ffmpeg-mux";
 }
 
 enum class AudioTargetKind { allowed, own, windows_audio_host, virtual_mixer };

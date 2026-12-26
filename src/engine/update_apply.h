@@ -5,6 +5,8 @@
 
 #include <string>
 
+#include "update_math.h"
+
 namespace bx {
 
 struct InstallOutcome {
@@ -19,5 +21,14 @@ InstallOutcome spawn_update_installer(const std::string& data_root, const std::s
 // Return 0 when it started, or 1 when nothing was applied and the engine should start normally.
 int run_update_apply(const std::string& data_root, const std::string& app_root,
                      const std::string& running_version, bool autostart);
+
+#ifndef _WIN32
+// The Linux package marker at <package root>/package; a missing or unknown file means archive.
+UpdatePackage update_package_kind();
+// Whether fs::launch_path() names a regular file in a folder this account can replace atomically.
+bool update_appimage_replaceable(std::string& error);
+// Short-lived mode a copy of this engine runs to wait for the old process, replace the AppImage and start it again.
+int run_update_apply_helper(const std::string& data_root, const std::string& parent_pid, const std::string& target, bool autostart);
+#endif
 
 }  // namespace bx

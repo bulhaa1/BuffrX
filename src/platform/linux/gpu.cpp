@@ -2,7 +2,12 @@
 // desktops use too.
 #include "../../engine/gpu.h"
 
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <dlfcn.h>
+
 #include <algorithm>
+#include <mutex>
 #include <fstream>
 #include <sstream>
 
@@ -62,10 +67,43 @@ uint64_t largest_window(const std::string& device) {
   return largest;
 }
 
+// Where the card sits on the PCI bus stands in for the LUID Windows gives it.
+GpuLuid pci_luid(const std::string& uevent) {
+  unsigned domain = 0, bus = 0, slot = 0, function = 0;
+  if (std::sscanf(key_value(uevent, "PCI_SLOT_NAME=").c_str(), "%x:%x:%x.%x", &domain, &bus, &slot, &function) != 4) return {};
+  return {(bus << 8) | (slot << 3) | function, static_cast<int32_t>(domain), true};
+}
+
+std::mutex g_opengl_mutex;
+std::string g_opengl;  // what the driver calls itself, "4.6 (Core Profile) Mesa 26.1.0": Mesa's version is nowhere else
+GpuLuid g_drawing;     // the card it was asked about
+
 }  // namespace
 
-// The card behind the engine's OpenGL context is not a Direct3D device to ask: the engine knows it by its adapter entry.
-GpuLuid gpu_device_luid(void*) { return {}; }
+// The card behind the OpenGL context that is current on this thread, asked from EGL, which both Mesa and NVIDIA answer.
+GpuLuid gpu_device_luid(void*) {
+  void* egl = dlopen("libEGL.so.1", RTLD_LAZY);  // kept: libobs holds it for as long as there is a context
+  if (!egl) return {};
+  const auto address = reinterpret_cast<decltype(&eglGetProcAddress)>(dlsym(egl, "eglGetProcAddress"));
+  const auto current = reinterpret_cast<decltype(&eglGetCurrentDisplay)>(dlsym(egl, "eglGetCurrentDisplay"));
+  const EGLDisplay display = address && current ? current() : EGL_NO_DISPLAY;
+  if (display == EGL_NO_DISPLAY) return {};
+  const auto of_display = reinterpret_cast<PFNEGLQUERYDISPLAYATTRIBEXTPROC>(address("eglQueryDisplayAttribEXT"));
+  const auto text_of = reinterpret_cast<PFNEGLQUERYDEVICESTRINGEXTPROC>(address("eglQueryDeviceStringEXT"));
+  EGLAttrib device = 0;
+  if (!of_display || !text_of || !of_display(display, EGL_DEVICE_EXT, &device) || !device) return {};
+  const char* node = text_of(reinterpret_cast<EGLDeviceEXT>(device), EGL_DRM_DEVICE_FILE_EXT);  // "/dev/dri/card1"
+  if (!node) return {};
+  const std::string path = node;
+  const GpuLuid card = pci_luid("/sys/class/drm/" + path.substr(path.find_last_of('/') + 1) + "/device/uevent");
+  const auto get_string = reinterpret_cast<const unsigned char* (*)(unsigned)>(address("glGetString"));
+  if (const unsigned char* version = get_string ? get_string(0x1F02) : nullptr) {  // GL_VERSION
+    std::lock_guard<std::mutex> lock(g_opengl_mutex);
+    g_opengl = reinterpret_cast<const char*>(version);
+    g_drawing = card;
+  }
+  return card;
+}
 long gpu_device_removed_reason(void*) { return 0; }  // OpenGL has no such state to ask for
 
 std::vector<GpuAdapterInfo> gpu_adapters() {
@@ -82,20 +120,20 @@ std::vector<GpuAdapterInfo> gpu_adapters() {
     if (info.vendor_id == 0) continue;  // a virtual display without hardware behind it
     info.device_id = read_hex(device + "/device");
     info.index = static_cast<int>(list.size());
-    const std::string address = key_value(device + "/uevent", "PCI_SLOT_NAME=");
-    unsigned domain = 0, bus = 0, slot = 0, function = 0;
-    if (std::sscanf(address.c_str(), "%x:%x:%x.%x", &domain, &bus, &slot, &function) == 4) {
-      info.luid = {(bus << 8) | (slot << 3) | function, static_cast<int32_t>(domain), true};
-    }
+    info.luid = pci_luid(device + "/uevent");
     const std::string driver = key_value(device + "/uevent", "DRIVER=");
     if (driver == "nvidia") {
-      info.name = key_value("/proc/driver/nvidia/gpus/" + address + "/information", "Model:");
+      info.name = key_value("/proc/driver/nvidia/gpus/" + key_value(device + "/uevent", "PCI_SLOT_NAME=") + "/information", "Model:");
       info.driver = read_line("/sys/module/nvidia/version");
+    }
+    if (info.driver.empty()) {
+      std::lock_guard<std::mutex> lock(g_opengl_mutex);
+      if (same_gpu_luid(info.luid, g_drawing)) info.driver = g_opengl;
     }
     if (info.name.empty()) info.name = pci_name(info.vendor_id, info.device_id);
     const std::string memory = read_line(device + "/mem_info_vram_total");  // amdgpu
     if (!memory.empty()) info.dedicated_bytes = std::strtoull(memory.c_str(), nullptr, 10);
-    else if (info.vendor_id != 0x8086 || bus != 0) info.dedicated_bytes = largest_window(device);  // an Intel card on bus 0 is in the processor
+    else if (info.vendor_id != 0x8086 || (info.luid.low >> 8) != 0) info.dedicated_bytes = largest_window(device);  // an Intel card on bus 0 is in the processor
     for (const fs::Entry& output : entries) {
       const std::string prefix = entry.name + "-";
       if (output.name.compare(0, prefix.size(), prefix) != 0) continue;
@@ -115,7 +153,7 @@ bool gpu_adapter(uint32_t& vendor_id, std::string& name) {
   return true;
 }
 
-// NVIDIA's own module version. Mesa's is not on disk anywhere fixed: the kernel's version stands in until OpenGL is up to ask.
+// NVIDIA's own module version, else what OpenGL says, else the kernel's version until OpenGL is up to ask.
 std::string gpu_driver_version() {
   const std::vector<GpuAdapterInfo> list = gpu_adapters();
   if (list.empty()) return std::string();

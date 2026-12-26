@@ -25,6 +25,7 @@
 #include <windows.h>
 #include <tlhelp32.h>  // BUFFRX_TEST_FREEZE_VIDEO
 #else
+#include "../platform/linux/game_layer.h"
 #include "../platform/linux/graphics_display.h"
 #endif
 
@@ -338,11 +339,13 @@ bool test_stitch_tile_fails(const std::string& id) {
 std::vector<buffrx::mm::MonitorRect> multi_monitor_rects() {
   std::vector<buffrx::mm::MonitorRect> result;
   if (test_fake_displays(result)) return result;
-  for (const Screen& screen : screens()) {
+  const std::vector<Screen> list = screens();
+  for (size_t i = 0; i < list.size(); ++i) {
+    const Screen& screen = list[i];
     if (!screen.mode_width || !screen.mode_height) continue;
     buffrx::mm::MonitorRect rect;
     rect.id = screen.device;
-    rect.enum_index = static_cast<int>(result.size());
+    rect.enum_index = static_cast<int>(i);
     rect.x = screen.x;
     rect.y = screen.y;
     rect.width = screen.mode_width;
@@ -405,7 +408,13 @@ obs_source_t* create_multi_monitor_source(const Config& config, int method, int 
       obs_data_set_int(settings, "method", method);
       obs_data_set_bool(settings, "capture_cursor", config.capture_cursor);
       obs_data_set_bool(settings, "force_sdr", false);  // keep the source's color signal, as the single display does
+#ifndef _WIN32
+      // A Wayland portal answer is kept under the source's name: name each tile for its display, so a display that
+      // moves in the list or comes back after a replug keeps the screen the person picked for it.
+      const std::string name = "BuffrX display " + (monitor.id.empty() ? std::to_string(monitor.enum_index + 1) : monitor.id);
+#else
       const std::string name = "BuffrX display " + std::to_string(monitor.enum_index + 1);
+#endif
       obs_source_t* source = nullptr;
       if (test_fake_displays(fakes)) {
         // A solid colour per screen (red, green, blue, yellow, then grey), the screen's own size.
@@ -800,6 +809,9 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
     std::string gpu_name;
     gpu_adapter(vendor_id, gpu_name);
     config_ = config;  // before the ladder: what was asked for is part of its key
+#ifndef _WIN32
+    if (config.game_layer) game_layer_sync(true);
+#endif
     read_ladder(gpu_name + " " + gpu_driver_version());  // the first card, until the video says which one draws
     read_encoder_crashes();
   }
@@ -1493,7 +1505,7 @@ bool ObsHost::configure_video(const Config& requested, std::string& error) {
       video_adapter_luid_high_ = actual.high;
       video_adapter_luid_known_ = actual.known;
       video_adapter_index_ = find_gpu_adapter(adapters, actual);
-      for (const GpuAdapterInfo& adapter : adapters) {
+      for (const GpuAdapterInfo& adapter : gpu_adapters()) {  // again: Mesa says its version only once there is a context
         if (!same_gpu_luid(adapter.luid, actual)) continue;
         if (const std::string gpu = adapter.name + " " + adapter.driver; gpu != gpu_identity_) read_ladder(gpu);
         break;
@@ -1656,8 +1668,16 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     BX_LOG_WARN("capture refused: %s", error.c_str());
     return false;
   }
+  // The Linux game layer captures a game that was started with buffrx-game as the real game_capture source; without a
+  // connected client of the target executable the existing window or screen fallback stands.
+#ifndef _WIN32
+  const bool game_layer_available = config.game_layer && bx::game_layer_exe_connected(bx::game_layer_clients(), buffrx::hook_exe_of(config.game_title));
+  const bool game_layer_source = game_mode && !window_fallback && game_layer_available;
+#else
+  const bool game_layer_source = false;
+#endif
   const bool refused_hook_falls_back =
-      config.capture_mode == "game" && decision.fallback && !decision.inject && !config.game_title.empty();
+      !game_layer_source && config.capture_mode == "game" && decision.fallback && !decision.inject && !config.game_title.empty();
   std::string fallback_reason;
   if (window_fallback && config.capture_mode == "game") {
     fallback_reason = hook_block_reason.empty() ? std::string("the hook delivered no frame in earlier captures")
@@ -4718,7 +4738,7 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
     set_if_supported(settings, properties, "buffer_size", OBS_DATA_NUMBER, cap_kbps, nullptr);
     set_if_supported(settings, properties, "bitrate", OBS_DATA_NUMBER, cap_kbps, nullptr);
   } else {
-    // NVENC: constant quality with a ceiling (CQVBR). An encoder without it - AMF, QSV - gets VBR
+    // NVENC: constant quality with a ceiling (CQVBR). An encoder without it - AMF, QSV, VA-API - gets VBR
     // averaging two thirds of the peak, with the peak as its maximum.
     const std::string mode = listed_rate_control(properties, {"CQVBR", "VBR"});
     if (mode == "CQVBR") {
@@ -4729,7 +4749,7 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
     } else {
       if (!mode.empty()) set_if_supported(settings, properties, "rate_control", OBS_DATA_STRING, 0, mode.c_str());
       set_if_supported(settings, properties, "bitrate", OBS_DATA_NUMBER, cap_kbps * 2 / 3, nullptr);
-      set_if_supported(settings, properties, "max_bitrate", OBS_DATA_NUMBER, cap_kbps, nullptr);
+      set_if_supported(settings, properties, family == EncoderFamily::Vaapi ? "maxrate" : "max_bitrate", OBS_DATA_NUMBER, cap_kbps, nullptr);
     }
   }
 
@@ -4746,6 +4766,14 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
   apply_encoder_settings(settings, properties, encoder_settings);
   apply_encoder_rate_caps(settings, properties, family);  // after the person's own options: Custom can set the rate
   set_if_supported(settings, properties, "gpu", OBS_DATA_NUMBER, 0, nullptr);
+  if (family == EncoderFamily::Vaapi && video_adapter_luid_known_) {
+    // The card that draws the picture encodes it too, where it can: the plugin's default is the first card that can.
+    char card[64];
+    const unsigned where = video_adapter_luid_low_;  // gpu.cpp keeps the PCI address here
+    std::snprintf(card, sizeof(card), "/dev/dri/by-path/pci-%04x:%02x:%02x.%x-render", static_cast<unsigned>(video_adapter_luid_high_),
+                  where >> 8, (where >> 3) & 31u, where & 7u);
+    apply_encoder_setting(settings, properties, {"vaapi_device", Json(std::string(card))});
+  }
   // The HDR contract wins over any stale custom profile option (the Advanced page does not expose profile).
   if (hdr_lane) obs_data_set_string(settings, "profile", hdr_profile.c_str());
 
@@ -4788,7 +4816,7 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
     const std::string rate_control = obs_data_get_string(created, "rate_control");
     const bool has_bitrate = rate_control != "CQP" && rate_control != "ICQ" && rate_control != "Lossless";
     created_kbps_ = has_bitrate ? static_cast<int>(obs_data_get_int(created, "bitrate")) : 0;
-    created_max_kbps_ = has_bitrate ? static_cast<int>(obs_data_get_int(created, "max_bitrate")) : 0;
+    created_max_kbps_ = has_bitrate ? static_cast<int>(obs_data_get_int(created, encoder_family(encoder_id) == EncoderFamily::Vaapi ? "maxrate" : "max_bitrate")) : 0;
     const char* profile = created ? obs_data_get_string(created, "profile") : nullptr;
     encoder_profile_ = profile ? profile : "";
     obs_data_release(created);
@@ -9621,6 +9649,9 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   // never left running settings that do not match the encoders it has.
   const Config previous = config_;
   config_ = config;
+#ifndef _WIN32
+  if (config.game_layer != previous.game_layer) game_layer_sync(config.game_layer);
+#endif
   // What the user asked for, not what happens to be running this instant: a buffer that was still
   // waiting for its first frame, or one between a stop and a restart, is still wanted.
   const bool buffer_wanted = buffer_intent_;
@@ -9731,6 +9762,9 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
         hdr_pending_ = previous_policy_pending;
       }
       config_ = previous;
+#ifndef _WIN32
+      if (config.game_layer != previous.game_layer) game_layer_sync(previous.game_layer);
+#endif
       std::string restore_error;
       const bool restored = build_pipeline(previous, restore_error);
       bool recording_back = false;
@@ -9770,7 +9804,13 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
     // The outputs encode the canvas, not the source, so the source is swapped under a running ring:
     // the footage before the swap stays in the buffer (an alt-tab out of a game used to empty it), and the
     // source being replaced stays under the new one until the new one has a frame, so the ring has no gap.
-    if (!configure_capture(config, error, false, true)) { config_ = previous; return false; }
+    if (!configure_capture(config, error, false, true)) {
+      config_ = previous;
+#ifndef _WIN32
+      if (config.game_layer != previous.game_layer) game_layer_sync(previous.game_layer);
+#endif
+      return false;
+    }
   }
   if (audio_sources_changed && !audio_changed) configure_audio(effective_config());
   // A moved clips folder applies live: the save procedure reads "directory" when it writes, so the ring

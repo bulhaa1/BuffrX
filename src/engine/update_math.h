@@ -208,4 +208,38 @@ inline bool update_notes_stale(const std::string& pending_version, const std::st
   return !pending_version.empty() && pending_version != version_now;
 }
 
+// How this copy was installed on Linux, read from `<package root>/package`.
+enum class UpdatePackage { appimage, archive, deb, rpm, arch, flatpak };
+
+inline UpdatePackage parse_update_package(std::string word) {
+  while (!word.empty() && (word.back() == '\n' || word.back() == '\r' || word.back() == ' ' || word.back() == '\t')) {
+    word.pop_back();
+  }
+  const size_t first = word.find_first_not_of(" \t");
+  if (first == std::string::npos) return UpdatePackage::archive;
+  word.erase(0, first);
+  if (word == "appimage") return UpdatePackage::appimage;
+  if (word == "deb") return UpdatePackage::deb;
+  if (word == "rpm") return UpdatePackage::rpm;
+  if (word == "arch") return UpdatePackage::arch;
+  if (word == "flatpak") return UpdatePackage::flatpak;
+  // A missing or unknown word is never a license to replace a file by itself.
+  return UpdatePackage::archive;
+}
+
+inline bool update_self_installs(UpdatePackage package) { return package == UpdatePackage::appimage; }
+inline bool update_checks_enabled(UpdatePackage package) { return package != UpdatePackage::flatpak; }
+
+// What the update card says on installs that cannot install the release themselves.
+inline std::string update_package_notice(UpdatePackage package) {
+  if (package == UpdatePackage::arch) return "It comes with the system update.";
+  if (package == UpdatePackage::flatpak) return "Updates come from your software store.";
+  return std::string();
+}
+
+// The exact Linux release asset name: BuffrX-<version>-linux-x86_64.AppImage.
+inline std::string update_linux_asset_name(const std::string& tag) {
+  return "BuffrX-" + update_version_text(tag) + "-linux-x86_64.AppImage";
+}
+
 }  // namespace bx

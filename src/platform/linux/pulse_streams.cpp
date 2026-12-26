@@ -19,6 +19,20 @@ std::string leaf(const char* path) {
   return slash ? slash + 1 : path ? path : "";
 }
 
+// WebKit plays a page's sound from a helper of its own, the same for every program that shows pages: the program is above it.
+void name_stream(PlayingStream& stream, AutoProcessNode node) {
+  stream.pid = node.pid;
+  stream.exe = node.exe;
+  AutoProcessNode above;
+  for (int depth = 0; depth < 4 && process_node(node.parent_pid, above); ++depth) {
+    if (node.exe.rfind("WebKit", 0) != 0 && node.exe != "bwrap") break;
+    node = above;
+  }
+  if (node.exe.empty() || node.parent_pid <= 1 || node.exe.rfind("systemd", 0) == 0) return;
+  stream.pid = node.pid;
+  stream.exe = node.exe;
+}
+
 // A program names its own process, and one in a sandbox (Flatpak, Snap) names the number it has in there, which here is somebody
 // else's or nobody's. So its number counts only when the program behind it is the one that plays; else the server's own does.
 void find_process(PlayingStream& stream, uint32_t claimed, uint32_t seen, const std::string& binary) {
@@ -27,14 +41,12 @@ void find_process(PlayingStream& stream, uint32_t claimed, uint32_t seen, const 
     // Proton's programs are named after their Windows file, and the sound comes from the loader: any .exe is believed.
     const bool windows_program = node.exe.size() > 4 && node.exe.compare(node.exe.size() - 4, 4, ".exe") == 0;
     if (binary.empty() || node.exe == binary || windows_program || node.exe.rfind(binary, 0) == 0 || binary.rfind(node.exe, 0) == 0) {
-      stream.pid = claimed;
-      stream.exe = node.exe;
+      name_stream(stream, node);
       return;
     }
   }
   if (seen && process_node(seen, node) && node.exe.rfind("pipewire", 0) != 0 && node.exe.rfind("pulseaudio", 0) != 0) {
-    stream.pid = seen;
-    stream.exe = node.exe;
+    name_stream(stream, node);
     return;
   }
   stream.exe = binary;

@@ -64,10 +64,12 @@ if(WIN32)
 else()
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
-  list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
+  list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp src/platform/linux/update_package.cpp
+    src/platform/linux/wayland_windows.cpp src/platform/linux/game_layer.cpp)
   set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image hook_files machine_facts media_card pad_reader play_sound
     process_audio_worker program_icon rec_mark sleep_patch toast
-    clipboard desktop desktop_bus graphics_display hotkeys hyprland_keys picked_screens platform_window pulse pulse_streams tray ui_host)
+    clipboard desktop desktop_bus graphics_display hotkeys hyprland_keys idle_watch picked_screens platform_window pulse pulse_streams tray ui_host
+    clip_player)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
 endif()
@@ -293,7 +295,7 @@ else()
   find_package(GnuTLS REQUIRED)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(BUFFRX_X11 REQUIRED IMPORTED_TARGET xcb xcb-randr xcb-res)
-  target_link_libraries(buffrx-tests PRIVATE CURL::libcurl GnuTLS::GnuTLS Threads::Threads PkgConfig::BUFFRX_X11)
+  target_link_libraries(buffrx-tests PRIVATE CURL::libcurl GnuTLS::GnuTLS Threads::Threads PkgConfig::BUFFRX_X11 wayland-client)
 endif()
 
 # The display-replan decisions run without libobs, a GPU or a window.
@@ -420,6 +422,9 @@ if(BUFFRX_LINUX_RUNTIME)
   target_include_directories(buffrx-engine PRIVATE "${CMAKE_SOURCE_DIR}/src")
   target_include_directories(buffrx-engine SYSTEM PRIVATE "${BUFFRX_LINUX_RUNTIME}/include/obs" "${BUFFRX_LINUX_RUNTIME}/include")
   target_compile_definitions(buffrx-engine PRIVATE BUFFRX_ENGINE=1)
+  if(BUFFRX_AUTO_UPDATE)
+    target_compile_definitions(buffrx-engine PRIVATE BUFFRX_AUTO_UPDATE=1)
+  endif()
   target_link_directories(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib")
   target_link_libraries(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib/libobs.so" buffrx-imgui avformat avcodec avutil swscale avfilter
     PkgConfig::BUFFRX_DESKTOP PkgConfig::BUFFRX_X11 CURL::libcurl GnuTLS::GnuTLS Threads::Threads)

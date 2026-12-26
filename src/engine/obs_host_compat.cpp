@@ -92,7 +92,8 @@ void ObsHost::compat_fill(CompatFacts& facts) const {
     encoder.id = id;
     encoder.codec = encoder_codec(id);
     const EncoderFamily family = encoder_family(id);
-    encoder.hardware = family == EncoderFamily::Nvenc || family == EncoderFamily::Amf || family == EncoderFamily::Qsv;
+    encoder.hardware = family == EncoderFamily::Nvenc || family == EncoderFamily::Amf || family == EncoderFamily::Qsv ||
+                       family == EncoderFamily::Vaapi;
     if (obs_properties_t* properties = obs_get_encoder_properties(id)) {
       encoder.rate_control = list_values(properties, "rate_control");
       encoder.preset = list_values(properties, "preset");
@@ -147,22 +148,23 @@ Json ObsHost::hardware_json() const {
   bool seen_any[3] = {true, false, false};    // on any hardware encoder; H.264 is always there (x264)
   // The vendors whose encoders libobs registered: a plugin registers its encoders only when its driver and hardware are present
   // (obs-nvenc probes the driver, AMF needs AMD's runtime, QSV an Intel adapter), so the Encoder list can grey the rest.
-  bool vendor_present[3] = {false, false, false};  // nvenc, amf, qsv
+  bool vendor_present[4] = {false, false, false, false};  // nvenc, amf, qsv, vaapi
   for (size_t index = 0;; ++index) {
     const char* id = nullptr;
     if (!obs_enum_encoder_types(index, &id) || !id) break;
     if (obs_get_encoder_type(id) != OBS_ENCODER_VIDEO) continue;
     const EncoderFamily family = encoder_family(id);
-    if (family != EncoderFamily::Nvenc && family != EncoderFamily::Amf && family != EncoderFamily::Qsv) continue;
+    if (family != EncoderFamily::Nvenc && family != EncoderFamily::Amf && family != EncoderFamily::Qsv && family != EncoderFamily::Vaapi) continue;
     const std::string codec = encoder_codec(id);
     const int slot = codec == "av1" ? 2 : codec == "hevc" ? 1 : 0;
     seen_any[slot] = true;
-    if (family == wanted) seen_card[slot] = true;
-    vendor_present[family == EncoderFamily::Nvenc ? 0 : family == EncoderFamily::Amf ? 1 : 2] = true;
+    // VA-API is whichever of the two makes such cards: NVIDIA's encodes nothing through it.
+    if (family == wanted || (family == EncoderFamily::Vaapi && (vendor == "amd" || vendor == "intel"))) seen_card[slot] = true;
+    vendor_present[family == EncoderFamily::Nvenc ? 0 : family == EncoderFamily::Amf ? 1 : family == EncoderFamily::Qsv ? 2 : 3] = true;
   }
   Json vendors = Json::array();
-  const char* const vendor_names[3] = {"nvenc", "amf", "qsv"};
-  for (int i = 0; i < 3; ++i) {
+  const char* const vendor_names[4] = {"nvenc", "amf", "qsv", "vaapi"};
+  for (int i = 0; i < 4; ++i) {
     if (vendor_present[i]) vendors.push(Json(vendor_names[i]));
   }
   out.set("encoder_vendors", vendors);

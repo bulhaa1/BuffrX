@@ -15,6 +15,7 @@
 #include "desktop_bus.h"
 #include "graphics_display.h"
 #include "hotkeys.h"
+#include "idle_watch.h"
 #include "tray.h"
 
 namespace bx {
@@ -178,7 +179,7 @@ void PlatformWindow::set_tray_state(const TrayMenuState& state) {
   });
 }
 
-// Wayland tells an application nothing about input that is not its own, so nobody is ever taken for idle.
-bool last_input_tick(uint32_t&) { return false; }
+// Wayland notifications, GNOME's idle monitor or X11's screen saver extension, whichever this desktop has.
+bool last_input_tick(uint32_t& tick) { return idle_watch_last_input(tick); }
 
 }  // namespace bx

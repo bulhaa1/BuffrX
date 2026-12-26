@@ -25,8 +25,10 @@ std::vector<std::string> encoder_candidates(const std::vector<std::string>& avai
     // The FFmpeg-built encoders (software AV1 from SVT and libaom, the old ffmpeg NVENC wrapper) are not
     // candidates: a software AV1 encoder cannot keep up with a screen at 1440p120 on any CPU, and choosing one
     // for a card without AV1 hardware would make every clip stutter. Such a machine gets H.264 instead.
-    if (identifier.rfind("ffmpeg_", 0) == 0) continue;
-    if (identifier.find("nvenc") == std::string::npos && identifier.find("amf") == std::string::npos &&
+    // ffmpeg_vaapi and its kin are the graphics card on Linux, and the only way to an AMD one there.
+    const bool vaapi = identifier.find("vaapi") != std::string::npos;
+    if (!vaapi && identifier.rfind("ffmpeg_", 0) == 0) continue;
+    if (!vaapi && identifier.find("nvenc") == std::string::npos && identifier.find("amf") == std::string::npos &&
         identifier.find("qsv") == std::string::npos && identifier != "obs_x264" &&
         identifier.find("av1") == std::string::npos) {
       continue;
@@ -36,12 +38,13 @@ std::vector<std::string> encoder_candidates(const std::vector<std::string>& avai
     if (identifier.find("nvenc") != std::string::npos) vendor = "nvenc";
     else if (identifier.find("amf") != std::string::npos) vendor = "amf";
     else if (identifier.find("qsv") != std::string::npos) vendor = "qsv";
+    else if (vaapi) vendor = "vaapi";
     if (encoder != "auto" && encoder != vendor) continue;
-    const int rank = vendor == "nvenc" ? 0 : vendor == "amf" ? 1 : vendor == "qsv" ? 2 : 3;
+    const int rank = vendor == "nvenc" ? 0 : vendor == "amf" ? 1 : vendor == "qsv" ? 2 : vendor == "vaapi" ? 3 : 4;
     const bool texture = identifier.find("_tex") != std::string::npos;
     const bool is_preferred = (preferred_vendor == "nvidia" && vendor == "nvenc") ||
-                              (preferred_vendor == "amd" && vendor == "amf") ||
-                              (preferred_vendor == "intel" && vendor == "qsv");
+                              (preferred_vendor == "amd" && (vendor == "amf" || vaapi)) ||
+                              (preferred_vendor == "intel" && (vendor == "qsv" || vaapi));
     const int preferred = is_preferred ? 0 : 1;
     // A texture encoder on another vendor's card cannot take the render device's textures: its
     // system-memory twin goes first. The render card's own texture encoder stays first.

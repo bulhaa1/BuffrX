@@ -6,6 +6,7 @@
 
 #include "../shared/fs.h"
 #include "../shared/json.h"
+#include "../version.h"
 #include "update_http.h"
 #include "update_math.h"
 
@@ -127,8 +128,18 @@ UpdateFeed fetch_update_feed(const std::string& url, int timeout_ms, const std::
     if ((status != 0 && status < 500) || uptime_ms() >= deadline ||
         !http_get(url, phase_ms, deadline, 1024 * 1024, body, status, feed.error, user_agent)) return feed;
   }
-  feed.error.clear();
+#ifdef _WIN32
   return parse_update_feed(body);
+#else
+  feed = parse_update_feed(body);
+  if (!feed.ok) return feed;
+  feed = parse_update_feed(body, update_linux_asset_name(feed.latest));
+  if (feed.url.empty()) {  // a release for Windows alone: for this system the running version is the newest
+    feed.latest = BUFFRX_VERSION;
+    feed.error.clear();
+  }
+  return feed;
+#endif
 }
 
 }  // namespace bx

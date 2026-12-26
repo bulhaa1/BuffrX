@@ -114,6 +114,11 @@ bx::DisplayWakeState g_display_wake;
 int main(int argc, char** argv) {
   using namespace bx;
   prepare_main_thread();
+#ifndef _WIN32
+  if (argc == 6 && std::strcmp(argv[1], "--update-apply-helper") == 0) {
+    return run_update_apply_helper(argv[2], argv[3], argv[4], std::strcmp(argv[5], "1") == 0);
+  }
+#endif
 
   // A click on a buffrx:// link starts the engine with exactly "--open-link <url>". The URL comes from a
   // web page, so nothing else on that command line is honoured: a link that smuggles in another flag

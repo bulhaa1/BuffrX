@@ -18,12 +18,15 @@ union SDL_Event;
 
 namespace bx::ui {
 
+struct ClipUi;
+
 struct UiWindow : UiSurface {
   ~UiWindow();
   SDL_Window* sdl = nullptr;
   SDL_Renderer* renderer = nullptr;
   float density = 1.0f;     // the window's pixels for one of the desktop's points: 1 on X11, the scale on Wayland
   int64_t frame_us = 16667;  // the display's refresh
+  int64_t paced_us = 0;      // the last frame's place on that beat (next_frame_slot)
   int least_w = 1, least_h = 1;  // the smallest the person may make it, in points
   int placing = 0;               // frames until that holds: see show_window
 };
@@ -55,11 +58,9 @@ public:
   void save_layout() override;
   void set_preview_fullscreen(bool on) override;
   void set_pinned(bool pinned) override;
-  // shortcut: the page that plays a clip inside the panel is WebKitGTK's and comes with the editor (M5); until then the panel says so
-  // and offers its "Preview in BuffrX".
-  bool plays_clips() const override { return false; }
-  ClipPicture clip_picture(const std::string&, const PixelRect&, bool) override { return ClipPicture::failed; }
-  void clip_picture_close() override {}
+  bool clip_owns_arrows() const override { return true; }
+  ClipPicture clip_picture(const std::string& file, const PixelRect& place, bool covered) override;
+  void clip_picture_close() override;
 
 private:
   void show_panel() override { show_window(false); }
@@ -82,6 +83,7 @@ private:
   bool showing(bool tray) const { return window_ && window_->visible && window_->tray == tray; }
 
   std::unique_ptr<UiWindow> window_;
+  std::unique_ptr<ClipUi> clip_ui_;
   bool started_sdl_ = false;
   unsigned display_watch_ = 0;  // the desktop connection's descriptor in the main loop
   bool display_ended_ = false;

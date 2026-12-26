@@ -1,0 +1,58 @@
+// The clip player's pure rules: seeks, letterboxing, frame timing, frame steps and looping. No FFmpeg, SDL or
+// window is in here, so the checks in tests/engine_tests.cpp can hold them on any system. Times are milliseconds.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <vector>
+
+namespace bx::ui {
+
+struct PlayerRect {
+  double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+};
+
+// A position inside the footage; a span that is not known yet parks at the start.
+inline double clamp_seek_ms(double value_ms, double span_ms) {
+  if (!std::isfinite(value_ms) || !std::isfinite(span_ms) || span_ms <= 0.0) return 0.0;
+  return std::clamp(value_ms, 0.0, span_ms);
+}
+
+// The largest rectangle of the picture's shape that fits in the area, centred in it.
+inline PlayerRect letterbox_rect(double x, double y, double w, double h, double picture_w, double picture_h) {
+  if (!(w > 0.0) || !(h > 0.0) || !(picture_w > 0.0) || !(picture_h > 0.0)) return {x, y, 0.0, 0.0};
+  const double scale = std::min(w / picture_w, h / picture_h);
+  const double out_w = picture_w * scale, out_h = picture_h * scale;
+  return {x + (w - out_w) * 0.5, y + (h - out_h) * 0.5, out_w, out_h};
+}
+
+// A frame is due once the clock reaches its presentation time. Half a millisecond absorbs clock rounding.
+inline bool frame_is_due(double pts_ms, double clock_ms) { return pts_ms <= clock_ms + 0.5; }
+
+// When several queued frames are due at once, keep the newest and drop the older ones: the decoder fell behind.
+inline std::size_t frames_to_drop(std::size_t due_count) { return due_count > 1 ? due_count - 1 : 0; }
+
+// The frame a step of `delta` lands on in a sorted list of frame times. Variable frame times are why this looks
+// at the list instead of adding a nominal frame duration. Before the first frame counts as the first, and both ends clamp.
+inline double frame_step_target_ms(const std::vector<double>& times_ms, double current_ms, int delta) {
+  if (times_ms.empty() || delta == 0) return current_ms;
+  if (times_ms.size() == 1) return times_ms.front();
+  constexpr double kToleranceMs = 0.5;
+  const auto after = std::upper_bound(times_ms.begin(), times_ms.end(), current_ms + kToleranceMs);
+  long index = static_cast<long>(after - times_ms.begin()) - 1;
+  if (index < 0) return times_ms.front();
+  const long count = static_cast<long>(times_ms.size());
+  const long target = std::clamp(index + static_cast<long>(delta), 0L, count - 1);
+  return times_ms[static_cast<std::size_t>(target)];
+}
+
+// Where playing wraps to at the end of a looping clip: the remainder inside the length, never negative.
+inline double wrap_loop_ms(double position_ms, double duration_ms) {
+  if (!(duration_ms > 0.0) || !std::isfinite(duration_ms) || !std::isfinite(position_ms)) return 0.0;
+  double wrapped = std::fmod(position_ms, duration_ms);
+  if (wrapped < 0.0) wrapped += duration_ms;
+  return wrapped;
+}
+
+}  // namespace bx::ui

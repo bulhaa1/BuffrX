@@ -14,6 +14,7 @@
 #include "../../engine/screenshot.h"
 #include "../../engine/toast.h"
 #include "../../engine/ui/ui_anim.h"
+#include "../../engine/ui/ui_format.h"
 #include "../../engine/ui/ui_icons.h"
 #include "../../engine/ui/ui_theme.h"
 #include "../../engine/ui/ui_widgets.h"
@@ -25,6 +26,8 @@
 #include "app_wait.h"
 #include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_sdlrenderer3.h"
+#include "clip_player.h"
+#include "clip_player_math.h"
 #include "desktop_bus.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -76,6 +79,465 @@ SDL_HitTestResult hit_test(SDL_Window*, const SDL_Point* point, void* data) {
 }
 
 }  // namespace
+
+struct ClipUi {
+  ClipPlayer player;
+  std::string path;
+  SDL_Texture* texture = nullptr;
+  int tex_w = 0, tex_h = 0;
+  ClipPixelFormat tex_format = ClipPixelFormat::nv12;
+  bool tex_full = false;
+  uint64_t uploaded_version = 0;
+  bool ready = false;
+  bool failed = false;
+  bool seek_drag = false;
+  double drag_ms = 0.0;
+  bool drag_resume = false;
+  int64_t drag_request_us = 0;
+  bool volume_drag = false;
+
+  ~ClipUi() { close(); }
+
+  void release_texture() {
+    if (texture) SDL_DestroyTexture(texture);
+    texture = nullptr;
+    tex_w = tex_h = 0;
+    uploaded_version = 0;
+  }
+
+  void close() {
+    player.close();
+    release_texture();
+    path.clear();
+    ready = false;
+    failed = false;
+    seek_drag = false;
+    drag_ms = 0.0;
+    drag_resume = false;
+    volume_drag = false;
+  }
+
+  bool active() const { return !path.empty(); }
+
+  void open(const std::string& file) {
+    close();
+    path = file;
+    player.open(file);
+  }
+
+  ClipPicture picture() const {
+    if (failed || player.picture_state() == ClipPlayerState::failed) return ClipPicture::failed;
+    if (ready || player.picture_state() == ClipPlayerState::ready) return ClipPicture::playing;
+    return ClipPicture::loading;
+  }
+
+  bool upload(SDL_Renderer* renderer, const ClipFrameView& view) {
+    if (!renderer) return false;
+    if (!texture || tex_w != view.width || tex_h != view.height || tex_format != view.format || tex_full != view.full_range) {
+      release_texture();
+      SDL_PropertiesID props = SDL_CreateProperties();
+      SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                            view.format == ClipPixelFormat::nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV);
+      SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+      SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, view.width);
+      SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, view.height);
+      SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                            view.full_range ? SDL_COLORSPACE_BT709_FULL : SDL_COLORSPACE_BT709_LIMITED);
+      texture = SDL_CreateTextureWithProperties(renderer, props);
+      SDL_DestroyProperties(props);
+      if (!texture) {
+        BX_LOG_WARN("the clip texture could not be made: %s", SDL_GetError());
+        return false;
+      }
+      SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR);
+      SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
+      tex_w = view.width;
+      tex_h = view.height;
+      tex_format = view.format;
+      tex_full = view.full_range;
+    }
+    const bool ok = view.format == ClipPixelFormat::nv12
+                        ? SDL_UpdateNVTexture(texture, nullptr, view.y, view.y_pitch, view.u, view.u_pitch)
+                        : SDL_UpdateYUVTexture(texture, nullptr, view.y, view.y_pitch, view.u, view.u_pitch, view.v, view.v_pitch);
+    if (!ok) {
+      BX_LOG_WARN("the clip picture could not be uploaded: %s", SDL_GetError());
+      return false;
+    }
+    uploaded_version = player.frame_version();
+    return true;
+  }
+
+  bool sync(SDL_Renderer* renderer, int64_t now) {
+    if (path.empty() || player.suspended()) return false;
+    bool changed = player.tick(now);
+    if (player.picture_state() == ClipPlayerState::failed) {
+      failed = true;
+      release_texture();
+      return true;
+    }
+    if (failed) return false;
+    ClipFrameView view;
+    if (player.frame(view) && uploaded_version != player.frame_version()) {
+      if (!upload(renderer, view)) {
+        failed = true;
+        release_texture();
+        player.close();
+        return true;
+      }
+      if (!ready) {
+        ready = true;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  void draw(UiHost& host, const PixelRect& place, bool fullscreen);
+};
+
+void ClipUi::draw(UiHost& host, const PixelRect& place, bool fullscreen) {
+  const float x0 = static_cast<float>(place.left), y0 = static_cast<float>(place.top);
+  const float x1 = static_cast<float>(place.right), y1 = static_cast<float>(place.bottom);
+  const float width = std::max(0.0f, x1 - x0), height = std::max(0.0f, y1 - y0);
+  ImDrawList* draw_list = ImGui::GetWindowDrawList();
+  draw_list->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), pal().accent, 0.0f, 0, 1.0f);
+  if (failed || player.picture_state() == ClipPlayerState::failed) return;
+  if (!ready || !texture) return;
+  const double picture_aspect = player.aspect() > 0.0 ? player.aspect() : (tex_h > 0 ? static_cast<double>(tex_w) / tex_h : 16.0 / 9.0);
+  const PlayerRect picture = letterbox_rect(x0, y0, width, height, picture_aspect, 1.0);
+  if (picture.w > 0.0 && picture.h > 0.0) {
+    const ImVec2 picture_min(static_cast<float>(picture.x), static_cast<float>(picture.y));
+    const ImVec2 picture_max(static_cast<float>(picture.x + picture.w), static_cast<float>(picture.y + picture.h));
+    draw_list->AddImage(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(texture)), picture_min, picture_max);
+  }
+  if (width < px(400) || height < px(140)) return;
+  const ImGuiIO& io = ImGui::GetIO();
+  const bool playing = player.playing();
+  const double span = player.duration_ms();
+  const double shown_position = seek_drag ? drag_ms : player.position_ms();
+  const float gap = px(8);
+  const float icon_side = px(28);
+
+  // Identity chip at the picture's top left, as the clip page carries it.
+  float chip_max_x = x0, chip_max_y = y0;
+  const bool show_name = width >= px(460);
+  if (show_name) {
+    const std::string name = file_stem(path);
+    const float pad_x = px(9), chip_h = px(30);
+    ImFont* small = fonts().small;
+    const float name_w = std::min(text_width(small, name), std::max(px(40), width * 0.45f));
+    const float hdr_w = player.hdr() ? text_width(small, "HDR") + px(10) : 0.0f;
+    const float hdr_gap = player.hdr() ? px(8) : 0.0f;
+    const float chip_w = pad_x * 2 + name_w + hdr_gap + hdr_w;
+    const ImVec2 chip_min(x0 + px(12), y0 + px(12));
+    const ImVec2 chip_max(chip_min.x + chip_w, chip_min.y + chip_h);
+    draw_list->AddRectFilled(chip_min, chip_max, with_alpha(pal().surface, 0.72f));
+    draw_list->PushClipRect(ImVec2(chip_min.x + pad_x, chip_min.y), ImVec2(chip_min.x + pad_x + name_w, chip_max.y), true);
+    draw_list->AddText(small, small->LegacySize, ImVec2(chip_min.x + pad_x, chip_min.y + (chip_h - small->LegacySize) / 2), pal().ink,
+                       name.c_str());
+    draw_list->PopClipRect();
+    if (player.hdr()) {
+      const ImVec2 hdr_min(chip_min.x + pad_x + name_w + hdr_gap, chip_min.y + (chip_h - small->LegacySize) / 2 - px(2));
+      const ImVec2 hdr_max(hdr_min.x + hdr_w, hdr_min.y + small->LegacySize + px(4));
+      draw_list->AddRect(hdr_min, hdr_max, pal().accent);
+      draw_list->AddText(small, small->LegacySize, ImVec2(hdr_min.x + px(5), chip_min.y + (chip_h - small->LegacySize) / 2), pal().ink, "HDR");
+    }
+    chip_max_x = chip_max.x;
+    chip_max_y = chip_max.y;
+  }
+
+  // The transport bar at the foot of the picture.
+  const float side_margin = px(24);
+  const float bar_w = std::max(0.0f, std::min(px(760), width - side_margin * 2));
+  const float bar_h = px(48);
+  const ImVec2 bar_min(x0 + (width - bar_w) / 2, y1 - px(14) - bar_h);
+  const ImVec2 bar_max(bar_min.x + bar_w, bar_min.y + bar_h);
+  draw_list->AddRectFilled(bar_min, bar_max, with_alpha(pal().surface, 0.86f));
+  draw_list->AddRect(bar_min, bar_max, with_alpha(pal().line_strong, 0.9f));
+
+  const float pad = px(16);
+  const std::string current_text = format_duration(shown_position / 1000.0);
+  const std::string total_text = format_duration(span / 1000.0);
+  const float time_text_w = text_width(fonts().small, current_text) + text_width(fonts().small, " / ") +
+                            text_width(fonts().small, total_text);
+  const float time_w = std::max(px(bar_w < px(720) ? 82 : 96), time_text_w + px(2));
+  const float volume_w = px(76);
+  bool show_volume = bar_w >= px(720);
+  const auto fixed_width = [&](bool volume) {
+    return icon_side * 5 + time_w + (volume ? volume_w : 0.0f);
+  };
+  const auto seek_width = [&](bool volume) {
+    const int gaps = volume ? 7 : 6;
+    return bar_w - pad * 2 - fixed_width(volume) - gap * gaps;
+  };
+  float seek_w = seek_width(show_volume);
+  if (show_volume && seek_w < px(80)) {
+    show_volume = false;
+    seek_w = seek_width(false);
+  }
+  const float row_center = bar_min.y + bar_h / 2;
+  const float icon_y = row_center - icon_side / 2;
+
+  auto set_cursor = [](float x, float y) { ImGui::SetCursorScreenPos(ImVec2(x, y)); };
+  float x = bar_min.x + pad;
+
+  set_cursor(x, icon_y);
+  const bool pressed_back = ImGui::InvisibleButton("##back5", ImVec2(icon_side, icon_side), ImGuiButtonFlags_EnableNav);
+  const bool hover_back = ImGui::IsItemHovered();
+  const float hover_back_t = anim_item(hover_back ? 1.0f : 0.0f, kRateHover);
+  if (hover_back_t > 0.0f)
+    draw_list->AddRectFilled(ImVec2(x, icon_y), ImVec2(x + icon_side, icon_y + icon_side), with_alpha(pal().raised, hover_back_t));
+  {
+    const float glyph = px(15), gx = x + (icon_side - glyph) / 2, gy = icon_y + (icon_side - glyph) / 2;
+    const float press = press_t();
+    const float sink = px(1) * press;
+    const ImU32 fg = mix(pal().muted, pal().ink, hover_back_t);
+    auto at = [&](float sx, float sy) { return ImVec2(gx + sx / 24.0f * glyph + sink, gy + sy / 24.0f * glyph + sink); };
+    draw_list->AddTriangleFilled(at(11, 19), at(2, 12), at(11, 5), fg);
+    draw_list->AddTriangleFilled(at(22, 19), at(13, 12), at(22, 5), fg);
+  }
+  tooltip("Back 5 seconds");
+  if (pressed_back) {
+    player.seek_relative(-5000.0);
+    anim_touch();
+  }
+  x += icon_side + gap;
+
+  set_cursor(x, row_center - icon_side / 2);
+  if (icon_button("##play_pause", playing ? "pause" : "play", playing ? "Pause" : "Play", true, 28, 15)) {
+    player.toggle_play();
+    anim_touch();
+  }
+  x += icon_side + gap;
+
+  set_cursor(x, icon_y);
+  const bool pressed_forward = ImGui::InvisibleButton("##forward5", ImVec2(icon_side, icon_side), ImGuiButtonFlags_EnableNav);
+  const bool hover_forward = ImGui::IsItemHovered();
+  const float hover_forward_t = anim_item(hover_forward ? 1.0f : 0.0f, kRateHover);
+  if (hover_forward_t > 0.0f)
+    draw_list->AddRectFilled(ImVec2(x, icon_y), ImVec2(x + icon_side, icon_y + icon_side), with_alpha(pal().raised, hover_forward_t));
+  {
+    const float glyph = px(15), gx = x + (icon_side - glyph) / 2, gy = icon_y + (icon_side - glyph) / 2;
+    const float press = press_t();
+    const float sink = px(1) * press;
+    const ImU32 fg = mix(pal().muted, pal().ink, hover_forward_t);
+    auto at = [&](float sx, float sy) { return ImVec2(gx + sx / 24.0f * glyph + sink, gy + sy / 24.0f * glyph + sink); };
+    draw_list->AddTriangleFilled(at(13, 5), at(22, 12), at(13, 19), fg);
+    draw_list->AddTriangleFilled(at(2, 5), at(11, 12), at(2, 19), fg);
+  }
+  tooltip("Forward 5 seconds");
+  if (pressed_forward) {
+    player.seek_relative(5000.0);
+    anim_touch();
+  }
+  x += icon_side + gap;
+
+  {
+    ImFont* small = fonts().small;
+    const float ty = row_center - small->LegacySize / 2;
+    const float cur_w = text_width(small, current_text);
+    const float sep_w = text_width(small, " / ");
+    draw_list->AddText(small, small->LegacySize, ImVec2(x, ty), pal().ink, current_text.c_str());
+    draw_list->AddText(small, small->LegacySize, ImVec2(x + cur_w, ty), pal().muted, " / ");
+    draw_list->AddText(small, small->LegacySize, ImVec2(x + cur_w + sep_w, ty), pal().muted, total_text.c_str());
+  }
+  x += time_w + gap;
+
+  const float seek_x = x;
+  const float seek_h = px(24);
+  const float seek_y = row_center - seek_h / 2;
+  const float slider_pad = px(4);
+  const float rail_x0 = seek_x + slider_pad;
+  const float rail_x1 = seek_x + seek_w - slider_pad;
+  const float rail_w = std::max(1.0f, rail_x1 - rail_x0);
+  if (seek_w >= px(20)) {
+    set_cursor(seek_x, seek_y);
+    ImGui::InvisibleButton("##seek", ImVec2(std::max(px(20), seek_w), seek_h));
+    const bool active = ImGui::IsItemActive();
+    const bool hovered = ImGui::IsItemHovered();
+    const bool activated = ImGui::IsItemActivated();
+    const bool deactivated = ImGui::IsItemDeactivated();
+    auto target_at = [&](float mouse_x) {
+      const float fraction = std::clamp((mouse_x - rail_x0) / rail_w, 0.0f, 1.0f);
+      return clamp_seek_ms(static_cast<double>(fraction) * span, span);
+    };
+    if (activated) {
+      seek_drag = true;
+      drag_resume = playing;
+      drag_ms = target_at(io.MousePos.x);
+      drag_request_us = 0;
+      if (drag_resume) player.set_playing(false);
+    }
+    if (active && seek_drag) {
+      const double next = target_at(io.MousePos.x);
+      if (std::fabs(next - drag_ms) >= 0.5) {
+        drag_ms = next;
+        const int64_t now = now_us();
+        if (now - drag_request_us >= 25000) {
+          drag_request_us = now;
+          player.seek_keyframe(drag_ms);
+          anim_touch();
+        }
+      }
+    }
+    if (deactivated && seek_drag) {
+      const double final_ms = target_at(io.MousePos.x);
+      seek_drag = false;
+      player.seek_exact(final_ms, drag_resume);
+      drag_resume = false;
+      anim_touch();
+    }
+    const float fraction = span > 0.0 ? static_cast<float>(std::clamp(shown_position / span, 0.0, 1.0)) : 0.0f;
+    const float rail_y = row_center - px(2);
+    draw_list->AddRectFilled(ImVec2(rail_x0, rail_y), ImVec2(rail_x1, rail_y + px(4)), pal().raised);
+    if (fraction > 0.0f) {
+      draw_list->AddRectFilled(ImVec2(rail_x0, rail_y), ImVec2(rail_x0 + rail_w * fraction, rail_y + px(4)), pal().accent);
+    }
+    float thumb_w = px(8);
+    if (hovered || active) thumb_w *= 1.25f;
+    const float thumb_h = px(14);
+    const float thumb_x = rail_x0 + rail_w * fraction;
+    draw_list->AddRectFilled(ImVec2(thumb_x - thumb_w / 2, row_center - thumb_h / 2), ImVec2(thumb_x + thumb_w / 2, row_center + thumb_h / 2),
+                             active || seek_drag ? pal().ink : pal().accent);
+    if (!seek_drag && hovered && span > 0.0) {
+      const float hover_fraction = std::clamp((io.MousePos.x - rail_x0) / rail_w, 0.0f, 1.0f);
+      const std::string label = format_duration(static_cast<double>(hover_fraction) * span / 1000.0);
+      ImFont* small = fonts().small;
+      const float label_w = text_width(small, label) + px(14);
+      const float label_h = px(20);
+      const float label_x = std::clamp(io.MousePos.x - label_w / 2, x0 + px(4), std::max(x0 + px(4), x1 - label_w - px(4)));
+      const float label_y = seek_y - label_h - px(2);
+      draw_list->AddRectFilled(ImVec2(label_x, label_y), ImVec2(label_x + label_w, label_y + label_h), pal().surface);
+      draw_list->AddRect(ImVec2(label_x, label_y), ImVec2(label_x + label_w, label_y + label_h), pal().line_strong);
+      draw_list->AddText(small, small->LegacySize, ImVec2(label_x + px(7), label_y + (label_h - small->LegacySize) / 2), pal().ink,
+                         label.c_str());
+    }
+  }
+  x += std::max(px(20), seek_w) + gap;
+
+  set_cursor(x, row_center - icon_side / 2);
+  if (icon_button("##mute", player.muted() || player.volume() <= 0.0f ? "speakerOff" : "speaker", player.muted() ? "Unmute" : "Mute", false,
+                  28, 15)) {
+    player.toggle_mute();
+    anim_touch();
+  }
+  x += icon_side + gap;
+
+  if (show_volume) {
+    const float vol_x = x;
+    const float vol_h = px(24), vol_y = row_center - vol_h / 2;
+    const float vol_pad = px(4);
+    const float vx0 = vol_x + vol_pad, vx1 = vol_x + volume_w - vol_pad;
+    const float vw = std::max(1.0f, vx1 - vx0);
+    set_cursor(vol_x, vol_y);
+    ImGui::InvisibleButton("##volume", ImVec2(volume_w, vol_h));
+    const bool active = ImGui::IsItemActive();
+    const bool hovered = ImGui::IsItemHovered();
+    if (ImGui::IsItemActivated()) volume_drag = true;
+    if (active && volume_drag) {
+      const float fraction = std::clamp((io.MousePos.x - vx0) / vw, 0.0f, 1.0f);
+      const int percent = static_cast<int>(std::lround(fraction * 100.0f));
+      const float volume = static_cast<float>(percent) / 100.0f;
+      player.set_volume(volume);
+      player.set_muted(percent <= 0);
+      anim_touch();
+    }
+    if (ImGui::IsItemDeactivated()) volume_drag = false;
+    const float fraction = player.muted() ? 0.0f : std::clamp(player.volume(), 0.0f, 1.0f);
+    const float rail_y = row_center - px(2);
+    draw_list->AddRectFilled(ImVec2(vx0, rail_y), ImVec2(vx1, rail_y + px(4)), pal().raised);
+    if (fraction > 0.0f) draw_list->AddRectFilled(ImVec2(vx0, rail_y), ImVec2(vx0 + vw * fraction, rail_y + px(4)), pal().accent);
+    float thumb_w = px(8);
+    if (hovered || active) thumb_w *= 1.25f;
+    const float thumb_x = vx0 + vw * fraction;
+    const float thumb_h = px(14);
+    draw_list->AddRectFilled(ImVec2(thumb_x - thumb_w / 2, row_center - thumb_h / 2), ImVec2(thumb_x + thumb_w / 2, row_center + thumb_h / 2),
+                             active || volume_drag ? pal().ink : pal().accent);
+    x += volume_w + gap;
+  }
+
+  set_cursor(x, row_center - icon_side / 2);
+  if (icon_button("##fullscreen", fullscreen ? "compact" : "expand", fullscreen ? "Exit fullscreen" : "Fullscreen", false, 28, 15)) {
+    host.set_preview_fullscreen(!fullscreen);
+    anim_touch();
+  }
+
+  // The quiet play mark over a paused picture.
+  ImVec2 center_min(0, 0), center_max(0, 0);
+  if (!playing) {
+    const float side = px(56);
+    const ImVec2 center(x0 + width / 2, y0 + height / 2);
+    center_min = ImVec2(center.x - side / 2, center.y - side / 2);
+    center_max = ImVec2(center.x + side / 2, center.y + side / 2);
+    set_cursor(center_min.x, center_min.y);
+    const bool pressed = ImGui::InvisibleButton("##center_play", ImVec2(side, side), ImGuiButtonFlags_EnableNav);
+    const bool hovered = ImGui::IsItemHovered();
+    const float hover = anim_item(hovered ? 1.0f : 0.0f, kRateHover);
+    const float glyph = px(34);
+    draw_icon(draw_list, "play", ImVec2(center.x - glyph / 2, center.y - glyph / 2), glyph,
+              with_alpha(pal().accent, 0.9f + 0.1f * hover), 1.7f, true);
+    tooltip("Play");
+    if (pressed) {
+      player.toggle_play();
+      anim_touch();
+    }
+  }
+
+  const bool over_bar = io.MousePos.x >= bar_min.x && io.MousePos.x < bar_max.x && io.MousePos.y >= bar_min.y &&
+                        io.MousePos.y < bar_max.y;
+  const bool over_center = !playing && io.MousePos.x >= center_min.x && io.MousePos.x < center_max.x &&
+                           io.MousePos.y >= center_min.y && io.MousePos.y < center_max.y;
+  const bool over_chip = show_name && io.MousePos.x >= x0 + px(12) && io.MousePos.x < chip_max_x && io.MousePos.y >= y0 + px(12) &&
+                         io.MousePos.y < chip_max_y;
+  const bool over_picture = io.MousePos.x >= x0 && io.MousePos.x < x1 && io.MousePos.y >= y0 && io.MousePos.y < y1 &&
+                            !over_bar && !over_center && !over_chip;
+  if (over_picture && !io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+      player.toggle_play();
+      host.set_preview_fullscreen(!fullscreen);
+      anim_touch();
+    } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+      player.toggle_play();
+      anim_touch();
+    }
+  }
+  if (over_picture && io.MouseWheel != 0.0f && !ImGui::IsAnyItemActive()) {
+    const double step = io.KeyShift ? 1000.0 : 5000.0;
+    player.seek_relative(io.MouseWheel > 0.0f ? step : -step);
+    anim_touch();
+  }
+
+  if (!io.WantTextInput && !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+      !io.KeyCtrl && !io.KeySuper) {
+    auto pressed = [](ImGuiKey key) { return ImGui::IsKeyPressed(key, false); };
+    if (pressed(ImGuiKey_Space)) {
+      player.toggle_play();
+      anim_touch();
+    }
+    if (pressed(ImGuiKey_LeftArrow)) {
+      if (io.KeyAlt) player.step_frame(-1);
+      else player.seek_relative(io.KeyShift ? -1000.0 : -5000.0);
+      anim_touch();
+    }
+    if (pressed(ImGuiKey_RightArrow)) {
+      if (io.KeyAlt) player.step_frame(1);
+      else player.seek_relative(io.KeyShift ? 1000.0 : 5000.0);
+      anim_touch();
+    }
+    if (pressed(ImGuiKey_Home)) {
+      player.seek_edge(false);
+      anim_touch();
+    }
+    if (pressed(ImGuiKey_End)) {
+      player.seek_edge(true);
+      anim_touch();
+    }
+    if (pressed(ImGuiKey_M)) {
+      player.toggle_mute();
+      anim_touch();
+    }
+  }
+}
 
 UiWindow::~UiWindow() {
   if (imgui) {
@@ -129,6 +591,41 @@ void UiHost::stop() {
 }
 
 void UiHost::wake() { wake_app(); }
+
+ClipPicture UiHost::clip_picture(const std::string& file, const PixelRect& place, bool covered) {
+  if (!window_ || window_->tray) return ClipPicture::off;
+  if (!clip_ui_) clip_ui_ = std::make_unique<ClipUi>();
+  ClipUi& clip = *clip_ui_;
+  if (clip.path != file) {
+    if (covered) {
+      clip.close();
+      clip.path = file;
+      return ClipPicture::loading;
+    }
+    clip.open(file);
+  }
+  if (covered) {
+    if (!clip.failed && !clip.player.suspended()) clip.player.suspend();
+    return clip.picture();
+  }
+  if (clip.failed) return ClipPicture::failed;
+  if (!clip.player.active() && !clip.player.suspended()) clip.player.open(clip.path);
+  if (clip.player.suspended()) clip.player.resume();
+  if (clip.sync(window_->renderer, now_us())) {
+    window_->digest_valid = false;
+    anim_touch();
+  }
+  const ClipPicture state = clip.picture();
+  if (state == ClipPicture::failed) return state;
+  ImGui::PushID("##clip_player");
+  clip.draw(*this, place, panel_.preview_fullscreen);
+  ImGui::PopID();
+  return state;
+}
+
+void UiHost::clip_picture_close() {
+  if (clip_ui_ && (clip_ui_->active() || clip_ui_->texture || clip_ui_->failed || clip_ui_->ready)) clip_ui_->close();
+}
 
 void UiHost::request_editor(const std::vector<std::string>& files) {
   {
@@ -205,6 +702,7 @@ bool UiHost::open_window(bool tray) {
 
 void UiHost::destroy_window() {
   if (!window_) return;
+  if (clip_ui_) clip_ui_->close();
   if (!window_->tray) {
     cancel_recorder();  // a panel destroyed while the recorder held the keys would leave every global hotkey suspended
     panel_.preview_open = false;
@@ -316,7 +814,10 @@ void UiHost::show_window(bool tray) {
 
 void UiHost::begin_hide(bool retire) {
   UiWindow& window = *window_;
-  if (!window.tray) cancel_recorder();
+  if (!window.tray) {
+    cancel_recorder();
+    if (clip_ui_) clip_ui_->close();
+  }
   if (!window.visible || window.closing) return;
   save_layout();
   if (!window.tray) panel_.preview_open = panel_.preview_fullscreen = panel_.keys_open = panel_.keybinds_open = false;
@@ -620,13 +1121,26 @@ void UiHost::frame() {
     }
   }
 
+  if (clip_ui_ && clip_ui_->active()) {
+    if (!panel_.preview_open || !window_ || !window_->visible) {
+      clip_ui_->close();
+    } else if (!on_screen()) {
+      if (!clip_ui_->failed && !clip_ui_->player.suspended()) clip_ui_->player.suspend();
+    } else if (!clip_ui_->player.suspended()) {
+      if (clip_ui_->sync(window_->renderer, now_us())) {
+        window_->dirty = true;
+        window_->digest_valid = false;  // a new picture in the same texture looks like the same frame to the digest
+        anim_touch();
+      }
+    }
+  }
   visible_.store(window_ && window_->visible, std::memory_order_relaxed);
   if (window_) window_->focused = (SDL_GetWindowFlags(window_->sdl) & SDL_WINDOW_INPUT_FOCUS) != 0;
   focused_.store(on_screen() && window_->focused, std::memory_order_relaxed);
   const bool wanted_capture = capture.pending && window_ && window_->visible;
   if (on_screen() || (wanted_capture && !window_->digest_valid)) {
     UiWindow& window = *window_;
-    const int64_t current = now_us(), since = current - window.last_present_us;
+    const int64_t current = now_us(), since = current - window.paced_us;
     const Animation animation = animation_reason(ViewEnv{store_, images_, *this, panel_, now});
     const bool loading = images_.loading();
     const bool urgent = wanted_capture || store_.dirty || changed || pictures || window.dirty || window.moving;
@@ -641,6 +1155,7 @@ void UiHost::frame() {
     };
     if ((urgent && (since >= gap || pad_urgent || window.input_fresh)) || ambient) {
       if (settle_due(window.settle_us, current)) window.settle_us = 0;
+      window.paced_us = next_frame_slot(window.paced_us, window.frame_us, current);
       std::string error;
       render(false, error);
       window.input_fresh = false;
@@ -654,12 +1169,16 @@ void UiHost::frame() {
     if (window.settle_us != 0) wait_us(window.settle_us - current);
     if (window.update_badge_redraw_us != 0) wait_us(window.update_badge_redraw_us - now_us());
   }
+  if (clip_ui_ && clip_ui_->active() && !clip_ui_->player.suspended()) {
+    wait_hint_ms_ = std::min(wait_hint_ms_, clip_ui_->player.wait_ms(now_us()));
+  }
   store_.dirty = false;
   if (window_ && window_->closing) wait_hint_ms_ = std::min(wait_hint_ms_, 16u);
 
   if (capture.pending && capture_started_) {
     const uint32_t waited = now - capture_started_;
-    if (window_ && window_->visible && (waited > 1500 || (waited > 400 && !images_.loading()))) {
+    const bool clip_waiting = clip_ui_ && clip_ui_->active() && clip_ui_->picture() == ClipPicture::loading;
+    if (window_ && window_->visible && (waited > (clip_waiting ? 3000u : 1500u) || (waited > 400 && !images_.loading() && !clip_waiting))) {
       std::string error;
       const bool ok = render(true, error);
       answer_capture(ok, error);

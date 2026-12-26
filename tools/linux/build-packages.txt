@@ -25,6 +25,7 @@ libspeexdsp-dev
 libssl-dev
 libsystemd-dev
 libva-dev
+libvulkan-dev
 libwayland-dev
 libwebkit2gtk-4.1-dev
 libx11-xcb-dev
@@ -51,6 +52,7 @@ pipewire-pulse
 pkg-config
 pulseaudio-utils
 python3-gi
+rpm
 squashfs-tools
 sway
 uthash-dev

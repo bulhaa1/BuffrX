@@ -491,6 +491,12 @@ Protocol::Protocol(ObsHost& host, PlatformWindow& window, std::string data_root,
   // An update that installed itself before this run leaves its installer and state behind; one that failed
   // keeps them, so the next start can try again and the card can say why.
   update_cleanup_applied(data_root_, kEngineVersion);
+#ifndef _WIN32
+  if (!update_checks_enabled(update_package_kind())) {
+    update_state_ = "manual";
+    update_state_error_ = update_package_notice(update_package_kind());
+  }
+#endif
   PendingUpdate pending;
   std::string pending_error;
   if (update_pending_read(data_root_, pending, pending_error)) {
@@ -561,6 +567,26 @@ void Protocol::maybe_start_update_download(const Json& feed, bool force) {
   const std::string digest = feed["digest"].as_string();
   const std::string notes = feed["notes"].as_string();
   if (latest.empty() || !update_is_newer(latest, kEngineVersion)) return;
+#ifndef _WIN32
+  const UpdatePackage package = update_package_kind();
+  if (!update_self_installs(package)) {
+    if (!update_checks_enabled(package)) return;
+    std::lock_guard<std::mutex> lock(update_mutex_);
+    update_version_ = latest;
+    update_state_ = "manual";
+    const std::string feed_error = feed["error"].as_string();
+    update_state_error_ = feed_error.empty() ? update_package_notice(package) : feed_error;
+    return;
+  }
+  std::string target_error;
+  if (!update_appimage_replaceable(target_error)) {
+    std::lock_guard<std::mutex> lock(update_mutex_);
+    update_version_ = latest;
+    update_state_ = "manual";
+    update_state_error_ = target_error;
+    return;
+  }
+#endif
 
   bool start = false;
   {
@@ -5694,6 +5720,21 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     const int64_t now = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                  std::chrono::system_clock::now().time_since_epoch()).count());
     Json reply;
+#ifndef _WIN32
+    if (!update_checks_enabled(update_package_kind())) {
+      // Flatpak updates come from the desktop's own store: no request leaves the machine.
+      Json data = Json::object();
+      data.set("found", Json(false));
+      data.set("latest", Json(""));
+      data.set("notes", Json(""));
+      data.set("url", Json(""));
+      data.set("digest", Json(""));
+      data.set("error", Json(""));
+      data.set("checked_ms", Json(now));
+      data.set("install", update_json());
+      return data;
+    }
+#endif
     {
       std::lock_guard<std::mutex> update_lock(update_mutex_);
       if (!args["force"].as_bool(false) && !update_cache_.is_null() &&
@@ -5733,6 +5774,13 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       error = "this build does not install updates by itself";
       return Json::object();
     }
+#ifndef _WIN32
+    if (!update_self_installs(update_package_kind())) {
+      const std::string notice = update_package_notice(update_package_kind());
+      error = notice.empty() ? "this install is updated by the system it came from" : notice;
+      return Json::object();
+    }
+#endif
     {
       std::lock_guard<std::mutex> lock(update_mutex_);
       if (update_running_) {

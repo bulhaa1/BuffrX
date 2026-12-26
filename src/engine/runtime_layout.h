@@ -36,7 +36,8 @@ inline std::string runtime_module_data(const std::string& root, const std::strin
 // Both captures are optional: a Wayland desktop needs the PipeWire one, an X11 desktop the other.
 inline std::vector<RuntimeModule> runtime_modules() {
   return {{"linux-pipewire", false}, {"linux-capture", false}, {"linux-pulseaudio", true}, {"obs-ffmpeg", true}, {"obs-nvenc", false},
-          {"obs-qsv11", false},      {"obs-x264", false},      {"obs-filters", false},     {"image-source", false}};
+          {"obs-qsv11", false},      {"obs-x264", false},      {"obs-filters", false},     {"image-source", false},
+          {"linux-game-capture", false}};
 }
 inline constexpr int kLevelsToRuntimeRoot = 1;  // bin
 #endif

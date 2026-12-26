@@ -33,10 +33,10 @@ export function Thumb({ item, className }: { item: Pick<MediaItem, 'kind' | 'fil
           onError={() => setFailed(true)}
           className={clsx('h-full w-full object-cover transition-opacity [transition-duration:var(--bx-dur-base)] [transition-timing-function:var(--bx-ease-out)]', loaded ? 'opacity-100' : 'opacity-0')}
         />
+      ) : item.kind === 'clip' ? (
+        <MadeThumb file={item.file} />
       ) : (
-        <div className="grid h-full w-full place-items-center text-line-strong">
-          <Icon name={item.kind === 'clip' ? 'film' : 'image'} size={26} />
-        </div>
+        <Blank icon="image" />
       )}
       {item.hdr && (
         <span
@@ -50,7 +50,23 @@ export function Thumb({ item, className }: { item: Pick<MediaItem, 'kind' | 'fil
   )
 }
 
+function Blank({ icon }: { icon: 'film' | 'image' }) {
+  return (
+    <div className="grid h-full w-full place-items-center text-line-strong">
+      <Icon name={icon} size={26} />
+    </div>
+  )
+}
+
+/** A clip the engine has no picture of yet: it is asked to make one, and the icon stands in until then. */
+function MadeThumb({ file }: { file: string }) {
+  const url = useClipThumbnail(file)
+  return url ? <img src={url} alt="" draggable={false} className="h-full w-full object-cover" /> : <Blank icon="film" />
+}
+
 const named = new Map<string, string>()
+// One picture at a time: a rail of new clips would otherwise ask for all of them at once and most would be told "busy".
+let line: Promise<unknown> = Promise.resolve()
 
 /** The engine's thumbnail of a clip known only by its path, as a URL; '' until it is made. The engine reads HEVC,
  *  which the page cannot, and a second <video> would tone-map HDR on the whole page. */
@@ -62,14 +78,19 @@ export function useClipThumbnail(file: string): string {
     let active = true
     setName(named.get(file) ?? '')
     // The media lock being busy is the one failure worth another try; a file outside the library stays blank.
-    const ask = (tries: number) => void call<{ thumbnail: string }>('clips.thumbnail', { file }).then(
-      (reply) => {
-        const found = reply.thumbnail?.split(/[\\/]/).pop() ?? ''
-        if (found) named.set(file, found)
-        if (active) setName(found)
-      },
-      (reason) => { if (active && tries > 1 && /busy/i.test(String(reason))) timer = window.setTimeout(() => ask(tries - 1), 1500) },
-    )
+    const ask = (tries: number) => {
+      line = line.then(async () => {
+        if (!active) return
+        try {
+          const reply = await call<{ thumbnail: string }>('clips.thumbnail', { file })
+          const found = reply.thumbnail?.split(/[\\/]/).pop() ?? ''
+          if (found) named.set(file, found)
+          if (active) setName(found)
+        } catch (reason) {
+          if (active && tries > 1 && /busy/i.test(String(reason))) timer = window.setTimeout(() => ask(tries - 1), 1500)
+        }
+      })
+    }
     ask(4)
     return () => { active = false; window.clearTimeout(timer) }
   }, [file])

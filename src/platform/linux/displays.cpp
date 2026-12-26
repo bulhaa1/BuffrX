@@ -184,6 +184,7 @@ const char* source_type(const char* name) {
   const auto is = [name](const char* other) { return std::strcmp(name, other) == 0; };
   if (is("monitor_capture")) return on_wayland() ? "pipewire-screen-capture-source" : "xshm_input_v2";
   if (is("window_capture")) return on_wayland() ? "pipewire-window-capture-source" : "xcomposite_input";
+  if (is("game_capture")) return "buffrx-game-capture";
   if (is("wasapi_output_capture")) return "pulse_output_capture";
   if (is("wasapi_input_capture")) return "pulse_input_capture";
   return name;
@@ -191,6 +192,17 @@ const char* source_type(const char* name) {
 
 obs_source* create_source(const char* type, const char* name, obs_data* settings) {
   const bool window = std::strcmp(type, "window_capture") == 0;
+  if (std::strcmp(type, "game_capture") == 0) {
+    // The game layer source matches its game by executable name; cursor follows the capture cursor and its colour space is
+    // left to the source, so HDR stays HDR.
+    const char* wanted = obs_data_get_string(settings, "window");
+    const std::string window_id = wanted ? wanted : "";
+    const size_t colon = window_id.find_last_of(':');
+    const std::string exe = decode_window_part(colon == std::string::npos ? window_id : window_id.substr(colon + 1));
+    obs_data_set_string(settings, "window", exe.c_str());
+    obs_data_set_bool(settings, "show_cursor", obs_data_get_bool(settings, "capture_cursor"));
+    return obs_source_create(source_type(type), name, settings, nullptr);
+  }
   if (window || std::strcmp(type, "monitor_capture") == 0) {
     const bool cursor = obs_data_get_bool(settings, window ? "cursor" : "capture_cursor");
     if (on_wayland()) {

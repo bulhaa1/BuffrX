@@ -277,6 +277,7 @@ std::string encoder_name(const std::string& id) {
   const std::string vendor = has("nvenc")                ? "NVIDIA NVENC"
                              : has("amf") || has("amd")  ? "AMD AMF"
                              : has("qsv")                ? "Intel Quick Sync"
+                             : has("vaapi")              ? "VA-API"
                              : has("x264")               ? "x264 (CPU)"
                                                          : id;
   const std::string codec = has("av1") ? "AV1" : has("hevc") || has("265") ? "HEVC" : "H.264";

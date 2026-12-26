@@ -4,10 +4,12 @@
 #include <obs.h>
 
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "../../engine/displays.h"
@@ -97,6 +99,24 @@ obs_source* picked_source(const char* type, const char* name, obs_data* settings
   std::lock_guard<std::mutex> lock(g_picked_mutex);
   g_picked[name] = Picked{obs_source_get_ref(source), type};
   return source;
+}
+
+void wait_for_screen_question() {
+  using namespace std::chrono;
+  const auto started = steady_clock::now();
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> lock(g_picked_mutex);
+      const Json tokens = saved_tokens();
+      for (const auto& entry : tokens.fields())
+        if (!entry.second.as_string().empty()) return;
+      for (const auto& [name, picked] : g_picked)
+        if (obs_source_get_width(picked.source) > 0) return;
+      // The capture is made a moment after the hotkeys, and not at all where nothing is recorded from the screen.
+      if (steady_clock::now() - started > (g_picked.empty() ? seconds(3) : seconds(60))) return;
+    }
+    std::this_thread::sleep_for(milliseconds(250));
+  }
 }
 
 void begin_picked_screens(const std::string& data_root) {

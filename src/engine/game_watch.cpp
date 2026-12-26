@@ -57,6 +57,21 @@ const char* const kExcluded[] = {
     // Game launchers, which sit fullscreen while a game runs
     "steam", "steamwebhelper", "epicgameslauncher", "battle.net", "galaxyclient", "riotclientservices",
     "eadesktop", "origin", "gogalaxy", "ubisoftconnect", "bethesda.net_launcher",
+#ifndef _WIN32
+    // The same kinds of program under the names they run by on Linux. Only here: "dolphin" is a file manager on KDE and an
+    // emulator on Windows. gamescope is left out on purpose, the game is inside its window.
+    "firefox-bin", "firefox-esr", "zen", "zen-bin", "epiphany", "brave-browser", "google-chrome", "chromium-browser", "helium",
+    "code-oss", "codium", "gnome-text-editor", "gnome-builder", "kate", "kwrite", "gedit",
+    "alacritty", "kitty", "ghostty", "foot", "footclient", "wezterm-gui", "konsole", "ptyxis", "kgx", "gnome-terminal-server",
+    "xterm", "tilix", "terminator", "xfce4-terminal",
+    "vesktop", "telegram-desktop", "signal-desktop", "element-desktop", "thunderbird", "webkitwebprocess",
+    "totem", "showtime", "celluloid", "haruna", "smplayer", "dragon", "kodi", "loupe", "eog", "gwenview", "evince", "papers",
+    "okular", "soffice.bin", "gimp", "inkscape", "krita", "blender", "kdenlive", "resolve", "obs", "gpu-screen-recorder-gtk",
+    "gnome-shell", "plasmashell", "kwin_wayland", "kwin_x11", "gnome-control-center", "gnome-software", "plasma-discover",
+    "nautilus", "dolphin", "thunar", "nemo", "pcmanfm", "pcmanfm-qt", "waybar", "walker", "hyprlock", "swaylock", "xwayland",
+    "virt-manager", "remote-viewer", "gnome-boxes", "remmina",
+    "lutris", "heroic", "bottles", "prismlauncher",
+#endif
 };
 
 }  // namespace

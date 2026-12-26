@@ -1,0 +1,479 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7ce8181..f502fa9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,31 +1,22 @@
+ cmake_minimum_required(VERSION 3.10)
+ 
+-project(obs-vkcapture
++project(buffrx-game-layer
+    LANGUAGES C
+    VERSION 1.5.6)
+ 
+ include(GNUInstallDirs)
+-find_package(Vulkan REQUIRED)
+-set(OpenGL_GL_PREFERENCE LEGACY)
+-find_package(OpenGL REQUIRED)
++find_path(BUFFRX_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
++if (NOT BUFFRX_VULKAN_INCLUDE_DIR)
++    message(FATAL_ERROR "vulkan/vulkan.h was not found")
++endif()
++set(Vulkan_VERSION "1.3.221")
+ find_package(PkgConfig)
+-pkg_check_modules(EGL egl IMPORTED_TARGET)
+ pkg_check_modules(X11 x11 IMPORTED_TARGET)
+ pkg_check_modules(XCB xcb IMPORTED_TARGET)
+ pkg_check_modules(XCB_XFIXES xcb-xfixes IMPORTED_TARGET)
+ pkg_check_modules(WAYLAND_CLIENT wayland-client IMPORTED_TARGET)
+ pkg_get_variable(WAYLAND_SCANNER wayland-scanner wayland_scanner)
+ 
+-if (VULKAN_FOUND AND NOT TARGET Vulkan::Vulkan)
+-    add_library(Vulkan::Vulkan UNKNOWN IMPORTED)
+-    set_target_properties(Vulkan::Vulkan PROPERTIES
+-        IMPORTED_LOCATION "${VULKAN_LIBRARIES}"
+-        INTERFACE_INCLUDE_DIRECTORIES "${VULKAN_INCLUDE_DIRS}")
+-endif()
+-if (NOT Vulkan_VERSION)
+-    set(Vulkan_VERSION "1.3.221")
+-endif()
+-
+ if (X11_FOUND)
+     set(HAVE_X11_XLIB TRUE)
+ endif()
+@@ -47,33 +38,13 @@ endif()
+ set(CMAKE_C_STANDARD 11)
+ 
+ if (BUILD_PLUGIN)
+-    if (NOT TARGET OBS::libobs)
+-        find_package(libobs QUIET)
+-    endif()
+-    if (NOT TARGET libobs)
+-        find_package(LibObs QUIET)
+-    endif()
+-    if (TARGET OBS::libobs)
+-        set(PLUGIN_LIBS OBS::libobs)
+-        if (libobs_VERSION)
+-            set(_vkcapture_obs_version "${libobs_VERSION}")
+-        elseif (OBS_VERSION_CANONICAL)
+-            set(_vkcapture_obs_version "${OBS_VERSION_CANONICAL}")
+-        endif()
+-    elseif (TARGET libobs)
+-        set(PLUGIN_LIBS libobs)
+-        set(_vkcapture_obs_version "${LibObs_VERSION}")
+-    else()
+-        pkg_check_modules(LIBOBS libobs IMPORTED_TARGET REQUIRED)
+-        set(PLUGIN_LIBS PkgConfig::LIBOBS)
+-        set(_vkcapture_obs_version "${LIBOBS_VERSION}")
+-        if (HAVE_WAYLAND)
+-            add_definitions(-DENABLE_WAYLAND=1)
+-        endif()
++    if (NOT BUFFRX_LIBOBS_INCLUDE_DIR OR NOT BUFFRX_LIBOBS_LIBRARY_DIR)
++        message(FATAL_ERROR "Set BUFFRX_LIBOBS_INCLUDE_DIR and BUFFRX_LIBOBS_LIBRARY_DIR to the staged libobs")
+     endif()
++    set(_vkcapture_obs_version "33.0.1")
++    set(PLUGIN_LIBS "${BUFFRX_LIBOBS_LIBRARY_DIR}/libobs.so" EGL)
+ 
+     set(PLUGIN_SOURCES src/vkcapture.c)
+-    set(PLUGIN_LIBS ${PLUGIN_LIBS} obs-frontend-api PkgConfig::EGL)
+     if (HAVE_X11_XCB)
+         set(PLUGIN_SOURCES ${PLUGIN_SOURCES} src/xcursor-xcb.c)
+         set(PLUGIN_LIBS ${PLUGIN_LIBS} PkgConfig::XCB PkgConfig::XCB_XFIXES)
+@@ -93,8 +64,9 @@ if (BUILD_PLUGIN)
+     endif()
+     add_library(linux-vkcapture MODULE ${PLUGIN_SOURCES})
+     target_link_libraries(linux-vkcapture ${PLUGIN_LIBS})
+-    set_target_properties(linux-vkcapture PROPERTIES PREFIX "")
+-    target_include_directories(linux-vkcapture PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>)
++    target_compile_definitions(linux-vkcapture PRIVATE HAVE_OBSCONFIG_H)
++    set_target_properties(linux-vkcapture PROPERTIES PREFIX "" OUTPUT_NAME "linux-game-capture")
++    target_include_directories(linux-vkcapture PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}> "${BUFFRX_LIBOBS_INCLUDE_DIR}")
+ 
+     if (COMMAND install_obs_plugin_with_data)
+         install_obs_plugin_with_data(linux-vkcapture data)
+@@ -116,9 +88,11 @@ endif()
+ 
+ set(LAYER_SOURCES src/vklayer.c src/capture.c)
+ add_library(VkLayer_obs_vkcapture MODULE ${LAYER_SOURCES})
+-set_target_properties(VkLayer_obs_vkcapture PROPERTIES LINK_FLAGS "-Wl,--version-script=\"${CMAKE_CURRENT_SOURCE_DIR}/src/vklayer.version\"")
+-target_link_libraries(VkLayer_obs_vkcapture Vulkan::Vulkan)
+-target_include_directories(VkLayer_obs_vkcapture PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>)
++set_target_properties(VkLayer_obs_vkcapture PROPERTIES OUTPUT_NAME "buffrx_game_vk" LINK_FLAGS "-Wl,--version-script=\"${CMAKE_CURRENT_SOURCE_DIR}/src/vklayer.version\"")
++target_include_directories(VkLayer_obs_vkcapture PRIVATE
++    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
++    "${BUFFRX_VULKAN_INCLUDE_DIR}"
++)
+ if (HAVE_X11_XLIB)
+     target_include_directories(VkLayer_obs_vkcapture PRIVATE $<TARGET_PROPERTY:PkgConfig::X11,INTERFACE_INCLUDE_DIRECTORIES>)
+ endif()
+@@ -131,11 +105,11 @@ endif()
+ 
+ set(GL_SOURCES src/dlsym.c src/elfhacks.c src/glinject.c src/capture.c)
+ add_library(obs_glcapture MODULE ${GL_SOURCES})
+-set_target_properties(obs_glcapture PROPERTIES LINK_FLAGS "-Wl,--version-script=\"${CMAKE_CURRENT_SOURCE_DIR}/src/glinject.version\"")
+-target_link_libraries(obs_glcapture ${CMAKE_DL_LIBS} OpenGL::GL)
++set_target_properties(obs_glcapture PROPERTIES OUTPUT_NAME "buffrx_game_gl" LINK_FLAGS "-Wl,--version-script=\"${CMAKE_CURRENT_SOURCE_DIR}/src/glinject.version\"")
++target_link_libraries(obs_glcapture ${CMAKE_DL_LIBS})
+ target_include_directories(obs_glcapture PRIVATE
+     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
+-    $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>
++    "${BUFFRX_VULKAN_INCLUDE_DIR}"
+ )
+ 
+ configure_file(plugin-macros.h.in ${CMAKE_CURRENT_BINARY_DIR}/plugin-macros.h @ONLY)
+diff --git a/plugin-macros.h.in b/plugin-macros.h.in
+index e7beaf5..8c56c11 100644
+--- a/plugin-macros.h.in
++++ b/plugin-macros.h.in
+@@ -23,7 +23,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
+ #cmakedefine01 HAVE_X11_XLIB
+ #cmakedefine01 HAVE_WAYLAND
+ 
+-#define PLUGIN_NAME "linux-vkcapture"
++#define PLUGIN_NAME "buffrx-game"
+ #define PLUGIN_VERSION "@CMAKE_PROJECT_VERSION@"
+ 
+ #define blog(level, msg, ...) blog(level, "[" PLUGIN_NAME "] " msg, ##__VA_ARGS__)
+diff --git a/src/capture.c b/src/capture.c
+index 247c04b..6ea8edb 100644
+--- a/src/capture.c
++++ b/src/capture.c
+@@ -57,7 +57,7 @@ static bool get_wine_exe(char *buf, size_t bufsize)
+ 
+ static bool get_exe(char *buf, size_t bufsize)
+ {
+-    char *custom_name = getenv("OBS_VKCAPTURE_NAME");
++    char *custom_name = getenv("BUFFRX_GAME_NAME");
+     if (custom_name) {
+         strncpy(buf, custom_name, bufsize);
+         return true;
+@@ -78,15 +78,18 @@ static bool get_exe(char *buf, size_t bufsize)
+ 
+ static bool capture_try_connect()
+ {
+-    const char sockname[] = "/com/obsproject/vkcapture";
++    char sockname[64];
++    snprintf(sockname, sizeof(sockname), "/buffrx-game-%u", (unsigned int)getuid());
++    const size_t name_len = strlen(sockname);
+ 
+     struct sockaddr_un addr;
++    memset(&addr, 0, sizeof(addr));
+     addr.sun_family = PF_LOCAL;
+     addr.sun_path[0] = '\0'; // Abstract socket
+-    memcpy(&addr.sun_path[1], sockname, sizeof(sockname) - 1);
++    memcpy(&addr.sun_path[1], sockname, name_len);
+ 
+     int sock = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+-    int ret = connect(sock, (const struct sockaddr *)&addr, sizeof(addr.sun_family) + sizeof(sockname));
++    int ret = connect(sock, (const struct sockaddr *)&addr, (socklen_t)(sizeof(addr.sun_family) + 1 + name_len));
+     if (ret == -1) {
+         close(sock);
+         return false;
+diff --git a/src/capture.h b/src/capture.h
+index d8e4b4d..6a8ddbc 100644
+--- a/src/capture.h
++++ b/src/capture.h
+@@ -89,6 +89,17 @@ struct capture_control_data {
+ #define CAPTURE_CONTROL_DATA_SIZE 32
+ static_assert(sizeof(struct capture_control_data) == CAPTURE_CONTROL_DATA_SIZE, "size mismatch");
+ 
++struct buffrx_game_client {
++    int32_t pid;
++    uint32_t window;
++    int32_t width;
++    int32_t height;
++    uint32_t frames;
++    uint32_t connected;
++    uint64_t frame_ms;
++    char exe[64];
++};
++
+ void capture_init();
+ void capture_update_socket();
+ void capture_init_shtex(
+diff --git a/src/glinject.c b/src/glinject.c
+index af3c540..42fc287 100644
+--- a/src/glinject.c
++++ b/src/glinject.c
+@@ -107,6 +107,12 @@ static struct gl_data data;
+         return false; \
+     } \
+ 
++static bool game_enabled()
++{
++    const char *value = getenv("BUFFRX_GAME");
++    return value && strcmp(value, "1") == 0 && !getenv("BUFFRX_GAME_OFF");
++}
++
+ static bool gl_init_funcs(bool glx)
+ {
+     if (glx && glx_seen) {
+@@ -123,7 +129,7 @@ static bool gl_init_funcs(bool glx)
+         "32bit");
+ #endif
+ 
+-    vkcapture_glvulkan = getenv("OBS_VKCAPTURE_GLVULKAN");
++    vkcapture_glvulkan = getenv("BUFFRX_GAME_GLVULKAN");
+ 
+     capture_init();
+     memset(&data, 0, sizeof(struct gl_data));
+@@ -233,7 +239,7 @@ static bool gl_init_funcs(bool glx)
+     GETGLPROCADDR(TexStorageMem2DEXT);
+     GETGLPROCADDR(IsMemoryObjectEXT);
+ 
+-    data.valid = true;
++    data.valid = game_enabled();
+ 
+     return true;
+ }
+@@ -314,7 +320,7 @@ static bool vulkan_init()
+ 
+     VkApplicationInfo appInfo = {};
+     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+-    appInfo.pApplicationName = "OBS vkcapture";
++    appInfo.pApplicationName = "BuffrX game capture";
+     appInfo.apiVersion = VK_API_VERSION_1_0;
+ 
+     VkInstanceCreateInfo instanceInfo = {};
+@@ -323,15 +329,15 @@ static bool vulkan_init()
+     instanceInfo.enabledExtensionCount = sizeof(instance_extensions) / sizeof(*instance_extensions);
+     instanceInfo.ppEnabledExtensionNames = instance_extensions;
+ 
+-    char *disable_vkcapture = getenv("DISABLE_OBS_VKCAPTURE");
+-    setenv("DISABLE_OBS_VKCAPTURE", "1", 1);
++    char *disable_vkcapture = getenv("BUFFRX_GAME_OFF");
++    setenv("BUFFRX_GAME_OFF", "1", 1);
+ 
+     VkResult res = vk_f.CreateInstance(&instanceInfo, NULL, &data.vkinst);
+ 
+     if (disable_vkcapture) {
+-        setenv("DISABLE_OBS_VKCAPTURE", disable_vkcapture, 1);
++        setenv("BUFFRX_GAME_OFF", disable_vkcapture, 1);
+     } else {
+-        unsetenv("DISABLE_OBS_VKCAPTURE");
++        unsetenv("BUFFRX_GAME_OFF");
+     }
+ 
+     if (res != VK_SUCCESS) {
+diff --git a/src/obs-gamecapture.in b/src/obs-gamecapture.in
+index 3713a47..e0c14b1 100755
+--- a/src/obs-gamecapture.in
++++ b/src/obs-gamecapture.in
+@@ -8,8 +8,8 @@ if [ "$#" -eq 0 ]; then
+     exit 1
+ fi
+ 
+-OBS_GLCAPTURE_LIB="@CMAKE_INSTALL_PREFIX@/\$LIB/obs_glcapture/libobs_glcapture.so"
++BUFFRX_GLCAPTURE_LIB="@CMAKE_INSTALL_PREFIX@/\$LIB/game/libbuffrx_game_gl.so"
+ 
+-exec env LD_PRELOAD="${LD_PRELOAD}${LD_PRELOAD:+:}${OBS_GLCAPTURE_LIB}" \
+-    OBS_VKCAPTURE=1 \
++exec env LD_PRELOAD="${LD_PRELOAD}${LD_PRELOAD:+:}${BUFFRX_GLCAPTURE_LIB}" \
++    BUFFRX_GAME=1 \
+     "$@"
+diff --git a/src/obs_vkcapture.json.in b/src/obs_vkcapture.json.in
+index a5c91b2..154d7ac 100644
+--- a/src/obs_vkcapture.json.in
++++ b/src/obs_vkcapture.json.in
+@@ -1,20 +1,20 @@
+ {
+     "file_format_version": "1.1.2",
+     "layer": {
+-        "name": "VK_LAYER_OBS_vkcapture@LAYER_SUFFIX@",
++        "name": "VK_LAYER_BUFFRX_game_capture",
+         "type": "GLOBAL",
+-        "library_path": "@CMAKE_INSTALL_FULL_LIBDIR@/libVkLayer_obs_vkcapture.so",
++        "library_path": "@CMAKE_INSTALL_FULL_LIBDIR@/libbuffrx_game_vk.so",
+         "api_version": "@Vulkan_VERSION@",
+         "implementation_version": "1",
+-        "description": "OBS Linux game capture",
++        "description": "BuffrX game capture",
+         "functions": {
+             "vkNegotiateLoaderLayerInterfaceVersion": "OBS_Negotiate"
+         },
+         "enable_environment": {
+-            "OBS_VKCAPTURE": "1"
++            "BUFFRX_GAME": "1"
+         },
+         "disable_environment": {
+-            "DISABLE_OBS_VKCAPTURE": "1"
++            "BUFFRX_GAME_OFF": "1"
+         }
+     }
+ }
+diff --git a/src/utils.h b/src/utils.h
+index 0bbc757..741f97a 100644
+--- a/src/utils.h
++++ b/src/utils.h
+@@ -49,10 +49,10 @@ static bool hlog_quiet(void)
+ {
+     static int quiet = -1;
+     if (quiet == -1) {
+-        const char *q = getenv("OBS_VKCAPTURE_QUIET");
++        const char *q = getenv("BUFFRX_GAME_QUIET");
+         quiet = q && atoi(q) == 1;
+     }
+     return quiet;
+ }
+ 
+-#define hlog(msg, ...) if (!hlog_quiet()) fprintf(stderr, "[obs-vkcapture] " msg "\n", ##__VA_ARGS__)
++#define hlog(msg, ...) if (!hlog_quiet()) fprintf(stderr, "[buffrx-game-capture] " msg "\n", ##__VA_ARGS__)
+diff --git a/src/vkcapture.c b/src/vkcapture.c
+index 7ec543a..ffa1c96 100644
+--- a/src/vkcapture.c
++++ b/src/vkcapture.c
+@@ -79,6 +79,8 @@ typedef struct {
+     struct capture_client_data cdata;
+     struct capture_texture_data tdata;
+     pid_t pid;
++    uint64_t last_frame_ms;
++    uint32_t frame_count;
+ } vkcapture_client_t;
+ 
+ static struct {
+@@ -91,6 +93,7 @@ static struct {
+ } server;
+ 
+ static int source_instances = 0;
++static bool server_ready = false;
+ 
+ typedef struct {
+     obs_source_t *source;
+@@ -693,13 +696,18 @@ static void vkcapture_source_render(void *data, gs_effect_t *effect)
+         }
+     }
+ 
++    /* A picture that came as a dma-buf has no sRGB view to sample, whatever its format: the shader decodes it, else it is too bright. */
++    const bool shader_decodes = source_space == GS_CS_SRGB && linear_sample;
++    if (shader_decodes)
++        tech_name = current_space == GS_CS_709_SCRGB ? "DrawSrgbDecompressMultiply" : "DrawSrgbDecompress";
++
+     effect = obs_get_base_effect(ctx->allow_transparency ? OBS_EFFECT_DEFAULT : OBS_EFFECT_OPAQUE);
+ 
+     const bool previous = gs_framebuffer_srgb_enabled();
+     gs_enable_framebuffer_srgb(ctx->allow_transparency || linear_sample);
+ 
+     gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
+-    if (linear_sample)
++    if (linear_sample && !shader_decodes)
+         gs_effect_set_texture_srgb(image, ctx->texture);
+     else
+         gs_effect_set_texture(image, ctx->texture);
+@@ -905,7 +913,7 @@ enum gs_color_space vkcapture_get_color_space(void *data, size_t count, const en
+ }
+ 
+ static struct obs_source_info vkcapture_input = {
+-    .id = "vkcapture-source",
++    .id = "buffrx-game-capture",
+     .type = OBS_SOURCE_TYPE_INPUT,
+     .get_name = vkcapture_source_get_name,
+     .output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_SRGB,
+@@ -986,7 +994,9 @@ static void server_cleanup_client(vkcapture_client_t *client)
+ 
+ static void *server_thread_run(void *data)
+ {
+-    const char sockname[] = "/com/obsproject/vkcapture";
++    char sockname[64];
++    snprintf(sockname, sizeof(sockname), "/buffrx-game-%u", (unsigned int)getuid());
++    const size_t sockname_len = strlen(sockname);
+ 
+     int bufid = 0;
+     int clientid = 0;
+@@ -995,20 +1005,21 @@ static void *server_thread_run(void *data)
+     da_init(server.clients);
+ 
+     struct sockaddr_un addr;
++    memset(&addr, 0, sizeof(addr));
+     addr.sun_family = PF_LOCAL;
+     addr.sun_path[0] = '\0'; // Abstract socket
+-    memcpy(&addr.sun_path[1], sockname, sizeof(sockname) - 1);
++    memcpy(&addr.sun_path[1], sockname, sockname_len);
+ 
+     int sockfd = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+-    int ret = bind(sockfd, (const struct sockaddr *)&addr, sizeof(addr.sun_family) + sizeof(sockname));
++    int ret = bind(sockfd, (const struct sockaddr *)&addr, (socklen_t)(sizeof(addr.sun_family) + 1 + sockname_len));
+     if (ret < 0) {
+-        blog(LOG_ERROR, "Cannot bind unix socket to %s: %d", addr.sun_path, errno);
++        blog(LOG_ERROR, "Cannot bind unix socket to %s: %d", sockname, errno);
+         return NULL;
+     }
+ 
+     ret = listen(sockfd, 1);
+     if (ret < 0) {
+-        blog(LOG_ERROR, "Cannot listen on unix socket bound to %s: %d", addr.sun_path, errno);
++        blog(LOG_ERROR, "Cannot listen on unix socket bound to %s: %d", sockname, errno);
+         return NULL;
+     }
+ 
+@@ -1137,6 +1148,8 @@ static void *server_thread_run(void *data)
+                         client->buf_fds[i] = buf_fds[i];
+                     }
+                     client->buf_id = ++bufid;
++                    client->frame_count = client->frame_count + 1;
++                    client->last_frame_ms = (uint64_t)(clock_ns() / 1000000);
+                     pthread_mutex_unlock(&server.mutex);
+                 }
+             }
+@@ -1155,6 +1168,33 @@ static void *server_thread_run(void *data)
+     return NULL;
+ }
+ 
++MODULE_EXPORT int buffrx_game_clients(struct buffrx_game_client *out, int max)
++{
++    if (!out || max <= 0 || !server_ready) {
++        return 0;
++    }
++    int count = 0;
++    pthread_mutex_lock(&server.mutex);
++    for (size_t i = 0; i < server.clients.num && count < max; ++i) {
++        vkcapture_client_t *client = server.clients.array + i;
++        if (client->unresponsive) {
++            continue;
++        }
++        struct buffrx_game_client *entry = &out[count++];
++        memset(entry, 0, sizeof(*entry));
++        entry->pid = client->pid;
++        snprintf(entry->exe, sizeof(entry->exe), "%s", client->cdata.exe);
++        entry->window = client->tdata.winid;
++        entry->width = client->tdata.width;
++        entry->height = client->tdata.height;
++        entry->frames = client->frame_count;
++        entry->connected = (uint32_t)client->id;
++        entry->frame_ms = client->last_frame_ms;
++    }
++    pthread_mutex_unlock(&server.mutex);
++    return count;
++}
++
+ bool obs_module_load(void)
+ {
+     enum obs_nix_platform_type platform = obs_get_nix_platform();
+@@ -1163,7 +1203,7 @@ bool obs_module_load(void)
+ #else
+     if (platform != OBS_NIX_PLATFORM_X11_EGL) {
+ #endif
+-        blog(LOG_ERROR, "linux-vkcapture cannot run on non-EGL platforms");
++        blog(LOG_ERROR, "linux-game-capture cannot run on non-EGL platforms");
+         return false;
+     }
+ 
+@@ -1174,6 +1214,7 @@ bool obs_module_load(void)
+     }
+ 
+     pthread_mutex_init(&server.mutex, NULL);
++    server_ready = true;
+     if (pthread_create(&server.thread, NULL, server_thread_run, NULL) != 0) {
+         blog(LOG_ERROR, "Failed to create thread");
+         return false;
+diff --git a/src/vklayer.c b/src/vklayer.c
+index d8b6f6a..f71b757 100644
+--- a/src/vklayer.c
++++ b/src/vklayer.c
+@@ -1969,7 +1969,7 @@ VKAPI_ATTR VkResult VKAPI_CALL OBS_Negotiate(VkNegotiateLayerInterface *nli)
+         capture_init();
+ 
+         vulkan_seen = true;
+-        vkcapture_linear = getenv("OBS_VKCAPTURE_LINEAR");
++        vkcapture_linear = getenv("BUFFRX_GAME_LINEAR");
+ 
+         for (int i = 0; i < MAX_PRESENT_SWAP_SEMAPHORE_COUNT; i++) {
+             semaphore_dst_stage_masks[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;

@@ -48,12 +48,15 @@ bool g_cache_loaded = false;
 
 // The path with one spelling for its separators: the listing's path and the cached one are the same
 // file even if the config wrote the folders with forward slashes. Case is kept: two files whose names
-// differ only by case are two files, and folding them would give one card the other's duration.
+// differ only by case are two files, and folding them would give one card the other's duration. On Linux a path has one
+// spelling, and the key must stay a real path: save_cache_locked drops every entry whose file does not exist.
 std::string cache_key(const std::string& file) {
   std::string key = file;
+#ifdef _WIN32
   for (char& c : key) {
     if (c == '/') c = '\\';
   }
+#endif
   return key;
 }
 

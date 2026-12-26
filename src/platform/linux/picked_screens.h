@@ -8,4 +8,8 @@ namespace bx {
 
 obs_source* picked_source(const char* type, const char* name, obs_data* settings);
 
+// Returns once the desktop's dialog about the screen is out of the way, so another question does not open on top of it. At
+// once when a screen was picked at an earlier start; a dialog that is closed without an answer is waited for one minute.
+void wait_for_screen_question();
+
 }  // namespace bx

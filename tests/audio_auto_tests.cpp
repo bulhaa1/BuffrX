@@ -956,7 +956,7 @@ int test_audio_auto() {
       expect(failures, bx::audio_target_allowed(ordinary), "an unrelated program or game remains capturable");
     }
     for (const char* own : {"buffrx-engine.exe", "C:\\BuffrX\\BUFFRX-UI.EXE", "obs-ffmpeg-mux.exe",
-                            "ffmpeg-mux.exe"}) {
+                            "ffmpeg-mux.exe", "buffrx-engine", "/opt/BuffrX/bin/buffrx-ui", "obs-ffmpeg-mux"}) {
       expect(failures, !bx::audio_target_allowed(own), "BuffrX's own players are not capturable targets");
     }
   }

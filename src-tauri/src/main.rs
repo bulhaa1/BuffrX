@@ -310,6 +310,23 @@ fn take_text_scale() -> f64 {
     if (0.5..=4.0).contains(&scale) { scale } else { 1.0 }
 }
 
+/// The page's scale in a window of this size: the text size wanted, as far as the layout has `roomy` space for it. A tiling
+/// desktop may give the window less than its smallest size: then the page shrinks, so no control is ever cut off.
+#[cfg(any(unix, test))]
+fn page_zoom(text: f64, window: (f64, f64), roomy: (f64, f64), least: (f64, f64)) -> f64 {
+    let fit = |page: (f64, f64)| (window.0 / page.0).min(window.1 / page.1);
+    if fit(least) < 1.0 { fit(least).max(0.5) } else { text.min(fit(roomy)).max(1.0) }
+}
+
+/// The desktop's text size, read once when the editor opens.
+#[cfg(unix)]
+static EDITOR_TEXT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn editor_zoom(window: (f64, f64)) -> f64 {
+    page_zoom(*EDITOR_TEXT.get().unwrap_or(&1.0), window, (1400.0, 880.0), EDITOR_MIN)
+}
+
 /// Where the page finds the person's files when the system's page player cannot play them from a scheme.
 #[cfg(unix)]
 fn files_script(data_root: &std::path::Path) -> String {
@@ -378,6 +395,12 @@ fn editor_sizes(work: (u32, u32), scale: f64) -> ((f64, f64), (f64, f64), (f64, 
     (fit(EDITOR_SIZE), fit(EDITOR_MIN), fit(EDITOR_MAX))
 }
 
+/// A tiling desktop gives a window less than its smallest size and shows only a part of it. On Linux the page shrinks with its
+/// window instead (`page_zoom`), so the window may be smaller than the page's own least size.
+fn window_min(min: (f64, f64)) -> (f64, f64) {
+    if cfg!(unix) { (min.0 / 2.0, min.1 / 2.0) } else { min }
+}
+
 /// The limits last given to the editor window, so a move that changes nothing writes nothing.
 static EDITOR_MIN_SET: std::sync::OnceLock<std::sync::Mutex<Option<(u64, u32, u32, u32, u32)>>> = std::sync::OnceLock::new();
 
@@ -409,6 +432,7 @@ fn clamp_editor(
     let scale = monitor.scale_factor();
     let work = monitor.work_area().size;
     let (_, min, max) = editor_sizes((work.width, work.height), scale);
+    let min = window_min(min);
     let key = (scale.to_bits(), min.0.round() as u32, min.1.round() as u32, max.0.round() as u32, max.1.round() as u32);
     let known = EDITOR_MIN_SET.get_or_init(Default::default);
     let mut known = known.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -577,6 +601,13 @@ fn main() {
                     let _ = window.set_size(tauri::LogicalSize::new(width, height));
                 },
             ),
+            #[cfg(unix)]
+            tauri::WindowEvent::Resized(size) if window.label() == "editor" => {
+                let size = size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
+                if let Some(page) = window.app_handle().get_webview_window("editor") {
+                    let _ = page.set_zoom(editor_zoom((size.width, size.height)));
+                }
+            }
             // The process ends with its window, and takes its exports with it.
             tauri::WindowEvent::Destroyed => {
                 pipe::write_log(&data_root(), &format!("shell: window {} was destroyed; the process ends", window.label()));
@@ -636,13 +667,15 @@ fn main() {
                 let text = take_text_scale();
                 let room = |wanted: f64, limit: f64, least: f64| (wanted * text).min(limit * 0.9).max(least);
                 let start = (room(EDITOR_SIZE.0, max.0, min.0), room(EDITOR_SIZE.1, max.1, min.1));
-                zoom = text.min(start.0 / 1400.0).min(start.1 / 880.0).max(1.0);
+                let _ = EDITOR_TEXT.set(text);
+                zoom = editor_zoom(start);
                 // Some desktops give a new window a size of their own, but none goes under a window's smallest size: it opens with
-                // the size it wants as its smallest, and gets the real one once it is on screen (`settle` below).
+                // the size it wants as its smallest, and gets the real one once it is on screen (`settle` below). The same size as
+                // its largest makes a tiling desktop let it float, as it does a dialog: half a screen is too little for an editor.
                 editor = editor
                     .inner_size(start.0, start.1)
                     .min_inner_size(start.0, start.1)
-                    .max_inner_size(max.0, max.1)
+                    .max_inner_size(start.0, start.1)
                     .initialization_script(&files_script(&data));
             }
             // A probe drives the page over the DevTools protocol instead of guessing at pixels: the port is opened
@@ -977,6 +1010,7 @@ fn preview_fullscreen(window: tauri::WebviewWindow, on: bool) -> bool {
         let _ = window.set_fullscreen(false);
         if let Ok(Some(monitor)) = window.current_monitor() {
             let (_, min, max) = editor_sizes((monitor.work_area().size.width, monitor.work_area().size.height), monitor.scale_factor());
+            let min = window_min(min);
             let _ = window.set_min_size(Some(tauri::LogicalSize::new(min.0, min.1)));
             let _ = window.set_max_size(Some(tauri::LogicalSize::new(max.0, max.1)));
         }
@@ -1384,6 +1418,12 @@ mod tests {
         assert_eq!(editor_sizes((1920, 1040), 2.0), ((960.0, 520.0), (960.0, 520.0), (960.0, 520.0)));
         // 4K at 100% is 3840x2080: the editor's own size.
         assert_eq!(editor_sizes((3840, 2080), 1.0), (EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
+        // The page's scale: the desktop's text size where there is room for it, and never a control cut off where there is not.
+        let zoom = |text, window| page_zoom(text, window, (1400.0, 880.0), EDITOR_MIN);
+        assert_eq!(zoom(1.0, (1728.0, 1080.0)), 1.0);
+        assert!((zoom(1.64, (1728.0, 1080.0)) - 1080.0 / 880.0).abs() < 1e-9);
+        assert_eq!(zoom(1.64, (1300.0, 820.0)), 1.0);
+        assert!((zoom(1.64, (941.0, 1133.0)) - 941.0 / 1270.08).abs() < 1e-9);
         // A small screen: the editor fits it exactly instead of hanging past its edges.
         assert_eq!(editor_sizes((1024, 560), 1.0), ((1024.0, 560.0), (1024.0, 560.0), (1024.0, 560.0)));
     }

@@ -2008,8 +2008,10 @@ void lightbox(ViewEnv& env) {
     if (!io.KeyCtrl && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_F) && panel.preview_open) {
       env.shell.set_preview_fullscreen(!panel.preview_fullscreen);
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) step(1);
-    if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) step(-1);
+    if (!item.clip || !env.shell.clip_owns_arrows()) {
+      if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) step(1);
+      if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) step(-1);
+    }
   }
   const bool fullscreen = panel.preview_fullscreen;
   // The header is a pane of its own: what it is, where it is, and the card's actions.
@@ -2065,12 +2067,12 @@ void lightbox(ViewEnv& env) {
                item.name + (item.folder.empty() ? std::string() : "\n" + item.folder));
   if (count > 1) {
     ImGui::SetCursorScreenPos(ImVec2(nav_x, head_min.y + px(6)));
-    if (icon_button("##prev", "chevronLeft", "Previous (Left arrow)", false, 28, 15)) step(-1);
+    if (icon_button("##prev", "chevronLeft", item.clip && env.shell.clip_owns_arrows() ? "Previous" : "Previous (Left arrow)", false, 28, 15)) step(-1);
     const ImVec2 cell(nav_x + px(28), head_min.y + px(6));
     ImGui::SetCursorScreenPos(ImVec2(cell.x + (counter_w - text_width(fonts().strong, place)) / 2, cell.y + px(6)));
     text(fonts().strong, pal().ink, place);
     ImGui::SetCursorScreenPos(ImVec2(cell.x + counter_w, cell.y));
-    if (icon_button("##next", "chevronRight", "Next (Right arrow)", false, 28, 15)) step(1);
+    if (icon_button("##next", "chevronRight", item.clip && env.shell.clip_owns_arrows() ? "Next" : "Next (Right arrow)", false, 28, 15)) step(1);
     // A seam between the way through and the actions.
     const float seam = actions_x - px(6);
     draw->AddLine(ImVec2(seam, head_min.y + px(7)), ImVec2(seam, head_max.y - px(7)), pal().line);

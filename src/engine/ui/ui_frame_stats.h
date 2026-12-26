@@ -235,6 +235,13 @@ inline bool animation_frame_due(uint32_t period_ms, bool aligned, int64_t now_us
   return now_us - last_present_us >= period;
 }
 
+// Where the frame starting now sits on the display's beat, for a host that keeps the pace itself. One beat after the frame
+// before it while they follow each other, so the time drawing takes and a wait's rounding do not add up; now after a rest.
+inline int64_t next_frame_slot(int64_t last_slot_us, int64_t frame_us, int64_t now_us) {
+  const int64_t next = last_slot_us + frame_us;
+  return next <= now_us + frame_us && now_us - next < frame_us ? next : now_us;
+}
+
 // A frame an input or new data asked for. It follows the display, except while a fullscreen game runs: the interface is
 // then on another screen or behind the game, and must not take the game's GPU time at the display's rate, so it draws
 // like a slow frame.

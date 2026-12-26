@@ -14,6 +14,7 @@
 #include "desktop_bus.h"
 #include "hyprland_keys.h"
 #include "key_names.h"
+#include "picked_screens.h"
 
 namespace bx {
 namespace {
@@ -272,6 +273,7 @@ class PortalKeys final : public GlobalKeys {
 
   // On the asking thread.
   static void ask(Answer& answer) {
+    if (!HyprlandKeys::here()) wait_for_screen_question();  // Hyprland asks nothing about keys
     std::string error;
     GVariant* made = portal_ask(
         kShortcuts, "CreateSession",

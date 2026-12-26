@@ -177,13 +177,16 @@ class Worker final : public ProcessAudioWorker {
       int before = 0;
       if (pa_stream_get_latency(heard.recording, &age, &before) < 0) age = pa_bytes_to_usec(pa_stream_readable_size(heard.recording), &format_);
       else if (before) age = 0;
+      // For a stream that has just begun the server may report a delay of most of a second. libobs believes a time that old and
+      // holds back all sound by as much, for good. No frame is older than what waits here and a few of the server's periods.
+      age = std::min<pa_usec_t>(age, pa_bytes_to_usec(pa_stream_readable_size(heard.recording), &format_) + 100000);
       if (pa_stream_peek(heard.recording, &piece, &bytes) < 0 || bytes == 0) return;
       if (piece) {  // null is a hole: the time that follows says how long
         const auto* samples = static_cast<const float*>(piece);
         const size_t count = bytes / sizeof(float);
         if (std::any_of(samples, samples + count, [](float s) { return s != 0.0f; }))
           status_->last_sound_ms.store(uptime_ms(), std::memory_order_relaxed);
-        mixer_->feed(heard.index, samples, bytes / frame, os_gettime_ns() - std::min<uint64_t>(age * 1000, 2000000000));
+        mixer_->feed(heard.index, samples, bytes / frame, os_gettime_ns() - age * 1000);
       }
       pa_stream_drop(heard.recording);
     }

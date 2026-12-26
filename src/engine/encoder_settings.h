@@ -19,7 +19,7 @@ struct obs_properties;
 
 namespace bx {
 
-enum class EncoderFamily { Nvenc, Amf, Qsv, X264, Other };
+enum class EncoderFamily { Nvenc, Amf, Qsv, Vaapi, X264, Other };
 
 // Which family a libobs encoder id belongs to. "obs_nvenc_h264_tex" -> Nvenc, "obs_x264" -> X264.
 EncoderFamily encoder_family(const std::string& encoder_id);

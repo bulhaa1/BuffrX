@@ -10,6 +10,7 @@ EncoderFamily encoder_family(const std::string& encoder_id) {
   if (encoder_id.find("nvenc") != std::string::npos) return EncoderFamily::Nvenc;
   if (encoder_id.find("amf") != std::string::npos) return EncoderFamily::Amf;
   if (encoder_id.find("qsv") != std::string::npos) return EncoderFamily::Qsv;
+  if (encoder_id.find("vaapi") != std::string::npos) return EncoderFamily::Vaapi;
   if (encoder_id.find("x264") != std::string::npos) return EncoderFamily::X264;
   return EncoderFamily::Other;
 }
@@ -19,6 +20,7 @@ const char* encoder_family_name(EncoderFamily family) {
     case EncoderFamily::Nvenc: return "nvenc";
     case EncoderFamily::Amf: return "amf";
     case EncoderFamily::Qsv: return "qsv";
+    case EncoderFamily::Vaapi: return "vaapi";
     case EncoderFamily::X264: return "x264";
     default: return "other";
   }
@@ -128,6 +130,12 @@ std::vector<EncoderSetting> encoder_tier_defaults(EncoderFamily family, const st
       put(out, "keyint_sec", Json(keyint));
       break;
     }
+    case EncoderFamily::Vaapi:
+      // OBS gives VA-API no speed setting: the tiers differ in bit rate only. "profile" is a number there, and its default is right.
+      put(out, "rate_control", Json("VBR"));
+      put(out, "bf", Json(0));
+      put(out, "keyint_sec", Json(keyint));
+      break;
     case EncoderFamily::Other:
     default:
       put(out, "keyint_sec", Json(keyint));
@@ -311,10 +319,10 @@ std::vector<EncoderSetting> configured_encoder_settings(EncoderFamily family, co
   std::vector<EncoderSetting> settings = merge_encoder_settings(
       encoder_tier_defaults(family, encoder_mode_tier(config.encoder_mode, quality), config, traits),
       config.encoder_mode == "custom" ? config.encoder_options : Json::object());
-  // Never CBR, CQP, QVBR or a latency mode on AMD, nor anything but VBR on Intel (an older config's options could carry one):
+  // Never CBR, CQP, QVBR or a latency mode on AMD, nor anything but VBR on Intel and VA-API (an older config's options could carry one):
   // a replay wants the rate to follow the picture. The host's own VBR path sizes the bit rate for every allowed value.
   // AMD runs plain VBR unless a tester asks for the unproven HQVBR with BUFFRX_TEST_ALLOW_HQVBR=1; stored options stay as they are.
-  if (family == EncoderFamily::Amf || family == EncoderFamily::Qsv) {
+  if (family == EncoderFamily::Amf || family == EncoderFamily::Qsv || family == EncoderFamily::Vaapi) {
     const char* allow = std::getenv("BUFFRX_TEST_ALLOW_HQVBR");
     const bool allow_hq = family == EncoderFamily::Amf && allow && allow[0] == '1' && allow[1] == '\0';
     for (EncoderSetting& setting : settings) {

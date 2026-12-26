@@ -94,7 +94,7 @@ struct Config {
   std::string stretch_mode = "auto";
 
   std::string codec = "h264";            // h264 | hevc | av1; the first start picks AV1 when the GPU has it (codec_auto_picked)
-  std::string encoder = "auto";          // auto | nvenc | amf | qsv | software
+  std::string encoder = "auto";          // auto | nvenc | amf | qsv | vaapi | software
   // low | standard | high | highest. A level is a constant-quality target; its peak rate follows the
   // codec, size and frame rate (encoder_settings.h) while `peak_mode` is "auto". "fixed" is the rate
   // the user set on the slider, in custom_kbps, under whichever level is chosen. Version 4's "custom"
@@ -292,6 +292,9 @@ struct Config {
   // Focus-based game capture: switch the capture target to the game the user has focused (fullscreen,
   // not in the exclusion list) and back when it leaves. On by default, as Rewind's detector is.
   bool auto_game_capture = true;
+  // Linux game layer: the Vulkan layer, OpenGL preload and source files are installed for games started with buffrx-game.
+  // Off by default; the setting only writes those files under the person's data and bin folders (game_layer.cpp).
+  bool game_layer = false;
   // With detection on: capture only while a game is on screen. The buffer pauses when the game is gone and starts on
   // the next one (game_only.h). Off by default: the display stays the fallback, and a press outside a game still saves.
   bool game_only = false;
