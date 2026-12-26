@@ -12,6 +12,7 @@
 #include "../config.h"
 #include "../encoder_settings.h"
 #include "../gamepad.h"
+#include "../hotkey_chord.h"
 #include "../platform.h"
 #include "../public_links.h"
 #include "../update_math.h"

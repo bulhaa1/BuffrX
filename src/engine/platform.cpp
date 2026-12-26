@@ -85,7 +85,7 @@ void notice_editor_needs_webview2() {
       "https://go.microsoft.com/fwlink/p/?LinkId=2124703");
 }
 
-bool launch_editor(const std::vector<std::string>& files, const std::string& data_root, DWORD& pid, bool preview, HWND parent) {
+bool launch_editor(const std::vector<std::string>& files, const std::string& data_root, DWORD& pid, bool preview, void* parent) {
   // Checked here as well as at the panel, so every path to the editor - a card's menu, the tray, the page -
   // fails with a reason instead of a process that starts and dies.
   if (!webview2_available()) {

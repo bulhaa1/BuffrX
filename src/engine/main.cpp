@@ -69,6 +69,7 @@
 #include "toast.h"
 #include "ui/ui_format.h"
 #include "rec_mark.h"
+#include "rec_mark_math.h"
 #include "audio_sessions.h"
 #include "audio_silence.h"
 #include "profile_probe.h"

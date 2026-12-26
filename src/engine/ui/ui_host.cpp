@@ -17,6 +17,7 @@
 #include "../../shared/files.h"
 #include "../../shared/log.h"
 #include "../audio_meter.h"
+#include "../hotkey_chord.h"
 #include "../platform.h"
 #include "../screenshot.h"
 #include "../toast.h"

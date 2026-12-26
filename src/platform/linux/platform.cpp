@@ -28,9 +28,12 @@ namespace {
 constexpr size_t kKeyBytes = 32, kNonceBytes = 12, kTagBytes = 16;
 const char kSealContext[] = "BuffrX sealed secret 1";  // what DPAPI's entropy is on Windows: a seal of another program does not open
 
-std::string key_folder() {
-  const char* root = std::getenv("BUFFRX_DATA_ROOT");
-  return root && *root ? root : fs::app_data_root();
+// Where this account's data lives. "" when there is no home to put it in.
+std::string account_folder() {
+  const char* chosen = std::getenv("BUFFRX_DATA_ROOT");
+  std::string root = chosen ? chosen : "";
+  if (root.empty() && !fs::app_data_root(root)) root.clear();
+  return root;
 }
 
 // The key every secret of this account is sealed with, in a file only this account can read.
@@ -39,7 +42,8 @@ std::string key_folder() {
 bool secret_key(unsigned char (&key)[kKeyBytes]) {
   static std::mutex mutex;
   std::lock_guard<std::mutex> lock(mutex);
-  const std::string folder = key_folder();
+  const std::string folder = account_folder();
+  if (folder.empty()) return false;
   const std::string path = folder + "/secret.key";
   for (int attempt = 0; attempt < 2; ++attempt) {
     const int in = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -122,7 +126,7 @@ int g_instance_lock = -1;
 bool acquire_single_instance() {
   if (g_instance_lock >= 0) return true;
   const char* runtime = std::getenv("XDG_RUNTIME_DIR");
-  const std::string folder = runtime && *runtime ? runtime : fs::app_data_root();
+  const std::string folder = runtime && *runtime ? runtime : account_folder();
   if (!runtime || !*runtime) fs::make_dirs(folder);
   const int file = ::open((folder + "/buffrx.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (file < 0) return true;  // no place for a lock: starting is better than refusing forever
