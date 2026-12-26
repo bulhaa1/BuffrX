@@ -1,6 +1,8 @@
 #include "../../engine/child_process.h"
 
 #include <windows.h>
+
+#include <algorithm>
 #include <winhttp.h>
 
 #include "../../engine/link_math.h"
@@ -130,7 +132,8 @@ std::string child_command_line(const std::vector<std::string>& command) {
   return line;
 }
 
-ChildResult run_child(const std::vector<std::string>& arguments, unsigned timeout_ms, bool low_priority) {
+ChildResult run_child(const std::vector<std::string>& arguments, unsigned timeout_ms, bool low_priority,
+                      const std::function<bool()>& keep_going) {
   ChildResult result;
   std::wstring command = utf8_to_wide(child_command_line(arguments));
   // What it prints goes nowhere, and it must not land on a console.
@@ -162,8 +165,17 @@ ChildResult run_child(const std::vector<std::string>& arguments, unsigned timeou
     }
   }
 
-  if (WaitForSingleObject(info.hProcess, timeout_ms) != WAIT_OBJECT_0) {
-    result.timed_out = true;
+  const ULONGLONG until = GetTickCount64() + timeout_ms;
+  bool left = false;
+  while (!left && !result.timed_out && !result.stopped) {
+    const ULONGLONG now = GetTickCount64();
+    const DWORD rest = now >= until ? 0 : static_cast<DWORD>(until - now);
+    left = WaitForSingleObject(info.hProcess, keep_going ? std::min<DWORD>(rest, 250) : rest) == WAIT_OBJECT_0;
+    if (left) break;
+    result.timed_out = GetTickCount64() >= until;
+    result.stopped = !result.timed_out && keep_going && !keep_going();
+  }
+  if (!left) {
     TerminateProcess(info.hProcess, 1);
     WaitForSingleObject(info.hProcess, 5000);
   }

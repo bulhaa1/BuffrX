@@ -10,6 +10,7 @@
 
 #include "../shared/fs.h"
 #include "../shared/log.h"
+#include "runtime_layout.h"
 
 namespace bx {
 
@@ -25,7 +26,7 @@ int run_video_probe(const std::string& runtime_root, const std::string& data_roo
     std::printf("PROBE_FAIL obs_startup\n");
     return 1;
   }
-  const std::string core_data = slashify(runtime_root + bx::fs::kSep + "data" + bx::fs::kSep + "libobs" + bx::fs::kSep);
+  const std::string core_data = slashify(bx::runtime_core_data(runtime_root));
   // libobs 32 marks obs_add_data_path deprecated but does not find its own effect files without it:
   // obs_find_data_file("default.effect") returns nothing before this call (probe output, 2026-10-17).
 #pragma clang diagnostic push
@@ -33,7 +34,7 @@ int run_video_probe(const std::string& runtime_root, const std::string& data_roo
   obs_add_data_path(core_data.c_str());
 #pragma clang diagnostic pop
 
-  const std::string graphics = slashify(runtime_root + bx::fs::kSep + "bin" + bx::fs::kSep + "64bit" + bx::fs::kSep + "libobs-d3d11.dll");
+  const std::string graphics = slashify(bx::runtime_graphics_module(runtime_root));
   graphics_t* device = nullptr;
   const int code = gs_create(&device, graphics.c_str(), 0);
   std::printf("PROBE gs_create=%d\n", code);

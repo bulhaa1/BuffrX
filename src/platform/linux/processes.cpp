@@ -6,6 +6,7 @@
 
 #include "../../engine/audio_auto.h"
 #include "../../shared/fs.h"
+#include "processes.h"
 
 namespace bx {
 namespace {
@@ -39,29 +40,35 @@ std::string program_name(const std::string& folder) {
 
 }  // namespace
 
+bool process_node(uint32_t pid, AutoProcessNode& node) {
+  static const uint64_t ticks_per_second = static_cast<uint64_t>(::sysconf(_SC_CLK_TCK));
+  const std::string folder = "/proc/" + std::to_string(pid);
+  // "pid (name) state ppid ...": the name may hold spaces and brackets, so the fields are counted from the last bracket.
+  const std::string stat = read_all(folder + "/stat");
+  const size_t bracket = stat.rfind(')');
+  if (bracket == std::string::npos) return false;  // it ended
+  node = AutoProcessNode();
+  node.pid = pid;
+  const char* at = stat.c_str() + bracket + 1;
+  for (int field = 3; field <= 22 && *at; ++field) {
+    while (*at == ' ') ++at;
+    if (field == 4) node.parent_pid = static_cast<uint32_t>(std::strtoul(at, nullptr, 10));
+    if (field == 22 && ticks_per_second > 0) node.created_ms = std::strtoull(at, nullptr, 10) * 1000 / ticks_per_second + 1;  // since boot; 0 means unknown
+    while (*at && *at != ' ') ++at;
+  }
+  node.exe = program_name(folder);
+  return true;
+}
+
 std::vector<AutoProcessNode> auto_process_snapshot() {
   std::vector<AutoProcessNode> out;
   std::vector<fs::Entry> entries;
   fs::list("/proc", entries);
-  const uint64_t ticks_per_second = static_cast<uint64_t>(::sysconf(_SC_CLK_TCK));
   for (const fs::Entry& entry : entries) {
     if (entry.name.find_first_not_of("0123456789") != std::string::npos) continue;
-    const std::string folder = "/proc/" + entry.name;
-    // "pid (name) state ppid ...": the name may hold spaces and brackets, so the fields are counted from the last bracket.
-    const std::string stat = read_all(folder + "/stat");
-    const size_t bracket = stat.rfind(')');
-    if (bracket == std::string::npos) continue;  // it ended since the listing
     AutoProcessNode node;
-    node.pid = static_cast<uint32_t>(std::strtoul(entry.name.c_str(), nullptr, 10));
-    const char* at = stat.c_str() + bracket + 1;
-    for (int field = 3; field <= 22 && *at; ++field) {
-      while (*at == ' ') ++at;
-      if (field == 4) node.parent_pid = static_cast<uint32_t>(std::strtoul(at, nullptr, 10));
-      if (field == 22 && ticks_per_second > 0) node.created_ms = std::strtoull(at, nullptr, 10) * 1000 / ticks_per_second + 1;  // since boot; 0 means unknown
-      while (*at && *at != ' ') ++at;
-    }
-    node.exe = program_name(folder);
-    if (!node.exe.empty()) out.push_back(std::move(node));  // a kernel thread, or another user's program
+    if (!process_node(static_cast<uint32_t>(std::strtoul(entry.name.c_str(), nullptr, 10)), node)) continue;
+    if (!node.exe.empty()) out.push_back(std::move(node));  // else a kernel thread, or another user's program
   }
   return out;
 }

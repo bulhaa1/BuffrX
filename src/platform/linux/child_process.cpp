@@ -141,7 +141,8 @@ void PipedChild::cancel_read() {
 }
 
 // posix_spawn, never fork: the engine holds gigabytes of clip in memory, and a fork makes every page of it copy on its next write.
-ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_ms, bool low_priority) {
+ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_ms, bool low_priority,
+                      const std::function<bool()>& keep_going) {
   ChildResult result;
   if (command.empty()) return result;
   std::vector<char*> arguments;
@@ -157,8 +158,15 @@ ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_
   posix_spawnattr_init(&attributes);
   posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
   posix_spawnattr_setpgroup(&attributes, 0);
+  // A job outliving its engine is work nobody is waiting for: a BuffrX job asks the kernel to end it with this process
+  // (prepare_main_thread, app_loop.cpp).
+  const std::string engine = "BUFFRX_END_WITH=" + std::to_string(getpid());
+  std::vector<char*> variables;
+  for (char** variable = environ; *variable; ++variable) variables.push_back(*variable);
+  variables.push_back(const_cast<char*>(engine.c_str()));
+  variables.push_back(nullptr);
   pid_t pid = -1;
-  const int failed = posix_spawnp(&pid, arguments[0], &files, &attributes, arguments.data(), environ);
+  const int failed = posix_spawnp(&pid, arguments[0], &files, &attributes, arguments.data(), variables.data());
   posix_spawnattr_destroy(&attributes);
   posix_spawn_file_actions_destroy(&files);
   if (failed) return result;
@@ -166,14 +174,21 @@ ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_
   if (low_priority) setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 5);  // below the game and the engine
 
   const uint64_t until = uptime_ms() + timeout_ms;
+  uint64_t asked = uptime_ms();
   int status = 0;
   for (;;) {
     const pid_t left = waitpid(pid, &status, WNOHANG);
     if (left == pid) break;
     if (left < 0 && errno != EINTR) return result;  // nothing to wait for any more, and no exit code to tell
-    if (!result.timed_out && uptime_ms() >= until) {
-      result.timed_out = true;
-      kill(-pid, SIGKILL);
+    const uint64_t now = uptime_ms();
+    if (!result.timed_out && !result.stopped) {
+      if (now >= until) {
+        result.timed_out = true;
+      } else if (keep_going && now - asked >= 250) {
+        asked = now;
+        result.stopped = !keep_going();
+      }
+      if (result.timed_out || result.stopped) kill(-pid, SIGKILL);
     }
     sleep_ms(10);
   }

@@ -497,6 +497,11 @@ size_t read_env(const char* name, char* out, size_t size) {
   return length;
 }
 
+void write_env(const char* name, const char* value) {
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+}
+
 uint64_t awake_ms() { return clock_ms(CLOCK_MONOTONIC); }
 
 }  // namespace bx

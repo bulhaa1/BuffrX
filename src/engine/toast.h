@@ -11,10 +11,12 @@
 // opt-in sound-only mode: no card is drawn, and a hidden card never forces a chime when sound is off. While the
 // buffer, a recording or Timeline is capturing, the chime follows Sound while recording; the card still draws when
 // cards are enabled. A notice that asked for no sound makes none, drawn or skipped. A click brings BuffrX forward.
-// One card at a time: a new notification replaces the one on screen.
+// One card at a time: a new notification replaces the one on screen. On Linux the card is the desktop's own notification.
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdint>
 #include <functional>
@@ -56,6 +58,7 @@ public:
             bool capture_active = false, bool sound_while_capturing = true, bool cards_enabled = true);
 
 private:
+#ifdef _WIN32
   struct Card;
   static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
   LRESULT handle_message(UINT message, WPARAM wparam, LPARAM lparam);
@@ -66,8 +69,12 @@ private:
   void set_fine_timer(bool on);
 
   HWND window_ = nullptr;
+#else
+  unsigned subscription_ = 0;  // to the desktop saying that a card was pressed
+#endif
   std::function<void()> on_click_;
   std::function<SoundBytes(ToastChime)> sound_resolver_;
+#ifdef _WIN32
   std::string font_dir_;
   // The rendered card, kept for the fades: a DIB section selected into a memory DC.
   HDC memory_dc_ = nullptr;
@@ -82,6 +89,7 @@ private:
   bool visible_ = false;
   bool leaving_ = false;
   bool fine_timer_ = false;  // timeBeginPeriod(1) is held: only while the card fades, so the fade steps every ~8 ms
+#endif
 };
 
 }  // namespace bx

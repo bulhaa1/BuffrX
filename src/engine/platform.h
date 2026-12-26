@@ -117,6 +117,7 @@ class ProcessExitWatch {
   void* handle_ = nullptr;
 };
 
+inline constexpr unsigned long kElevationStarted = 0, kElevationDeclined = 1223;  // ERROR_SUCCESS, ERROR_CANCELLED
 // Ask Windows to start this executable with its original arguments and an administrator token.
 // Returns ERROR_SUCCESS, ERROR_CANCELLED if the user declined, or another Win32 error.
 unsigned long relaunch_as_administrator();

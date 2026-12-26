@@ -149,6 +149,7 @@ uint32_t tick_ms();    // the low half of uptime_ms, for differences between two
 // An environment variable, in the shape of the Windows call: its length, 0 when it is not set. A value that does not fit, or
 // no buffer at all, answers the size it needs and writes nothing.
 size_t read_env(const char* name, char* out, size_t size);
+void write_env(const char* name, const char* value);  // null takes it away. At start only: other threads may be reading.
 uint64_t awake_ms();   // the same without the time asleep: the difference between the two is a sleep
 
 }  // namespace bx

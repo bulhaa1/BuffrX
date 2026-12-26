@@ -13,6 +13,7 @@
 #include "../src/engine/audio_mixer.h"
 #include "../src/engine/audio_routing.h"
 #include "../src/engine/config.h"
+#include "../src/engine/stream_mixer.h"
 #include "../src/shared/json.h"
 
 namespace {
@@ -748,6 +749,46 @@ int test_audio_source_controls() {
     expect(failures, plan.tracks[2].role == "desktop" &&
                          plan.tracks[2].sources == std::vector<std::string>{"desktop:group", "mixer:out-extra"},
            "the default-endpoint output is not in track 3's sources");
+  }
+
+  // Several streams of one program put together (stream_mixer.h): 1000 frames a second, so a frame is a millisecond.
+  {
+    constexpr uint64_t kMs = 1000000;
+    constexpr uint64_t kStart = 90ull * 24 * 3600 * 1000 * kMs;  // a machine that is up for ninety days
+    const std::vector<float> ones(20 * 2, 1.0f), twos(20 * 2, 2.0f);
+    std::vector<float> out;
+    uint64_t at = 0;
+
+    bx::StreamMixer one(1000, 2);
+    one.feed(1, ones.data(), 20, kStart);
+    expect(failures, one.take(kStart + 100 * kMs, out, at) && out == ones && at == kStart, "one stream comes out as it went in");
+    expect(failures, !one.take(kStart + 100 * kMs, out, at), "and only once");
+    one.feed(1, ones.data(), 20, kStart + 27 * kMs);
+    expect(failures, one.take(kStart + 200 * kMs, out, at) && at == kStart + 20 * kMs, "a clock that is 7 ms off makes no gap");
+    one.feed(1, ones.data(), 20, kStart + 140 * kMs);
+    expect(failures, one.take(kStart + 200 * kMs, out, at) && at == kStart + 140 * kMs, "a real pause stays a pause");
+
+    bx::StreamMixer two(1000, 2);
+    two.feed(1, ones.data(), 20, kStart);
+    two.feed(2, twos.data(), 20, kStart + 10 * kMs);
+    expect(failures, two.take(kStart + 100 * kMs, out, at) && out.size() == 60 && out[0] == 1.0f && out[2 * 10] == 3.0f && out[2 * 29] == 2.0f,
+           "two streams are added where they play together");
+    two.feed(3, twos.data(), 20, kStart + 20 * kMs);
+    expect(failures, two.take(kStart + 100 * kMs, out, at) && out.size() == 20 && at == kStart + 30 * kMs,
+           "the part of a stream that comes too late is left out, not played twice");
+
+    bx::StreamMixer early(1000, 2);
+    early.feed(1, ones.data(), 20, kStart + 10 * kMs);
+    early.feed(2, twos.data(), 20, kStart);
+    expect(failures, early.take(kStart + 15 * kMs, out, at) && out.size() == 30 && at == kStart && out[0] == 2.0f && out[2 * 12] == 3.0f,
+           "a stream that starts before the others is put before them, and only what is due is given out");
+
+    bx::StreamMixer gap(1000, 2);
+    gap.feed(1, ones.data(), 20, kStart);
+    gap.feed(2, twos.data(), 20, kStart + 60 * kMs);
+    expect(failures, gap.take(kStart + 100 * kMs, out, at) && out == ones && gap.take(kStart + 100 * kMs, out, at) && out == twos &&
+                         at == kStart + 60 * kMs && !gap.take(kStart + 100 * kMs, out, at),
+           "a time with no sound is left out between two pieces");
   }
 
   return failures;

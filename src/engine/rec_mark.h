@@ -10,7 +10,9 @@
 // and "REC 0:42" in the interface font - and it never takes focus.
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdint>
 
@@ -29,6 +31,7 @@ public:
   void set_recording(bool recording);
 
 private:
+#ifdef _WIN32
   static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
   LRESULT handle_message(UINT message, WPARAM wparam, LPARAM lparam);
   void tick();
@@ -36,6 +39,7 @@ private:
   void place();
 
   HWND window_ = nullptr;
+#endif
   bool recording_ = false;
   bool visible_ = false;
   uint32_t pulse_at_ = 0;

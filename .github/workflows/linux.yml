@@ -51,11 +51,12 @@ jobs:
           libx11-xcb-dev libxcb-composite0-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev
           libxcb-xinput-dev libxkbcommon-dev nasm ninja-build patchelf pkg-config uthash-dev uuid-dev zlib1g-dev
           libegl-mesa0 libgl1-mesa-dri xauth xvfb
+          dbus mesa-utils pipewire pipewire-pulse pulseaudio-utils wireplumber
       - id: cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: runtime-linux
-          key: runtime-linux-${{ hashFiles('tools/linux/*') }}
+          key: runtime-linux-${{ hashFiles('tools/linux/build-*.sh', 'tools/linux/obs-modules.cmake') }}
       # FFmpeg takes most of the time and changes least: it is kept as soon as it is built, whatever happens to libobs after it.
       - id: libraries
         if: steps.cache.outputs.cache-hit != 'true'
@@ -80,7 +81,7 @@ jobs:
           compression-level: 0
           retention-days: 14
       - run: cmake -S . -B build -G Ninja -DBUFFRX_TESTS_ONLY=ON -DBUFFRX_LINUX_RUNTIME="$PWD/runtime-linux"
-      - run: cmake --build build --target buffrx-record-probe
+      - run: cmake --build build --target buffrx-record-probe buffrx-engine
       - run: xvfb-run -a runtime-linux/bin/buffrx-record-probe "$PWD/runtime-linux" "$PWD/probe.mp4"
       - run: |
           runtime-linux/bin/ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,nb_read_frames,duration -of csv=p=0 probe.mp4 | tee probe.txt
@@ -88,3 +89,11 @@ jobs:
           # Every frame of the test card differs, so frames that repeat are a picture that stood still.
           runtime-linux/bin/ffmpeg -v error -i probe.mp4 -map 0:v -f framemd5 - | grep -v '^#' | awk '{print $NF}' | sort -u | wc -l | tee moving.txt
           test "$(cat moving.txt)" -gt 60
+      # The product itself, on a desktop nobody sees: it buffers, saves, records, takes a screenshot and hears one program.
+      - run: bash tools/linux/headless-desktop.sh python3 tools/linux/engine_test.py runtime-linux "$RUNNER_TEMP/engine-test"
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: engine-test
+          path: ${{ runner.temp }}/engine-test
+          retention-days: 7

@@ -3,10 +3,7 @@
 // Owns the process lifetime: data root, config, libobs, tray, hotkeys, the protocol server and the
 // 250 ms tick. It deliberately knows nothing about windows except the hidden message window it needs
 // for tray and hotkey messages â€” the product keeps running with the UI closed.
-#include <windows.h>
 #include <obs.h>
-#include <psapi.h>
-#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +12,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <mutex>
@@ -24,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "app_loop.h"
 #include "timeline_loudness.h"
 #include "update_feed.h"
 #include "update_download.h"
@@ -64,6 +63,7 @@
 #include "platform.h"
 #include "process_tuning.h"
 #include "platform_window.h"
+#include "runtime_layout.h"
 #include "recovery_policy.h"
 #include "speed_check.h"
 #include "screenshot.h"
@@ -106,62 +106,14 @@ std::string pipe_name() {
   return bx::pipe_address(chosen.empty() ? kPipeName : chosen);
 }
 
-// A display that powers off and back on without a sleep does not send PBT_APMRESUME*, so the sleep handler
-// never sees it. A message-only window subscribes to the two display power GUIDs; its handler only records
-// the wake and queues the existing capture recheck, never rebuilding anything on the window thread.
+// A display that powers off and back on without a sleep: its second capture check waits here.
 bx::DisplayWakeState g_display_wake;
-std::function<void()> g_display_wake_replan;
-
-const GUID kConsoleDisplayState = {0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x28, 0xc2, 0x4d, 0x24, 0x7c, 0x6f, 0xd9}};
-const GUID kMonitorPowerOn = {0x02731015, 0x4510, 0x4526, {0x99, 0xe6, 0xe5, 0xa1, 0x7e, 0xbd, 0xae, 0x1a}};
-
-LRESULT CALLBACK display_power_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-  if (message == WM_POWERBROADCAST && wparam == PBT_POWERSETTINGCHANGE && lparam) {
-    const auto* setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
-    const bool watched = InlineIsEqualGUID(setting->PowerSetting, kConsoleDisplayState) ||
-                         InlineIsEqualGUID(setting->PowerSetting, kMonitorPowerOn);
-    // Windows also sends the current state on registration. Only an off-to-on transition is a wake.
-    static bool was_off = false;
-    if (!watched || setting->DataLength < sizeof(DWORD)) return TRUE;
-    const DWORD state = setting->Data[0];
-    if (state == 0) was_off = true;
-    if (state == 1 && was_off) {
-      was_off = false;
-      g_display_wake.on(bx::tick_ms());
-      BX_LOG_NOTE("the displays woke without a sleep; rechecking the capture");
-      if (g_display_wake_replan) g_display_wake_replan();
-    }
-    return TRUE;
-  }
-  return DefWindowProcA(hwnd, message, wparam, lparam);
-}
-
-bool start_display_power_watcher() {
-  WNDCLASSA klass{};
-  klass.lpfnWndProc = display_power_wndproc;
-  klass.hInstance = GetModuleHandle(nullptr);
-  klass.lpszClassName = "BuffrX display power";
-  if (!RegisterClassA(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-  HWND window = CreateWindowA(klass.lpszClassName, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, klass.hInstance, nullptr);
-  if (!window) return false;
-  const bool console = RegisterPowerSettingNotification(window, &kConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE) != nullptr;
-  const bool monitor = RegisterPowerSettingNotification(window, &kMonitorPowerOn, DEVICE_NOTIFY_WINDOW_HANDLE) != nullptr;
-  return console || monitor;
-}
 
 }  // namespace
 
 int main(int argc, char** argv) {
   using namespace bx;
-  // Per-monitor DPI awareness before anything touches D3D or a window. DXGI desktop duplication
-  // (DuplicateOutput1) refuses a process that is not DPI aware with DXGI_ERROR_UNSUPPORTED, which left
-  // display capture with no frames at all; OBS declares the same awareness in its manifest.
-  // Resolved at run time: the SDK level this builds against does not declare it (Windows 10 1703+).
-  using SetDpiContext = BOOL(WINAPI*)(HANDLE);
-  if (auto set_dpi = reinterpret_cast<SetDpiContext>(
-          reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext")))) {
-    set_dpi(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-  }
+  prepare_main_thread();
 
   // A click on a buffrx:// link starts the engine with exactly "--open-link <url>". The URL comes from a
   // web page, so nothing else on that command line is honoured: a link that smuggles in another flag
@@ -173,7 +125,8 @@ int main(int argc, char** argv) {
     if (argc != 3 || i != 1 || std::strlen(argv[2]) > 1024) return 2;
     open_link = argv[2];
     // Windows starts a link handler in whatever folder the browser was in; the engine works from its own.
-    SetCurrentDirectoryA(executable_directory().c_str());
+    std::error_code ignored;
+    std::filesystem::current_path(std::filesystem::path(reinterpret_cast<const char8_t*>(executable_directory().c_str())), ignored);
   }
   CleanRestartArgs clean;
   const bool clean_restart = has_argument(argc, argv, "--clean-restart");
@@ -224,34 +177,16 @@ int main(int argc, char** argv) {
     fs::make_dir(data_root);
   }
   std::string runtime_root = executable_directory();
-  // Packaged layout keeps the engine in bin/64bit next to the OBS DLLs, so the runtime root is two
-  // levels up; a development build sits in the repository root instead.
-  if (fs::exists(runtime_root + fs::kSep + ".." + fs::kSep + ".." + fs::kSep + "data" + fs::kSep + "libobs")) {
-    char resolved[MAX_PATH * 2] = {0};
-    if (GetFullPathNameA((runtime_root + fs::kSep + ".." + fs::kSep + "..").c_str(), sizeof(resolved), resolved, nullptr) > 0) {
-      runtime_root = resolved;
-    }
-  }
+  // Packaged layout keeps the engine beside the OBS binaries (bin/64bit on Windows, bin on Linux), so the runtime root is above
+  // it; a development build sits in the repository root instead.
+  if (const std::string packaged = packaged_runtime_root(runtime_root); !packaged.empty()) runtime_root = packaged;
   const std::string runtime_override = environment("BUFFRX_RUNTIME_ROOT");
   if (!runtime_override.empty()) runtime_root = runtime_override;
 
   fs::make_dir(data_root + fs::kSep + "logs");
-  Log::instance().open(data_root + (speed_check_child ? "\\logs\\speed_check.log" : "\\logs\\engine.log"));
+  Log::instance().open(data_root + fs::kSep + "logs" + fs::kSep + (speed_check_child ? "speed_check.log" : "engine.log"));
   // The profile folder holds the person's name: it never reaches the file, so a log can be attached to a public issue.
-  {
-    std::vector<std::pair<std::string, std::string>> private_text;
-    std::string profile = environment("USERPROFILE");
-    while (profile.size() > 3 && (profile.back() == '\\' || profile.back() == '/')) profile.pop_back();
-    if (profile.size() > 3) {
-      private_text.emplace_back(profile, "%USERPROFILE%");
-      std::string slashed = profile;
-      std::replace(slashed.begin(), slashed.end(), '\\', '/');
-      private_text.emplace_back(slashed, "%USERPROFILE%");
-    }
-    const std::string machine = environment("COMPUTERNAME");
-    if (machine.size() >= 3) private_text.emplace_back(machine, "<this pc>");
-    Log::instance().set_redactions(std::move(private_text));
-  }
+  Log::instance().set_redactions(private_words());
   if (has_argument(argc, argv, "--hook-report")) {
     // Round 1 item 6: one redacted JSON document for the AMD tester. No libobs, no writes, no network. The optional
     // argument is a game's exe; only the names of files beside it are read as an anti-cheat hint.
@@ -262,17 +197,7 @@ int main(int argc, char** argv) {
         break;
       }
     }
-    std::vector<std::pair<std::string, std::string>> redactions;
-    std::string profile = environment("USERPROFILE");
-    while (profile.size() > 3 && (profile.back() == '\\' || profile.back() == '/')) profile.pop_back();
-    if (profile.size() > 3) {
-      redactions.emplace_back(profile, "%USERPROFILE%");
-      std::string slashed = profile;
-      std::replace(slashed.begin(), slashed.end(), '\\', '/');
-      redactions.emplace_back(std::move(slashed), "%USERPROFILE%");
-    }
-    const std::string machine = environment("COMPUTERNAME");
-    if (machine.size() >= 3) redactions.emplace_back(machine, "<this pc>");
+    std::vector<std::pair<std::string, std::string>> redactions = private_words();
     redactions.emplace_back(data_root, "<data root>");
     redactions.emplace_back(runtime_root, "<runtime root>");
     const std::string programdata = environment("PROGRAMDATA");
@@ -280,16 +205,12 @@ int main(int argc, char** argv) {
     std::printf("%s\n", buffrx::hook_report_collect(runtime_root, exe_path, redactions).c_str());
     return 0;
   }
-  const ULONGLONG engine_started_ms = uptime_ms();
+  const uint64_t engine_started_ms = uptime_ms();
   {
     // One line at the top of every log file the run writes: which build this is, on what.
-    char windows_text[32] = {0};
-    DWORD windows_size = sizeof(windows_text);
-    RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber", RRF_RT_REG_SZ, nullptr,
-                 windows_text, &windows_size);
-    char header[200];
-    std::snprintf(header, sizeof(header), "BuffrX %s started, portable=%s, Windows build %s, test data root=%s", kEngineVersion,
-                  portable ? "yes" : "no", windows_text[0] ? windows_text : "unknown", override_root.empty() ? "no" : "yes");
+    char header[320];
+    std::snprintf(header, sizeof(header), "BuffrX %s started, portable=%s, %s, test data root=%s", kEngineVersion,
+                  portable ? "yes" : "no", system_line().c_str(), override_root.empty() ? "no" : "yes");
     Log::instance().begin_run(header);
   }
   install_crash_handler();
@@ -302,7 +223,7 @@ int main(int argc, char** argv) {
   } clean_exit_on_return;
   BX_LOG_INFO("BuffrX engine starting (portable=%s, data=%s, runtime=%s)", portable ? "yes" : "no", data_root.c_str(),
               runtime_root.c_str());
-  BX_LOG_INFO("the engine's main thread is %u", GetCurrentThreadId());
+  BX_LOG_INFO("the engine's main thread is %lu", current_thread_number());
   if (speed_check_child) return bx::run_speed_check_child(runtime_root, data_root);
 
   if (has_argument(argc, argv, "--obs-init-smoke-test")) {
@@ -320,9 +241,9 @@ int main(int argc, char** argv) {
     const std::string phase = only.empty() ? "success" : only;
     if (phase != "success") {
       host.enable_init_test_injection();
-      SetEnvironmentVariableA("BUFFRX_TEST_OBS_INIT", phase.c_str());
+      write_env("BUFFRX_TEST_OBS_INIT", phase.c_str());
       const bool failed = !host.initialize(runtime_root, data_root, config, error);
-      SetEnvironmentVariableA("BUFFRX_TEST_OBS_INIT", nullptr);
+      write_env("BUFFRX_TEST_OBS_INIT", nullptr);
       const bool clean = !obs_initialized();
       std::printf("phase=%s failed=%d clean=%d error=%s\n", phase.c_str(), failed, clean, error.c_str());
       std::fflush(stdout);
@@ -394,19 +315,8 @@ int main(int argc, char** argv) {
 
   // The editor's media work (media_export.h). Each runs in its own short-lived process started by the
   // editor window and prints one machine-readable result; an export also prints "PROGRESS 0.42" lines.
-  // Arguments are read from the wide command line so a clip named in any language opens.
   {
-    std::vector<std::string> args;
-    int wide_count = 0;
-    if (LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &wide_count)) {
-      for (int a = 0; a < wide_count; ++a) {
-        const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide[a], -1, nullptr, 0, nullptr, nullptr);
-        std::string arg(static_cast<size_t>(std::max(0, bytes - 1)), '\0');
-        if (bytes > 1) WideCharToMultiByte(CP_UTF8, 0, wide[a], -1, arg.data(), bytes, nullptr, nullptr);
-        args.push_back(arg);
-      }
-      LocalFree(wide);
-    }
+    const std::vector<std::string> args = program_arguments(argc, argv);
     auto argument_after = [&](const char* flag, size_t offset) -> std::string {
       for (size_t a = 0; a + offset < args.size(); ++a) {
         if (args[a] == flag) return args[a + offset];
@@ -423,12 +333,7 @@ int main(int argc, char** argv) {
       return ok ? 0 : 6;
     }
     // Only short-lived media jobs should yield CPU and I/O bandwidth to the game.
-    // Not PROCESS_MODE_BACKGROUND_BEGIN: it also hard-caps the working set at 32 MB, and an HDR->SDR export
-    // (16-bit RGB frames) then spent most of its time in page faults, 50 s instead of 7 s for a 6 s clip.
-    if (args.size() > 1 && args[1].starts_with("--media-")) {
-      SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-      buffrx::set_thread_background(true);  // the reads and writes run here
-    }
+    if (args.size() > 1 && args[1].starts_with("--media-")) yield_to_the_game();
     if (has_flag("--media-info")) {
       const MediaDetails details = media_details(argument_after("--media-info", 1));
       Json json = Json::object();
@@ -649,15 +554,8 @@ int main(int argc, char** argv) {
     if (has_flag("--media-export")) {
       // The job is a JSON file (ExportJob's fields), so no path or number is ever split by a shell.
       const std::string job_path = argument_after("--media-export", 1);
-      std::string text;
-      std::wstring wide_job(static_cast<size_t>(std::max(0, MultiByteToWideChar(CP_UTF8, 0, job_path.c_str(), -1, nullptr, 0))), L'\0');
-      if (!wide_job.empty()) MultiByteToWideChar(CP_UTF8, 0, job_path.c_str(), -1, wide_job.data(), static_cast<int>(wide_job.size()));
-      if (FILE* file = _wfopen(wide_job.c_str(), L"rb")) {
-        char buffer[4096];
-        size_t read = 0;
-        while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
-        std::fclose(file);
-      }
+      std::ifstream job_file(std::filesystem::path(reinterpret_cast<const char8_t*>(job_path.c_str())), std::ios::binary);
+      std::string text((std::istreambuf_iterator<char>(job_file)), std::istreambuf_iterator<char>());
       if (text.size() >= 3 && text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);  // a UTF-8 BOM
       Json spec;
       std::string parse_error;
@@ -756,7 +654,7 @@ int main(int argc, char** argv) {
         std::string reply;
         if (client.connect(pipe_name(), 3000) &&
             client.send(R"({"id":1,"cmd":"ui.show","args":{"view":"compact"}})") && client.receive(reply)) {
-          AllowSetForegroundWindow(ASFW_ANY);
+          let_others_take_focus();
         }
       }
       // A link clicked while BuffrX runs: the running engine fetches it and shows its panel.
@@ -770,7 +668,7 @@ int main(int argc, char** argv) {
         request.set("cmd", Json("link.open"));
         request.set("args", args);
         if (client.connect(pipe_name(), 3000)) {
-          AllowSetForegroundWindow(ASFW_ANY);
+          let_others_take_focus();
           client.send(R"({"id":2,"cmd":"ui.show","args":{"view":"main"}})");
           client.receive(reply);
           client.send(request.dump());
@@ -825,16 +723,16 @@ int main(int argc, char** argv) {
   // Every entry point reaches this check, including Windows startup and buffrx:// links which start
   // the engine directly. A second launch was handed to the existing instance before this point.
   const bool utility = package_smoke || capture_smoke || has_argument(argc, argv, "--benchmark-seconds") || has_argument(argc, argv, "--compat-report");
-  if (elevation_needed(config.run_as_admin, process_is_elevated(), utility)) {
+  if (kAdministratorStart && elevation_needed(config.run_as_admin, process_is_elevated(), utility)) {
     // The elevated copy must be able to acquire the single-instance mutex as soon as UAC returns.
     release_single_instance();
-    const DWORD result = relaunch_as_administrator();
-    if (result != ERROR_SUCCESS && result != ERROR_CANCELLED) {
-      BX_LOG_ERROR("administrator launch failed: Windows error %lu", static_cast<unsigned long>(result));
+    const unsigned long result = relaunch_as_administrator();
+    if (result != kElevationStarted && result != kElevationDeclined) {
+      BX_LOG_ERROR("administrator launch failed: Windows error %lu", result);
       fatal_notice("BuffrX could not start as administrator.\n\nWindows error " + std::to_string(result) +
                    ".\n\nTry launching BuffrX again.");
     }
-    return result == ERROR_SUCCESS || result == ERROR_CANCELLED ? 0 : 2;
+    return result == kElevationStarted || result == kElevationDeclined ? 0 : 2;
   }
   // Validate the saved source and keep a temporarily missing pinned window selected.
   {
@@ -918,11 +816,11 @@ int main(int argc, char** argv) {
     // A full machine is not a broken package: the person is told the RAM looks full, in the words of memory_policy.h. The probe
     // variable that fakes the reading (BUFFRX_TEST_FREE_MB) skips the box so a test never waits on a click.
     if (host.memory_full()) {
-      if (read_env("BUFFRX_TEST_FREE_MB", nullptr, 0) == 0) MessageBoxA(nullptr, error.c_str(), "BuffrX", MB_ICONWARNING);
+      if (read_env("BUFFRX_TEST_FREE_MB", nullptr, 0) == 0) fatal_notice(error);
       return 4;
     }
     // A packaged build that cannot start libobs is a broken package; report it plainly.
-    MessageBoxA(nullptr, ("BuffrX could not start its capture engine.\n\n" + error).c_str(), "BuffrX", MB_ICONERROR);
+    fatal_notice("BuffrX could not start its capture engine.\n\n" + error);
     return 4;
   }
   // FFmpeg's messages become the engine's, under one prefix, and its per-file chatter is said once.
@@ -1116,7 +1014,7 @@ int main(int argc, char** argv) {
       }
       return false;
     }
-    AllowSetForegroundWindow(ASFW_ANY);
+    let_others_take_focus();
     Json list = Json::array();
     for (const std::string& file : files) list.push(Json(file));
     Json data = Json::object();
@@ -1150,7 +1048,7 @@ int main(int argc, char** argv) {
   share->emit = [&](const std::string& name, const Json& data) { emit(Protocol::make_event(name, data)); };
   protocol.set_share(share.get());
   // BuffrX links (link.h): app-to-app sharing through buffrx-share.exe, started only while needed.
-  LinkService links(data_root, executable_directory() + fs::kSep + "buffrx-share.exe");
+  LinkService links(data_root, executable_directory() + fs::kSep + kShareHelperName);
   // The poster of a clip still arriving is decoded here, not in link.cpp: that file is linked into the
   // fuzz target too, and pulling FFmpeg into it for one frame would be a poor trade.
   links.make_poster = [](const std::string& part, const std::string& out, std::string& error) {
@@ -1589,7 +1487,7 @@ int main(int argc, char** argv) {
       case PlatformWindow::kMenuTrayPanel: show_ui("tray"); break;
       case PlatformWindow::kMenuOpenEditor: {
         if (protocol.restarting()) break;
-        DWORD editor_pid = 0;
+        unsigned long editor_pid = 0;
         if (!protocol.editor_router || !protocol.editor_router({}, false)) launch_editor({}, data_root, editor_pid);
         break;
       }
@@ -1607,15 +1505,13 @@ int main(int argc, char** argv) {
         // The box stays here on the window thread; the stops it agrees to take the engine lock and libobs, so they
         // are queued for the action worker, which the shutdown below waits for.
         if (buffrx::quit_needs_confirm(host.recording_busy(), host.timeline_writer_active())) {
-          const int answer = MessageBoxA(nullptr, "BuffrX is still writing.\n\nStop it and quit?", "BuffrX",
-                                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
-          if (answer != IDYES) break;
+          if (!confirm_quit_while_writing()) break;
         }
         queue_action("quit_now");
         // Quit means all of BuffrX: the interface and the editor are told first, so none of them
         // starts the engine again.
         emit(Protocol::make_event("app.quit", Json::object()));
-        PostQuitMessage(0);
+        quit_app();
         break;
       case PlatformWindow::kMenuQuitNow:
         // Windows is ending the session (WM_ENDSESSION), with no box. It may end this process as soon as the message
@@ -1631,7 +1527,7 @@ int main(int argc, char** argv) {
         // The stops are queued and the loop ends at once, so a logoff is never held up by a recording.
         queue_action("quit_now");
         emit(Protocol::make_event("app.quit", Json::object()));
-        PostQuitMessage(0);
+        quit_app();
         break;
       case 100:  // session locked
         host.set_capture_session_locked(true);
@@ -1667,8 +1563,12 @@ int main(int argc, char** argv) {
   });
   // A monitor that powers off without a sleep never reaches the handler above. The second window watches
   // the display power GUIDs and queues the same capture recheck, once now and once four seconds later.
-  g_display_wake_replan = [queue_action] { queue_action("display_replan"); };
-  if (!start_display_power_watcher()) BX_LOG_WARN("display power notifications are unavailable: a monitor power-off will not recheck the capture");
+  if (!watch_display_power([queue_action] {
+        g_display_wake.on(bx::tick_ms());
+        BX_LOG_NOTE("the displays woke without a sleep; rechecking the capture");
+        queue_action("display_replan");
+      }))
+    BX_LOG_WARN("display power notifications are unavailable: a monitor power-off will not recheck the capture");
   window.add_tray_icon("BuffrX - buffering");
   // A click on a notification brings BuffrX forward.
   if (!toast.create([&] { show_ui("main"); }, runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts")) {
@@ -1763,7 +1663,7 @@ int main(int argc, char** argv) {
   }
   // Windows brings BuffrX back after a crash (RegisterApplicationRestart). The relaunched copy shows the notice above
   // and does not start capturing by itself; Windows limits how often it tries, so a crash loop cannot be built here.
-  RegisterApplicationRestart(L"--restarted", 0);
+  restart_after_crash();
 
   if (package_smoke) {
     std::printf("BUFFRX_PACKAGE_SMOKE_OK version=%s obs=%s\n", kEngineVersion, host.obs_version().c_str());
@@ -1829,17 +1729,6 @@ int main(int argc, char** argv) {
     for (int i = 0; i < argc; ++i) arguments.push_back(argv[i]);
     const BenchmarkOptions options = parse_benchmark_options(arguments);
 
-    auto process_cpu_seconds = []() {
-      FILETIME creation_time{}, exit_time{}, kernel_time{}, user_time{};
-      GetProcessTimes(GetCurrentProcess(), &creation_time, &exit_time, &kernel_time, &user_time);
-      auto filetime_seconds = [](const FILETIME& time) {
-        ULARGE_INTEGER value;
-        value.HighPart = time.dwHighDateTime;
-        value.LowPart = time.dwLowDateTime;
-        return static_cast<double>(value.QuadPart) / 10000000.0;
-      };
-      return filetime_seconds(kernel_time) + filetime_seconds(user_time);
-    };
     auto sample = [&](BenchmarkSample& out) {
       out.cpu_seconds = process_cpu_seconds();
       out.wall_seconds = bx::tick_ms() / 1000.0;
@@ -1865,11 +1754,8 @@ int main(int argc, char** argv) {
       }
       if ((second + 1) % 60 == 0) {
         const EngineStats progress = host.stats();
-        PROCESS_MEMORY_COUNTERS counters{};
-        counters.cb = sizeof(counters);
-        GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
         BX_LOG_INFO("soak t=%ds working_set_mb=%.1f frames=%llu dropped=%llu video_lagged=%llu restarts=%llu",
-                    second + 1, counters.WorkingSetSize / (1024.0 * 1024.0),
+                    second + 1, process_memory_mb(),
                     static_cast<unsigned long long>(progress.total_frames),
                     static_cast<unsigned long long>(progress.dropped_frames),
                     static_cast<unsigned long long>(progress.video_lagged),
@@ -1880,17 +1766,15 @@ int main(int argc, char** argv) {
     sample(end);
 
     const BenchmarkResult result = summarize_benchmark(start, end);
-    PROCESS_MEMORY_COUNTERS memory{};
-    memory.cb = sizeof(memory);
-    GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory));
+    const double memory_mb = process_memory_mb();
     const EngineStats stats = host.stats();
-    const int logical_cores = static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    const int logical_cores = static_cast<int>(std::thread::hardware_concurrency());
     VideoStats video;
     video.video_frames = stats.video_frames;
     video.video_lagged = stats.video_lagged;
     video.encoder_frames = stats.encoder_frames;
     video.render_time_ms = stats.render_time_ms;
-    std::printf("%s\n", format_benchmark_line(result, memory.WorkingSetSize / (1024.0 * 1024.0), stats.encoder_id,
+    std::printf("%s\n", format_benchmark_line(result, memory_mb, stats.encoder_id,
                                               options.settle_seconds, logical_cores, video)
                             .c_str());
     BX_LOG_INFO("benchmark | %s", host.replay_diagnostics().c_str());
@@ -1934,7 +1818,7 @@ int main(int argc, char** argv) {
       for (const auto& clip : list_clips()) {
         if (clip.size <= 0 || existing.find(clip.file) != existing.end()) continue;
         std::string held = clip.file;
-        std::replace(held.begin(), held.end(), '/', '\\');
+        std::replace(held.begin(), held.end(), '/', fs::kSep);
         if (library_is_held(held)) continue;
         if (clip.size == last_size) {
           if (++stable_polls >= 2) {
@@ -2435,7 +2319,6 @@ int main(int argc, char** argv) {
   ui_host.set_modal_heartbeat(modal_beat);
   window.set_modal_heartbeat(modal_beat);
   bool quit = false;
-  MSG message;
   // The profile probe: libobs's own profiler, so the idle cost can be named instead of guessed.
   const int profile_seconds = [&] {
     for (int a = 1; a + 1 < argc; ++a) {
@@ -2447,10 +2330,10 @@ int main(int argc, char** argv) {
   if (profile_seconds > 0) profile_begin();
   while (!quit) {
     // An update was told to restart the app (`update.install`): the same clean stop and quit as the tray's
-    // Quit, plus the installer behind it. Checked here, on the window thread, where PostQuitMessage belongs.
+    // Quit, plus the installer behind it. Checked here, on the window thread, where quit_app belongs.
     if (clean_restart_quit.exchange(false) || protocol.take_update_quit()) {
       emit(Protocol::make_event("app.quit", Json::object()));
-      PostQuitMessage(0);
+      quit_app();
     }
 
     // The whole loop is inside a guard. A C++ exception on the main thread ends the process, and
@@ -2463,31 +2346,9 @@ int main(int argc, char** argv) {
     uint32_t window_ms = 0, lock_wait_ms = 0, tick_ms = 0, pump_ms = 0, frame_ms = 0;
     // Phase 0.3: how long this pass held the window thread, and the last message it dispatched (ui.frame_stats hitches).
     const auto pass_started = std::chrono::steady_clock::now();
-    uint32_t last_message = 0;
-    uint32_t messages = 0;  // how many this pass dispatched: a stall line says whether the pump or the frame held it
-    // Wide messages: the interface's text fields take any language as typed.
-    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-      if (message.message == WM_QUIT) {
-        quit = true;
-        break;
-      }
-      ++messages;
-      TranslateMessage(&message);
-      const uint32_t dispatched = bx::tick_ms();
-      DispatchMessageW(&message);
-      last_message = static_cast<uint32_t>(message.message);
-      // One message that holds the thread names itself: a drag or resize loop, the tray menu, a hotkey
-      // action. The window part of a stall line is the sum of these and the frame.
-      const uint32_t took = bx::tick_ms() - dispatched;
-      if (took > 100) {
-        // A caption drag or a size loop is Windows running its own loop for the person's hand; a stuck message is a fault.
-        if (is_modal_loop_message(static_cast<uint32_t>(message.message))) {
-          BX_LOG_INFO("the window thread spent %u ms in message 0x%04x", took, static_cast<unsigned>(message.message));
-        } else {
-          BX_LOG_WARN("the window thread spent %u ms in message 0x%04x", took, static_cast<unsigned>(message.message));
-        }
-      }
-    }
+    const LoopPass pumped = run_messages();
+    if (pumped.quit) quit = true;
+    const uint32_t messages = pumped.messages;  // a stall line says whether the pump or the frame held it
     const uint32_t frame_started = bx::tick_ms();
     ui_host.frame();
     if (bx::tick_ms() - frame_started > 100) {
@@ -2496,7 +2357,7 @@ int main(int argc, char** argv) {
     pump_ms = frame_started - loop_started;
     frame_ms = bx::tick_ms() - frame_started;
     window_ms = bx::tick_ms() - loop_started;
-    ui_host.note_pass(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pass_started).count(), last_message);
+    ui_host.note_pass(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pass_started).count(), pumped.last_message);
     // Files asked for while the editor was starting reach it a moment after its hello, when its page is
     // listening (a preview plays the last one asked for; files for editing are all added).
     {
@@ -2576,7 +2437,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  g_display_wake_replan = {};
+  watch_display_power({});
   BX_LOG_INFO("engine shutting down");
   crash_log_mark_clean_exit();
   BX_LOGT_NOTE("run", "clean exit after %llu s", static_cast<unsigned long long>((uptime_ms() - engine_started_ms) / 1000));

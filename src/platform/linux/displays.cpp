@@ -3,7 +3,6 @@
 #include <X11/Xlib.h>
 #include <X11/extensions/Xrandr.h>
 #include <obs.h>
-#include <pulse/pulseaudio.h>
 #include <wayland-client.h>
 
 #include <algorithm>
@@ -14,6 +13,7 @@
 
 #include "../../shared/fs.h"
 #include "graphics_display.h"
+#include "pulse.h"
 
 namespace bx {
 namespace {
@@ -132,14 +132,12 @@ std::vector<Screen> x11_screens() {
 
 // ---------------------------------------------------------------- sound
 struct Defaults {
-  bool done = false;
   std::string sink, source;
 };
 void server_info(pa_context*, const pa_server_info* info, void* data) {
   auto& defaults = *static_cast<Defaults*>(data);
   if (info && info->default_sink_name) defaults.sink = info->default_sink_name;
   if (info && info->default_source_name) defaults.source = info->default_source_name;
-  defaults.done = true;
 }
 
 }  // namespace
@@ -166,25 +164,9 @@ bool device_screens(std::vector<std::string>& out) {
   return false;  // the desktop hands every screen to every card
 }
 
-// PipeWire answers PulseAudio's protocol too, so this one question covers both.
 std::string default_audio_endpoint_id(bool input) {
-  pa_mainloop* loop = pa_mainloop_new();
-  pa_context* context = loop ? pa_context_new(pa_mainloop_get_api(loop), "BuffrX") : nullptr;
   Defaults defaults;
-  if (context && pa_context_connect(context, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) >= 0) {
-    pa_operation* question = nullptr;
-    const uint64_t until = uptime_ms() + 1000;
-    while (!defaults.done && uptime_ms() < until) {
-      const pa_context_state_t state = pa_context_get_state(context);
-      if (!PA_CONTEXT_IS_GOOD(state)) break;
-      if (state == PA_CONTEXT_READY && !question) question = pa_context_get_server_info(context, server_info, &defaults);
-      if (pa_mainloop_prepare(loop, 100000) < 0 || pa_mainloop_poll(loop) < 0 || pa_mainloop_dispatch(loop) < 0) break;
-    }
-    if (question) pa_operation_unref(question);
-    pa_context_disconnect(context);
-  }
-  if (context) pa_context_unref(context);
-  if (loop) pa_mainloop_free(loop);
+  pulse_ask({[&](pa_context* context) { return pa_context_get_server_info(context, server_info, &defaults); }});
   // Sound that plays is heard on the output's monitor, which is the name the capture lists.
   return input ? defaults.source : defaults.sink.empty() ? std::string() : defaults.sink + ".monitor";
 }

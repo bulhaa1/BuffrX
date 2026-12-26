@@ -1,5 +1,5 @@
-#include "toast.h"
-#include "play_sound.h"
+#include "../../engine/toast.h"
+#include "../../engine/play_sound.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -19,9 +19,9 @@
 #include <set>
 #include <utility>
 
-#include "../shared/files.h"
-#include "../shared/log.h"
-#include "capture_enum.h"
+#include "../../shared/files.h"
+#include "../../shared/log.h"
+#include "../../engine/capture_enum.h"
 
 namespace bx {
 namespace {

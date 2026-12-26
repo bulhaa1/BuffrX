@@ -1,0 +1,263 @@
+// The desktop side of platform.h on Linux: folders and files in the person's own programs, the pickers, notices, helpers and
+// starting with the session. Everything goes through what every desktop has: xdg-open, D-Bus and the portals.
+#include <errno.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <mutex>
+
+#include "../../engine/child_process.h"
+#include "../../engine/platform.h"
+#include "../../shared/files.h"
+#include "../../shared/fs.h"
+#include "../../shared/log.h"
+#include "desktop_bus.h"
+
+extern char** environ;
+
+namespace bx {
+namespace {
+
+bool open_with_desktop(const std::string& what) {
+  if (start_detached({"xdg-open", what})) return true;
+  BX_LOG_WARN("xdg-open could not be started: nothing on this desktop opens files");
+  return false;
+}
+
+std::string file_uri(const std::string& path) {
+  gchar* uri = g_filename_to_uri(path.c_str(), nullptr, nullptr);
+  const std::string text = uri ? uri : "";
+  g_free(uri);
+  return text;
+}
+
+// One open dialog of the desktop's own. Empty when the person closed it.
+std::string pick(const std::string& title, const std::string& start, bool folder, const char* filter_name,
+                 const std::vector<const char*>& patterns) {
+  std::string error;
+  GVariant* results = portal_ask(
+      "org.freedesktop.portal.FileChooser", "OpenFile",
+      [&](const char* token) {
+        GVariantBuilder options;
+        g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(token));
+        if (folder) g_variant_builder_add(&options, "{sv}", "directory", g_variant_new_boolean(TRUE));
+        if (!start.empty()) g_variant_builder_add(&options, "{sv}", "current_folder", g_variant_new_bytestring(start.c_str()));
+        if (!patterns.empty()) {
+          GVariantBuilder rules;
+          g_variant_builder_init(&rules, G_VARIANT_TYPE("a(us)"));
+          for (const char* pattern : patterns) g_variant_builder_add(&rules, "(us)", 0u, pattern);
+          GVariantBuilder filters;
+          g_variant_builder_init(&filters, G_VARIANT_TYPE("a(sa(us))"));
+          g_variant_builder_add(&filters, "(sa(us))", filter_name, &rules);
+          g_variant_builder_add(&options, "{sv}", "filters", g_variant_builder_end(&filters));
+        }
+        return g_variant_new("(ssa{sv})", "", title.c_str(), &options);
+      },
+      10 * 60 * 1000, error);
+  if (!results) {
+    if (error != "cancelled") BX_LOG_WARN("the desktop's file picker did not open: %s", error.c_str());
+    return std::string();
+  }
+  std::string chosen;
+  if (GVariant* uris = g_variant_lookup_value(results, "uris", G_VARIANT_TYPE_STRING_ARRAY)) {
+    const gchar* first = nullptr;
+    if (g_variant_n_children(uris) > 0) g_variant_get_child(uris, 0, "&s", &first);
+    gchar* path = first ? g_filename_from_uri(first, nullptr, nullptr) : nullptr;
+    if (path) chosen = path;
+    g_free(path);
+    g_variant_unref(uris);
+  }
+  g_variant_unref(results);
+  return chosen;
+}
+
+std::string interface_program() { return executable_directory() + "/buffrx-ui"; }
+
+// A process that is watched and may have to be ended; what launch_timeline hands out.
+struct Helper {
+  pid_t pid = -1;
+  bool left = false;
+};
+
+pid_t start(const std::vector<std::string>& command) {
+  std::vector<char*> arguments;
+  for (const std::string& argument : command) arguments.push_back(const_cast<char*>(argument.c_str()));
+  arguments.push_back(nullptr);
+  pid_t pid = -1;
+  return posix_spawn(&pid, arguments[0], nullptr, nullptr, arguments.data(), environ) == 0 ? pid : -1;
+}
+
+std::mutex g_copied_mutex;
+std::string g_copied;
+
+}  // namespace
+
+void open_folder(const std::string& path) { open_with_desktop(path); }
+void open_file(const std::string& path) { open_with_desktop(path); }
+bool open_url(const std::string& url) { return open_with_desktop(url); }
+
+// The file manager shows the folder with the file chosen in it; one that cannot opens the folder.
+void reveal_file(const std::string& path) {
+  if (GDBusConnection* bus = session_bus()) {
+    const std::string uri = file_uri(path);
+    const gchar* uris[] = {uri.c_str(), nullptr};
+    GVariant* done = g_dbus_connection_call_sync(bus, "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                                                 "org.freedesktop.FileManager1", "ShowItems", g_variant_new("(^ass)", uris, ""), nullptr,
+                                                 G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr);
+    if (done) {
+      g_variant_unref(done);
+      return;
+    }
+  }
+  const size_t slash = path.find_last_of('/');
+  if (slash != std::string::npos && slash > 0) open_folder(path.substr(0, slash));
+}
+
+// Said on the desktop and on stderr: BuffrX started from a menu has no terminal, and one started from a terminal may have no desktop.
+void fatal_notice(const std::string& text, const std::string& url) {
+  std::fprintf(stderr, "BuffrX: %s\n%s%s", text.c_str(), url.c_str(), url.empty() ? "" : "\n");
+  char quiet[2] = {0};
+  if (read_env("BUFFRX_TEST_NO_DIALOGS", quiet, sizeof(quiet)) > 0) return;
+  GDBusConnection* bus = session_bus();
+  if (!bus) return;
+  GVariantBuilder actions, hints;
+  g_variant_builder_init(&actions, G_VARIANT_TYPE_STRING_ARRAY);
+  g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(2));  // it stays until it is closed
+  const std::string body = url.empty() ? text : text + "\n\n" + url;
+  GVariant* shown = g_dbus_connection_call_sync(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                                "org.freedesktop.Notifications", "Notify",
+                                                g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, "buffrx", "BuffrX", body.c_str(), &actions,
+                                                              &hints, -1),
+                                                nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr);
+  if (shown) g_variant_unref(shown);
+}
+
+// The editor's page is drawn by WebKitGTK, which the packages ask for: what can be missing is the editor itself.
+bool webview2_available() { return fs::exists(interface_program()); }
+
+void notice_editor_needs_webview2() { fatal_notice("The editor is not part of this BuffrX package."); }
+
+bool launch_editor(const std::vector<std::string>& files, const std::string&, unsigned long& pid, bool preview, void*) {
+  if (!webview2_available()) {
+    notice_editor_needs_webview2();
+    return false;
+  }
+  std::vector<std::string> command = {interface_program(), "--editor"};
+  if (preview) command.push_back("--preview");
+  command.insert(command.end(), files.begin(), files.end());
+  pid = 0;
+  if (start_detached(command)) return true;
+  BX_LOG_ERROR("could not launch the editor");
+  return false;
+}
+
+bool launch_timeline(const std::string& session, void*& process, unsigned long& pid) {
+  process = nullptr;
+  pid = 0;
+  if (!webview2_available()) {
+    notice_editor_needs_webview2();
+    return false;
+  }
+  std::vector<std::string> command = {interface_program(), "--timeline"};
+  if (!session.empty()) command.push_back(session);
+  const pid_t started = start(command);
+  if (started < 0) {
+    BX_LOG_ERROR("could not launch the timeline preview");
+    return false;
+  }
+  process = new Helper{started, false};
+  pid = static_cast<unsigned long>(started);
+  return true;
+}
+
+bool helper_running(void* process) {
+  auto* helper = static_cast<Helper*>(process);
+  if (!helper->left && waitpid(helper->pid, nullptr, WNOHANG) != 0) helper->left = true;
+  return !helper->left;
+}
+
+void end_helper(void* process) {
+  if (helper_running(process)) kill(static_cast<Helper*>(process)->pid, SIGKILL);
+}
+
+void release_helper(void* process) {
+  auto* helper = static_cast<Helper*>(process);
+  // It was ended or it left; the wait is what takes it off the process list.
+  for (int i = 0; i < 50 && helper_running(process); ++i) sleep_ms(10);
+  delete helper;
+}
+
+// shortcut: on Wayland only a program with a window may set the clipboard, so this comes with the interface (M4).
+bool copy_text_to_clipboard(const std::string& text) {
+  std::lock_guard<std::mutex> lock(g_copied_mutex);
+  g_copied = text;
+  return false;
+}
+std::string last_copied_text() {
+  std::lock_guard<std::mutex> lock(g_copied_mutex);
+  return g_copied;
+}
+bool copy_files_to_clipboard(const std::vector<std::string>&) { return false; }
+bool copy_screenshot_to_clipboard(const std::string&, std::string& error) {
+  error = "the clipboard is not available in this Linux build yet";
+  return false;
+}
+
+// shortcut: the packages' own desktop file brings buffrx:// links (M6); a program does not take them over by itself here.
+bool register_link_scheme(const std::string&) { return true; }
+
+std::string pick_folder(const std::string& title, const std::string& start) { return pick(title, start, true, "", {}); }
+std::string pick_executable(const std::string& title, const std::string& start) { return pick(title, start, false, "", {}); }
+std::string pick_sound(const std::string& title, const std::string& start) {
+  return pick(title, start, false, "WAV", {"*.wav", "*.WAV"});
+}
+
+// ~/.config/autostart, which every desktop reads.
+bool set_launch_on_startup(bool enabled, const std::string& exe_path) {
+  const std::string folder = std::string(g_get_user_config_dir()) + "/autostart";
+  const std::string file = folder + "/buffrx.desktop";
+  if (!enabled) return !fs::exists(file) || fs::remove_file(file);
+  std::string command = "\"";
+  for (const char c : exe_path) {
+    if (c == '"' || c == '`' || c == '$' || c == '\\') command += "\\\\";  // a backslash is itself escaped once in this file
+    command += c;
+    if (c == '%') command += '%';
+  }
+  command += "\" --autostart";
+  std::error_code failed;
+  std::filesystem::create_directories(folder, failed);
+  return write_file_atomic(file, "[Desktop Entry]\nType=Application\nName=BuffrX\nComment=Keeps the last moments of your game\nExec=" + command +
+                                     "\nIcon=buffrx\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
+}
+
+unsigned long relaunch_as_administrator() { return kElevationDeclined; }  // kAdministratorStart is false: nothing asks
+
+bool ProcessExitWatch::open(uint32_t pid) {
+  close();
+  const long watched = pid ? syscall(SYS_pidfd_open, static_cast<pid_t>(pid), 0) : -1;
+  if (watched >= 0) handle_ = reinterpret_cast<void*>(watched + 1);  // 0 is a file number too
+  return handle_ != nullptr;
+}
+
+// Another program's exit code is told to its parent alone: it left, and that is all that is known.
+bool ProcessExitWatch::exited(uint32_t& code) {
+  if (!handle_) return false;
+  GPollFD poll{static_cast<gint>(reinterpret_cast<intptr_t>(handle_) - 1), G_IO_IN, 0};
+  if (g_poll(&poll, 1, 0) <= 0) return false;
+  code = 0;
+  return true;
+}
+
+void ProcessExitWatch::close() {
+  if (handle_) ::close(static_cast<int>(reinterpret_cast<intptr_t>(handle_) - 1));
+  handle_ = nullptr;
+}
+
+}  // namespace bx

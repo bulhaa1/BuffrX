@@ -62,7 +62,24 @@ struct SelfTestSpec {
 // av1 SDR: av1_nvenc, av1_amf, av1_d3d12va, av1_mf (hdr false)
 // hevc HDR: hevc_nvenc, hevc_amf, hevc_d3d12va (hdr true)
 // av1 HDR: av1_nvenc, av1_amf, av1_d3d12va, libsvtav1 (hdr true)
+// Linux has one card path beside NVENC, VA-API, in the places of the other three: 12 entries.
 inline std::vector<SelfTestSpec> selftest_specs() {
+#ifdef __linux__
+  return {
+      {"h264_nvenc", "h264", false},
+      {"h264_vaapi", "h264", false},
+      {"libx264", "h264", false},
+      {"hevc_nvenc", "hevc", false},
+      {"hevc_vaapi", "hevc", false},
+      {"av1_nvenc", "av1", false},
+      {"av1_vaapi", "av1", false},
+      {"hevc_nvenc", "hevc", true},
+      {"hevc_vaapi", "hevc", true},
+      {"av1_nvenc", "av1", true},
+      {"av1_vaapi", "av1", true},
+      {"libsvtav1", "av1", true},
+  };
+#else
   return {
       {"h264_nvenc", "h264", false},
       {"h264_amf", "h264", false},
@@ -85,6 +102,7 @@ inline std::vector<SelfTestSpec> selftest_specs() {
       {"av1_d3d12va", "av1", true},
       {"libsvtav1", "av1", true},
   };
+#endif
 }
 
 struct SelfTestGpu {
@@ -103,7 +121,7 @@ struct SelfTestDisplay {
 
 struct SelfTestDecode {
   bool ok = false;
-  std::string decoder;  // cuda | d3d11va | software | empty
+  std::string decoder;  // cuda | d3d11va (vaapi on Linux) | software | empty
   std::string name;     // actual FFmpeg decoder name, e.g. hevc_cuvid, hevc, libaom-av1
   int frames = 0;
   std::string error;
@@ -116,13 +134,13 @@ struct SelfTestTrial {
   bool opened = false;
   int encoded_frames = 0;
   int64_t wall_ms = 0;
-  SelfTestDecode decode;  // decode-back with cuda -> d3d11va -> software
+  SelfTestDecode decode;  // decode-back with cuda -> d3d11va (vaapi) -> software
   std::string error;
 };
 
 struct SelfTestDecoder {
   std::string codec;
-  std::string decoder;  // cuda | d3d11va | software
+  std::string decoder;  // cuda | d3d11va (vaapi on Linux) | software
   std::string name;
   bool ok = false;
   int frames = 0;

@@ -76,6 +76,7 @@
 #include "recording_space.h"
 #include "ring_disk.h"
 #include "ring_spill.h"
+#include "runtime_layout.h"
 #include "saved_replay.h"
 #include "screenshot.h"
 #include "multi_monitor_layout.h"
@@ -1097,7 +1098,7 @@ bool ObsHost::start_obs(std::string& error) {
   // libobs concatenates a data path with a file name without inserting a separator, so the trailing
   // backslash is required for effects and locale files to be found. The call is deprecated in libobs
   // 32 but still the only way to point it at its own effect files (see video_probe.cpp).
-  const std::string core_data = slashify(runtime_root_ + fs::kSep + "data" + fs::kSep + "libobs" + fs::kSep);
+  const std::string core_data = slashify(runtime_core_data(runtime_root_));
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   obs_add_data_path(core_data.c_str());
@@ -1107,20 +1108,12 @@ bool ObsHost::start_obs(std::string& error) {
 }
 
 bool ObsHost::load_modules(std::string& error) {
-  struct Module {
-    const char* name;
-    bool required;
-  };
-  const Module modules[] = {
-      {"win-capture", true},  {"win-wasapi", true},   {"obs-ffmpeg", true},  {"obs-nvenc", false},
-      {"obs-qsv11", false},    {"obs-x264", false},    {"obs-filters", false}, {"image-source", false},
-  };
   register_test_encoders();
-  for (const auto& module : modules) {
+  for (const RuntimeModule& module : runtime_modules()) {
     // The test encoders stand for a PC with an AMD card alone.
     if (test_encoders_active() && std::strcmp(module.name, "obs-nvenc") == 0) continue;
-    const std::string binary = slashify(runtime_root_ + fs::kSep + "obs-plugins" + fs::kSep + "64bit" + fs::kSep + module.name + ".dll");
-    const std::string data = slashify(runtime_root_ + fs::kSep + "data" + fs::kSep + "obs-plugins" + fs::kSep + module.name + fs::kSep);
+    const std::string binary = slashify(runtime_module_file(runtime_root_, module.name));
+    const std::string data = slashify(runtime_module_data(runtime_root_, module.name));
     if (!fs::exists(binary)) {
       if (module.required) {
         error = std::string("required module missing from the package: ") + module.name;
@@ -1351,7 +1344,7 @@ bool ObsHost::configure_video(const Config& requested, std::string& error) {
     variants = sdr_variants();
   }
 
-  const std::string graphics = slashify(runtime_root_ + fs::kSep + "bin" + fs::kSep + "64bit" + fs::kSep + "libobs-d3d11.dll");
+  const std::string graphics = slashify(runtime_graphics_module(runtime_root_));
 
   // How much memory the machine has left. libobs allocates the graphics device and the frame pool
   // inside obs_reset_video, and when the machine cannot give it, it does not return an error - it
@@ -9921,7 +9914,7 @@ void ObsHost::shutdown() {
     scene_ = nullptr;
   }
   if (obs_data_path_added_) {
-    const std::string core_data = slashify(runtime_root_ + fs::kSep + "data" + fs::kSep + "libobs" + fs::kSep);
+    const std::string core_data = slashify(runtime_core_data(runtime_root_));
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     obs_remove_data_path(core_data.c_str());

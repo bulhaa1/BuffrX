@@ -7376,7 +7376,7 @@ void test_window_thread_routes() {
   const size_t quit = main_source.find("case PlatformWindow::kMenuQuit:");
   const size_t quit_end = quit == std::string::npos ? std::string::npos : main_source.find("case PlatformWindow::kMenuQuitNow:", quit);
   const std::string quit_route = quit == std::string::npos ? std::string() : main_source.substr(quit, quit_end - quit);
-  const size_t asked = quit_route.find("MessageBoxA");
+  const size_t asked = quit_route.find("confirm_quit_while_writing()");
   const size_t queued = quit_route.find("queue_action(\"quit_now\")");
   check(asked != std::string::npos && queued != std::string::npos && asked < queued,
         "Quit asks on the window thread, then queues the stop");
@@ -7683,7 +7683,7 @@ void test_crash_and_mark_lifetimes() {
   std::printf("crash and mark lifetimes\n");
 #ifdef BUFFRX_SOURCE_DIR
   const std::string crash_source = read_engine_source("/src/engine/crash_text.h");
-  const std::string mark_source = read_engine_source("/src/engine/rec_mark.cpp");
+  const std::string mark_source = read_engine_source("/src/platform/win/rec_mark.cpp");
   check(!crash_source.empty() && !mark_source.empty(), "the handlers are checked where they are written");
   check(crash_source.find("std::current_exception()") != std::string::npos,
         "the terminate handler asks for the exception it was given");
@@ -17507,6 +17507,14 @@ void test_gpu_plan() {
             current_notes["adapters"].items()[0]["driver_notes"].is_array() &&
             current_notes["adapters"].items()[0]["driver_notes"].items().empty(),
         "a current NVIDIA driver reports an empty driver_notes array");
+  // A system that is not Windows is named, and nothing of Windows is said about it.
+  bx::CompatFacts other_system = facts;
+  other_system.system = "Fedora Linux 43, kernel 6.17.1, GNOME, Wayland";
+  const std::string other_text = bx::compat_report_text(other_system);
+  const std::string other_json = bx::compat_report_json(other_system).dump();
+  check(other_text.find("Fedora Linux 43, kernel 6.17.1") != std::string::npos && other_text.find("Windows") == std::string::npos &&
+            other_json.find("Fedora Linux 43") != std::string::npos && other_json.find("windows_build") == std::string::npos,
+        "a report from Linux names its system and says nothing of Windows");
   // The tester kit's target, encoder list and report privacy.
   const bx::SelfTestTarget configured = bx::selftest_target(2560, 1440, 60, 1920, 1080);
   check(configured.width == 2560 && configured.height == 1440 && configured.fps == 60 && configured.seconds == 10,
@@ -17520,7 +17528,11 @@ void test_gpu_plan() {
   const bx::SelfTestTarget tiny = bx::selftest_target(0, 0, 60, 1, 1);
   check(tiny.width == 2 && tiny.height == 2 && bx::selftest_target(0, 0, 60, 0, 0).width == 1920, "odd or missing sizes stay even and usable");
   const std::vector<bx::SelfTestSpec> specs = bx::selftest_specs();
+#ifdef __linux__
+  check(specs.size() == 12, "the self-test tries twelve encoder entries on Linux");
+#else
   check(specs.size() == 20, "the self-test tries twenty encoder entries");
+#endif
   bool has_libsvt = false;
   bool hdr_only_deep = true;
   bool duplicate = false;

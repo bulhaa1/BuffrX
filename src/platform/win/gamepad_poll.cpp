@@ -1,10 +1,10 @@
-﻿#include "gamepad_poll.h"
+﻿#include "../../engine/gamepad_poll.h"
 
 #include <windows.h>
 
 #include <chrono>
 
-#include "../shared/log.h"
+#include "../../shared/log.h"
 
 namespace bx {
 namespace {

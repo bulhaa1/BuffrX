@@ -32,6 +32,7 @@
 #include "save_muxer.h"
 #include "ring_spill.h"
 #include "ring_store.h"
+#include "runtime_layout.h"
 #include "timeline_retention.h"
 
 namespace bx {
@@ -489,7 +490,7 @@ EpochInfo mapped_epoch(const EpochInfo& epoch, const std::vector<int>& track_out
 // muxer settings), and the packets follow on its stdin. The codec parameters are the epoch's own (see EpochInfo). `packets`
 // is at least how many will follow: the clip's index is given room for that many.
 os_process_pipe_t* start_muxer(Ring& ring, const std::string& path, const EpochInfo& mapped, size_t packets) {
-  char* exe = os_get_executable_path_ptr("obs-ffmpeg-mux.exe");
+  char* exe = os_get_executable_path_ptr(kMuxerName);
   os_process_args_t* args = os_process_args_create(exe);
   bfree(exe);
   os_process_args_add_arg(args, path.c_str());

@@ -363,6 +363,8 @@ std::string time_of_day_text(const std::tm& at) {
   return text;
 }
 
+void write_env(const char* name, const char* value) { SetEnvironmentVariableA(name, value); }
+
 uint64_t uptime_ms() { return GetTickCount64(); }
 uint32_t tick_ms() { return GetTickCount(); }
 size_t read_env(const char* name, char* out, size_t size) { return GetEnvironmentVariableA(name, out, static_cast<DWORD>(size)); }

@@ -1,7 +1,7 @@
 // The Win32 side of hook-file integrity (docs/hook-plan.md Round 1 items 4-6): read version, hash and signature of the
 // hook that would actually be injected and of the files BuffrX stages for OBS to copy. Never write to ProgramData and
 // never fetch revocation data from the network: a bad hook stops injection for this run, nothing is repaired in place.
-#include "hook_files.h"
+#include "../../engine/hook_files.h"
 
 #include <windows.h>
 #include <wincrypt.h>
@@ -15,9 +15,9 @@
 #include <string>
 #include <vector>
 
-#include "../shared/log.h"
-#include "anticheat.h"
-#include "gpu.h"
+#include "../../shared/log.h"
+#include "../../engine/anticheat.h"
+#include "../../engine/gpu.h"
 
 #ifndef WTD_CACHE_ONLY_URL_RETRIEVAL
 #define WTD_CACHE_ONLY_URL_RETRIEVAL 0x00001000

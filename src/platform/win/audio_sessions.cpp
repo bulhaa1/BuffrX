@@ -15,9 +15,9 @@
 #define _WIN32_WINNT 0x0A00  // the session manager with process information is Windows 8 and later
 #endif
 
-#include "audio_sessions.h"
+#include "../../engine/audio_sessions.h"
 
-#include "app_paths.h"
+#include "../../engine/app_paths.h"
 
 #include <windows.h>
 
@@ -32,7 +32,7 @@
 #include <string>
 #include <vector>
 
-#include "../shared/log.h"
+#include "../../shared/log.h"
 
 namespace bx {
 namespace {

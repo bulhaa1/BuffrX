@@ -1,21 +1,22 @@
-// The libobs and Windows side of the compatibility report (plan 009): read the machine into a CompatFacts and write the two
+// The libobs side of the compatibility report (plan 009): read the machine into a CompatFacts and write the two
 // files. What may be in them is decided by compat_report.h, which is tested; this only gathers.
 #include <obs.h>
-#include <windows.h>
-
-#include <audioclient.h>
-#include <mmdeviceapi.h>
 
 #include <algorithm>
+#include <thread>
 
 #include "../shared/files.h"
+#include "../shared/fs.h"
 #include "../shared/log.h"
 #include "compat_report.h"
+#include "displays.h"
 #include "encoder_choice.h"
 #include "encoder_settings.h"
 #include "gpu.h"
 #include "libobs_guard.h"
+#include "machine_facts.h"
 #include "obs_host.h"
+#include "platform.h"
 
 namespace bx {
 namespace {
@@ -32,69 +33,6 @@ std::vector<std::string> list_values(obs_properties_t* properties, const char* k
   return values;
 }
 
-int windows_build() {
-  char text[32] = {0};
-  DWORD size = sizeof(text);
-  if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber", RRF_RT_REG_SZ, nullptr,
-                   text, &size) != ERROR_SUCCESS) {
-    return 0;
-  }
-  return std::atoi(text);
-}
-
-// Hardware-accelerated GPU scheduling: HwSchMode 2 is on, 1 is off. Unreadable is "unknown", never a guess.
-std::string hags_state() {
-  DWORD mode = 0;
-  DWORD size = sizeof(mode);
-  if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", "HwSchMode", RRF_RT_REG_DWORD, nullptr, &mode,
-                   &size) != ERROR_SUCCESS) {
-    return "unknown";
-  }
-  return mode == 2 ? "on" : mode == 1 ? "off" : "unknown";
-}
-
-// Channels and rate of each active sound device, as Windows mixes it: a mic on one channel of an interface shows here.
-std::string sound_device_formats() {
-  std::string text;
-  const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  IMMDeviceEnumerator* devices = nullptr;
-  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
-                                 reinterpret_cast<void**>(&devices))) &&
-      devices) {
-    for (const EDataFlow flow : {eRender, eCapture}) {
-      IMMDevice* preferred = nullptr;
-      LPWSTR preferred_id = nullptr;
-      if (SUCCEEDED(devices->GetDefaultAudioEndpoint(flow, eConsole, &preferred)) && preferred) preferred->GetId(&preferred_id);
-      IMMDeviceCollection* list = nullptr;
-      UINT count = 0;
-      if (SUCCEEDED(devices->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &list)) && list) list->GetCount(&count);
-      for (UINT i = 0; i < count; ++i) {
-        IMMDevice* device = nullptr;
-        if (FAILED(list->Item(i, &device)) || !device) continue;
-        LPWSTR id = nullptr;
-        device->GetId(&id);
-        IAudioClient* client = nullptr;
-        WAVEFORMATEX* format = nullptr;
-        if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client))) && client &&
-            SUCCEEDED(client->GetMixFormat(&format)) && format) {
-          text += std::string(flow == eRender ? "output" : "input") + (id && preferred_id && !wcscmp(id, preferred_id) ? " (default)" : "") +
-                  ": " + std::to_string(format->nChannels) + " channels, " + std::to_string(format->nSamplesPerSec) + " Hz\n";
-        }
-        CoTaskMemFree(format);
-        if (client) client->Release();
-        CoTaskMemFree(id);
-        device->Release();
-      }
-      if (list) list->Release();
-      CoTaskMemFree(preferred_id);
-      if (preferred) preferred->Release();
-    }
-    devices->Release();
-  }
-  if (SUCCEEDED(com)) CoUninitialize();
-  return text.empty() ? std::string("sound devices could not be listed\n") : text;
-}
-
 }  // namespace
 
 void apply_encoder_rate_caps(obs_data* settings, obs_properties* properties, EncoderFamily family) {
@@ -107,46 +45,25 @@ void apply_encoder_rate_caps(obs_data* settings, obs_properties* properties, Enc
 }
 
 std::string support_machine_text(const std::string& data_root, const std::string& clips_dir) {
-  std::string text;
-  char cpu[128] = {0};
-  DWORD size = sizeof(cpu);
-  RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString", RRF_RT_REG_SZ,
-               nullptr, cpu, &size);
-  SYSTEM_INFO system{};
-  GetSystemInfo(&system);
-  text += std::string("processor: ") + cpu + ", " + std::to_string(system.dwNumberOfProcessors) + " threads\n";
-  MEMORYSTATUSEX memory{};
-  memory.dwLength = sizeof(memory);
-  if (GlobalMemoryStatusEx(&memory)) {
-    text += "memory: " + std::to_string(memory.ullAvailPhys >> 20) + " MB free of " + std::to_string(memory.ullTotalPhys >> 20) + " MB\n";
-  }
+  std::string text = "processor: " + processor_name() + ", " + std::to_string(std::thread::hardware_concurrency()) + " threads\n";
+  text += "memory: " + std::to_string(system_free_memory_mb()) + " MB free of " + std::to_string(system_memory_bytes() >> 20) + " MB\n";
   const auto free_space = [&text](const char* what, const std::string& path) {
-    ULARGE_INTEGER free{};
-    if (!path.empty() && GetDiskFreeSpaceExA(path.c_str(), &free, nullptr, nullptr)) {
-      text += std::string(what) + ": " + std::to_string(free.QuadPart >> 30) + " GB free\n";
-    } else {
-      text += std::string(what) + ": free space unknown\n";
-    }
+    const int64_t free = path.empty() ? 0 : fs::free_bytes(path);
+    text += std::string(what) + ": " + (free > 0 ? std::to_string(free >> 30) + " GB free\n" : "free space unknown\n");
   };
   free_space("clips drive", clips_dir);
   free_space("data drive", data_root);
-  DISPLAY_DEVICEA screen{};
-  screen.cb = sizeof(screen);
-  for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &screen, 0); ++i) {
-    DEVMODEA mode{};
-    mode.dmSize = sizeof(mode);
-    if (!(screen.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) || !EnumDisplaySettingsA(screen.DeviceName, ENUM_CURRENT_SETTINGS, &mode)) {
-      continue;
-    }
-    text += std::string("screen ") + screen.DeviceName + ": " + std::to_string(mode.dmPelsWidth) + "x" +
-            std::to_string(mode.dmPelsHeight) + " at " + std::to_string(mode.dmDisplayFrequency) + " Hz" +
-            (screen.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE ? ", primary" : "") + "\n";
+  for (const Screen& screen : screens()) {
+    text += "screen " + screen.device + ": " + std::to_string(screen.mode_width ? screen.mode_width : screen.width) + "x" +
+            std::to_string(screen.mode_height ? screen.mode_height : screen.height) + " at " + std::to_string(screen.hz) + " Hz" +
+            (screen.primary ? ", primary" : "") + "\n";
   }
   return text + sound_device_formats();
 }
 
 void ObsHost::compat_fill(CompatFacts& facts) const {
   facts.obs_version = obs_version();
+  facts.system = system_name();
   facts.windows_build = windows_build();
   facts.hags = hags_state();
   facts.libobs_adapter_reason = video_adapter_reason_;

@@ -1,4 +1,4 @@
-#include "sleep_patch.h"
+#include "../../engine/sleep_patch.h"
 
 #include <windows.h>
 
@@ -6,8 +6,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "../shared/log.h"
-#include "sleep_wait.h"
+#include "../../shared/log.h"
+#include "../../engine/sleep_wait.h"
 
 namespace bx {
 

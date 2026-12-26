@@ -46,7 +46,8 @@ struct CompatEncoder {
 struct CompatFacts {
   std::string buffrx_version;
   std::string obs_version;
-  int windows_build = 0;
+  std::string system;     // the name of a system that is not Windows; empty there
+  int windows_build = 0;  // 0 on any other system
   std::string hags;  // "on", "off" or "unknown"
   std::vector<CompatAdapter> adapters;
   std::string libobs_adapter_reason;
@@ -230,8 +231,12 @@ inline Json compat_report_json(const CompatFacts& facts) {
   out.set("buffrx", Json(compat_text(facts.buffrx_version)));
   out.set("libobs", Json(compat_text(facts.obs_version)));
   Json system = Json::object();
-  system.set("windows_build", Json(facts.windows_build));
-  system.set("hags", Json(facts.hags.empty() ? std::string("unknown") : compat_text(facts.hags)));
+  if (facts.system.empty()) {
+    system.set("windows_build", Json(facts.windows_build));
+    system.set("hags", Json(facts.hags.empty() ? std::string("unknown") : compat_text(facts.hags)));
+  } else {
+    system.set("name", Json(compat_text(facts.system)));
+  }
   system.set("hybrid_gpu_laptop_likely", Json(compat_is_hybrid(facts.adapters)));
   out.set("system", system);
 
@@ -317,8 +322,11 @@ inline Json compat_report_json(const CompatFacts& facts) {
 inline std::string compat_report_text(const CompatFacts& facts) {
   std::string text = "BuffrX compatibility report\n";
   text += "libobs_adapter_luid: " + facts.libobs_adapter_luid + "\n";
-  text += "BuffrX " + compat_text(facts.buffrx_version) + ", libobs " + compat_text(facts.obs_version) + ", Windows build " +
-          std::to_string(facts.windows_build) + ", HAGS " + (facts.hags.empty() ? "unknown" : compat_text(facts.hags)) + "\n";
+  text += "BuffrX " + compat_text(facts.buffrx_version) + ", libobs " + compat_text(facts.obs_version) + ", " +
+          (facts.system.empty() ? "Windows build " + std::to_string(facts.windows_build) + ", HAGS " +
+                                      (facts.hags.empty() ? "unknown" : compat_text(facts.hags))
+                                : compat_text(facts.system)) +
+          "\n";
   for (const CompatAdapter& adapter : facts.adapters) {
     text += std::string(adapter.used_by_libobs ? "* " : "  ") + compat_text(adapter.name) + " (" + compat_vendor(adapter.vendor_id) + " " +
             compat_hex(adapter.vendor_id, 4) + ":" + compat_hex(adapter.device_id, 4) + "), driver " + compat_text(adapter.driver) + ", " +

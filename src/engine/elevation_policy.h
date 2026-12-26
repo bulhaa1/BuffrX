@@ -5,6 +5,14 @@
 
 namespace bx {
 
+// Starting as administrator is how Windows lets BuffrX reach a game that runs as one. Linux has no such rule, and a program that
+// captures the desktop has no business being root: the setting does nothing there.
+#ifdef _WIN32
+inline constexpr bool kAdministratorStart = true;
+#else
+inline constexpr bool kAdministratorStart = false;
+#endif
+
 inline bool elevation_needed(bool requested, bool elevated, bool utility) {
   return requested && !elevated && !utility;
 }

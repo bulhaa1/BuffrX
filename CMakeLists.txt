@@ -57,42 +57,26 @@ if(WIN32)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/engine/platform.cpp)
   # The engine only: the tests are built without libobs and FFmpeg.
-  set(BUFFRX_ENGINE_PLATFORM_SOURCES src/platform/win/displays.cpp src/platform/win/encode_image.cpp src/platform/win/media_card.cpp
-      src/platform/win/play_sound.cpp)
+  set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image gamepad_poll hook_files machine_facts media_card play_sound
+    process_audio_worker rec_mark sleep_patch toast)
+  list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/win/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
+  list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
 else()
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
   list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
-  set(BUFFRX_ENGINE_PLATFORM_SOURCES src/platform/linux/displays.cpp src/platform/linux/graphics_display.cpp
-      src/platform/linux/encode_image.cpp src/platform/linux/media_card.cpp src/platform/linux/play_sound.cpp)
+  set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image gamepad_poll hook_files machine_facts media_card play_sound
+    process_audio_worker rec_mark sleep_patch toast
+    desktop desktop_bus graphics_display platform_window pulse pulse_streams ui_host)
+  list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
+  list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
 endif()
 
-# ---------------------------------------------------------------- interface library
-if(NOT BUFFRX_TESTS_ONLY)
-# Dear ImGui (MIT, pinned by tools/bootstrap-toolchain.ps1): the engine's own interface is drawn with
-# it, in-process. Third-party code, compiled without our warnings.
-set(BUFFRX_IMGUI_ROOT "" CACHE PATH "Dear ImGui sources (work/toolchain/imgui/imgui-<version>)")
-if(NOT EXISTS "${BUFFRX_IMGUI_ROOT}/imgui.cpp")
-  message(FATAL_ERROR "Dear ImGui is not staged. Run tools/bootstrap-toolchain.ps1 and build through tools/build.ps1.")
-endif()
-add_library(buffrx-imgui STATIC
-  ${BUFFRX_IMGUI_ROOT}/imgui.cpp
-  ${BUFFRX_IMGUI_ROOT}/imgui_draw.cpp
-  ${BUFFRX_IMGUI_ROOT}/imgui_tables.cpp
-  ${BUFFRX_IMGUI_ROOT}/imgui_widgets.cpp
-  ${BUFFRX_IMGUI_ROOT}/backends/imgui_impl_win32.cpp
-  ${BUFFRX_IMGUI_ROOT}/backends/imgui_impl_dx11.cpp
-  ${BUFFRX_IMGUI_ROOT}/misc/cpp/imgui_stdlib.cpp
-)
-target_include_directories(buffrx-imgui PUBLIC "${BUFFRX_IMGUI_ROOT}")
-target_compile_options(buffrx-imgui PRIVATE -w)
-target_link_libraries(buffrx-imgui PUBLIC d3d11 dxgi dcomp d3dcompiler dwmapi imm32 user32 gdi32)
-
-# ---------------------------------------------------------------- engine
-add_executable(buffrx-engine
+# ---------------------------------------------------------------- engine sources
+# Every system's engine is these files; the window and the panel are added below, by the system that has them.
+set(BUFFRX_ENGINE_SOURCES
   src/engine/main.cpp
   src/engine/audio_silence.cpp
-  src/engine/engine.rc
   src/engine/benchmark.cpp
   src/engine/buffer_watch.cpp
   src/engine/capture_enum.cpp
@@ -106,7 +90,6 @@ add_executable(buffrx-engine
   src/engine/file_final.cpp
   src/engine/gamepad.cpp
   src/engine/hotkey_chord.cpp
-  src/engine/gamepad_poll.cpp
   src/engine/gpu.cpp
   src/engine/library.cpp
   src/engine/library_layout.cpp
@@ -131,13 +114,9 @@ add_executable(buffrx-engine
   src/engine/test_encoder.cpp
   src/engine/multi_monitor_layout.cpp
   src/engine/obs_host_capture_recovery.cpp
-  src/engine/audio_sessions.cpp
-  src/engine/audio_watch.cpp
   src/engine/process_audio_source.cpp
   src/engine/profile_probe.cpp
-  src/engine/rec_mark.cpp
   src/engine/libobs_guard.cpp
-  src/engine/hook_files.cpp
   src/engine/screenshot.cpp
   src/engine/session_store.cpp
   src/engine/share.cpp
@@ -150,11 +129,9 @@ add_executable(buffrx-engine
   src/engine/update_pending.cpp
   src/engine/update_apply.cpp
   src/engine/discord_webhook.cpp
-  src/engine/toast.cpp
   src/engine/notice.cpp
   src/engine/game_watch.cpp
   src/engine/process_tuning.cpp
-  src/engine/sleep_patch.cpp
   src/engine/ring_output.cpp
   src/engine/obs_host_dedupe.cpp
   src/engine/obs_host_controller.cpp
@@ -162,8 +139,37 @@ add_executable(buffrx-engine
   src/engine/compat_selftest.cpp
   src/engine/performance.cpp
   src/engine/video_probe.cpp
-  src/engine/ui/ui_bridge.cpp
   src/engine/ui/ui_format.cpp
+  ${BUFFRX_PLATFORM_SOURCES}
+  ${BUFFRX_SHARED_SOURCES}
+)
+
+# ---------------------------------------------------------------- interface library
+if(NOT BUFFRX_TESTS_ONLY)
+# Dear ImGui (MIT, pinned by tools/bootstrap-toolchain.ps1): the engine's own interface is drawn with
+# it, in-process. Third-party code, compiled without our warnings.
+set(BUFFRX_IMGUI_ROOT "" CACHE PATH "Dear ImGui sources (work/toolchain/imgui/imgui-<version>)")
+if(NOT EXISTS "${BUFFRX_IMGUI_ROOT}/imgui.cpp")
+  message(FATAL_ERROR "Dear ImGui is not staged. Run tools/bootstrap-toolchain.ps1 and build through tools/build.ps1.")
+endif()
+add_library(buffrx-imgui STATIC
+  ${BUFFRX_IMGUI_ROOT}/imgui.cpp
+  ${BUFFRX_IMGUI_ROOT}/imgui_draw.cpp
+  ${BUFFRX_IMGUI_ROOT}/imgui_tables.cpp
+  ${BUFFRX_IMGUI_ROOT}/imgui_widgets.cpp
+  ${BUFFRX_IMGUI_ROOT}/backends/imgui_impl_win32.cpp
+  ${BUFFRX_IMGUI_ROOT}/backends/imgui_impl_dx11.cpp
+  ${BUFFRX_IMGUI_ROOT}/misc/cpp/imgui_stdlib.cpp
+)
+target_include_directories(buffrx-imgui PUBLIC "${BUFFRX_IMGUI_ROOT}")
+target_compile_options(buffrx-imgui PRIVATE -w)
+target_link_libraries(buffrx-imgui PUBLIC d3d11 dxgi dcomp d3dcompiler dwmapi imm32 user32 gdi32)
+
+# ---------------------------------------------------------------- engine
+add_executable(buffrx-engine
+  ${BUFFRX_ENGINE_SOURCES}
+  src/engine/engine.rc
+  src/engine/ui/ui_bridge.cpp
   src/engine/ui/ui_host.cpp
   src/engine/ui/web_clip.cpp
   src/engine/ui/ui_icons.cpp
@@ -178,8 +184,6 @@ add_executable(buffrx-engine
   src/engine/ui/ui_theme.cpp
   src/engine/ui/ui_tray.cpp
   src/engine/ui/ui_widgets.cpp
-  ${BUFFRX_PLATFORM_SOURCES}
-  ${BUFFRX_SHARED_SOURCES}
 )
 
 target_include_directories(buffrx-engine PRIVATE
@@ -311,11 +315,12 @@ target_link_libraries(buffrx-audio-fixture PRIVATE ole32 mmdevapi user32)
 add_executable(buffrx-audio-exclude-spike src/tools/audio_exclude_spike.cpp)
 target_link_libraries(buffrx-audio-exclude-spike PRIVATE ole32 mmdevapi user32 advapi32)
 
-add_executable(buffrx-audio-watch-tests tests/audio_watch_live_tests.cpp src/engine/audio_watch.cpp)
+add_executable(buffrx-audio-watch-tests tests/audio_watch_live_tests.cpp src/platform/win/audio_watch.cpp)
 target_include_directories(buffrx-audio-watch-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(buffrx-audio-watch-tests PRIVATE ole32 mmdevapi user32 advapi32)
 
-add_executable(buffrx-process-audio-tests tests/process_audio_tests.cpp src/engine/process_audio_source.cpp)
+add_executable(buffrx-process-audio-tests tests/process_audio_tests.cpp src/engine/process_audio_source.cpp
+  src/platform/win/process_audio_worker.cpp src/platform/win/fs.cpp)
 target_include_directories(buffrx-process-audio-tests PRIVATE
   "${BUFFRX_RUNTIME}/include"
   "${BUFFRX_RUNTIME}/include/libobs"
@@ -325,7 +330,7 @@ target_include_directories(buffrx-process-audio-tests PRIVATE
 # the engine does.
 target_compile_definitions(buffrx-process-audio-tests PRIVATE BUFFRX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_directories(buffrx-process-audio-tests PRIVATE "${BUFFRX_RUNTIME}/lib")
-target_link_libraries(buffrx-process-audio-tests PRIVATE obs ole32 mmdevapi user32 advapi32 avrt)
+target_link_libraries(buffrx-process-audio-tests PRIVATE obs ole32 mmdevapi user32 advapi32 avrt shell32 bcrypt)
 
 # Issue #29: synthetic stereo channel test for the microphone Force Mono source flag in a private libobs
 # session. It has no live audio/capture devices or media files; the only canvas reset creates libobs's
@@ -381,6 +386,20 @@ if(BUFFRX_LINUX_RUNTIME)
   target_link_libraries(buffrx-record-probe PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib/libobs.so" X11 wayland-client)
   # libobs starts obs-ffmpeg-mux from the folder of the program that uses it.
   set_target_properties(buffrx-record-probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${BUFFRX_LINUX_RUNTIME}/bin"
+    BUILD_RPATH "${BUFFRX_LINUX_RUNTIME}/lib")
+
+  # The engine itself, without its window: a client on the pipe and the command line drive it.
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(BUFFRX_DESKTOP REQUIRED IMPORTED_TARGET gio-unix-2.0 libpulse libpulse-simple libva x11 xrandr wayland-client)
+  add_executable(buffrx-engine ${BUFFRX_ENGINE_SOURCES})
+  target_include_directories(buffrx-engine PRIVATE "${CMAKE_SOURCE_DIR}/src")
+  target_include_directories(buffrx-engine SYSTEM PRIVATE "${BUFFRX_LINUX_RUNTIME}/include/obs" "${BUFFRX_LINUX_RUNTIME}/include")
+  target_compile_definitions(buffrx-engine PRIVATE BUFFRX_ENGINE=1)
+  target_link_directories(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib")
+  target_link_libraries(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib/libobs.so" avformat avcodec avutil swscale avfilter
+    PkgConfig::BUFFRX_DESKTOP CURL::libcurl OpenSSL::Crypto Threads::Threads)
+  set_target_properties(buffrx-engine PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${BUFFRX_LINUX_RUNTIME}/bin"
     BUILD_RPATH "${BUFFRX_LINUX_RUNTIME}/lib")
 endif()

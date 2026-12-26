@@ -2,8 +2,6 @@
 // uses only FFmpeg and the engine's existing media helpers, and writes one privacy-safe report.
 #include "compat_selftest.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -17,9 +15,12 @@
 #include <vector>
 
 #include "../shared/files.h"
+#include "../shared/fs.h"
 #include "../shared/log.h"
+#include "child_process.h"
 #include "commands.h"
 #include "config.h"
+#include "displays.h"
 #include "gpu.h"
 #include "hdr_source.h"
 #include "media.h"
@@ -234,7 +235,7 @@ SelfTestDecode run_decoder(const std::string& path, const std::string& kind, int
       out.error = "not available";
       return out;
     }
-  } else if (kind == "d3d11va") {
+  } else if (kind == card_decode_name()) {
     decoder.value = open_card_decoder(parameters, stream->time_base);
     if (!decoder.value) {
       out.error = "not available";
@@ -322,7 +323,7 @@ SelfTestDecode run_decoder(const std::string& path, const std::string& kind, int
 SelfTestDecode decode_chain(const std::string& path, int max_frames) {
   SelfTestDecode result = run_decoder(path, "cuda", max_frames);
   if (result.ok) return result;
-  result = run_decoder(path, "d3d11va", max_frames);
+  result = run_decoder(path, card_decode_name(), max_frames);
   if (result.ok) return result;
   result = run_decoder(path, "software", max_frames);
   if (!result.ok && result.error.empty()) result.error = "no decoder could read the test file";
@@ -589,15 +590,12 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
     configured_width = config.output_width;
     configured_height = config.output_height;
   } else {
-    DEVMODEA mode{};
-    mode.dmSize = sizeof(mode);
-    const char* device = config.display_name.empty() ? nullptr : config.display_name.c_str();
-    if (EnumDisplaySettingsA(device, ENUM_CURRENT_SETTINGS, &mode)) {
-      display_width = static_cast<int>(mode.dmPelsWidth);
-      display_height = static_cast<int>(mode.dmPelsHeight);
-    } else {
-      display_width = GetSystemMetrics(SM_CXSCREEN);
-      display_height = GetSystemMetrics(SM_CYSCREEN);
+    for (const Screen& screen : screens()) {
+      const bool wanted = config.display_name.empty() ? screen.primary : screen.device == config.display_name;
+      if (!wanted && !(screen.primary && display_width == 0)) continue;
+      display_width = screen.mode_width ? static_cast<int>(screen.mode_width) : screen.width;
+      display_height = screen.mode_height ? static_cast<int>(screen.mode_height) : screen.height;
+      if (wanted) break;
     }
   }
   const SelfTestTarget target =
@@ -619,26 +617,15 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
     result.gpus.push_back(gpu);
   }
 
-  EnumDisplayMonitors(
-      nullptr, nullptr,
-      [](HMONITOR monitor, HDC, LPRECT, LPARAM parameter) -> BOOL {
-        auto* displays = reinterpret_cast<std::vector<SelfTestDisplay>*>(parameter);
-        MONITORINFOEXA info{};
-        info.cbSize = sizeof(info);
-        if (GetMonitorInfoA(monitor, &info)) {
-          SelfTestDisplay display;
-          display.width = info.rcMonitor.right - info.rcMonitor.left;
-          display.height = info.rcMonitor.bottom - info.rcMonitor.top;
-          display.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
-          const bx::HdrDisplayResult state = bx::query_selected_display_hdr(info.szDevice);
-          display.hdr = state.source == bx::HdrSource::pq ? "on"
-                        : state.source == bx::HdrSource::sdr ? "off"
-                                                             : "unknown";
-          displays->push_back(std::move(display));
-        }
-        return TRUE;
-      },
-      reinterpret_cast<LPARAM>(&result.displays));
+  for (const Screen& screen : screens()) {
+    SelfTestDisplay display;
+    display.width = screen.width;
+    display.height = screen.height;
+    display.primary = screen.primary;
+    const HdrDisplayResult state = query_selected_display_hdr(screen.device);
+    display.hdr = state.source == HdrSource::pq ? "on" : state.source == HdrSource::sdr ? "off" : "unknown";
+    result.displays.push_back(std::move(display));
+  }
 
   const std::string temp = data_root + fs::kSep + "selftest-temp";
   if (!create_temp_directory(temp)) {
@@ -696,7 +683,7 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
 
   const char* const codec_names[3] = {"h264", "hevc", "av1"};
   for (int codec = 0; codec < 3; ++codec) {
-    for (const char* kind : {"cuda", "d3d11va", "software"}) {
+    for (const char* kind : {"cuda", card_decode_name(), "software"}) {
       SelfTestDecoder entry;
       entry.codec = codec_names[codec];
       entry.decoder = kind;
@@ -780,74 +767,32 @@ bool compat_selftest_child(const std::string& data_root, std::string& file, std:
   file = data_root + fs::kSep + "BuffrX self-test report.json";
   const std::string progress_path = data_root + fs::kSep + "selftest-progress.txt";
   fs::remove_file(progress_path);
-  std::wstring executable(MAX_PATH, L'\0');
-  while (true) {
-    const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-    if (length == 0) {
-      error = "the self-test process could not start";
-      return false;
-    }
-    if (length < executable.size()) {
-      executable.resize(length);
-      break;
-    }
-    if (executable.size() >= 32768) {
-      executable.resize(length);
-      break;
-    }
-    const size_t next = executable.size() * 2 < 32768 ? executable.size() * 2 : 32768;
-    executable.resize(next);
-  }
-  std::wstring command = L"\"" + executable + L"\" --compat-selftest";
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESHOWWINDOW;
-  startup.wShowWindow = SW_HIDE;
   if (g_selftest_cancelled.load()) {
     error = "the self-test was cancelled because BuffrX is closing";
     return false;
   }
-  PROCESS_INFORMATION process{};
-  if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup,
-                      &process)) {
-    error = "the self-test process could not start";
-    return false;
-  }
-  CloseHandle(process.hThread);
-  const ULONGLONG deadline = uptime_ms() + 300000;
   int shown = 0;
-  DWORD waited = WAIT_TIMEOUT;
-  bool cancelled = false;
-  while ((waited = WaitForSingleObject(process.hProcess, 250)) == WAIT_TIMEOUT && uptime_ms() < deadline) {
-    if (g_selftest_cancelled.load()) {
-      cancelled = true;
-      break;
-    }
+  const ChildResult child = run_child({fs::executable_path(), "--compat-selftest"}, 300000, false, [&] {
     int percent = 0;
     std::ifstream in(progress_path);
     if (progress && (in >> percent) && percent > shown) progress(shown = percent);
+    return !g_selftest_cancelled.load();
+  });
+  fs::remove_file(progress_path);
+  if (!child.started) {
+    error = "the self-test process could not start";
+    return false;
   }
-  if (cancelled || (waited == WAIT_TIMEOUT && g_selftest_cancelled.load())) {
-    TerminateProcess(process.hProcess, 1);
-    WaitForSingleObject(process.hProcess, 1000);
-    CloseHandle(process.hProcess);
-    fs::remove_file(progress_path);
+  if (child.stopped || (child.timed_out && g_selftest_cancelled.load())) {
     error = "the self-test was cancelled because BuffrX is closing";
     return false;
   }
-  fs::remove_file(progress_path);
-  if (waited == WAIT_TIMEOUT) {
-    TerminateProcess(process.hProcess, 1);
-    WaitForSingleObject(process.hProcess, 1000);
-    CloseHandle(process.hProcess);
+  if (child.timed_out) {
     error = "the self-test took too long";
     return false;
   }
-  DWORD exit_code = 0;
-  GetExitCodeProcess(process.hProcess, &exit_code);
-  CloseHandle(process.hProcess);
-  if (exit_code != 0) {
-    error = "the self-test failed (code " + std::to_string(static_cast<unsigned long>(exit_code)) + ")";
+  if (child.exit_code != 0) {
+    error = "the self-test failed (code " + std::to_string(static_cast<unsigned>(child.exit_code)) + ")";
     return false;
   }
   if (!fs::exists(file)) {
