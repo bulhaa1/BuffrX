@@ -1,0 +1,134 @@
+// The screens a person picked in the desktop's own dialog (the ScreenCast portal), kept between captures and between starts.
+#include "picked_screens.h"
+
+#include <obs.h>
+
+#include <atomic>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <vector>
+
+#include "../../engine/displays.h"
+#include "../../shared/files.h"
+#include "../../shared/json.h"
+#include "../../shared/log.h"
+
+namespace bx {
+namespace {
+
+struct Picked {
+  obs_source_t* source = nullptr;
+  std::string type;
+};
+std::mutex g_picked_mutex;
+std::map<std::string, Picked> g_picked;  // by the source's name: the capture, and one for each tile of "all displays"
+std::string g_tokens_file;
+
+std::string token_key(const std::string& type, const std::string& name) { return type + "/" + name; }
+
+Json saved_tokens() {
+  std::string error;
+  Json tokens;
+  std::ifstream file(g_tokens_file, std::ios::binary);
+  if (file) Json::parse(std::string(std::istreambuf_iterator<char>(file), {}), tokens, error);
+  return tokens.is_object() ? tokens : Json::object();
+}
+void save_token(const std::string& key, const std::string& token) {
+  Json tokens = saved_tokens();
+  if (tokens[key].as_string() == token) return;
+  tokens.set(key, Json(token));
+  if (!g_tokens_file.empty() && !write_file_atomic(g_tokens_file, tokens.dump(2)))
+    BX_LOG_WARN("the screen that was picked could not be kept for the next start");
+}
+
+// The settings of a source hold its token only after obs_source_save, which is also what says that there is a new one.
+std::atomic<bool> g_reading{false};
+void read_token(void* data) {
+  auto* source = static_cast<obs_source_t*>(data);
+  g_reading = true;
+  obs_source_save(source);
+  g_reading = false;
+  obs_data_t* settings = obs_source_get_settings(source);
+  const std::string token = obs_data_get_string(settings, "RestoreToken");
+  obs_data_release(settings);
+  {
+    std::lock_guard<std::mutex> lock(g_picked_mutex);
+    save_token(token_key(obs_source_get_unversioned_id(source), obs_source_get_name(source)), token);
+  }
+  obs_source_release(source);
+}
+
+// The desktop has answered, and each answer brings a new token. This is said just before the source writes it down, so it is read
+// afterwards, on the thread libobs keeps for such work.
+void picked_saved(void*, calldata_t* data) {
+  auto* source = static_cast<obs_source_t*>(calldata_ptr(data, "source"));
+  if (source && !g_reading) obs_queue_task(OBS_TASK_DESTROY, read_token, obs_source_get_ref(source), false);
+}
+
+void let_go(Picked& picked) {
+  signal_handler_disconnect(obs_source_get_signal_handler(picked.source), "save", picked_saved, nullptr);
+  obs_source_release(picked.source);
+}
+
+}  // namespace
+
+obs_source* picked_source(const char* type, const char* name, obs_data* settings) {
+  Picked old;
+  {
+    std::lock_guard<std::mutex> lock(g_picked_mutex);
+    const auto kept = g_picked.find(name);
+    if (kept != g_picked.end() && kept->second.type == type) {
+      obs_source_update(kept->second.source, settings);
+      return obs_source_get_ref(kept->second.source);
+    }
+    if (kept != g_picked.end()) {
+      old = kept->second;
+      g_picked.erase(kept);
+    }
+    const std::string token = saved_tokens()[token_key(type, name)].as_string();
+    if (!token.empty()) obs_data_set_string(settings, "RestoreToken", token.c_str());
+  }
+  if (old.source) let_go(old);
+  obs_source_t* source = obs_source_create(type, name, settings, nullptr);
+  if (!source) return nullptr;
+  signal_handler_connect(obs_source_get_signal_handler(source), "save", picked_saved, nullptr);
+  std::lock_guard<std::mutex> lock(g_picked_mutex);
+  g_picked[name] = Picked{obs_source_get_ref(source), type};
+  return source;
+}
+
+void begin_picked_screens(const std::string& data_root) {
+  std::lock_guard<std::mutex> lock(g_picked_mutex);
+  g_tokens_file = data_root + "/picked_screens.json";
+}
+
+void pick_screens_again(bool only_failed) {
+  std::vector<Picked> dropped;
+  {
+    std::lock_guard<std::mutex> lock(g_picked_mutex);
+    for (auto entry = g_picked.begin(); entry != g_picked.end();) {
+      if (only_failed && obs_source_get_width(entry->second.source) > 0) {
+        ++entry;
+        continue;
+      }
+      if (!only_failed) save_token(token_key(entry->second.type, entry->first), std::string());
+      dropped.push_back(entry->second);
+      entry = g_picked.erase(entry);
+    }
+  }
+  // Outside the lock: letting go may wait for a callback that takes it.
+  for (Picked& picked : dropped) let_go(picked);
+}
+
+void end_picked_screens() {
+  std::map<std::string, Picked> dropped;
+  {
+    std::lock_guard<std::mutex> lock(g_picked_mutex);
+    dropped.swap(g_picked);
+  }
+  for (auto& [name, picked] : dropped) let_go(picked);
+}
+
+}  // namespace bx

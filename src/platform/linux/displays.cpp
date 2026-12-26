@@ -1,4 +1,5 @@
 #include "../../engine/displays.h"
+#include "../../engine/capture_enum.h"  // before Xlib, whose macros take its names
 
 #include <X11/Xlib.h>
 #include <X11/extensions/Xrandr.h>
@@ -13,7 +14,9 @@
 
 #include "../../shared/fs.h"
 #include "graphics_display.h"
+#include "picked_screens.h"
 #include "pulse.h"
+#include "x11_window.h"
 
 namespace bx {
 namespace {
@@ -156,8 +159,12 @@ std::vector<Screen> screens() {
   return kept;
 }
 
-// shortcut: X11 could say (_NET_ACTIVE_WINDOW); it comes with the X11 window lists, milestone M3.
-std::string foreground_screen() { return std::string(); }
+// XWayland names its screens as the desktop does, so this holds for a game there too.
+std::string foreground_screen() {
+  std::string device;
+  window_monitor_device(std::string(), device);
+  return device;
+}
 
 bool device_screens(std::vector<std::string>& out) {
   out.clear();
@@ -170,6 +177,8 @@ std::string default_audio_endpoint_id(bool input) {
   // Sound that plays is heard on the output's monitor, which is the name the capture lists.
   return input ? defaults.source : defaults.sink.empty() ? std::string() : defaults.sink + ".monitor";
 }
+
+bool captures_window_by_id() { return !on_wayland(); }
 
 const char* source_type(const char* name) {
   const auto is = [name](const char* other) { return std::strcmp(name, other) == 0; };
@@ -186,9 +195,10 @@ obs_source* create_source(const char* type, const char* name, obs_data* settings
     const bool cursor = obs_data_get_bool(settings, window ? "cursor" : "capture_cursor");
     if (on_wayland()) {
       obs_data_set_bool(settings, "ShowCursor", cursor);
+      return picked_source(source_type(type), name, settings);
     } else {
       obs_data_set_bool(settings, "show_cursor", cursor);
-      if (window) obs_data_set_string(settings, "capture_window", obs_data_get_string(settings, "window"));
+      if (window) obs_data_set_string(settings, "capture_window", x11_window_setting(obs_data_get_string(settings, "window")).c_str());
       else obs_data_set_int(settings, "screen", obs_data_get_int(settings, "monitor"));
     }
   }

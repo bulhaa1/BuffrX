@@ -28,7 +28,8 @@ enum class HookFileProblem {
   none, missing, unsigned_file, wrong_publisher, newer_major, unreadable_version,
   unreadable,  // the file exists but a diagnostic read failed (access denied, for example)
   locked,      // the file is open by another process without read sharing
-  readonly     // read-only on disk: OBS cannot refresh it; we never repair it ourselves
+  readonly,    // read-only on disk: OBS cannot refresh it; we never repair it ourselves
+  not_used     // this system captures games without one (Linux)
 };
 
 struct HookFileEvidence {
@@ -70,6 +71,7 @@ inline const char* hook_problem_reason(HookFileProblem problem) {
     case HookFileProblem::unreadable: return "the hook file could not be read";
     case HookFileProblem::locked: return "the hook file is locked by another process";
     case HookFileProblem::readonly: return "the hook file is read-only";
+    case HookFileProblem::not_used: return "not used on this system";
   }
   return "unknown";
 }

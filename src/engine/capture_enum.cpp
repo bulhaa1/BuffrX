@@ -59,6 +59,15 @@ bool split_window_key(const std::string& key, WindowIdentity& out) {
   return true;
 }
 
+int window_match_rating(const WindowIdentity& current, const WindowIdentity& wanted) {
+  if (!wanted.exe.empty() && !equal_ci(wanted.exe, current.exe)) return -1;
+  if (!wanted.window_class.empty() && equal_ci(wanted.window_class, current.window_class) && equal_ci(wanted.exe, current.exe)) {
+    return equal_ci(wanted.title, current.title) ? 0 : 1;
+  }
+  if (!wanted.title.empty() && equal_ci(wanted.title, current.title)) return 2;
+  return -1;
+}
+
 bool game_fullscreen_rule(double ratio_x, double ratio_y, bool maximized_with_frame, bool exclusive_foreground) {
   // An exclusive game may use a lower resolution than the desktop, but not an arbitrary small window:
   // the shell's D3D state is system-wide, and "any foreground window" promoted Notepad to a game.

@@ -54,6 +54,7 @@
 #include <iterator>
 
 #include "dir_listing.h"
+#include "displays.h"
 #include "timeline_loudness.h"
 #include "timeline_thumbs.h"
 #include "link.h"
@@ -3602,7 +3603,10 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     if (args.has("game_only")) patch.set("game_only", Json(args["game_only"].as_bool(false)));
     // An explicit choice is a fresh ask: a display the device refused before must not be suppressed by the retry
     // cap, even when the card clicked is the one already saved.
-    if (args.has("display_id") || args.has("display_name")) host_.retry_display_device();
+    if (args.has("display_id") || args.has("display_name")) {
+      host_.retry_display_device();
+      pick_screens_again(false);
+    }
     apply_patch(patch, error);
     if (!error.empty()) return Json::object();
     return status_json();
@@ -3615,6 +3619,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       return status_json();
     }
     poll_audio(tick_ms());  // the Current game slot's target is ready when the pipeline is built
+    pick_screens_again(true);
     host_.allow_video_init_now();  // a press may try the graphics device once, even inside the backoff
     host_.retry_refused_encoders();
     // A start that is only waiting for its first frame is accepted: the intent is recorded and the

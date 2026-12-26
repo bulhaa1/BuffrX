@@ -36,6 +36,11 @@ std::string make_window_id(const std::string& title, const std::string& window_c
 // Splits a configured id into its three decoded parts. False for an empty one.
 bool split_window_key(const std::string& key, WindowIdentity& out);
 
+// How well a live window answers a configured id: 0 is best, -1 is no match. A nonempty configured exe must agree, class and exe
+// must agree unless a title fallback applies (a legacy title-only id or the same executable), and the title only breaks the tie:
+// the same shape of match libobs performs when it resolves a configured window id.
+int window_match_rating(const WindowIdentity& current, const WindowIdentity& wanted);
+
 // Top-level windows the user could pick from: visible, not a tool or child window, with a title. A
 // minimised window is listed (it is still one of the user's open apps) and marked as such. Includes
 // our own process's windows, as libobs's list did.
@@ -97,7 +102,7 @@ bool window_id_is_own_process(const std::string& id);
 // Best-effort client size of a configured window id, before the capture source exists.
 bool find_window_size(const std::string& wanted_id, int& width, int& height);
 
-// The monitor a configured window sits on (its GDI device name), for the log: a window capture's picture comes
+// The monitor a configured window sits on (its GDI device name on Windows, its connector on X11), for the log: a window capture's picture comes
 // from the card that drives that screen, which is not always the card the device was built on.
 bool window_monitor_device(const std::string& wanted_id, std::string& device);
 

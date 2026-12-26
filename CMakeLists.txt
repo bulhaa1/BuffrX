@@ -67,7 +67,7 @@ else()
   list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
   set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image gamepad_poll hook_files machine_facts media_card play_sound
     process_audio_worker rec_mark sleep_patch toast
-    desktop desktop_bus graphics_display platform_window pulse pulse_streams ui_host)
+    desktop desktop_bus graphics_display picked_screens platform_window pulse pulse_streams ui_host)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
 endif()
@@ -283,7 +283,9 @@ else()
   find_package(Threads REQUIRED)
   find_package(CURL REQUIRED)
   find_package(OpenSSL REQUIRED COMPONENTS Crypto)
-  target_link_libraries(buffrx-tests PRIVATE CURL::libcurl OpenSSL::Crypto Threads::Threads)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(BUFFRX_X11 REQUIRED IMPORTED_TARGET xcb xcb-randr xcb-res)
+  target_link_libraries(buffrx-tests PRIVATE CURL::libcurl OpenSSL::Crypto Threads::Threads PkgConfig::BUFFRX_X11)
 endif()
 
 # The display-replan decisions run without libobs, a GPU or a window.
@@ -390,7 +392,6 @@ if(BUFFRX_LINUX_RUNTIME)
     BUILD_RPATH "${BUFFRX_LINUX_RUNTIME}/lib")
 
   # The engine itself, without its window: a client on the pipe and the command line drive it.
-  find_package(PkgConfig REQUIRED)
   pkg_check_modules(BUFFRX_DESKTOP REQUIRED IMPORTED_TARGET gio-unix-2.0 libpulse libpulse-simple libva x11 xrandr wayland-client)
   add_executable(buffrx-engine ${BUFFRX_ENGINE_SOURCES})
   target_include_directories(buffrx-engine PRIVATE "${CMAKE_SOURCE_DIR}/src")
@@ -398,7 +399,7 @@ if(BUFFRX_LINUX_RUNTIME)
   target_compile_definitions(buffrx-engine PRIVATE BUFFRX_ENGINE=1)
   target_link_directories(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib")
   target_link_libraries(buffrx-engine PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib/libobs.so" avformat avcodec avutil swscale avfilter
-    PkgConfig::BUFFRX_DESKTOP CURL::libcurl OpenSSL::Crypto Threads::Threads)
+    PkgConfig::BUFFRX_DESKTOP PkgConfig::BUFFRX_X11 CURL::libcurl OpenSSL::Crypto Threads::Threads)
   set_target_properties(buffrx-engine PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${BUFFRX_LINUX_RUNTIME}/bin"
     BUILD_RPATH "${BUFFRX_LINUX_RUNTIME}/lib")

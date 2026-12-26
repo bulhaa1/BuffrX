@@ -914,9 +914,10 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   // win-capture's own module load copies its signed hook into ProgramData (OBS's update_hook_file). Only now can we
   // check the file that would really be injected. Read-only: a bad file stops hooking this run, never repaired in place.
   hook_files_ = buffrx::hook_files_check(runtime_root_);
+  begin_picked_screens(data_root_);
   if (hook_test_mode_ == buffrx::HookTestMode::file_missing) hook_files_.overall = buffrx::HookFileProblem::missing;
   else if (hook_test_mode_ == buffrx::HookTestMode::unsigned_file) hook_files_.overall = buffrx::HookFileProblem::unsigned_file;
-  if (hook_files_.overall != buffrx::HookFileProblem::none) {
+  if (hook_files_.overall != buffrx::HookFileProblem::none && hook_files_.overall != buffrx::HookFileProblem::not_used) {
     BX_LOG_WARN("game hook files not verified: %s; no hook will be injected this run",
                 buffrx::hook_problem_reason(hook_files_.overall));
   }
@@ -1637,7 +1638,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     decision.fallback = true;
   }
   std::string hook_block_reason;
-  if (!decision.inject) {
+  if (!decision.inject && decision.block != buffrx::HookBlock::not_used) {
     hook_block_reason = buffrx::hook_block_reason(decision.block);
     if (decision.borderless_notice) {
       hook_block_reason += " " + buffrx::hook_block_reason(buffrx::HookBlock::exclusive_fullscreen);
@@ -1655,12 +1656,16 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     BX_LOG_WARN("capture refused: %s", error.c_str());
     return false;
   }
+  const bool refused_hook_falls_back =
+      config.capture_mode == "game" && decision.fallback && !decision.inject && !config.game_title.empty();
   std::string fallback_reason;
   if (window_fallback && config.capture_mode == "game") {
     fallback_reason = hook_block_reason.empty() ? std::string("the hook delivered no frame in earlier captures")
                                                  : hook_block_reason;
   }
-  if (config.capture_mode == "game" && decision.fallback && !decision.inject && !config.game_title.empty()) {
+  // Where no window can be asked for by its id, a game is captured with its screen; its name still files the clips.
+  const bool through_screen = refused_hook_falls_back && !captures_window_by_id();
+  if (refused_hook_falls_back && !through_screen) {
     // The game hook delivered nothing (anti-cheat, a renderer the hook does not know, a protected
     // process): capture the same window through Windows Graphics Capture, which needs no injection.
     source_id = "window_capture";
@@ -1673,7 +1678,7 @@ bool ObsHost::configure_capture(const Config& requested, std::string& error, boo
     obs_data_set_bool(settings, "client_area", true);
     obs_data_set_bool(settings, "force_sdr", false);  // keep the source's color signal; libobs maps it to the canvas
     target = decode_window_part(config.game_title.substr(0, config.game_title.find(':')));
-  } else if (config.capture_mode == "game") {
+  } else if (config.capture_mode == "game" && !through_screen) {
     source_id = "game_capture";
     window_target = config.game_title;
     // Every setting OBS's game capture has is stated here (game_hook.h), anti_cheat_hook included, so what is loaded into a game
@@ -9921,6 +9926,7 @@ void ObsHost::shutdown() {
 #pragma clang diagnostic pop
   }
   obs_data_path_added_ = false;
+  end_picked_screens();
   obs_shutdown();
   owns_obs_ = false;
   audio_ready_ = false;

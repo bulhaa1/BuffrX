@@ -80,7 +80,8 @@ inline bool hook_log_is_noteworthy(const std::string& line) {
 // leaves no working fallback for an exclusive game, because window and display capture cannot take one.
 enum class HookBlock {
   none, files_unverified, files_missing, opted_out, exclusive_fullscreen,
-  needs_admin, crash_policy, hook_miss, broad_target_policy
+  needs_admin, crash_policy, hook_miss, broad_target_policy,
+  not_used  // no game is hooked on this system: its window or its screen is captured, and nobody is told of a refusal
 };
 
 inline bool hook_block_stops_injection(HookBlock block) { return block != HookBlock::none; }
@@ -96,6 +97,7 @@ inline const char* hook_block_name(HookBlock block) {
     case HookBlock::crash_policy: return "crash_policy";
     case HookBlock::hook_miss: return "hook_miss";
     case HookBlock::broad_target_policy: return "broad_target_policy";
+    case HookBlock::not_used: return "not_used";
   }
   return "none";
 }
@@ -105,7 +107,8 @@ inline const char* hook_block_name(HookBlock block) {
 inline std::string hook_block_reason(HookBlock block, const std::string& anti_cheat = std::string()) {
   std::string reason;
   switch (block) {
-    case HookBlock::none: return std::string();
+    case HookBlock::none:
+    case HookBlock::not_used: return std::string();
     case HookBlock::files_unverified:
       reason = "The game hook files are not signed by OBS Project, LLC. BuffrX did not inject into this game.";
       break;
@@ -159,7 +162,8 @@ struct HookDecision {
 
 inline HookDecision decide_game_capture(const HookDecisionInput& in) {
   HookDecision out;
-  if (in.opted_out) out.block = HookBlock::opted_out;
+  if (in.files == HookFileProblem::not_used) out.block = HookBlock::not_used;
+  else if (in.opted_out) out.block = HookBlock::opted_out;
   else if (in.files == HookFileProblem::missing) out.block = HookBlock::files_missing;
   else if (in.files != HookFileProblem::none) out.block = HookBlock::files_unverified;
   else if (in.elevation_mismatch) out.block = HookBlock::needs_admin;
@@ -259,7 +263,7 @@ inline HookState hook_state_of(const HookStateInput& in) {
   if (in.block == HookBlock::files_unverified || in.block == HookBlock::files_missing) {
     return HookState::blocked_by_signature;
   }
-  if (in.block != HookBlock::none) {
+  if (in.block != HookBlock::none && in.block != HookBlock::not_used) {
     // A plain hook miss that delivers through a fallback is named by the fallback that works, not by the refusal.
     if (in.frame_ready && in.source_id == "window_capture" && in.block == HookBlock::hook_miss) {
       return HookState::window_fallback;

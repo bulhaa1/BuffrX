@@ -2046,6 +2046,13 @@ void test_windowed_game() {
   // Recognised by where the program lives, from its path alone: no handle on the game's process, no reading of its memory.
   check(bx::path_looks_like_game("C:\\Program Files (x86)\\Steam\\steamapps\\common\\The Witcher 3\\bin\\x64\\witcher3.exe"), "a program in a Steam library is a game");
   check(bx::path_looks_like_game("D:\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe"), "so is one in an Epic library");
+  check(bx::path_looks_like_game("/home/player/.local/share/Steam/steamapps/common/Hades II/Ship/Hades2.exe") &&
+            bx::path_looks_like_game("/home/player/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/dota 2 beta/game/bin/linuxsteamrt64/dota2") &&
+            bx::path_looks_like_game("/home/player/Games/Heroic/Alan Wake 2/AlanWake2.exe"),
+        "the libraries of a Linux desktop are known too");
+  check(!bx::path_looks_like_game("/home/player/.local/share/Steam/steamapps/common/Proton 9.0 (Beta)/files/bin/wine64-preloader") &&
+            !bx::path_looks_like_game("/home/player/.local/share/Steam/steamapps/common/SteamLinuxRuntime_sniper/pressure-vessel/bin/pv-adverb"),
+        "Proton and Steam's runtime are kept among the games and are none");
   check(bx::path_looks_like_game("c:/program files/riot games/valorant/live/valorant.exe"), "slash direction and case do not matter");
   check(bx::path_looks_like_game("E:\\GOG Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe") && bx::path_looks_like_game("C:\\XboxGames\\Halo\\Content\\haloinfinite.exe"),
         "GOG and Xbox library folders count");
@@ -12035,6 +12042,30 @@ void test_hook_crash_breaker() {
         "a file written before crashes existed loads as not crashed");
   std::remove(path.c_str());
 
+  {
+    // Linux hooks no game: the refusal is not one the person hears of, and the window or the screen is captured.
+    HookDecisionInput linux_input;
+    linux_input.files = HookFileProblem::not_used;
+    linux_input.opted_out = true;
+    const HookDecision unhooked = decide_game_capture(linux_input);
+    check(unhooked.block == HookBlock::not_used && !unhooked.inject && unhooked.fallback && decision_captures(unhooked) &&
+              hook_block_reason(unhooked.block).empty(),
+          "a system without the hook captures the game another way and says nothing of a refusal");
+    HookStateInput without;
+    without.block = unhooked.block;
+    without.target_is_game = without.source_exists = without.frame_ready = true;
+    without.source_id = "window_capture";
+    check(hook_state_of(without) == HookState::window_fallback, "its window is what the status names");
+    without.source_id = "monitor_capture";
+    check(hook_state_of(without) == HookState::display_fallback, "or its screen, on Wayland");
+  }
+  {
+    const bx::WindowIdentity wanted{"Menu", "game", "game.exe"};
+    check(bx::window_match_rating({"menu", "GAME", "Game.exe"}, wanted) == 0 && bx::window_match_rating({"Match 3", "game", "game.exe"}, wanted) == 1 &&
+              bx::window_match_rating({"Menu", "other", "game.exe"}, wanted) == 2 && bx::window_match_rating({"Other", "other", "game.exe"}, wanted) == -1 &&
+              bx::window_match_rating({"Menu", "game", "browser.exe"}, wanted) == -1,
+          "a window is found again by its program and class, then by its title, and never in another program");
+  }
   // The decision chain the engine feeds: crash policy blocks injection, allows the window fallback and names the
   // state disabled_by_crash. An exclusive game never gets the policy at all (window capture cannot show it).
   std::vector<HookEntry> policy;

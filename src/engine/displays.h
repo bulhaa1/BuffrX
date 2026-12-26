@@ -38,4 +38,15 @@ const char* source_type(const char* name);
 // obs_source_create with those names and with settings written the Windows way: what this system's source needs is added to them.
 obs_source* create_source(const char* type, const char* name, obs_data* settings);
 
+// Whether a window can be captured by its id. False on Wayland, where the person picks what is shown in the desktop's own dialog:
+// there a game is captured with the screen it is on.
+bool captures_window_by_id();
+// Wayland only, nothing elsewhere. The desktop's answer to "which screen" is one session, and a new one may put the question on
+// screen again, over a game. So a screen that was picked is kept, paused, while the engine drops and rebuilds its sources, and what
+// the desktop gives to find it again is kept in `data_root` for the next start.
+void begin_picked_screens(const std::string& data_root);
+// The person wants another screen: the next source asks. With `only_failed`, just the ones that never gave a picture.
+void pick_screens_again(bool only_failed);
+void end_picked_screens();  // before obs_shutdown
+
 }  // namespace bx

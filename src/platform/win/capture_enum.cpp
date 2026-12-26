@@ -92,19 +92,10 @@ bool window_capturable(HWND window, bool allow_minimized = false) {
   return true;
 }
 
-// Lower is better, -1 is no match: a nonempty configured exe must agree, class and exe must agree
-// unless a title fallback applies (a legacy title-only id or the same executable), and the title only
-// breaks the tie — the same shape of match libobs performs when it resolves a configured window id.
 int window_rating(HWND window, const WindowIdentity& wanted) {
   WindowIdentity current;
   if (!window_identity(window, current)) return -1;
-  if (!wanted.exe.empty() && !equal_ci(wanted.exe, current.exe)) return -1;
-  if (!wanted.window_class.empty() && equal_ci(wanted.window_class, current.window_class) &&
-      equal_ci(wanted.exe, current.exe)) {
-    return equal_ci(wanted.title, current.title) ? 0 : 1;
-  }
-  if (!wanted.title.empty() && equal_ci(wanted.title, current.title)) return 2;
-  return -1;
+  return window_match_rating(current, wanted);
 }
 
 HWND best_window_match(const WindowIdentity& wanted) {

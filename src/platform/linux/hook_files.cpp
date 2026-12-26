@@ -4,7 +4,11 @@
 
 namespace buffrx {
 
-HookFilesResult hook_files_check(const std::string&) { return HookFilesResult(); }
+HookFilesResult hook_files_check(const std::string&) {
+  HookFilesResult result;
+  result.overall = HookFileProblem::not_used;
+  return result;
+}
 
 std::string hook_files_evidence_line(const HookFilesResult&) { return "hook files: none are used on Linux"; }
 

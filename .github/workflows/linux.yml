@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends libcurl4-openssl-dev libssl-dev
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends libcurl4-openssl-dev libssl-dev libxcb-randr0-dev libxcb-res0-dev
       - run: cmake -S . -B build -G Ninja -DBUFFRX_TESTS_ONLY=ON -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
@@ -48,7 +48,7 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends
           cmake extra-cmake-modules libcurl4-openssl-dev libdrm-dev libegl-dev libgl-dev libglib2.0-dev libjansson-dev libopengl-dev
           libpci-dev libpipewire-0.3-dev libpulse-dev libsimde-dev libspeexdsp-dev libssl-dev libva-dev libwayland-dev libxrandr-dev
-          libx11-xcb-dev libxcb-composite0-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev
+          libx11-xcb-dev libxcb-composite0-dev libxcb-randr0-dev libxcb-res0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev
           libxcb-xinput-dev libxkbcommon-dev nasm ninja-build patchelf pkg-config uthash-dev uuid-dev zlib1g-dev
           libegl-mesa0 libgl1-mesa-dri xauth xvfb
           dbus mesa-utils pipewire pipewire-pulse pulseaudio-utils wireplumber
