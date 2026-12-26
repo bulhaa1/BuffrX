@@ -165,7 +165,7 @@ int test_audio_source_controls() {
       const std::vector<bx::MixerDeviceBinding> why =
           bx::plan_mixer_devices(named, "{0.0.0.00000000}.{a}", "{0.0.0.00000000}.{mic}");
       expect(failures, why[3].warning.find("Microphone") != std::string::npos &&
-                            why[3].warning.find("Windows default") != std::string::npos,
+                            why[3].warning.find(bx::kSystemDefaultDevice) != std::string::npos,
              "a duplicate names the source that already records it and says when that is the Windows default");
     }
     const std::vector<bx::MixerDeviceBinding> distinct =

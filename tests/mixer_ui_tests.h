@@ -344,7 +344,7 @@ void test_mixer_ui() {
         "the existing output picker keeps duplicate labels, exact IDs and default normalization");
   const AudioOutputList in_choices = audio_input_choices(devices, "", false);
   check(in_choices.selected >= 0 && in_choices.ids[static_cast<size_t>(in_choices.selected)] == "default" &&
-            in_choices.labels[static_cast<size_t>(in_choices.selected)] == "Windows default" &&
+            in_choices.labels[static_cast<size_t>(in_choices.selected)] == kSystemDefaultDevice &&
             std::find(in_choices.ids.begin(), in_choices.ids.end(), std::string("{mic}")) != in_choices.ids.end() &&
             std::find(in_choices.labels.begin(), in_choices.labels.end(), std::string("Desk Microphone (1)")) !=
                 in_choices.labels.end() &&
@@ -641,7 +641,7 @@ void test_mixer_ui() {
               audio_device_line(devices, false, "") == "Default: Speakers" &&
               audio_device_line(devices, true, "mic-usb") == "USB Microphone" &&
               audio_device_line(devices, true, "mic-array") == "Audio Array AM-C47 Device" &&
-              audio_device_line(Json(), true, "default") == "Windows default",
+              audio_device_line(Json(), true, "default") == kSystemDefaultDevice,
           "the strip's hover names the device, and what Windows default is now");
     check(audio_device_short("SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)") == "SteelSeries Sonar - Microphone" &&
               audio_device_short("Speakers (High Definition Audio Device)") == "High Definition Audio Device" &&

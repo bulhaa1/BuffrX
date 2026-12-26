@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../../shared/json.h"
+#include "../../shared/system_words.h"
 #include "imgui.h"
 #include "ui_images.h"
 #include "ui_link_math.h"
@@ -46,6 +47,7 @@ public:
   virtual void set_pinned(bool pinned) = 0;
   // The clip the panel plays (web_clip.h): `file` plays in `rect` (client pixels of the panel) while `covered` is false.
   virtual ClipPicture clip_picture(const std::string& file, const PixelRect& rect, bool covered) = 0;
+  virtual bool plays_clips() const { return true; }  // false: a clip opens in a window of its own
   virtual void clip_picture_close() = 0;  // the page and its browser go away
 };
 

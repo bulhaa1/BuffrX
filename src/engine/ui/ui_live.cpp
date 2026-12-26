@@ -1877,7 +1877,7 @@ void draw_audio_source_add_popup_live(ViewEnv& env, const std::string& lock_reas
             store.toast(UiToast::error, "Source not added", candidate);
           } else {
             add_live_source(env, kind, choices.ids[static_cast<size_t>(picked)],
-                            label == "Windows default" ? std::string() : label);
+                            label == kSystemDefaultDevice ? std::string() : label);
             mixer.add_kind.clear();
             ImGui::CloseCurrentPopup();
           }

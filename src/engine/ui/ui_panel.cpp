@@ -2270,7 +2270,7 @@ void draw_panel(ViewEnv& env) {
   // After a rebind, say so when Windows refused the chord.
   if (!panel.check_hotkey.empty() && env.store.hotkeys_version > panel.check_hotkey_version) {
     const std::string problem = env.store.hotkeys["problems"][panel.check_hotkey].as_string();
-    if (!problem.empty()) env.store.toast(UiToast::error, "Saved, but Windows refused it", problem);
+    if (!problem.empty()) env.store.toast(UiToast::error, per_system("Saved, but Windows refused it", "Saved, but the desktop refused it"), problem);
     panel.check_hotkey.clear();
   }
   // The panel's keys first: while Settings is open they read nothing, so the Escape below only leaves Settings. Read the

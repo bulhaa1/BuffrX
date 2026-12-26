@@ -15,6 +15,7 @@
 #include "../audio_router.h"
 #include "../audio_routing.h"
 #include "../../shared/json.h"
+#include "../../shared/system_words.h"
 
 namespace bx::ui {
 
@@ -596,7 +597,7 @@ inline AudioOutputList audio_output_choices(const Json& devices, const std::stri
     out.unavailable.push_back(unavailable);
   };
   if (choose_placeholder) add(std::string(), kAudioOutputChoose, false);
-  add("default", "Windows default", false);
+  add("default", kSystemDefaultDevice, false);
 
   // Gather named outputs first so duplicate labels can be suffixed by their stable list order.
   std::vector<std::string> named_ids;
@@ -1206,7 +1207,7 @@ inline AudioOutputList audio_input_choices(const Json& devices, const std::strin
     out.unavailable.push_back(unavailable);
   };
   if (choose_placeholder) add(std::string(), kAudioInputChoose, false);
-  add("default", "Windows default", false);
+  add("default", kSystemDefaultDevice, false);
   std::vector<std::string> named_ids;
   std::vector<std::string> named_labels;
   std::map<std::string, int> label_total;
@@ -1285,7 +1286,7 @@ inline std::string audio_device_line(const Json& devices, bool is_input, const s
       if (!now.empty() && audio_router_detail::ascii_lower(device["id"].as_string()) == now && !name.empty())
         return "Default: " + audio_device_short(name);
     }
-    return "Windows default";
+    return kSystemDefaultDevice;
   }
   return audio_device_chip_label(devices, is_input, id);
 }

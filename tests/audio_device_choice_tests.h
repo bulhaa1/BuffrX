@@ -76,7 +76,7 @@ void test_audio_device_choice() {
             picker.unavailable.size() == picker.ids.size() && !picker.ids.empty() && picker.ids[0].empty() &&
             picker.labels[0] == "Choose output device",
         "the explicit output picker starts on its placeholder");
-  check(picker.ids.size() == 9 && picker.ids[1] == "default" && picker.labels[1] == "Windows default",
+  check(picker.ids.size() == 9 && picker.ids[1] == "default" && picker.labels[1] == kSystemDefaultDevice,
         "the output list offers Windows default first and keeps its exact default ID");
   check(index_of_id(picker, "Default") == picker.ids.size() &&
             index_of_id(picker, flagged_default_id) == picker.ids.size() &&
@@ -111,14 +111,14 @@ void test_audio_device_choice() {
   check(current.selected >= 0 && static_cast<size_t>(current.selected) < current.ids.size() &&
             current.ids[static_cast<size_t>(current.selected)] == sonar_id &&
             current.labels[static_cast<size_t>(current.selected)] == "SteelSeries Sonar - Media" &&
-            current.ids[0] == "default" && current.labels[0] == "Windows default" &&
+            current.ids[0] == "default" && current.labels[0] == kSystemDefaultDevice &&
             std::none_of(current.unavailable.begin(), current.unavailable.end(), [](bool off) { return off; }),
         "the desktop output row shows the saved named device and Windows default as selectable");
 
   const AudioOutputList defaulted = audio_output_choices(devices, "", false);
   check(defaulted.selected >= 0 && static_cast<size_t>(defaulted.selected) < defaulted.ids.size() &&
             defaulted.ids[static_cast<size_t>(defaulted.selected)] == "default" &&
-            defaulted.labels[static_cast<size_t>(defaulted.selected)] == "Windows default",
+            defaulted.labels[static_cast<size_t>(defaulted.selected)] == kSystemDefaultDevice,
         "an empty saved output reads as Windows default");
 
   // A saved ID that is not connected stays in the list at its exact ID with a disconnected label, but is

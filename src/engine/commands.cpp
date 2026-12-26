@@ -41,6 +41,7 @@
 #include "log_policy.h"
 #include "anticheat.h"
 #include "library.h"
+#include "../shared/system_words.h"
 #include "media.h"
 #include "media_export.h"
 #include "compat_selftest.h"
@@ -2912,7 +2913,7 @@ bool Protocol::update_remembered_game(const std::string& exe, const std::string&
                                      std::string& error) {
   const std::string key = normalized_exe_name(exe);
   if (key.empty() || key == ".exe" || key.find_first_of("\\/:*?\"<>|") != std::string::npos) {
-    error = "enter an executable name, such as mygame.exe";
+    error = per_system("enter an executable name, such as mygame.exe", "enter a program's file name, such as mygame");
     return false;
   }
   Config next = config_;
@@ -4937,7 +4938,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   }
   if (command == "clips.trash" || command == "screenshots.trash") {
     if (!library_trash(args["file"].as_string())) {
-      error = "the file could not be moved to the Recycle Bin";
+      error = per_system("the file could not be moved to the Recycle Bin", "the file could not be moved to the Trash");
       return Json::object();
     }
     if (broadcaster) broadcaster(make_event("library.changed", Json::object()));

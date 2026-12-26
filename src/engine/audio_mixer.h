@@ -17,6 +17,7 @@
 #include "audio_auto.h"
 #include "audio_routing.h"
 #include "config.h"
+#include "../shared/system_words.h"
 
 namespace bx {
 
@@ -239,8 +240,8 @@ inline std::vector<MixerDeviceBinding> plan_mixer_devices(
       const MixerSource& first = sources[holder->second];
       const bool via_default = mixer_trim_lower(first.device_id).empty() || mixer_trim_lower(first.device_id) == "default";
       binding.warning = "Already recorded by " + (first.name.empty() ? std::string("another source") : first.name) +
-                        (via_default ? ", your Windows default device. Remove this one, or pick another device there."
-                                     : ". Remove one of them.");
+                        (via_default ? std::string(", your ") + kSystemDefaultDevice + " device. Remove this one, or pick another device there."
+                                     : std::string(". Remove one of them."));
       out.push_back(std::move(binding));
       continue;
     }

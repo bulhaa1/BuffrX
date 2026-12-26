@@ -183,7 +183,7 @@ void timeline_settings(ViewEnv& env) {
                         : "Also record when a windowed game is in front, not only a fullscreen one. A game is recognised by where it is installed (a Steam, Epic, GOG, Xbox, Riot or EA library), never by looking inside it, so a game kept elsewhere is not: pick that one under Source.");
   if (!on || everywhere) ImGui::EndDisabled();
   if (!on || !everywhere) ImGui::BeginDisabled();
-  begin_row("Pause when idle", "Stops writing the desktop after this long without keyboard or mouse, and writes again when you are back. A game is never paused for it: a controller does not count as input to Windows.");
+  begin_row("Pause when idle", "Stops writing the desktop after this long without keyboard or mouse, and writes again when you are back. A game is never paused for it: a controller does not count as input.");
   {
     int idle = static_cast<int>(config["timeline_idle_minutes"].as_int(0));
     if (int_select("##timelineidle", idle, timeline_idle_choices(), [](int v) { return timeline_idle_label(v); }, 160)) {
@@ -475,7 +475,7 @@ void capture_section(ViewEnv& env) {
   }
   // How the display is read. It sits under where the window is picked because both answer the same question - what is
   // recorded - and it used to stand above that pick, so the page asked how before it asked what.
-  if (source != 3) {
+  if (source != 3 && kOnWindows) {
     const std::string method = config["display_method"].as_string("auto");
     const int current = method == "dxgi" ? 1 : method == "wgc" ? 2 : 0;
     // The list names each API beside plain words, because "desktop duplication" alone named nothing a person could choose
@@ -772,8 +772,8 @@ void capture_section(ViewEnv& env) {
           std::max(px(60), column_right - ImGui::GetCursorScreenPos().x - action_width - browse_width - 2 * gap);
       ImGui::PushID(tab);
       const bool committed = text_field("##games_add", add_text,
-                                        unpx(field_width), panel.games_tab == 0 ? "myapp.exe" : "mygame.exe");
-      tooltip("Enter the executable name, with or without .exe.");
+                                        unpx(field_width), panel.games_tab == 0 ? per_system("myapp.exe", "myapp") : per_system("mygame.exe", "mygame"));
+      tooltip(per_system("Enter the executable name, with or without .exe.", "Enter the program's file name. A Windows game keeps its own, with or without .exe."));
       ImGui::SameLine(0, gap);
       if (button("Browse##games_browse", Variant::normal, "folder", !env.store.connected, unpx(browse_width),
                  unpx(field_height))) {
@@ -782,7 +782,7 @@ void capture_section(ViewEnv& env) {
                          add_game_rule(store, panel, rule, path);
                        });
       }
-      tooltip("Pick the .exe in Explorer");
+      tooltip(per_system("Pick the .exe in Explorer", "Pick the program's file"));
       ImGui::SameLine(0, gap);
       const bool clicked = button(add_label, Variant::normal, nullptr, normalized_exe_name(add_text).empty(),
                                   unpx(action_width), unpx(field_height));
@@ -943,7 +943,7 @@ void draw_audio_source_add_popup(ViewEnv& env, const std::string& lock_reason, c
           ImGui::PopID();
           if (pressed && !taken) {
             const std::string& label = choices.labels[i];
-            add_audio_source(env, kind, choices.ids[i], label == "Windows default" ? std::string() : label);
+            add_audio_source(env, kind, choices.ids[i], label == kSystemDefaultDevice ? std::string() : label);
             panel.audio_add_kind.clear();
             ImGui::CloseCurrentPopup();
           }
@@ -1060,12 +1060,13 @@ void draw_audio_settings_app_picker(ViewEnv& env, const std::string& lock_reason
           store.dirty = true;
         });
       }
-      tooltip("Pick the program's .exe, even when it isn't open");
+      tooltip(per_system("Pick the program's .exe, even when it isn't open", "Pick the program's file, even when it isn't open"));
     }
   }
   end_row();
   if (!lock_reason.empty()) note(lock_reason, true);
-  begin_row("Search", "Filter by program name or executable. Windows audio components, virtual mixers and BuffrX are never listed.");
+  begin_row("Search", per_system("Filter by program name or executable. Windows audio components, virtual mixers and BuffrX are never listed.",
+                                 "Filter by program name or executable. The sound system's own parts and BuffrX are never listed."));
   if (text_field("##audiosearch", panel.audio_search, 220, "Search apps", 64)) panel.audio_activity_at = env.now_ms;
   ImGui::SameLine(0, px(8));
   if (button("Refresh##apprefresh", Variant::ghost, "refresh", panel.audio_programs_loading, 0, 26)) {
@@ -2448,7 +2449,8 @@ void encoder_section(ViewEnv& env) {
       int choice = hdr_choice_index(dynamic_range);
       if (segmented("##dynamicrange", {"SDR", "Auto", "HDR"}, choice, 0.0f, 28.0f, nullptr, 12.0f,
                     {"Standard colour that plays the same everywhere. HDR games are converted to look right.",
-                     "HDR when the screen you capture has Windows HDR on, SDR otherwise. A switch restarts the buffer.",
+                     per_system("HDR when the screen you capture has Windows HDR on, SDR otherwise. A switch restarts the buffer.",
+                                "HDR when the screen you capture is in HDR, SDR otherwise. A switch restarts the buffer."),
                      "10-bit HDR clips with HEVC or AV1. Best on HDR screens and players."})) {
         set(env, "dynamic_range", Json(hdr_choice_value(choice)));
         panel.encoder = Json();
@@ -2718,7 +2720,7 @@ void encoder_section(ViewEnv& env) {
   const bool auto_capture = status["game"]["auto_capture"].as_bool(true);
   const std::string detected_raw = status["game"]["detected_exe"].as_string();
   const std::string detected_name = normalized_exe_name(detected_raw);
-  const std::string detected_display = detected_name + ".exe";
+  const std::string detected_display = detected_name + per_system(".exe", "");
   const bool mode_games = perf_when == "games";
   const bool deferred = recording && mode_games && active && detected_name.empty();
 
@@ -2821,7 +2823,8 @@ void encoder_section(ViewEnv& env) {
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
     const float inner = ImGui::GetContentRegionAvail().x;
     const char* empty_title = "No games yet";
-    const char* empty_hint = "Choose the game's .exe file in Explorer. It turns Performance mode on while that game runs.";
+    const char* empty_hint = per_system("Choose the game's .exe file in Explorer. It turns Performance mode on while that game runs.",
+                                        "Choose the game's program file. It turns Performance mode on while that game runs.");
     // Centred like the reference: the title, the one line under it and the button share the middle of the box.
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
                          std::max(0.0f, (inner - text_width(fonts().strong, empty_title)) * 0.5f));
@@ -2851,7 +2854,7 @@ void encoder_section(ViewEnv& env) {
                       ImGuiChildFlags_Borders | (scrolls ? 0 : ImGuiChildFlags_AutoResizeY));
     for (size_t i = 0; i < listed.size(); ++i) {
       const std::string& name = listed_names[i];
-      const std::string display = name + ".exe";
+      const std::string display = name + per_system(".exe", "");
       const bool running = !detected_name.empty() && detected_name == name;
       ImGui::PushID(name.c_str());
       const float right = row_h + ImGui::GetStyle().ItemSpacing.x * 2 +
@@ -2892,14 +2895,14 @@ void encoder_section(ViewEnv& env) {
   const float add_right = add_field + px(10) + add_browse + px(10) + add_button;
   const float add_left = add_full - add_right - px(24) - px(8);
   const float add_left_bottom =
-      words("Add a game", "Type its name, or browse to its .exe.", add_left, {});
+      words("Add a game", per_system("Type its name, or browse to its .exe.", "Type its name, or browse to its file."), add_left, {});
   ImGui::SetCursorScreenPos(ImVec2(add_x + add_full - add_right, add_top));
   const std::string typed = normalized_exe_name(panel.performance_text);
   const bool duplicate = !typed.empty() && std::find(listed_names.begin(), listed_names.end(), typed) != listed_names.end();
   bool added_this_frame = false;
   // The field takes the button's own height, so the two share a top and a foot on the row.
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, px(8)));
-  const bool committed = text_field("##performance_add", panel.performance_text, unpx(add_field), "game.exe");
+  const bool committed = text_field("##performance_add", panel.performance_text, unpx(add_field), per_system("game.exe", "game"));
   ImGui::PopStyleVar();
   if (committed && !added_this_frame && !typed.empty() && !duplicate) {
     if (add_game(panel.performance_text)) {
@@ -2909,7 +2912,7 @@ void encoder_section(ViewEnv& env) {
   }
   ImGui::SameLine(0, px(10));
   if (button("Browse##performance_browse", Variant::normal, "folder", !env.store.connected, unpx(add_browse), 30)) pick_game();
-  tooltip("Pick the game's .exe in Explorer");
+  tooltip(per_system("Pick the game's .exe in Explorer", "Pick the game's program file"));
   ImGui::SameLine(0, px(10));
   const bool can_add = !typed.empty() && !duplicate;
   if (button("ADD##performance_add_button", Variant::normal, nullptr, !can_add, unpx(add_button), 30) &&
@@ -4100,7 +4103,7 @@ void system_section(ViewEnv& env) {
   end_section();
   ImGui::Dummy(ImVec2(0, px(6)));
   begin_section("##startup", "Startup");
-  switch_row(env, "launch_on_startup", "Start with Windows", "BuffrX starts buffering when you sign in.");
+  switch_row(env, "launch_on_startup", per_system("Start with Windows", "Start when you sign in"), "BuffrX starts buffering when you sign in.");
   switch_row(env, "start_minimized", "Start in the tray", "No window at sign-in; the tray icon opens it.");
   // Buffering at startup is separate from starting at all: someone who only wants the hotkeys and
   // the editor still wants BuffrX open, just not a ring filling the disk behind it.
@@ -4110,8 +4113,9 @@ void system_section(ViewEnv& env) {
   switch_row(env, "crash_recovery", "Save the buffer if capture fails",
              "When the capture freezes or the recording stops by itself, save what the buffer still holds as a clip. "
              "Writes nothing while everything runs; a kill or a power cut loses the buffer either way.");
-  // A running engine cannot change its own token. Report its actual token and any pending change.
-  {
+  // A running engine cannot change its own token. Report its actual token and any pending change. Capture on Linux does not
+  // depend on rights, so there is nothing to ask for.
+  if (kOnWindows) {
     const bool wants = config["run_as_admin"].as_bool();
     const bool now = env.store.status["is_elevated"].as_bool();
     const std::string hint = wants && now ? "BuffrX is running as administrator."

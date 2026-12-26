@@ -113,7 +113,8 @@ jobs:
           key: share-linux-${{ hashFiles('src-share/Cargo.lock') }}
       - run: cd src-share && cargo build --locked && cargo test --locked && cp target/debug/buffrx-share ../runtime-linux/bin/
       # The product itself, on a desktop nobody sees: it buffers, saves, records, takes a screenshot and hears one program.
-      - run: bash tools/linux/headless-desktop.sh python3 tools/linux/engine_test.py runtime-linux "$RUNNER_TEMP/engine-test/x11"
+      - if: success() || failure()
+        run: bash tools/linux/headless-desktop.sh python3 tools/linux/engine_test.py runtime-linux "$RUNNER_TEMP/engine-test/x11"
       - id: portal
         if: success() || failure()
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

@@ -55,6 +55,7 @@ public:
   void set_pinned(bool pinned) override;
   // shortcut: the page that plays a clip inside the panel is WebKitGTK's and comes with the editor (M5); until then the panel says so
   // and offers its "Preview in BuffrX".
+  bool plays_clips() const override { return false; }
   ClipPicture clip_picture(const std::string&, const PixelRect&, bool) override { return ClipPicture::failed; }
   void clip_picture_close() override {}
 

@@ -272,9 +272,10 @@ void open_editor(ViewEnv& env, const std::vector<std::string>& files, bool previ
   // rather than a message box: this runs in the frame the panel is drawing, and a modal box here would race
   // that frame's own window messages.
   if (!webview2_available()) {
-    env.store.toast(UiToast::error, "The editor needs WebView2",
-                    "This PC does not have Microsoft's WebView2 runtime. Everything else still works; install it and "
-                    "open the editor again.");
+    env.store.toast(UiToast::error, per_system("The editor needs WebView2", "The editor is missing"),
+                    per_system("This PC does not have Microsoft's WebView2 runtime. Everything else still works; install it and "
+                               "open the editor again.",
+                               "This BuffrX was installed without its editor. Everything else still works."));
     return;
   }
   Json list = Json::array();
@@ -1029,6 +1030,7 @@ void link_stop_button(ViewEnv& env, const char* id, const LinkView& link, float 
 }
 
 void open_preview(ViewEnv& env, const UiMedia& item, const std::vector<UiMedia>& list) {
+  if (item.clip && !env.shell.plays_clips()) return open_editor(env, {item.file}, true);
   // A clip and a screenshot open the same way: in the panel's own preview, the picture where the library was.
   env.panel.preview_files.clear();
   int index = 0;
@@ -2751,7 +2753,7 @@ void media_dialogs(ViewEnv& env) {
   }
 
   if (begin_dialog("##delete", "Delete", panel.remove_open)) {
-    text_wrapped(fonts().body, pal().muted, file_name(panel.removing.file) + " moves to the Recycle Bin.",
+    text_wrapped(fonts().body, pal().muted, file_name(panel.removing.file) + per_system(" moves to the Recycle Bin.", " moves to the Trash."),
                  ImGui::GetContentRegionAvail().x);
     align_right(px(170));
     if (dialog_button("Keep it##delete", Variant::ghost) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {

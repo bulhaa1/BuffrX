@@ -1675,14 +1675,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A child that would outlive the test if nothing killed it (about 29 s of pings).
-    fn slow_read_child() -> std::process::Child {
-        std::process::Command::new("cmd")
-            .args(["/c", "ping", "-n", "30", "127.0.0.1"])
+    /// A child that does nothing for about `seconds`.
+    fn idle_child(seconds: u32) -> std::process::Child {
+        let (program, args) = if cfg!(windows) {
+            ("cmd", vec!["/c".to_string(), "ping".into(), "-n".into(), (seconds + 1).to_string(), "127.0.0.1".into()])
+        } else {
+            ("sleep", vec![seconds.to_string()])
+        };
+        std::process::Command::new(program)
+            .args(args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("a slow child")
+    }
+
+    /// A child that would outlive the test if nothing killed it.
+    fn slow_read_child() -> std::process::Child {
+        idle_child(29)
     }
 
     #[test]
@@ -1833,14 +1843,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let log = root.join("export.log");
         std::fs::write(&log, b"").unwrap();
-        let slow_child = || {
-            std::process::Command::new("cmd")
-                .args(["/c", "ping", "-n", "3", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("a slow child")
-        };
+        let slow_child = || idle_child(2);
 
         // A log that keeps growing is progress: the child runs past the quiet limit and is kept.
         let exports = Exports::default();
@@ -1948,12 +1951,17 @@ mod tests {
 
     #[test]
     fn only_a_timeline_chunk_is_read_while_it_is_written() {
-        assert!(is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\sessions\BuffrX 2026-11-11 12-33-35\media\2026-11-11 12-37-11.mp4")));
-        assert!(!is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\Recordings\Recording 1.mp4")));
-        assert!(!is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\sessions\x\Recording 1.mp4")));
-        assert!(is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\Timeline\BuffrX 2026-11-11 12-33-35\media\2026-11-11 12-37-11.mp4")));
-        assert!(!is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\Timeline\x\Recording 1.mp4")));
-        assert!(!is_timeline_chunk(Path::new(r"C:\Videos\BuffrX\other\x\media\a.mp4")));
+        // A path as this system writes one, so the rule is checked on both.
+        let is_timeline_chunk = |path: &str| {
+            let path = if cfg!(windows) { path.to_string() } else { path.trim_start_matches("C:").replace('\\', "/") };
+            super::is_timeline_chunk(Path::new(&path))
+        };
+        assert!(is_timeline_chunk(r"C:\Videos\BuffrX\sessions\BuffrX 2026-11-11 12-33-35\media\2026-11-11 12-37-11.mp4"));
+        assert!(!is_timeline_chunk(r"C:\Videos\BuffrX\Recordings\Recording 1.mp4"));
+        assert!(!is_timeline_chunk(r"C:\Videos\BuffrX\sessions\x\Recording 1.mp4"));
+        assert!(is_timeline_chunk(r"C:\Videos\BuffrX\Timeline\BuffrX 2026-11-11 12-33-35\media\2026-11-11 12-37-11.mp4"));
+        assert!(!is_timeline_chunk(r"C:\Videos\BuffrX\Timeline\x\Recording 1.mp4"));
+        assert!(!is_timeline_chunk(r"C:\Videos\BuffrX\other\x\media\a.mp4"));
     }
 
     #[test]
