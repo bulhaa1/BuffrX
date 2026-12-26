@@ -123,6 +123,7 @@ size_t path_length(const std::string& path);
 // Makes every missing level of `path`. True when the folder is there afterwards.
 bool make_dirs(const std::string& path);
 
+std::string launch_path();  // what starts this program again: its own file, or the AppImage it runs from
 std::string executable_path();  // this program's own file; empty when the system does not say
 std::string executable_dir();
 bool videos_dir(std::string& out);      // the person's Videos folder

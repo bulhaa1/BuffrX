@@ -2,7 +2,7 @@
 # The screen-sharing portal of the hidden Wayland test desktop. Ubuntu 24.04 has 0.7.0, which refuses every request on a desktop
 # without a graphics card; this one shares a screen through plain memory as well. For the test only: never packaged.
 #
-#   tools/linux/build-test-portal.sh <work folder> <prefix>
+#   tools/linux/test-portal.sh <work folder> <prefix>
 source "$(dirname "$0")/build-common.sh"
 export PKG_CONFIG_PATH="$prefix/share/pkgconfig:$PKG_CONFIG_PATH"
 

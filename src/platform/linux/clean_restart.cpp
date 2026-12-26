@@ -46,7 +46,7 @@ bool launch_clean_successor(bool buffer, bool show, PendingSuccessor& out, std::
   if (out.pid()) return fail(error, "successor already pending", EBUSY);
   error.clear();
   if (!valid_display_recovery_chain(chain)) return fail(error, "invalid display recovery chain", EINVAL);
-  std::vector<std::string> command = {executable.empty() ? fs::executable_path() : executable, "--clean-restart",
+  std::vector<std::string> command = {executable.empty() ? fs::launch_path() : executable, "--clean-restart",
                                       std::to_string(process_id()), kReady, buffer ? "1" : "0"};
   if (show) command.emplace_back("--show");
   if (record) command.emplace_back("--record");

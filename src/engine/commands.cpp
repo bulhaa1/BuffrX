@@ -1343,7 +1343,7 @@ Json Protocol::apply_patch(const Json& patch, std::string& error) {
     links_->configure(config_.share_link_page, config_.share_sender_name, config_.share_upload_kbps);
   }
   if (before.launch_on_startup != config_.launch_on_startup &&
-      !set_launch_on_startup(config_.launch_on_startup, executable_path())) {
+      !set_launch_on_startup(config_.launch_on_startup, fs::launch_path())) {
     BX_LOG_WARN("the start-with-Windows entry could not be changed");
   }
   // The change is in force whether or not the file took it: the reply says what is in force, the card and the retry

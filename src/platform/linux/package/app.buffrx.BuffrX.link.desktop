@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BuffrX link
+Exec=buffrx --open-link %u
+Icon=buffrx
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/buffrx;

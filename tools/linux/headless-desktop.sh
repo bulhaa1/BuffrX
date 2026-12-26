@@ -47,7 +47,7 @@ if [ "$desktop" = wayland ]; then
   export WAYLAND_DISPLAY="$(basename "$socket")"
   for x in /tmp/.X11-unix/X*; do [ -S "$x" ] && export DISPLAY=":${x##*X}"; done
   dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_CONFIG_HOME XDG_RUNTIME_DIR
-  # build-test-portal.sh made it: it answers for the one the system would start.
+  # test-portal.sh made it: it answers for the one the system would start.
   if [ -n "${BUFFRX_TEST_PORTAL:-}" ]; then "$BUFFRX_TEST_PORTAL" -l DEBUG > "${BUFFRX_TEST_PORTAL_LOG:-/dev/null}" 2>&1 & jobs+=($!); fi
 else
   openbox >/dev/null 2>&1 & jobs+=($!)

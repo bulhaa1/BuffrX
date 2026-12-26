@@ -269,6 +269,15 @@ std::string executable_path() {
   return error ? std::string() : path.string();
 }
 
+// An AppImage's own files are gone once its first process ends, so only the AppImage itself can start it again. APPIMAGE is
+// also inherited from an AppImage that merely started this program: APPDIR says whether these are its files.
+std::string launch_path() {
+  const std::string own = executable_path();
+  const std::string image = environment("APPIMAGE");
+  const std::string folder = environment("APPDIR");
+  return !image.empty() && !folder.empty() && own.rfind(folder + "/", 0) == 0 && exists(image) ? image : own;
+}
+
 std::string executable_dir() {
   const std::string path = executable_path();
   return path.empty() ? std::string(".") : path.substr(0, path.rfind('/'));

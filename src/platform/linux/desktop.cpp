@@ -210,6 +210,7 @@ bool set_launch_on_startup(bool enabled, const std::string& exe_path) {
   for (const char c : exe_path) {
     if (c == '"' || c == '`' || c == '$' || c == '\\') command += "\\\\";  // a backslash is itself escaped once in this file
     command += c;
+    if (c == '\\') command += '\\';
     if (c == '%') command += '%';
   }
   command += "\" --autostart";

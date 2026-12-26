@@ -282,7 +282,8 @@ pub fn serve(data_root: &Path, request: &tauri::http::Request<Vec<u8>>) -> tauri
         .body(Vec::new()).unwrap();
     let raw = request.uri().path().trim_start_matches('/');
     let named = percent_decode(raw);
-    let path = PathBuf::from(if cfg!(windows) { named.replace('/', "\\") } else { named });
+    // The slash a Linux path starts with is the address's own when the page did not encode it.
+    let path = PathBuf::from(if cfg!(windows) { named.replace('/', "\\") } else { format!("/{}", named.trim_start_matches('/')) });
     if !is_allowed_to_read(data_root, &path) {
         return respond(403);
     }

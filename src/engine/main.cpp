@@ -1890,7 +1890,7 @@ int main(int argc, char** argv) {
   // Started by Windows at sign-in: the panel opens unless the user asked to start in the tray. The
   // Run entry is rewritten when it is on (a moved package fixes its own path); it is never removed
   // here, so a test engine with an isolated config cannot take away the real one.
-  if (config.launch_on_startup && override_root.empty()) set_launch_on_startup(true, executable_path());
+  if (config.launch_on_startup && override_root.empty()) set_launch_on_startup(true, fs::launch_path());
   // The interface: started now, drawn only when a window is asked for. The launcher passes --show; Windows
   // starting BuffrX at sign-in opens the panel unless the user chose to start in the tray.
   ui_host.start([&](const std::string& payload) { return protocol.handle(payload); }, data_root,

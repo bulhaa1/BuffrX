@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=BuffrX
+GenericName=Game clip recorder
+Comment=Keeps the last moments of your game
+Exec=buffrx --show
+Icon=buffrx
+Terminal=false
+Categories=AudioVideo;Recorder;Game;
+Keywords=clip;replay;recording;capture;screen;
+StartupNotify=false
+StartupWMClass=app.buffrx.BuffrX

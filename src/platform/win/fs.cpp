@@ -258,6 +258,8 @@ std::string executable_path() {
   return length < path.size() ? wide_to_utf8(std::wstring(path.data(), length)) : std::string();
 }
 
+std::string launch_path() { return executable_path(); }
+
 std::string executable_dir() {
   char buffer[MAX_PATH] = {0};
   const std::string path(buffer, GetModuleFileNameA(nullptr, buffer, MAX_PATH));

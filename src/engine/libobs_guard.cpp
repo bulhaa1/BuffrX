@@ -135,7 +135,7 @@ void crash_handler(const char* format, va_list args, void*) {
   }
   write_file_atomic(g_marker_path, buffrx::crash_marker_to_json(marker).dump(2));
   BX_LOG_ERROR("libobs crashed: %s", decision.relaunch ? "BuffrX starts again" : "BuffrX does not start again by itself");
-  if (decision.relaunch) start_detached({fs::executable_path(), "--relaunch-after", std::to_string(process_id())});
+  if (decision.relaunch) start_detached({fs::launch_path(), "--relaunch-after", std::to_string(process_id())});
   end_process_now(5);
 }
 
