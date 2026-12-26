@@ -369,6 +369,19 @@ foreach(check IN LISTS BUFFRX_CHECKS)
   endif()
 endforeach()
 
+# ---------------------------------------------------------------- Linux recording probe
+# Records with the libobs that tools/linux/build-runtime.sh built. Never packaged.
+set(BUFFRX_LINUX_RUNTIME "" CACHE PATH "Prefix made by tools/linux/build-runtime.sh")
+if(BUFFRX_LINUX_RUNTIME)
+  add_executable(buffrx-record-probe src/tools/linux_record_probe.cpp src/platform/linux/graphics_display.cpp)
+  target_include_directories(buffrx-record-probe SYSTEM PRIVATE "${BUFFRX_LINUX_RUNTIME}/include/obs")
+  target_link_libraries(buffrx-record-probe PRIVATE "${BUFFRX_LINUX_RUNTIME}/lib/libobs.so" X11 wayland-client)
+  # libobs starts obs-ffmpeg-mux from the folder of the program that uses it.
+  set_target_properties(buffrx-record-probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${BUFFRX_LINUX_RUNTIME}/bin"
+    BUILD_RPATH "${BUFFRX_LINUX_RUNTIME}/lib")
+endif()
+
 if(BUFFRX_TESTS_ONLY)
   return()
 endif()

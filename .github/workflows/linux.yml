@@ -9,12 +9,11 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: linux-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   tests:
+    concurrency:
+      group: linux-tests-${{ matrix.name }}-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -33,3 +32,45 @@ jobs:
       - run: cmake -S . -B build -G Ninja -DBUFFRX_TESTS_ONLY=ON -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
+
+  # libobs and FFmpeg for Linux, then a recording made with them on a desktop without a screen or a graphics card.
+  runtime:
+    # Never cancelled by the next push: the first build takes long, and the ones after it use its result.
+    concurrency:
+      group: linux-runtime-${{ github.ref }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: >-
+          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends
+          cmake extra-cmake-modules libcurl4-openssl-dev libdrm-dev libegl-dev libgl-dev libglib2.0-dev libjansson-dev
+          libpci-dev libpipewire-0.3-dev libpulse-dev libsimde-dev libspeexdsp-dev libssl-dev libva-dev libwayland-dev
+          libx11-xcb-dev libxcb-composite0-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev
+          libxcb-xinput-dev libxkbcommon-dev nasm ninja-build patchelf pkg-config uthash-dev uuid-dev zlib1g-dev
+          libegl-mesa0 libgl1-mesa-dri xauth xvfb
+      - id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: runtime-linux
+          key: runtime-linux-${{ hashFiles('tools/linux/build-runtime.sh', 'tools/linux/obs-modules.cmake') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bash tools/linux/build-runtime.sh "$RUNNER_TEMP/runtime-work" runtime-linux
+      - run: tar -caf runtime-linux.tar.zst runtime-linux
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runtime-linux
+          path: runtime-linux.tar.zst
+          compression-level: 0
+          retention-days: 14
+      - run: cmake -S . -B build -G Ninja -DBUFFRX_TESTS_ONLY=ON -DBUFFRX_LINUX_RUNTIME="$PWD/runtime-linux"
+      - run: cmake --build build --target buffrx-record-probe
+      - run: xvfb-run -a runtime-linux/bin/buffrx-record-probe "$PWD/runtime-linux" "$PWD/probe.mp4"
+      - run: |
+          runtime-linux/bin/ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,nb_read_frames,duration -of csv=p=0 probe.mp4 | tee probe.txt
+          grep -q '^h264,1280,720,' probe.txt && grep -q '^aac,' probe.txt
+          # Every frame of the test card differs, so frames that repeat are a picture that stood still.
+          runtime-linux/bin/ffmpeg -v error -i probe.mp4 -map 0:v -f framemd5 - | grep -v '^#' | awk '{print $NF}' | sort -u | wc -l | tee moving.txt
+          test "$(cat moving.txt)" -gt 60
