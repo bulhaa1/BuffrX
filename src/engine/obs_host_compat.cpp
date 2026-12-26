@@ -293,7 +293,7 @@ ObsHost::EncodeCounters ObsHost::encode_counters() const {
 bool write_compat_report(const std::string& data_root, const CompatFacts& facts, std::string& file, std::string& summary,
                          std::string& error) {
   // One file, the summary inside it first: the name is what the person sees when it is pasted into a chat or an issue.
-  file = data_root + "\\BuffrX compatibility report.json";
+  file = data_root + fs::kSep + "BuffrX compatibility report.json";
   summary = compat_report_text(facts);
   Json report = Json::object();
   report.set("about", Json(summary));  // keys are written sorted: "about" comes before "report"
@@ -303,8 +303,8 @@ bool write_compat_report(const std::string& data_root, const CompatFacts& facts,
     return false;
   }
   // The two files an earlier build wrote: one report is the point now.
-  DeleteFileA((data_root + "\\compat-report.json").c_str());
-  DeleteFileA((data_root + "\\compat-report.txt").c_str());
+  DeleteFileA((data_root + fs::kSep + "compat-report.json").c_str());
+  DeleteFileA((data_root + fs::kSep + "compat-report.txt").c_str());
   return true;
 }
 

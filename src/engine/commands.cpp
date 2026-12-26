@@ -117,7 +117,7 @@ std::string file_name_of(const std::string& path) {
 std::string sounds_directory(const std::string& data_root) {
   std::string base = data_root;
   if (!base.empty() && (base.back() == '\\' || base.back() == '/')) base.pop_back();
-  return base.empty() ? "sounds" : base + "\\sounds";
+  return base.empty() ? "sounds" : base + fs::kSep + "sounds";
 }
 
 double wav_seconds(const std::vector<uint8_t>& wav) {
@@ -191,7 +191,7 @@ bool write_bytes_file(const std::wstring& path, const std::vector<uint8_t>& byte
 
 void delete_sound_leaf(const std::string& data_root, const std::string& leaf) {
   if (!sound_leaf_valid(leaf)) return;
-  const std::string path = sounds_directory(data_root) + "\\" + leaf;
+  const std::string path = sounds_directory(data_root) + fs::kSep + leaf;
   DeleteFileW(wide_path(path).c_str());
 }
 
@@ -489,7 +489,7 @@ Protocol::Protocol(ObsHost& host, PlatformWindow& window, std::string data_root,
       data_root_(std::move(data_root)),
       config_path_(std::move(config_path)),
       portable_(portable) {
-  profiles_path_ = data_root_ + "\\profiles.json";
+  profiles_path_ = data_root_ + fs::kSep + "profiles.json";
   // An update that installed itself before this run leaves its installer and state behind; one that failed
   // keeps them, so the next start can try again and the card can say why.
   update_cleanup_applied(data_root_, kEngineVersion);
@@ -2175,7 +2175,7 @@ bool Protocol::timeline_save(const Json& args, Json& out, std::string& error) {
   // A rename within one folder is a directory entry change, so a reader sees the clip or nothing, never half of it.
   SaveNameClaim name_claim;
   const bx::SavePublishResult published = bx::publish_staged_clip(
-      staged, [&] { return claim_save_path(clips_dir + "\\" + timeline_save_folder(entry), stem, "." + container, name_claim); },
+      staged, [&] { return claim_save_path(clips_dir + fs::kSep + timeline_save_folder(entry), stem, "." + container, name_claim); },
       [](const std::string& from, const std::string& to, unsigned long* move_error) {
         if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
         if (move_error) *move_error = GetLastError();
@@ -3379,7 +3379,7 @@ std::string log_file_tail(const std::string& path, size_t max_bytes) {
 // so a run that rotated away its start still reads in order. Private prefixes are replaced, whichever build wrote the line.
 std::string engine_log_text(const std::string& data_root, int min_level, const std::string& since, size_t lines,
                             const std::string& file = "engine.log") {
-  const std::string base = data_root + "\\logs\\" + file;
+  const std::string base = data_root + fs::kSep + "logs" + fs::kSep + file;
   const std::string text = log_file_tail(base + ".1", 1024 * 1024) + log_file_tail(base, 1024 * 1024);
   return Log::instance().redact(log_filter(text, min_level, since, lines));
 }
@@ -3397,7 +3397,7 @@ bool Protocol::logs_bundle(Json& data, std::string& error) {
   const std::string now = Log::stamp_text(Log::wall_ms());
   // Three days: a fault is often reported after the weekend it happened.
   const std::string day_ago = Log::stamp_text(Log::wall_ms() - 72ll * 3600 * 1000).substr(0, 16);
-  const std::string logs = data_root_ + "\\logs\\";
+  const std::string logs = data_root_ + fs::kSep + "logs" + fs::kSep;
   std::string text;
   text += "BuffrX debug bundle\nmade " + now + ", run " + Log::instance().run_id() + ", BuffrX " + kEngineVersion + "\n";
   text += "Nothing here was sent anywhere. Folder names under your profile are shortened; the settings and state below name no game or window.\n\n";
@@ -3417,7 +3417,7 @@ bool Protocol::logs_bundle(Json& data, std::string& error) {
   text += "== settings ==\n" + Log::instance().redact(settings.dump(2)) + "\n";
   Json selftest;
   std::string selftest_error;
-  if (Json::parse(read_small_file(data_root_ + "\\BuffrX self-test report.json", 64 * 1024), selftest, selftest_error)) {
+  if (Json::parse(read_small_file(data_root_ + fs::kSep + "BuffrX self-test report.json", 64 * 1024), selftest, selftest_error)) {
     text += "== last GPU self-test ==\n" + Log::instance().redact(selftest["about"].as_string()) + "\n";
   } else {
     text += "== last GPU self-test ==\nnever run: Settings > System > GPU self-test\n\n";
@@ -3431,9 +3431,9 @@ bool Protocol::logs_bundle(Json& data, std::string& error) {
     if (area.empty()) continue;
     text += std::string("== ") + file + ": the last 80 lines ==\n" + Log::instance().redact(log_filter(area, 0, "", 80)) + "\n";
   }
-  text += "== encoder memory (capacity.json) ==\n" + Log::instance().redact(read_small_file(data_root_ + "\\capacity.json", 16 * 1024)) + "\n";
-  text += "== last libobs crash (driver_crash.json) ==\n" + Log::instance().redact(read_small_file(data_root_ + "\\driver_crash.json", 16 * 1024)) + "\n";
-  const std::string file = data_root_ + "\\BuffrX debug bundle.txt";
+  text += "== encoder memory (capacity.json) ==\n" + Log::instance().redact(read_small_file(data_root_ + fs::kSep + "capacity.json", 16 * 1024)) + "\n";
+  text += "== last libobs crash (driver_crash.json) ==\n" + Log::instance().redact(read_small_file(data_root_ + fs::kSep + "driver_crash.json", 16 * 1024)) + "\n";
+  const std::string file = data_root_ + fs::kSep + "BuffrX debug bundle.txt";
   if (!write_file_atomic(file, text)) {
     error = "the bundle could not be written";
     return false;
@@ -4045,7 +4045,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     const std::string directory = session_thumbs_dir(entry.id);
     CreateDirectoryA(directory.c_str(), nullptr);
     const TimelineThumb& thumb = plan.front();
-    const std::string file = directory + "\\" + thumb.name;
+    const std::string file = directory + fs::kSep + thumb.name;
     bool ready = on_disk(file);  // the cache is the picture: a repeat is this stat and nothing else
     std::string make_error;
     if (!ready) {
@@ -4240,7 +4240,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     size_t made = 0;
     Json list = Json::array();
     for (const TimelineThumb& thumb : plan) {
-      const std::string file = directory + "\\" + thumb.name;
+      const std::string file = directory + fs::kSep + thumb.name;
       bool ready = on_disk(file);  // the picture is the cache: a repeat costs this stat and nothing else
       if (!ready && made < kTimelineThumbsDecoded) {
         ++made;
@@ -4307,7 +4307,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     const int64_t preferred = args.has("at_ms") ? args["at_ms"].as_int(-1) : -1;
     for (size_t at : timeline_loudness_order(starts, preferred)) {
       const SessionChunk& chunk = entry.chunks[playable[at]];
-      const std::string cache = directory + "\\" + timeline_thumb_key(chunk.file) + ".lv";
+      const std::string cache = directory + fs::kSep + timeline_thumb_key(chunk.file) + ".lv";
       std::vector<uint8_t> levels;
       bool have = false;
       if (on_disk(cache)) {
@@ -4810,7 +4810,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     // reader sees the clip or nothing, never half of it.
     SaveNameClaim name_claim;
     const bx::SavePublishResult published = bx::publish_staged_clip(
-        staged, [&] { return claim_save_path(clips_dir + "\\" + timeline_save_folder(entry), stem, extension, name_claim); },
+        staged, [&] { return claim_save_path(clips_dir + fs::kSep + timeline_save_folder(entry), stem, extension, name_claim); },
         [](const std::string& from, const std::string& to, unsigned long* move_error) {
           if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
           if (move_error) *move_error = GetLastError();
@@ -5187,7 +5187,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
         return Json::object();
       }
       leaf = key + "-" + stem + "-" + suffix + ".wav";
-      final_path = directory + "\\" + leaf;
+      final_path = directory + fs::kSep + leaf;
       const std::string temp_path = final_path + ".tmp";
       if (GetFileAttributesW(wide_path(final_path).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
       if (!write_bytes_file(wide_path(temp_path), wav)) {
@@ -5608,7 +5608,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     Json files = Json::array();
     std::string text, parse_error;
     Json layout;
-    if (read_file(data_root_ + "\\ui.json", text) && Json::parse(text, layout, parse_error))
+    if (read_file(data_root_ + fs::kSep + "ui.json", text) && Json::parse(text, layout, parse_error))
       for (const Json& file : layout["favorites"].items()) files.push(file);
     Json data = Json::object();
     data.set("files", files);
@@ -5819,7 +5819,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     else if (kind == "recordings") open_made(recordings_folder(config_));
     else if (kind == "screenshots") open_made(config_.screenshots_dir);
     else if (kind == "data") open_folder(data_root_);
-    else if (kind == "logs") open_folder(data_root_ + "\\logs");
+    else if (kind == "logs") open_folder(data_root_ + fs::kSep + "logs");
     else if (kind == "timeline") {
       // The Timeline's own store: a session's media folder when one is named, else the store's root. Never
       // a path the caller built, so the argument cannot reach outside the store.

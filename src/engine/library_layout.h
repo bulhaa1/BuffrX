@@ -97,19 +97,13 @@ inline std::string edit_source_stem(const std::string& stem) {
 
 inline bool is_edit_stem(const std::string& stem) { return !edit_source_stem(stem).empty(); }
 
-// `path` with the folder `old_root` swapped for `new_root`, when it is inside it (either slash, any case). A session
+// `path` with the folder `old_root` swapped for `new_root`, when it is inside it (as the system compares names). A session
 // index keeps absolute chunk paths, so a renamed Timeline folder has to be written into every one of them.
 inline bool rebase_path(const std::string& path, const std::string& old_root, const std::string& new_root, std::string& out) {
   std::string root = old_root;
   while (root.size() > 3 && (root.back() == '\\' || root.back() == '/')) root.pop_back();
   if (root.empty() || path.size() <= root.size() + 1) return false;
-  for (size_t i = 0; i < root.size(); ++i) {
-    char a = static_cast<char>(std::tolower(static_cast<unsigned char>(path[i])));
-    char b = static_cast<char>(std::tolower(static_cast<unsigned char>(root[i])));
-    if (a == '/') a = '\\';
-    if (b == '/') b = '\\';
-    if (a != b) return false;
-  }
+  if (fs::path_key(path.substr(0, root.size())) != fs::path_key(root)) return false;
   if (path[root.size()] != '\\' && path[root.size()] != '/') return false;
   std::string base = new_root;
   while (base.size() > 3 && (base.back() == '\\' || base.back() == '/')) base.pop_back();

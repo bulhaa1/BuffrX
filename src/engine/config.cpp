@@ -834,7 +834,11 @@ std::string recordings_base_dir(const Config& config) {
 
 std::string long_folder_refusal(const Config& before, const Config& after) {
   const auto too_long = [](const std::string& was, const std::string& now, size_t limit) {
-    // Windows stops at 259: 110 leaves room for a game folder of 100 characters and the file name inside it.
+    // Windows stops at 259: 110 leaves room for a game folder of 100 characters and the file name inside it. Linux stops at
+    // 4095 bytes, with 255 for each name: the same room, and no shorter limit than the system's own.
+#ifndef _WIN32
+    limit += 4095 - 259 - 2 * 255;
+#endif
     return now != was && fs::path_length(now) > limit;
   };
   // Choosing a clips folder also sets screenshots to "<clips>\Screenshots" (12 more characters), and

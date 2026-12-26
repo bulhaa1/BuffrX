@@ -301,8 +301,8 @@ bool layout_timeline_root(const std::string& base_dir, LayoutReport& report) {
 
 namespace {
 std::string folder_key(std::string path) {
-  for (char& c : path) c = c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  while (path.size() > 3 && path.back() == '\\') path.pop_back();
+  path = fs::path_key(path);
+  while (path.size() > 3 && path.back() == fs::kSep) path.pop_back();
   return path;
 }
 }  // namespace

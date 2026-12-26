@@ -1991,9 +1991,9 @@ void test_config_timeline() {
   check(!paths.clips_dir.empty() && paths.screenshots_dir == paths.clips_dir + fs::kSep + "Screenshots",
         "the default folders are filled and screenshots follow the clips folder");
   bx::Config preset_paths;
-  preset_paths.clips_dir = "C:\\tmp\\clips";
+  preset_paths.clips_dir = here("C:\\tmp\\clips");
   bx::apply_path_defaults(preset_paths, "C:\\tmp\\root");
-  check(preset_paths.screenshots_dir == "C:\\tmp\\clips\\Screenshots", "a chosen clips folder keeps its screenshots beside it");
+  check(preset_paths.screenshots_dir == here("C:\\tmp\\clips\\Screenshots"), "a chosen clips folder keeps its screenshots beside it");
 
   const std::string exe_dir = fs::executable_dir();
   check(!exe_dir.empty(), "the test executable has a path");
@@ -2034,7 +2034,13 @@ void test_config_timeline() {
   root.clear();
   portable = true;
   check(bx::resolve_data_root(root, portable), "the data root resolves without a portable marker");
-  check(!portable && root.size() >= 7 && root.compare(root.size() - 7, 7, "\\BuffrX") == 0, "without the marker it lives under LOCALAPPDATA");
+#ifdef _WIN32
+  const std::string own_folder = "\\BuffrX";
+#else
+  const std::string own_folder = "/buffrx";
+#endif
+  check(!portable && root.size() > own_folder.size() && root.compare(root.size() - own_folder.size(), own_folder.size(), own_folder) == 0,
+        "without the marker it lives under the account's own data folder");
 }
 
 void test_windowed_game() {
@@ -2102,12 +2108,12 @@ void test_no_process_poking() {
       // be a second injection route, so the call site must be one of the reviewed module loaders.
       size_t load = 0;
       while ((load = text.find("LoadLibrary", load)) != std::string::npos) {
-        const bool reviewed = path.find("\\gamepad_poll.cpp") != std::string::npos ||
-                              path.find("\\platform.cpp") != std::string::npos ||
-                              path.find("\\process_audio_source.cpp") != std::string::npos ||
-                              path.find("\\rec_mark.cpp") != std::string::npos ||
-                              path.find("\\toast.cpp") != std::string::npos ||
-                              path.find("\\web_clip.cpp") != std::string::npos;
+        const bool reviewed = path.find(here("\\gamepad_poll.cpp")) != std::string::npos ||
+                              path.find(here("\\platform.cpp")) != std::string::npos ||
+                              path.find(here("\\process_audio_source.cpp")) != std::string::npos ||
+                              path.find(here("\\rec_mark.cpp")) != std::string::npos ||
+                              path.find(here("\\toast.cpp")) != std::string::npos ||
+                              path.find(here("\\web_clip.cpp")) != std::string::npos;
         if (!reviewed) hits += path + ": LoadLibrary outside a reviewed module loader\n";
         load += 11;
       }
@@ -2392,10 +2398,10 @@ void test_library_guards() {
   check(bx::library_owns_path(paths.clips_dir + fs::kSep + "clip.mkv"), "a clip inside the library is owned");
   check(bx::library_owns_path(paths.screenshots_dir + fs::kSep + "shot.png"), "a screenshot is owned");
   check(!bx::library_owns_path("C:\\Windows\\System32\\drivers\\etc\\hosts"), "a system path is refused");
-  check(!bx::library_owns_path(root + "\\..\\outside.mkv"), "a path outside the roots is refused");
-  check(!bx::library_owns_path(paths.clips_dir + "\\..\\..\\outside.mkv"), "a traversal out of the clips folder is refused");
+  check(!bx::library_owns_path(root + here("\\..\\outside.mkv")), "a path outside the roots is refused");
+  check(!bx::library_owns_path(paths.clips_dir + here("\\..\\..\\outside.mkv")), "a traversal out of the clips folder is refused");
   check(!bx::library_owns_path(paths.clips_dir + "-old\\old.mkv"), "a sibling folder with the root as its prefix is refused");
-  check(bx::library_owns_path(paths.clips_dir + "\\folder\\..\\clip.mkv"), "a traversal that stays inside the library is owned");
+  check(bx::library_owns_path(paths.clips_dir + here("\\folder\\..\\clip.mkv")), "a traversal that stays inside the library is owned");
   check(!bx::library_owns_path(""), "an empty path is refused");
 
   const std::string first = bx::reserve_output_path(paths.clips_dir, "same name", ".mkv");
@@ -2410,7 +2416,7 @@ void test_library_guards() {
         "a traversal in a reserved stem stays inside the folder");
   {
     // A name Windows would refuse, or one stripped to nothing, still gives a file a person can find.
-    const auto leaf = [](const std::string& path) { return path.substr(path.find_last_of('\\') + 1); };
+    const auto leaf = [](const std::string& path) { return path.substr(path.find_last_of(fs::kSep) + 1); };
     check(leaf(bx::reserve_output_path(paths.clips_dir, "??", ".mp4")) == "Clip.mp4", "a name stripped to nothing becomes Clip");
     check(leaf(bx::reserve_output_path(paths.clips_dir, "  my clip. ", ".mp4")) == "my clip.mp4",
           "spaces and dots at the ends are dropped, as Windows would drop them");
@@ -4657,7 +4663,7 @@ void test_save_filing() {
   fs::make_dir(root + fs::kSep + "Game");
   bx::SaveFiling filed = bx::file_saved_clip(clip, 30, false, 2, "Game", "Replay 12", media);
   check(filed.filed && filed.error.empty(), "a verified clip is filed");
-  check(filed.path == root + "\\Game\\Replay 12.mp4", "under the game, under the name the save asked for");
+  check(filed.path == root + here("\\Game\\Replay 12.mp4"), "under the game, under the name the save asked for");
   check(fs::exists(filed.path), "with the file really there");
 
   remove_tree(root);
@@ -5576,7 +5582,7 @@ void test_session_store() {
   write_bytes(traversal_victim, 16);
   SessionEntry traversal;
   traversal.id = traversal_id;
-  traversal.chunks.push_back({traversal_media + "\\..\\..\\..\\outside-traversal.txt", 16, 0, 1000});
+  traversal.chunks.push_back({traversal_media + here("\\..\\..\\..\\outside-traversal.txt"), 16, 0, 1000});
   check(bx::session_store_delete(traversal, error), "a session with a parent-component chunk still deletes");
   check(fs::exists(traversal_victim),
         "a chunk path with .. cannot reach outside the sessions root");
@@ -5928,7 +5934,7 @@ void test_session_store() {
   const std::string forward_file = [&] {
     // The splitter answers with one spelling of the path, backslash everywhere, whatever the output folder was set to.
     std::string file = bx::session_media_dir(p_forward.id) + fs::kSep + "chunk.mp4";
-    std::replace(file.begin(), file.end(), '/', '\\');
+    std::replace(file.begin(), file.end(), '/', fs::kSep);
     return file;
   }();
   write_bytes(forward_file, 512);
@@ -6319,7 +6325,11 @@ void test_dir_listing() {
   write_bytes(dir + fs::kSep + "chunk-b.mp4", 16);
   bx::DirListing listing;
   check(listing.exists(dir + fs::kSep + "Chunk-A.mp4"), "a listed file is there");
+#ifdef _WIN32
   check(listing.exists(dir + "/chunk-a.MP4"), "a name matches without case and with either slash");
+#else
+  check(!listing.exists(dir + "/chunk-a.MP4"), "a name in another case is another file");
+#endif
   check(listing.exists(dir + fs::kSep + "chunk-b.mp4"), "a second file in the same folder is there");
   check(!listing.exists(dir + fs::kSep + "chunk-c.mp4"), "a file that is not there is not");
   check(listing.listings() == 1, "one folder is listed once for every name asked");
@@ -6342,7 +6352,7 @@ void test_recovery_path_forms() {
   std::string error;
   const auto backslashes = [](std::string path) {
     for (char& character : path) {
-      if (character == '/') character = '\\';
+      if (character == '/') character = fs::kSep;
     }
     return path;
   };
@@ -6763,7 +6773,7 @@ void test_timeline_thumbs() {
   check(bx::session_store_append_chunk(session, chunk, error), "its chunk is indexed");
   check(bx::session_store_close(session, session.started_ms + 6000, error), "the session closes");
   const std::string thumbs = bx::session_thumbs_dir(session.id);
-  check(thumbs.find("\\thumbs") != std::string::npos, "a session's pictures live in its own thumbs folder");
+  check(thumbs.find(here("\\thumbs")) != std::string::npos, "a session's pictures live in its own thumbs folder");
   fs::make_dir(thumbs);
   write_bytes(thumbs + fs::kSep + "chunk-1.mp4-0.jpg", 64);
   write_bytes(thumbs + fs::kSep + "other.mp4-0.jpg", 64);
@@ -6883,14 +6893,14 @@ void test_stream_compatibility() {
 // fail with a sharing violation.
 void test_file_finality() {
   std::printf("file finality\n");
-  const std::string path = temp_directory() + "\\finality\\open.bin";
+  const std::string path = temp_directory() + here("\\finality\\open.bin");
   write_bytes(path, 16);
   HeldFile writer(path, HeldFile::As::writer);
   check(writer.held(), "the test can hold a file the way a writer does");
   check(!bx::file_writer_closed(path), "a file some writer still holds is not final");
   writer.release();
   check(bx::file_writer_closed(path), "a file nobody holds any more is final");
-  check(!bx::file_writer_closed(temp_directory() + "\\finality\\missing.bin"), "a missing file is not final");
+  check(!bx::file_writer_closed(temp_directory() + here("\\finality\\missing.bin")), "a missing file is not final");
 }
 
 // Task 4 of the Timeline: one rule decides whether the writer records. Precedence, highest first: off,
@@ -7154,17 +7164,19 @@ std::string read_engine_source(const char* relative) {
 // "cancelled because BuffrX is closing". The cancel belongs to engine shutdown, before the interface stops.
 void test_long_folder_refusal() {
   std::printf("a chosen folder too long to write into is refused\n");
+  // What Linux allows on top of the Windows limit: 4095 bytes with names of 255, against 259 characters.
+  const size_t extra = fs::kSep == '/' ? 4095 - 259 - 2 * 255 : 0;
   bx::Config before;
   bx::Config after = before;
-  after.clips_dir = "C:\\" + std::string(100, 'a');
+  after.clips_dir = "C:\\" + std::string(extra + 100, 'a');
   check(bx::long_folder_refusal(before, after).empty(), "an ordinary folder is accepted");
-  after.clips_dir = "C:\\" + std::string(200, 'a');
+  after.clips_dir = "C:\\" + std::string(extra + 200, 'a');
   check(!bx::long_folder_refusal(before, after).empty(), "a folder near the path limit is refused");
   check(bx::long_folder_refusal(after, after).empty(), "a folder already in use is left alone");
-  after.clips_dir = "C:\\" + std::string(130, 'a');
+  after.clips_dir = "C:\\" + std::string(extra + 130, 'a');
   check(!bx::long_folder_refusal(before, after).empty(), "a game folder of 100 characters still fits under an accepted folder");
   after = before;
-  after.recordings_dir = "D:\\" + std::string(200, 'b');
+  after.recordings_dir = "D:\\" + std::string(extra + 200, 'b');
   check(!bx::long_folder_refusal(before, after).empty(), "the recordings folder is held to the same limit");
   std::string accented;
   for (int i = 0; i < 100; ++i) accented += "\xc3\xa9";
@@ -7172,10 +7184,10 @@ void test_long_folder_refusal() {
   after.clips_dir = accented;
   check(bx::long_folder_refusal(before, after).empty(), "length is counted in characters, not bytes");
   after = before;
-  after.clips_dir = "C:\\" + std::string(107, 'a');
+  after.clips_dir = "C:\\" + std::string(extra + 107, 'a');
   after.screenshots_dir = after.clips_dir + fs::kSep + "Screenshots";
   check(bx::long_folder_refusal(before, after).empty(), "a clips folder at the limit can be chosen with its screenshots folder");
-  after.screenshots_dir = "D:\\" + std::string(120, 's');
+  after.screenshots_dir = "D:\\" + std::string(extra + 120, 's');
   check(!bx::long_folder_refusal(before, after).empty(), "a screenshots folder past 122 characters is refused");
 }
 
@@ -9095,14 +9107,14 @@ void test_recordings_separation() {
   fs::make_dir(root);
   bx::Config config;
   config.clips_dir = root + fs::kSep + "clips";
-  config.screenshots_dir = root + "\\clips\\Screenshots";
+  config.screenshots_dir = root + here("\\clips\\Screenshots");
   config.recordings_dir.clear();
-  check(bx::manual_recording_dir(config, "Counter-Strike 2") == root + "\\clips\\Recordings",
+  check(bx::manual_recording_dir(config, "Counter-Strike 2") == root + here("\\clips\\Recordings"),
         "a manual recording goes to Recordings, not the game's clip folder");
-  check(bx::manual_recording_dir(config, bx::kDisplayFolder) == root + "\\clips\\Recordings",
+  check(bx::manual_recording_dir(config, bx::kDisplayFolder) == root + here("\\clips\\Recordings"),
         "a desktop recording goes to Recordings too");
   config.recordings_dir = root + fs::kSep + "own";
-  check(bx::manual_recording_dir(config, "Counter-Strike 2") == root + "\\own\\Recordings",
+  check(bx::manual_recording_dir(config, "Counter-Strike 2") == root + here("\\own\\Recordings"),
         "a recordings folder of the person's own keeps its Recordings folder");
 
   bx::LibraryPaths paths;
@@ -9119,7 +9131,7 @@ void test_recordings_separation() {
   write_bytes(paths.clips_dir + fs::kSep + "loose.mp4", 100);
   const std::string legacy_game = game + fs::kSep + "Recording 2026-12-20 10-00-01.mp4";
   const std::string legacy_root = paths.clips_dir + fs::kSep + "Recording 2026-12-20 10-00-02.mp4";
-  const std::string filed = paths.clips_dir + "\\Recordings\\Recording 2026-12-20 10-00-03.mp4";
+  const std::string filed = paths.clips_dir + here("\\Recordings\\Recording 2026-12-20 10-00-03.mp4");
   write_bytes(legacy_game, 200);
   write_bytes(legacy_root, 300);
   write_bytes(filed, 400);
@@ -9168,7 +9180,7 @@ void test_recordings_listing() {
   bx::library_init(paths);
 
   // One single-file recording and one session chunk.
-  write_bytes(root + "\\Recordings\\BuffrX recording.mkv", 2048);
+  write_bytes(root + here("\\Recordings\\BuffrX recording.mkv"), 2048);
   bx::SessionEntry session;
   std::string error;
   check(bx::session_store_begin("recording", session, error), "a session exists for the listing check");
@@ -9198,13 +9210,13 @@ void test_recordings_listing() {
   check(!bx::library_rename(chunk, "renamed chunk", renamed), "renaming one chunk of a session is refused");
   check(fs::exists(chunk), "and the chunk keeps its name");
   // A new name that is only an extension leaves no base name: ".mkv" is not a clip name.
-  check(!bx::library_rename(root + "\\Recordings\\BuffrX recording.mkv", ".mp4", renamed),
+  check(!bx::library_rename(root + here("\\Recordings\\BuffrX recording.mkv"), ".mp4", renamed),
         "a new name that is only an extension is refused");
-  check(bx::library_delete(root + "\\Recordings\\BuffrX recording.mkv"), "a single-file recording still deletes");
+  check(bx::library_delete(root + here("\\Recordings\\BuffrX recording.mkv")), "a single-file recording still deletes");
 
   // A NUL in the new name used to survive cleaning: MoveFileA stopped at it, so the file became
   // "gone" with no extension while the reply promised "gone\0.mp4" - a clip the library never lists.
-  const std::string nul_file = root + "\\Recordings\\Nul base.mkv";
+  const std::string nul_file = root + here("\\Recordings\\Nul base.mkv");
   write_bytes(nul_file, 512);
   std::string nul_name = "gone";
   nul_name.push_back('\0');
@@ -9237,7 +9249,7 @@ void test_recordings_listing() {
 
   // A saved replay the save pipeline is still trimming and moving is never listed: a listing that
   // thumbnailed it held the file open, and the trim and the move into its game folder failed.
-  const std::string in_flight = root + "\\2026-10-19 12-58-27.mp4";
+  const std::string in_flight = root + here("\\2026-10-19 12-58-27.mp4");
   write_bytes(in_flight, 1024);
   bx::library_hold(in_flight);
   bool listed = false;
@@ -9256,7 +9268,7 @@ void test_recordings_listing() {
 
   // A Timeline save joins into <clip>.part.<container> and renames it over the clip only once the whole
   // file has verified: the half-made copy must never appear in a listing that runs while the join writes.
-  const std::string joining = root + "\\2026-10-19 12-58-29.mp4";
+  const std::string joining = root + here("\\2026-10-19 12-58-29.mp4");
   const std::string staged_copy = joining + ".part.mp4";
   write_bytes(joining, 4096);
   write_bytes(staged_copy, 1024);
@@ -9905,7 +9917,7 @@ void test_session_store_root() {
 
   // A root whose parent does not exist is still refused: nothing may be invented where the user
   // did not ask for it. The refusal has to say which folder is missing.
-  const std::string orphan = temp_directory() + "\\no-such-parent\\sessions";
+  const std::string orphan = temp_directory() + here("\\no-such-parent\\sessions");
   bx::session_store_init(orphan);
   bx::SessionEntry refused;
   std::string why;
@@ -11623,18 +11635,18 @@ void test_anticheat_hint() {
   remove_tree(root);
   fs::make_dir(root);
   fs::make_dir(root + fs::kSep + "Game");
-  fs::make_dir(root + "\\Game\\Binaries");
-  fs::make_dir(root + "\\Game\\Binaries\\Win64");
-  fs::make_dir(root + "\\Game\\EasyAntiCheat");
-  const std::string exe = root + "\\Game\\Binaries\\Win64\\Game-Win64-Shipping.exe";
+  fs::make_dir(root + here("\\Game\\Binaries"));
+  fs::make_dir(root + here("\\Game\\Binaries\\Win64"));
+  fs::make_dir(root + here("\\Game\\EasyAntiCheat"));
+  const std::string exe = root + here("\\Game\\Binaries\\Win64\\Game-Win64-Shipping.exe");
   check(bx::anticheat_near(exe) == "Easy Anti-Cheat", "found two folders up from the program, where Unreal games keep it");
-  check(bx::anticheat_near(root + "\\Elsewhere\\x.exe").empty() && bx::anticheat_near("").empty(), "a program with nothing beside it, or no path, is not known");
+  check(bx::anticheat_near(root + here("\\Elsewhere\\x.exe")).empty() && bx::anticheat_near("").empty(), "a program with nothing beside it, or no path, is not known");
   // BattlEye keeps its own data folder under AppData\Local: a program installed beneath it is not protected by it.
   fs::make_dir(root + fs::kSep + "AppData");
-  fs::make_dir(root + "\\AppData\\Local");
-  fs::make_dir(root + "\\AppData\\Local\\BattlEye");
-  fs::make_dir(root + "\\AppData\\Local\\Small Game");
-  check(bx::anticheat_near(root + "\\AppData\\Local\\Small Game\\game.exe").empty(), "a folder every program shares is never climbed into");
+  fs::make_dir(root + here("\\AppData\\Local"));
+  fs::make_dir(root + here("\\AppData\\Local\\BattlEye"));
+  fs::make_dir(root + here("\\AppData\\Local\\Small Game"));
+  check(bx::anticheat_near(root + here("\\AppData\\Local\\Small Game\\game.exe")).empty(), "a folder every program shares is never climbed into");
   check(bx::anticheat_near("C:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe") == "Riot Vanguard", "a Riot library is Vanguard's");
   remove_tree(root);
 }
@@ -12324,7 +12336,7 @@ void test_hook_round1_findings() {
       std::string(1, static_cast<char>(0xC3)) + std::string(1, static_cast<char>(0xAF)) +
       std::string(1, static_cast<char>(0xC3)) + std::string(1, static_cast<char>(0xB8)) + "d" +
       std::string(1, static_cast<char>(0xC3)) + std::string(1, static_cast<char>(0xA9)) +
-      "\\obs-vulkan64.json";
+      here("\\obs-vulkan64.json");
   const int wide = MultiByteToWideChar(CP_UTF8, 0, unicode_path.c_str(), -1, nullptr, 0);
   std::wstring wide_path(wide > 0 ? static_cast<size_t>(wide) : 0, L'\0');
   if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, unicode_path.c_str(), -1, &wide_path[0], wide);
@@ -12711,7 +12723,7 @@ void test_hook_failure_injection() {
   // both file verdicts, fail the source creation at the existing path and hold back the game source's frames.
   {
     std::string source;
-    const std::string path = source_root() + "\\src\\engine\\obs_host.cpp";
+    const std::string path = source_root() + here("\\src\\engine\\obs_host.cpp");
     if (FILE* file = std::fopen(path.c_str(), "rb")) {
       char buffer[8192];
       size_t read = 0;
@@ -12969,8 +12981,8 @@ size_t layout_count_files(const std::string& root) {
 bool layout_has(const std::string& path) { return fs::exists(path); }
 
 void layout_make(const std::string& path, const char* text = "x") {
-  const size_t cut = path.find_last_of('\\');
-  for (size_t at = path.find('\\', 3); at != std::string::npos && at <= cut; at = path.find('\\', at + 1)) {
+  const size_t cut = path.find_last_of(fs::kSep);
+  for (size_t at = path.find(fs::kSep, 3); at != std::string::npos && at <= cut; at = path.find(fs::kSep, at + 1)) {
     fs::make_dir(path.substr(0, at));
   }
   if (FILE* made = std::fopen(path.c_str(), "wb")) {
@@ -13022,13 +13034,13 @@ void test_library_layout() {
   // recordings folder when set. A recording is kept apart from clips whatever game was on screen.
   {
     Config manual;
-    manual.clips_dir = "C:\\Clips";
-    check(manual_recording_dir(manual, kDisplayFolder) == "C:\\Clips\\Recordings", "a manual recording of the desktop goes to Recordings");
-    check(manual_recording_dir(manual, "Counter-Strike 2") == "C:\\Clips\\Recordings", "one of a game goes to Recordings too");
-    manual.recordings_dir = "c:/clips/";
-    check(manual_recording_dir(manual, kDisplayFolder) == "C:\\Clips\\Recordings", "a recordings folder that is the clips folder written another way still uses Recordings");
-    manual.recordings_dir = "D:\\My recordings";
-    check(manual_recording_dir(manual, kDisplayFolder) == "D:\\My recordings\\Recordings", "a recordings folder of their own keeps its Recordings folder");
+    manual.clips_dir = here("C:\\Clips");
+    check(manual_recording_dir(manual, kDisplayFolder) == here("C:\\Clips\\Recordings"), "a manual recording of the desktop goes to Recordings");
+    check(manual_recording_dir(manual, "Counter-Strike 2") == here("C:\\Clips\\Recordings"), "one of a game goes to Recordings too");
+    manual.recordings_dir = fs::kSep == '/' ? "C:/Clips/" : "c:/clips/";
+    check(manual_recording_dir(manual, kDisplayFolder) == here("C:\\Clips\\Recordings"), "a recordings folder that is the clips folder written another way still uses Recordings");
+    manual.recordings_dir = here("D:\\My recordings");
+    check(manual_recording_dir(manual, kDisplayFolder) == here("D:\\My recordings\\Recordings"), "a recordings folder of their own keeps its Recordings folder");
   }
 
   // A display capture's saves are filed under the game on screen, never under one folder for every game.
@@ -13105,17 +13117,17 @@ void test_library_layout() {
   fs::make_dir(root);
   fs::make_dir(data);
   const std::string session_id = "BuffrX 2026-10-21 01-43-35";
-  const std::string old_chunk = clips + "\\sessions\\" + session_id + "\\media\\chunk.mp4";
-  layout_make(clips + "\\Counter-Strike 2\\Replay A.mp4");
-  layout_make(clips + "\\Display Capture\\D1.mp4");
-  layout_make(clips + "\\Display Capture\\D1.mp4" + kAudioLayoutSuffix, "{}");
-  layout_make(clips + "\\Shared with me\\S1.mp4");
-  layout_make(clips + "\\Edits\\Replay A-edit.mp4");
-  layout_make(clips + "\\Edits\\lonely-edit.mp4");
-  layout_make(clips + "\\Recordings\\Recording R.mp4");
+  const std::string old_chunk = clips + here("\\sessions\\") + session_id + here("\\media\\chunk.mp4");
+  layout_make(clips + here("\\Counter-Strike 2\\Replay A.mp4"));
+  layout_make(clips + here("\\Display Capture\\D1.mp4"));
+  layout_make(clips + here("\\Display Capture\\D1.mp4") + kAudioLayoutSuffix, "{}");
+  layout_make(clips + here("\\Shared with me\\S1.mp4"));
+  layout_make(clips + here("\\Edits\\Replay A-edit.mp4"));
+  layout_make(clips + here("\\Edits\\lonely-edit.mp4"));
+  layout_make(clips + here("\\Recordings\\Recording R.mp4"));
   layout_make(clips + fs::kSep + "loose.mp4");
-  layout_make(clips + "\\Screenshots\\Shot.png");
-  layout_make(clips + "\\Edits\\Shot-edit.png");
+  layout_make(clips + here("\\Screenshots\\Shot.png"));
+  layout_make(clips + here("\\Edits\\Shot-edit.png"));
   layout_make(old_chunk);
   {
     SessionEntry entry;
@@ -13126,13 +13138,13 @@ void test_library_layout() {
     chunk.file = old_chunk;
     chunk.bytes = 1;
     entry.chunks.push_back(chunk);
-    layout_make(clips + "\\sessions\\" + session_id + fs::kSep + "index.json", session_entry_json(entry).dump().c_str());
+    layout_make(clips + here("\\sessions\\") + session_id + fs::kSep + "index.json", session_entry_json(entry).dump().c_str());
   }
   // A share link names a clip: that clip must not move.
-  layout_make(clips + "\\Edits\\linked-edit.mp4");
-  layout_make(clips + "\\Counter-Strike 2\\linked.mp4");
+  layout_make(clips + here("\\Edits\\linked-edit.mp4"));
+  layout_make(clips + here("\\Counter-Strike 2\\linked.mp4"));
   layout_make(data + fs::kSep + "links.json",
-              ("{\"links\":[{\"file\":\"C:\\\\unrelated.mp4\"},{\"file\":\"" + layout_json_escape(clips + "\\Edits\\linked-edit.mp4") + "\"}]}").c_str());
+              ("{\"links\":[{\"file\":\"C:\\\\unrelated.mp4\"},{\"file\":\"" + layout_json_escape(clips + here("\\Edits\\linked-edit.mp4")) + "\"}]}").c_str());
   const size_t before = layout_count_files(root);
   LayoutRoots roots;
   roots.clips_dir = clips;
@@ -13141,19 +13153,19 @@ void test_library_layout() {
   const LayoutReport first = layout_tidy(roots, clips, data);
   check(layout_count_files(root) == before + 2, "nothing is deleted: every file is still there (only the marker and the moves log are new)");
   check(first.failed == 0, "a clean pass fails nothing");
-  check(layout_has(clips + "\\Desktop\\D1.mp4") && layout_has(clips + "\\Desktop\\D1.mp4" + kAudioLayoutSuffix) && !layout_has(clips + fs::kSep + "Display Capture"),
+  check(layout_has(clips + here("\\Desktop\\D1.mp4")) && layout_has(clips + here("\\Desktop\\D1.mp4") + kAudioLayoutSuffix) && !layout_has(clips + fs::kSep + "Display Capture"),
         "Display Capture became Desktop with its track labels");
-  check(layout_has(clips + "\\Received\\S1.mp4") && !layout_has(clips + fs::kSep + "Shared with me"), "Shared with me became Received");
-  check(layout_has(clips + "\\Counter-Strike 2\\Replay A-edit.mp4") && !layout_has(clips + "\\Edits\\Replay A-edit.mp4"), "the edit joined its clip");
-  check(layout_has(clips + "\\Edits\\lonely-edit.mp4"), "an edit with no clip stays in Edits");
-  check(layout_has(clips + "\\Edits\\linked-edit.mp4") && !layout_has(clips + "\\Counter-Strike 2\\linked-edit.mp4"),
+  check(layout_has(clips + here("\\Received\\S1.mp4")) && !layout_has(clips + fs::kSep + "Shared with me"), "Shared with me became Received");
+  check(layout_has(clips + here("\\Counter-Strike 2\\Replay A-edit.mp4")) && !layout_has(clips + here("\\Edits\\Replay A-edit.mp4")), "the edit joined its clip");
+  check(layout_has(clips + here("\\Edits\\lonely-edit.mp4")), "an edit with no clip stays in Edits");
+  check(layout_has(clips + here("\\Edits\\linked-edit.mp4")) && !layout_has(clips + here("\\Counter-Strike 2\\linked-edit.mp4")),
         "a file a live share link names does not move");
-  check(layout_has(clips + "\\Recordings\\Recording R.mp4") && !layout_has(clips + "\\Desktop\\Recording R.mp4"),
+  check(layout_has(clips + here("\\Recordings\\Recording R.mp4")) && !layout_has(clips + here("\\Desktop\\Recording R.mp4")),
         "a recording stays in its Recordings folder and is not moved to Desktop");
   check(layout_has(clips + fs::kSep + "loose.mp4"), "a loose clip stays where it is");
-  check(layout_has(clips + "\\Screenshots\\Shot.png") && layout_has(clips + "\\Screenshots\\Shot-edit.png") && !layout_has(clips + "\\Edits\\Shot-edit.png"),
+  check(layout_has(clips + here("\\Screenshots\\Shot.png")) && layout_has(clips + here("\\Screenshots\\Shot-edit.png")) && !layout_has(clips + here("\\Edits\\Shot-edit.png")),
         "a screenshot's edit joined its screenshot");
-  const std::string new_chunk = clips + "\\Timeline\\" + session_id + "\\media\\chunk.mp4";
+  const std::string new_chunk = clips + "\\Timeline\\" + session_id + here("\\media\\chunk.mp4");
   check(layout_has(new_chunk) && !layout_has(clips + fs::kSep + "sessions"), "sessions became Timeline");
   {
     FILE* file = std::fopen((clips + "\\Timeline\\" + session_id + fs::kSep + "index.json").c_str(), "rb");
@@ -13190,19 +13202,19 @@ void test_library_layout() {
   remove_tree(root);
   fs::make_dir(root);
   fs::make_dir(data);
-  layout_make(clips + "\\Recordings\\Recording own.mp4");
+  layout_make(clips + here("\\Recordings\\Recording own.mp4"));
   layout_tidy(roots, root + fs::kSep + "my recordings", data);
-  check(layout_has(clips + "\\Recordings\\Recording own.mp4") && !layout_has(clips + fs::kSep + "Desktop"), "with a recordings folder of their own, recordings stay");
+  check(layout_has(clips + here("\\Recordings\\Recording own.mp4")) && !layout_has(clips + fs::kSep + "Desktop"), "with a recordings folder of their own, recordings stay");
 
   // A name already taken is never written over.
   remove_tree(root);
   fs::make_dir(root);
   fs::make_dir(data);
-  layout_make(clips + "\\Display Capture\\a.mp4", "old");
-  layout_make(clips + "\\Desktop\\a.mp4", "new");
+  layout_make(clips + here("\\Display Capture\\a.mp4"), "old");
+  layout_make(clips + here("\\Desktop\\a.mp4"), "new");
   const size_t clash_before = layout_count_files(root);
   layout_tidy(roots, clips, data);
-  check(layout_count_files(root) == clash_before + 2 && layout_has(clips + "\\Desktop\\a.mp4") && layout_has(clips + "\\Desktop\\a (2).mp4") &&
+  check(layout_count_files(root) == clash_before + 2 && layout_has(clips + here("\\Desktop\\a.mp4")) && layout_has(clips + here("\\Desktop\\a (2).mp4")) &&
             !layout_has(clips + fs::kSep + "Display Capture"),
         "a clash keeps both files, the second under a free name");
 
@@ -13211,17 +13223,17 @@ void test_library_layout() {
   remove_tree(root);
   fs::make_dir(root);
   fs::make_dir(data);
-  layout_make(clips + "\\Display Capture\\free.mp4");
-  layout_make(clips + "\\Display Capture\\held.mp4");
+  layout_make(clips + here("\\Display Capture\\free.mp4"));
+  layout_make(clips + here("\\Display Capture\\held.mp4"));
   HeldFile held(clips + here("\\Display Capture\\held.mp4"), HeldFile::As::alone);
   const size_t held_before = layout_count_files(root);
   const LayoutReport blocked = layout_tidy(roots, clips, data);
-  check(layout_count_files(root) == held_before + 1 && layout_has(clips + "\\Display Capture\\held.mp4") && layout_has(clips + "\\Desktop\\free.mp4"),
+  check(layout_count_files(root) == held_before + 1 && layout_has(clips + here("\\Display Capture\\held.mp4")) && layout_has(clips + here("\\Desktop\\free.mp4")),
         "a held file stays, the others move, nothing is lost");
   check(blocked.failed > 0 && !layout_current(data, clips), "and the pass is not recorded, so the next start tries again");
   held.release();
   layout_tidy(roots, clips, data);
-  check(layout_has(clips + "\\Desktop\\held.mp4") && !layout_has(clips + fs::kSep + "Display Capture") && layout_current(data, clips), "the next start finishes it");
+  check(layout_has(clips + here("\\Desktop\\held.mp4")) && !layout_has(clips + fs::kSep + "Display Capture") && layout_current(data, clips), "the next start finishes it");
   remove_tree(root);
 }
 
@@ -14157,16 +14169,23 @@ void test_packet_hash() {
 // Where the file may live (pure rules), and the real file on this machine's disk.
 void test_ring_disk() {
   bx::SpillFolderFacts facts;
-  facts.filesystem = "NTFS";
+#ifdef _WIN32
+  const char* const usual = "NTFS";
+  const char* const other = "ReFS";
+#else
+  const char* const usual = "ext4";
+  const char* const other = "btrfs";
+#endif
+  facts.filesystem = usual;
   facts.free_bytes = 50LL * 1024 * kMiB;
-  check(bx::spill_folder_problem(facts, 10LL * 1024 * kMiB).empty(), "an NTFS folder with room is fine");
-  facts.filesystem = "ReFS";
-  check(bx::spill_folder_problem(facts, kMiB).empty(), "ReFS is fine");
+  check(bx::spill_folder_problem(facts, 10LL * 1024 * kMiB).empty(), "a folder on the usual file system with room is fine");
+  facts.filesystem = other;
+  check(bx::spill_folder_problem(facts, kMiB).empty(), "ReFS (Btrfs on Linux) is fine");
   facts.filesystem = "FAT32";
   check(bx::spill_folder_problem(facts, kMiB).find("FAT32") != std::string::npos, "FAT32 is refused (it zero-fills a reservation and stops at 4 GB)");
   facts.filesystem = "exFAT";
   check(!bx::spill_folder_problem(facts, kMiB).empty(), "so is exFAT, which is untested");
-  facts.filesystem = "NTFS";
+  facts.filesystem = usual;
   facts.network = true;
   check(!bx::spill_folder_problem(facts, kMiB).empty(), "a network drive is refused");
   facts.network = false;
@@ -14189,7 +14208,7 @@ void test_ring_disk() {
   check(!bx::path_in_cloud_sync("C:\\Users\\someone\\Videos\\BuffrX", roots) && !bx::path_in_cloud_sync("D:\\work\\clips", roots), "an ordinary folder is not");
 
   const std::string root = temp_folder() + "buffrx-ringdisk-" + std::to_string(process_id());
-  const std::string folder = root + "\\clips\\.buffrx";
+  const std::string folder = root + here("\\clips\\.buffrx");
   fs::make_dir(root);
   const bx::SpillPlacement placed = bx::place_spill_file(root + fs::kSep + "clips", root + fs::kSep + "data", 24 * kMiB, 4242);
   check(!placed.path.empty() && placed.path == folder + fs::kSep + "replay-4242.ring", "the file goes in a dot folder beside the clips");
@@ -14596,7 +14615,7 @@ void test_log_core() {
 
   // The folder is gone or cannot be written: the log says nothing and breaks nothing.
   {
-    const std::string nowhere = temp_directory() + "\\no-such-folder\\engine.log";
+    const std::string nowhere = temp_directory() + here("\\no-such-folder\\engine.log");
     log.open(nowhere);
     for (int i = 0; i < 50; ++i) {
       log.write(bx::LogLevel::Note, "a note nobody can keep %d", i);
@@ -15386,7 +15405,7 @@ void test_live_math() {
             recent[2].kind == ActionKind::record_stop && recent[3].kind == ActionKind::record_start && recent[3].when == 310 &&
             recent[4].kind == ActionKind::timeline_clip,
         "newest first, a recording's start its end less its length");
-  check(!recent[1].clip && recent[1].file == "Game\\Screenshot d.png", "a screenshot row opens the screenshot");
+  check(!recent[1].clip && recent[1].file == here("Game\\Screenshot d.png"), "a screenshot row opens the screenshot");
   recent = recent_actions(clips, shots, 600, 3);
   check(recent.size() == 3 && recent[0].kind == ActionKind::record_start && recent[0].file.empty() && recent[0].when == 600,
         "a recording still running is the newest row, with no file yet, and the list stops at its limit");
@@ -15805,6 +15824,7 @@ void test_display_card_layout() {
 // The path a shell API is handed (shared/files.h native_path): the engine mixes libobs's `/` with the
 // library's `\`, and the Recycle Bin's IShellItem refuses the mixture with E_INVALIDARG.
 void test_native_path() {
+#ifdef _WIN32
   check(bx::native_path("C:/Users/x/AppData/Local/Temp/b/clips\\Display Capture/a.mp4") ==
             "C:\\Users\\x\\AppData\\Local\\Temp\\b\\clips\\Display Capture\\a.mp4",
         "a path mixing both separators becomes the shell's own");
@@ -15812,6 +15832,9 @@ void test_native_path() {
   check(bx::native_path("//server/share/a.mp4") == "\\\\server\\share\\a.mp4", "a UNC path keeps its leading pair");
   check(bx::native_path("\\\\server/share/a.mp4") == "\\\\server\\share\\a.mp4", "a half-native UNC path too");
   check(bx::native_path("clips/x.mp4") == "clips\\x.mp4", "a relative path is rewritten the same way");
+#else
+  check(bx::native_path("/home/x/a\\b/c.mp4") == "/home/x/a\\b/c.mp4", "a path is left as it is: here a backslash is a letter");
+#endif
   check(bx::native_path("") == "", "an empty path stays empty");
 }
 
@@ -16971,8 +16994,8 @@ void test_update_pending() {
   check(bx::update_pending_read(root, read, error) && read.version == "0.6.0" && read.setup == pending.setup,
         "and read back with its installer");
   check(bx::update_path_is_inside(root, pending.setup), "the installer inside the update folder is allowed");
-  check(!bx::update_path_is_inside(root, root + "\\..\\elsewhere.exe"), "a path that escapes the folder is refused");
-  check(!bx::update_path_is_inside(root, root + "\\update-evil\\x.exe"), "a sibling with the prefix is refused");
+  check(!bx::update_path_is_inside(root, root + here("\\..\\elsewhere.exe")), "a path that escapes the folder is refused");
+  check(!bx::update_path_is_inside(root, root + here("\\update-evil\\x.exe")), "a sibling with the prefix is refused");
 
   fs::remove_file(pending.setup);
   check(!bx::update_pending_verify(read, error), "a missing installer is not ready to install");

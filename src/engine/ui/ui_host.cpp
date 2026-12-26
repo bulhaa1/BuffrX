@@ -317,9 +317,9 @@ static std::string web_root_folder() {
   const std::string dir = executable_directory();
   for (const char* up : {"\\..\\ui\\dist", "\\..\\..\\ui\\dist", "\\..\\..\\..\\ui\\dist"}) {
     const std::string folder = dir + up;
-    if (GetFileAttributesA((folder + "\\index.html").c_str()) != INVALID_FILE_ATTRIBUTES) return folder;
+    if (GetFileAttributesA((folder + fs::kSep + "index.html").c_str()) != INVALID_FILE_ATTRIBUTES) return folder;
   }
-  return dir + "\\..\\ui\\dist";  // missing: the clip picture says it could not be shown
+  return dir + fs::kSep + ".." + fs::kSep + "ui" + fs::kSep + "dist";  // missing: the clip picture says it could not be shown
 }
 
 UiHost::UiHost() : store_(bridge_) {
@@ -339,7 +339,7 @@ bool UiHost::start(UiBridge::Handler handler, const std::string& data_root, cons
   data_root_ = data_root;
   font_dir_ = font_dir;
   ui_scale_percent_ = std::clamp(ui_scale_percent, 75, 150);
-  web_clip_.configure(web_root_folder(), data_root + "\\webview2", data_root);
+  web_clip_.configure(web_root_folder(), data_root + fs::kSep + "webview2", data_root);
   // The page's Escape leaves full screen first, then closes the clip the way the panel's own Escape does; a state change draws the picture's new state.
   web_clip_.on_close([this] {
     if (panel_.preview_fullscreen) {
@@ -387,7 +387,7 @@ bool UiHost::start(UiBridge::Handler handler, const std::string& data_root, cons
   }
   load_layout();
   // An interrupted download was never verified and must not survive a restart.
-  DeleteFileA((data_root_ + "\\update\\BuffrX-Setup.exe.partial").c_str());
+  DeleteFileA((data_root_ + fs::kSep + "update" + fs::kSep + "BuffrX-Setup.exe.partial").c_str());
   bridge_.set_wake([this] { wake(); });
   bridge_.start(std::move(handler));
   images_.start();
@@ -1617,7 +1617,7 @@ void UiHost::inject_pad_nav() {
 
 void UiHost::load_layout() {
   std::string text;
-  if (FILE* file = std::fopen((data_root_ + "\\ui.json").c_str(), "rb")) {
+  if (FILE* file = std::fopen((data_root_ + fs::kSep + "ui.json").c_str(), "rb")) {
     char buffer[4096];
     size_t read = 0;
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
@@ -1818,7 +1818,7 @@ void UiHost::save_layout() {
   update.set("pending_version", Json(panel_.pending_version));
   update.set("pending_notes", Json(panel_.pending_notes));
   layout.set("update", update);
-  const std::string path = data_root_ + "\\ui.json";
+  const std::string path = data_root_ + fs::kSep + "ui.json";
   write_file_atomic(path, layout.dump(2));
 }
 

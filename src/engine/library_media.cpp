@@ -63,7 +63,7 @@ std::string thumbnail_path(const std::string& directory, const std::string& file
   if (directory.empty()) return std::string();
   char key[64];
   std::snprintf(key, sizeof(key), "%016llx.jpg", static_cast<unsigned long long>(library_file_key(file)));
-  return directory + "\\" + key;
+  return directory + fs::kSep + key;
 }
 
 std::string cached_thumbnail_in(const std::string& directory, const std::string& file) {
@@ -81,7 +81,7 @@ std::string cache_file_path() {
   const size_t slash = root.find_last_of("\\/");
   if (slash == std::string::npos || slash == 0) return std::string();
   // <data root>\thumbnails -> <data root>\library-cache.json
-  return root.substr(0, slash) + "\\library-cache.json";
+  return root.substr(0, slash) + fs::kSep + "library-cache.json";
 }
 
 void load_cache_locked() {
@@ -246,7 +246,7 @@ std::vector<std::string> ensure_preview_frames(const std::string& file) {
   for (int i = 0; i < kPreviewFrames; ++i) {
     char key[80];
     std::snprintf(key, sizeof(key), "%016llx-f%d.jpg", file_key, i);
-    const std::string target = paths.thumbnails_dir + "\\" + key;
+    const std::string target = paths.thumbnails_dir + fs::kSep + key;
     if (GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
       std::string error;
       if (!media_thumbnail(file, target, 320, length * (i + 0.5) / kPreviewFrames, error)) continue;

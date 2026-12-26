@@ -3065,7 +3065,7 @@ void storage_section(ViewEnv& env) {
       if (path.empty()) return;  // cancelled
       Json patch = Json::object();
       patch.set(key, Json(path));
-      if (key == "clips_dir") patch.set("screenshots_dir", Json(path + "\\Screenshots"));
+      if (key == "clips_dir") patch.set("screenshots_dir", Json(path + fs::kSep + "Screenshots"));
       store.set_config(patch);
       panel.storage = Json();
     });

@@ -88,7 +88,7 @@ IDWriteFontCollection* mono_collection(const std::string& font_dir) {
     IDWriteFontCollection1* made = nullptr;
     if (SUCCEEDED(factory->CreateFontSetBuilder(&builder))) {
       for (const char* face : {"JetBrainsMonoNL-Medium.ttf", "JetBrainsMonoNL-Bold.ttf", "JetBrainsMonoNL-ExtraBold.ttf"}) {
-        const std::string path = font_dir + "\\" + face;
+        const std::string path = font_dir + fs::kSep + face;
         const std::wstring file_path = wide_path(path);
         IDWriteFontFile* file = nullptr;
         if (SUCCEEDED(factory->CreateFontFileReference(file_path.c_str(), nullptr, &file))) {

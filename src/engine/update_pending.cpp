@@ -43,7 +43,7 @@ bool update_path_is_inside(const std::string& data_root, const std::string& path
   if (root.empty() || target.empty()) return false;
   if (target.size() <= root.size()) return false;
   if (target.compare(0, root.size(), root) != 0) return false;
-  return target[root.size()] == '\\';
+  return target[root.size()] == fs::kSep;
 }
 
 Json update_pending_to_json(const PendingUpdate& pending) {

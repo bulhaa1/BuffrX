@@ -579,7 +579,7 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
 
   Config config;
   std::string ignored;
-  load_config(data_root + "\\config.json", config, ignored);
+  load_config(data_root + fs::kSep + "config.json", config, ignored);
   int configured_width = 0;
   int configured_height = 0;
   int display_width = 0;
@@ -639,7 +639,7 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
       },
       reinterpret_cast<LPARAM>(&result.displays));
 
-  const std::string temp = data_root + "\\selftest-temp";
+  const std::string temp = data_root + fs::kSep + "selftest-temp";
   if (!create_temp_directory(temp)) {
     error = "the self-test folder could not be created";
     return false;
@@ -660,13 +660,13 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
   std::string first_hdr_av1;
   std::vector<std::string> trial_files;
   // One step per encoder, per decoder pass and for the preview copy; the engine that started this process reads the file.
-  const std::string progress_path = data_root + "\\selftest-progress.txt";
+  const std::string progress_path = data_root + fs::kSep + "selftest-progress.txt";
   const int steps = static_cast<int>(specs.size()) + 9 + 1;
   int done = 0;
   const auto step = [&] { write_file_atomic(progress_path, std::to_string(std::min(99, ++done * 100 / steps))); };
   for (size_t i = 0; i < specs.size(); ++i) {
     const SelfTestSpec& spec = specs[i];
-    const std::string path = temp + "\\trial-" + std::to_string(i) + "-" + spec.id +
+    const std::string path = temp + fs::kSep + "trial-" + std::to_string(i) + "-" + spec.id +
                              (spec.hdr ? "-hdr" : "-sdr") + ".mp4";
     SelfTestTrial trial;
     encode_trial(spec, target, path, trial);
@@ -724,7 +724,7 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
                                input_details.video_color.classification == VideoColorClass::hlg;
     ExportJob job;
     job.input = preview_input;
-    job.output = temp + "\\preview.mp4";
+    job.output = temp + fs::kSep + "preview.mp4";
     job.preview_copy = true;
     job.quality = 0.9;
     job.video_kbps = 8000;
@@ -760,7 +760,7 @@ bool compat_selftest_run(const std::string& data_root, std::string& file, std::s
     }
   }
 
-  file = data_root + "\\BuffrX self-test report.json";
+  file = data_root + fs::kSep + "BuffrX self-test report.json";
   Json wrapper = Json::object();
   wrapper.set("about", Json(selftest_report_text(result)));
   wrapper.set("selftest", selftest_report_json(result));
@@ -776,8 +776,8 @@ void compat_selftest_cancel() { g_selftest_cancelled.store(true); }
 
 bool compat_selftest_child(const std::string& data_root, std::string& file, std::string& error,
                            const std::function<void(int)>& progress) {
-  file = data_root + "\\BuffrX self-test report.json";
-  const std::string progress_path = data_root + "\\selftest-progress.txt";
+  file = data_root + fs::kSep + "BuffrX self-test report.json";
+  const std::string progress_path = data_root + fs::kSep + "selftest-progress.txt";
   DeleteFileA(progress_path.c_str());
   std::wstring executable(MAX_PATH, L'\0');
   while (true) {

@@ -834,7 +834,7 @@ void ObsHost::read_ladder(const std::string& gpu) {
   // An encoder that ended the engine twice in a row while it started is not started a third time (driver_fault.h).
   encoder_crash_reason_.clear();
   processor_checked_ = false;
-  if (buffrx::CrashMarker marker; !speed_check_mode_ && buffrx::crash_marker_read(data_root_ + "\\driver_crash.json", marker) &&
+  if (buffrx::CrashMarker marker; !speed_check_mode_ && buffrx::crash_marker_read(data_root_ + fs::kSep + "driver_crash.json", marker) &&
                                   buffrx::crash_marker_encoder_refused(marker) && marker.encoder_key == ladder_key_) {
     encoder_crash_reason_ = "The " + marker.encoder_id + " encoder closed BuffrX twice as it started";
     ladder_rung_ = buffrx::kMaxLadderRung;
@@ -847,7 +847,7 @@ void ObsHost::read_ladder(const std::string& gpu) {
 // HDR again tries the encoder again. "Start from full speed again" forgets the crashes.
 void ObsHost::read_encoder_crashes() {
   buffrx::CrashMarker marker;
-  if (speed_check_mode_ || !buffrx::crash_marker_read(data_root_ + "\\driver_crash.json", marker) ||
+  if (speed_check_mode_ || !buffrx::crash_marker_read(data_root_ + fs::kSep + "driver_crash.json", marker) ||
       !buffrx::crash_marker_encoder_refused(marker)) {
     return;
   }
@@ -881,10 +881,10 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   }
   runtime_root_ = runtime_root;
   data_root_ = data_root;
-  capacity_path_ = data_root + "\\capacity.json";
-  ladder_path_ = data_root + "\\encoder_ladder.json";
-  hook_memory_path_ = data_root + "\\hook_memory.json";
-  app_paths_use_file(data_root + "\\app_paths.json");
+  capacity_path_ = data_root + fs::kSep + "capacity.json";
+  ladder_path_ = data_root + fs::kSep + "encoder_ladder.json";
+  hook_memory_path_ = data_root + fs::kSep + "hook_memory.json";
+  app_paths_use_file(data_root + fs::kSep + "app_paths.json");
   hook_memory_ = buffrx::hook_memory_load(hook_memory_path_, static_cast<int64_t>(std::time(nullptr)), BUFFRX_VERSION);
   {
     uint32_t vendor_id = 0;
@@ -1145,7 +1145,7 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
 bool ObsHost::start_obs(std::string& error) {
   // The package keeps the OBS binaries in bin/64bit, which the Windows loader does not search by
   // default: tell it once, before anything loads a DLL from there.
-  const std::string binaries = runtime_root_ + "\\bin\\64bit";
+  const std::string binaries = runtime_root_ + fs::kSep + "bin" + fs::kSep + "64bit";
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
   const std::wstring wide = wide_path(binaries);
   AddDllDirectory(wide.c_str());
@@ -1155,7 +1155,7 @@ bool ObsHost::start_obs(std::string& error) {
   SetCurrentDirectoryW(wide.c_str());
 
   // libobs's warnings reach engine.log, and its bcrash() writes its reason and a marker instead of exit(0).
-  install_libobs_handlers(speed_check_mode_ ? data_root_ + "\\speed_check_internal" : data_root_);
+  install_libobs_handlers(speed_check_mode_ ? data_root_ + fs::kSep + "speed_check_internal" : data_root_);
   const std::string module_config = slashify(data_root_);
   if (!obs_startup("en-US", module_config.c_str(), nullptr)) {
     error = "libobs failed to start";
@@ -1185,7 +1185,7 @@ bool ObsHost::start_obs(std::string& error) {
   // libobs concatenates a data path with a file name without inserting a separator, so the trailing
   // backslash is required for effects and locale files to be found. The call is deprecated in libobs
   // 32 but still the only way to point it at its own effect files (see video_probe.cpp).
-  const std::string core_data = slashify(runtime_root_ + "\\data\\libobs\\");
+  const std::string core_data = slashify(runtime_root_ + fs::kSep + "data" + fs::kSep + "libobs" + fs::kSep);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   obs_add_data_path(core_data.c_str());
@@ -1207,8 +1207,8 @@ bool ObsHost::load_modules(std::string& error) {
   for (const auto& module : modules) {
     // The test encoders stand for a PC with an AMD card alone.
     if (test_encoders_active() && std::strcmp(module.name, "obs-nvenc") == 0) continue;
-    const std::string binary = slashify(runtime_root_ + "\\obs-plugins\\64bit\\" + module.name + ".dll");
-    const std::string data = slashify(runtime_root_ + "\\data\\obs-plugins\\" + module.name + "\\");
+    const std::string binary = slashify(runtime_root_ + fs::kSep + "obs-plugins" + fs::kSep + "64bit" + fs::kSep + module.name + ".dll");
+    const std::string data = slashify(runtime_root_ + fs::kSep + "data" + fs::kSep + "obs-plugins" + fs::kSep + module.name + fs::kSep);
     if (GetFileAttributesA(binary.c_str()) == INVALID_FILE_ATTRIBUTES) {
       if (module.required) {
         error = std::string("required module missing from the package: ") + module.name;
@@ -1439,7 +1439,7 @@ bool ObsHost::configure_video(const Config& requested, std::string& error) {
     variants = sdr_variants();
   }
 
-  const std::string graphics = slashify(runtime_root_ + "\\bin\\64bit\\libobs-d3d11.dll");
+  const std::string graphics = slashify(runtime_root_ + fs::kSep + "bin" + fs::kSep + "64bit" + fs::kSep + "libobs-d3d11.dll");
 
   // How much memory the machine has left. libobs allocates the graphics device and the frame pool
   // inside obs_reset_video, and when the machine cannot give it, it does not return an error - it
@@ -5173,7 +5173,7 @@ bool ObsHost::create_outputs(std::string& error) {
   }
   // Forward slashes throughout: libobs splits these paths with strrchr('/'), and a Windows-style
   // backslash path makes that lookup fail (the same trap as effect includes).
-  obs_data_set_string(settings, "path", slashify(clips_dir + "\\").c_str());
+  obs_data_set_string(settings, "path", slashify(clips_dir + fs::kSep).c_str());
   obs_data_set_string(settings, "format", config_.filename_format.c_str());
   obs_data_set_string(settings, "extension", config_.container.c_str());
   // The custom muxer settings field: passed to the muxer as-is. Empty means the muxer's own defaults.
@@ -5188,7 +5188,7 @@ bool ObsHost::create_outputs(std::string& error) {
   // The file destination is a hidden setting OBS's own frontend applies *after* creation. Applying it
   // the same way is what makes the save procedure know where to write.
   obs_data_t* destination = obs_data_create();
-  const std::string destination_path = slashify(clips_dir + "\\");
+  const std::string destination_path = slashify(clips_dir + fs::kSep);
   obs_data_set_string(destination, "path", destination_path.c_str());
   obs_data_set_string(destination, "directory", destination_path.c_str());
   obs_data_set_string(destination, "format", config_.filename_format.c_str());
@@ -5588,7 +5588,7 @@ void ObsHost::note_processor_recording() {
   if (config_.encoder == "software" || buffrx::encoder_vendor_of(encoder_id_) != "software") return;
   if (!encoder_crash_reason_.empty()) {
     processor_checked_ = true;
-    const std::string path = data_root_ + "\\driver_crash.json";
+    const std::string path = data_root_ + fs::kSep + "driver_crash.json";
     buffrx::CrashMarker marker;
     if (!buffrx::crash_marker_read(path, marker) || marker.encoder_told) return;
     pending_notice_title_ = "Recording on the processor";
@@ -7345,7 +7345,7 @@ bool ObsHost::apply_ladder_step(std::string& error) {
 
 // "Start from full speed again" also forgets the rung: the layer goes and so does its record.
 void ObsHost::clear_encoder_ladder() {
-  const std::string crash_path = data_root_ + "\\driver_crash.json";
+  const std::string crash_path = data_root_ + fs::kSep + "driver_crash.json";
   if (buffrx::CrashMarker marker; buffrx::crash_marker_read(crash_path, marker) && marker.encoder_crashes > 0) {
     buffrx::crash_marker_forget_encoder(marker);
     write_file_atomic(crash_path, buffrx::crash_marker_to_json(marker).dump(2));
@@ -7726,7 +7726,7 @@ void ObsHost::pending_chunk_publish_locked(uint32_t now, bool settle) {
         if (!session_store_load_one(pending.session_id, closed, error)) {
           // A session deleted or pruned has no index left to publish into; anything else is a failed read
           // and the entry waits for a later tick.
-          const std::string index_path = session_store_root() + "\\" + pending.session_id + "\\index.json";
+          const std::string index_path = session_store_root() + fs::kSep + pending.session_id + fs::kSep + "index.json";
           if (GetFileAttributesA(index_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
             if (!pending.failure_logged) {
               pending.failure_logged = true;
@@ -8051,7 +8051,7 @@ bool ObsHost::capture_screenshot(const std::string& format, const std::string& g
   if (lower_folder == "shared with me" || lower_folder == "received") folder += " (game)";
   // A second screenshot inside the same second gets " (1)". The path is reserved here, under the
   // lock, so concurrent screenshots can never be handed the same name.
-  shot.path = reserve_output_path(config_.screenshots_dir + "\\" + folder, timestamped_stem_now("Screenshot"), extension);
+  shot.path = reserve_output_path(config_.screenshots_dir + fs::kSep + folder, timestamped_stem_now("Screenshot"), extension);
   shot.bgra.clear();
   shot.width = 0;
   shot.height = 0;
@@ -9867,7 +9867,7 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   // rebuild above already created the output with the new path.
   if (clips_moved && replay_ && !rebuild_outputs) {
     obs_data_t* moved = obs_data_create();
-    const std::string moved_path = slashify(config_.clips_dir + "\\");
+    const std::string moved_path = slashify(config_.clips_dir + fs::kSep);
     obs_data_set_string(moved, "path", moved_path.c_str());
     obs_data_set_string(moved, "directory", moved_path.c_str());  // what the save procedure reads
     obs_output_update(replay_, moved);
@@ -10015,7 +10015,7 @@ void ObsHost::shutdown() {
     scene_ = nullptr;
   }
   if (obs_data_path_added_) {
-    const std::string core_data = slashify(runtime_root_ + "\\data\\libobs\\");
+    const std::string core_data = slashify(runtime_root_ + fs::kSep + "data" + fs::kSep + "libobs" + fs::kSep);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     obs_remove_data_path(core_data.c_str());

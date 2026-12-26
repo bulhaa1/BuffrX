@@ -32,7 +32,7 @@ bool ObsHost::run_speed_check(bx::SpeedCheckOutcome& outcome, std::string& error
     error = "no video encoder or controller levels for the speed check";
     return false;
   }
-  const std::string marker_path = data_root_ + "\\speed_check.json";
+  const std::string marker_path = data_root_ + fs::kSep + "speed_check.json";
   const std::string marker_key = bx::speed_check_key(config_, gpu_identity_);
   std::vector<bx::SpeedCheckSample> samples;
   for (size_t i = 0; i < controller_levels_.size(); ++i) {
@@ -116,13 +116,13 @@ bool ObsHost::run_speed_check(bx::SpeedCheckOutcome& outcome, std::string& error
 int run_speed_check_child(const std::string& runtime_root, const std::string& data_root) {
   Config config;
   std::string error;
-  if (!load_config(data_root + "\\config.json", config, error)) {
+  if (!load_config(data_root + fs::kSep + "config.json", config, error)) {
     std::printf("BUFFRX_SPEED_CHECK_FAIL config\n");
     return 3;
   }
   apply_path_defaults(config, data_root);
   const std::string gpu_identity = speed_check_gpu_identity();
-  const std::string marker_path = data_root + "\\speed_check.json";
+  const std::string marker_path = data_root + fs::kSep + "speed_check.json";
   const std::string marker_key = speed_check_key(config, gpu_identity);
   if (speed_check_done(marker_path, marker_key)) {
     std::printf("BUFFRX_SPEED_CHECK_DONE\n");
@@ -151,7 +151,7 @@ void run_startup_speed_check(const std::string& data_root, const Config& config)
     return;
   }
   const std::string gpu_identity = speed_check_gpu_identity();
-  const std::string marker_path = data_root + "\\speed_check.json";
+  const std::string marker_path = data_root + fs::kSep + "speed_check.json";
   const std::string marker_key = speed_check_key(config, gpu_identity);
   if (speed_check_done(marker_path, marker_key)) return;
   wchar_t exe[MAX_PATH * 4] = {0};

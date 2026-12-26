@@ -421,7 +421,7 @@ std::string UiStore::theme() const { return config["theme"].as_string("clutch");
 
 std::vector<UiMedia> UiStore::media(const Json& items, bool clip, bool recording) const {
   std::vector<UiMedia> out;
-  const std::string thumbnails = hello["data_root"].as_string() + "\\thumbnails\\";
+  const std::string thumbnails = hello["data_root"].as_string() + fs::kSep + "thumbnails" + fs::kSep;
   for (const Json& item : items.items()) {
     UiMedia entry;
     entry.file = item["file"].as_string();

@@ -226,16 +226,16 @@ int main(int argc, char** argv) {
   std::string runtime_root = executable_directory();
   // Packaged layout keeps the engine in bin/64bit next to the OBS DLLs, so the runtime root is two
   // levels up; a development build sits in the repository root instead.
-  if (GetFileAttributesA((runtime_root + "\\..\\..\\data\\libobs").c_str()) != INVALID_FILE_ATTRIBUTES) {
+  if (GetFileAttributesA((runtime_root + fs::kSep + ".." + fs::kSep + ".." + fs::kSep + "data" + fs::kSep + "libobs").c_str()) != INVALID_FILE_ATTRIBUTES) {
     char resolved[MAX_PATH * 2] = {0};
-    if (GetFullPathNameA((runtime_root + "\\..\\..").c_str(), sizeof(resolved), resolved, nullptr) > 0) {
+    if (GetFullPathNameA((runtime_root + fs::kSep + ".." + fs::kSep + "..").c_str(), sizeof(resolved), resolved, nullptr) > 0) {
       runtime_root = resolved;
     }
   }
   const std::string runtime_override = environment("BUFFRX_RUNTIME_ROOT");
   if (!runtime_override.empty()) runtime_root = runtime_override;
 
-  CreateDirectoryA((data_root + "\\logs").c_str(), nullptr);
+  CreateDirectoryA((data_root + fs::kSep + "logs").c_str(), nullptr);
   Log::instance().open(data_root + (speed_check_child ? "\\logs\\speed_check.log" : "\\logs\\engine.log"));
   // The profile folder holds the person's name: it never reaches the file, so a log can be attached to a public issue.
   {
@@ -675,7 +675,7 @@ int main(int argc, char** argv) {
         // here so the replacement can recycle the original while retaining the library's path checks.
         Config media_config;
         std::string config_error;
-        if (load_config(data_root + "\\config.json", media_config, config_error)) {
+        if (load_config(data_root + fs::kSep + "config.json", media_config, config_error)) {
           apply_path_defaults(media_config, data_root);
           library_init(library_paths_from(media_config, data_root));
           session_store_init(sessions_dir(media_config));
@@ -800,7 +800,7 @@ int main(int argc, char** argv) {
       environment("BUFFRX_NO_GOVERNOR").empty() && environment("BUFFRX_NO_SPEED_CHECK").empty()) {
     Config startup_config;
     std::string startup_error;
-    if (load_config(data_root + "\\config.json", startup_config, startup_error)) {
+    if (load_config(data_root + fs::kSep + "config.json", startup_config, startup_error)) {
       apply_path_defaults(startup_config, data_root);
       if (startup_config.start_buffering && startup_config.codec_auto_picked && startup_config.codec_h264_default_migrated)
         bx::run_startup_speed_check(data_root, startup_config);
@@ -809,7 +809,7 @@ int main(int argc, char** argv) {
 
   ObsHost host;
   PlatformWindow window;
-  Protocol protocol(host, window, data_root, portable, data_root + "\\config.json");
+  Protocol protocol(host, window, data_root, portable, data_root + fs::kSep + "config.json");
   protocol.set_runtime_root(runtime_root);
 
   std::string error;
@@ -946,7 +946,7 @@ int main(int argc, char** argv) {
       }
     }
     std::string pick_save_error;
-    if (!save_config(data_root + "\\config.json", config, pick_save_error)) {
+    if (!save_config(data_root + fs::kSep + "config.json", config, pick_save_error)) {
       BX_LOG_WARN("the codec choice was not written: %s", pick_save_error.c_str());
     }
   }
@@ -965,7 +965,7 @@ int main(int argc, char** argv) {
       startup_notes.emplace_back("Clips now use H.264", "H.264 is the most compatible choice on this graphics card. AV1 is still on the Video page.");
     }
     std::string move_save_error;
-    if (!save_config(data_root + "\\config.json", config, move_save_error)) {
+    if (!save_config(data_root + fs::kSep + "config.json", config, move_save_error)) {
       BX_LOG_WARN("the codec migration was not written: %s", move_save_error.c_str());
     }
   }
@@ -1150,7 +1150,7 @@ int main(int argc, char** argv) {
   share->emit = [&](const std::string& name, const Json& data) { emit(Protocol::make_event(name, data)); };
   protocol.set_share(share.get());
   // BuffrX links (link.h): app-to-app sharing through buffrx-share.exe, started only while needed.
-  LinkService links(data_root, executable_directory() + "\\buffrx-share.exe");
+  LinkService links(data_root, executable_directory() + fs::kSep + "buffrx-share.exe");
   // The poster of a clip still arriving is decoded here, not in link.cpp: that file is linked into the
   // fuzz target too, and pulling FFmpeg into it for one frame would be a poor trade.
   links.make_poster = [](const std::string& part, const std::string& out, std::string& error) {
@@ -1235,7 +1235,7 @@ int main(int argc, char** argv) {
     BX_LOG_ERROR("protocol server could not start");
     fatal_notice("Another copy of BuffrX may already be running.\n\nLook for it in the tray, next to the clock. "
                  "To start this copy instead, right-click that icon, choose Quit, then open BuffrX again.\n\nDetails are in: " +
-                 data_root + "\\logs\\engine.log");
+                 data_root + fs::kSep + "logs" + fs::kSep + "engine.log");
     return 5;
   }
   BX_LOG_INFO("protocol listening on %s", pipe_name().c_str());
@@ -1655,10 +1655,10 @@ int main(int argc, char** argv) {
     // Without this window the tray icon and every hotkey are gone: say so instead of leaving a process
     // with no interface and no capture.
     fatal_notice("BuffrX could not finish starting.\n\nRestart BuffrX. If it happens again, restart your PC.\n\nDetails are in: " +
-                 data_root + "\\logs\\engine.log");
+                 data_root + fs::kSep + "logs" + fs::kSep + "engine.log");
     return 3;
   }
-  window.set_menu_font_dir(runtime_root + "\\data\\buffrx\\fonts");
+  window.set_menu_font_dir(runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts");
   // Sleep and wake reach the engine as a queued action, never on the window thread: the wake rebuild takes seconds
   // and the engine lock. A sleep itself needs nothing done - everything is thrown away by the time it wakes.
   window.set_power_handler([&](bool resumed) {
@@ -1671,7 +1671,7 @@ int main(int argc, char** argv) {
   if (!start_display_power_watcher()) BX_LOG_WARN("display power notifications are unavailable: a monitor power-off will not recheck the capture");
   window.add_tray_icon("BuffrX - buffering");
   // A click on a notification brings BuffrX forward.
-  if (!toast.create([&] { show_ui("main"); }, runtime_root + "\\data\\buffrx\\fonts")) {
+  if (!toast.create([&] { show_ui("main"); }, runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts")) {
     BX_LOG_WARN("notification window could not be created");
   }
   toast.set_sound_resolver([ui_config, data_root](ToastChime chime) -> bx::SoundBytes {
@@ -1694,12 +1694,12 @@ int main(int argc, char** argv) {
   // the engine, so a start straight to the tray still says it.
   // libobs ended the engine (a graphics driver reset it could not rebuild from: libobs_guard.cpp) and left its reason here.
   // The one card that start draws is this one, and it answers the same question the recovery card does.
-  const std::string crash_marker_path = data_root + "\\driver_crash.json";
+  const std::string crash_marker_path = data_root + fs::kSep + "driver_crash.json";
   buffrx::CrashMarker driver_crash;
   const bool driver_crash_card = buffrx::crash_marker_read(crash_marker_path, driver_crash) && !driver_crash.card.empty();
   std::string driver_crash_detail;
-  const std::string running_marker = data_root + "\\engine.running";
-  const std::string ring_path = data_root + "\\logs\\last-run.ring";
+  const std::string running_marker = data_root + fs::kSep + "engine.running";
+  const std::string ring_path = data_root + fs::kSep + "logs" + fs::kSep + "last-run.ring";
   if (GetFileAttributesA(running_marker.c_str()) != INVALID_FILE_ATTRIBUTES) {
     buffrx::RecoveryFacts facts;
     // The container check is the engine's own (clip_check.h) and reads the file, so it is bounded to the newest
@@ -1991,7 +1991,7 @@ int main(int argc, char** argv) {
   // The interface: started now, drawn only when a window is asked for. The launcher passes --show; Windows
   // starting BuffrX at sign-in opens the panel unless the user chose to start in the tray.
   ui_host.start([&](const std::string& payload) { return protocol.handle(payload); }, data_root,
-                runtime_root + "\\data\\buffrx\\fonts", config.ui_scale_percent);
+                runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts", config.ui_scale_percent);
   protocol.ui_capturer = [&](const std::string& view, const std::string& path, std::string& capture_error) {
     return ui_host.capture(view, path, capture_error);
   };
@@ -2535,7 +2535,7 @@ int main(int argc, char** argv) {
     }
     beat_status(now);
     if (profile_seconds > 0 && now - profile_started >= static_cast<uint32_t>(profile_seconds) * 1000) {
-      const std::string csv = data_root + "\\logs\\profile.csv";
+      const std::string csv = data_root + fs::kSep + "logs" + fs::kSep + "profile.csv";
       std::string profile_error;
       if (profile_end(csv, profile_error)) {
         std::printf("BUFFRX_PROFILE_OK %s\n", csv.c_str());

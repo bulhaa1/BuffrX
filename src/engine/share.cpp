@@ -40,11 +40,11 @@ std::string stem_of(const std::string& path) {
 // it goes, then the folder. Never recursive, never outside the cache.
 void remove_job_folder(const std::string& folder) {
   WIN32_FIND_DATAW found{};
-  HANDLE search = FindFirstFileW(utf8_to_wide(folder + "\\*").c_str(), &found);
+  HANDLE search = FindFirstFileW(utf8_to_wide(folder + fs::kSep + "*").c_str(), &found);
   if (search != INVALID_HANDLE_VALUE) {
     do {
       if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-      DeleteFileW(utf8_to_wide(folder + "\\" + wide_to_utf8(found.cFileName)).c_str());
+      DeleteFileW(utf8_to_wide(folder + fs::kSep + wide_to_utf8(found.cFileName)).c_str());
     } while (FindNextFileW(search, &found));
     FindClose(search);
   }
@@ -106,7 +106,7 @@ struct ShareService::Job {
 
 ShareService::ShareService(std::string data_root, std::string engine_exe)
     : data_root_(std::move(data_root)), engine_exe_(std::move(engine_exe)) {
-  cache_root_ = data_root_ + "\\share-cache";
+  cache_root_ = data_root_ + fs::kSep + "share-cache";
   clean_cache();
 }
 
@@ -119,14 +119,14 @@ void ShareService::clean_cache() {
   const uint64_t now = (static_cast<uint64_t>(now_file.dwHighDateTime) << 32) | now_file.dwLowDateTime;
   const uint64_t day = 24ull * 3600ull * 10000000ull;
   WIN32_FIND_DATAW found{};
-  HANDLE search = FindFirstFileW(utf8_to_wide(cache_root_ + "\\*").c_str(), &found);
+  HANDLE search = FindFirstFileW(utf8_to_wide(cache_root_ + fs::kSep + "*").c_str(), &found);
   if (search == INVALID_HANDLE_VALUE) return;
   do {
     if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
     const std::string name = wide_to_utf8(found.cFileName);
     if (name == "." || name == "..") continue;
     const uint64_t written = (static_cast<uint64_t>(found.ftLastWriteTime.dwHighDateTime) << 32) | found.ftLastWriteTime.dwLowDateTime;
-    if (now > written && now - written > day) remove_job_folder(cache_root_ + "\\" + name);
+    if (now > written && now - written > day) remove_job_folder(cache_root_ + fs::kSep + name);
   } while (FindNextFileW(search, &found));
   FindClose(search);
 }
@@ -301,8 +301,8 @@ bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, Jso
       job->state = "ready";
       job->progress = 1.0;
     } else {
-      job->folder = cache_root_ + "\\" + job->id;
-      job->path = job->folder + "\\" + stem_of(file) + ".mp4";
+      job->folder = cache_root_ + fs::kSep + job->id;
+      job->path = job->folder + fs::kSep + stem_of(file) + ".mp4";
       ++running_;
       launch = true;
     }
@@ -365,7 +365,7 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
     job->expected_audio_streams = expected_audio;
   };
   auto discard_output = [&]() {
-    if (folder.empty() || path.rfind(folder + "\\", 0) != 0) return;
+    if (folder.empty() || path.rfind(folder + fs::kSep, 0) != 0) return;
     DeleteFileW(utf8_to_wide(path).c_str());
     DeleteFileW(utf8_to_wide(path + ".part").c_str());
     DeleteFileW(utf8_to_wide(path + ".part.mp4").c_str());
@@ -415,7 +415,7 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
     spec.set("mix_only", Json(true));
     // SDR sources keep today's path; HDR sources are tone-mapped in the share process.
     spec.set("dynamic_range", Json("sdr"));
-    const std::string spec_path = folder + "\\job.json";
+    const std::string spec_path = folder + fs::kSep + "job.json";
     if (!write_file_atomic(spec_path, spec.dump())) {
       fail("the share cache could not be written");
       break;
@@ -550,7 +550,7 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
     plan = fit;
     publish_fields();
   }
-  DeleteFileW(utf8_to_wide(folder + "\\job.json").c_str());
+  DeleteFileW(utf8_to_wide(folder + fs::kSep + "job.json").c_str());
   std::string state;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -704,8 +704,8 @@ bool ShareService::read_webhooks(std::vector<WebhookEntry>& hooks, std::string& 
   hooks.clear();
   Json stored;
   std::string parse_error;
-  const std::string text = read_text(data_root_ + "\\share.json");
-  if (text.empty() && GetFileAttributesW(utf8_to_wide(data_root_ + "\\share.json").c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+  const std::string text = read_text(data_root_ + fs::kSep + "share.json");
+  if (text.empty() && GetFileAttributesW(utf8_to_wide(data_root_ + fs::kSep + "share.json").c_str()) == INVALID_FILE_ATTRIBUTES) return true;
   if (!Json::parse(text, stored, parse_error) || !stored.is_object()) {
     error = "saved Discord destinations could not be read";
     return false;
@@ -743,7 +743,7 @@ bool ShareService::write_webhooks(const std::vector<WebhookEntry>& hooks, std::s
   stored.set("webhooks", list);
   // A rolled-back engine can still read the first destination in its original single-webhook field.
   if (!hooks.empty()) stored.set("webhook", Json(hooks.front().sealed));
-  if (write_file_atomic(data_root_ + "\\share.json", stored.dump(2))) return true;
+  if (write_file_atomic(data_root_ + fs::kSep + "share.json", stored.dump(2))) return true;
   error = "the Discord destinations could not be saved";
   return false;
 }

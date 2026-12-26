@@ -175,7 +175,7 @@ void drop_ui_task(obs_task_t task, void*, bool) {
 void note_dropped_ui_tasks() { obs_set_ui_task_handler(drop_ui_task); }
 
 void install_libobs_handlers(const std::string& data_root) {
-  g_marker_path = data_root + "\\driver_crash.json";
+  g_marker_path = data_root + bx::fs::kSep + "driver_crash.json";
   base_set_log_handler(log_handler, nullptr);
   base_set_crash_handler(crash_handler, nullptr);
 }
