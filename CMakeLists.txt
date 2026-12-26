@@ -38,7 +38,11 @@ if(NOT BUFFRX_TESTS_ONLY AND NOT EXISTS "${BUFFRX_RUNTIME}/bin/64bit/obs.dll")
 endif()
 
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-O2;-g>")
-add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(WIN32)
+  add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+elseif(NOT BUFFRX_TESTS_ONLY)
+  message(FATAL_ERROR "Only the logic checks build on Linux so far: configure with -DBUFFRX_TESTS_ONLY=ON.")
+endif()
 
 set(BUFFRX_SHARED_SOURCES
   src/shared/json.h
@@ -248,11 +252,13 @@ set(BUFFRX_TEST_SOURCES
   tests/audio_auto_tests.cpp
   ${BUFFRX_SHARED_SOURCES}
 )
+if(WIN32)
 add_executable(buffrx-tests tests/engine_tests.cpp src/engine/clean_restart.cpp src/engine/crash_log.cpp ${BUFFRX_TEST_SOURCES})
 target_include_directories(buffrx-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 # The tests read ui/src/themes.css to hold the editor page to the engine's theme table.
 target_compile_definitions(buffrx-tests PRIVATE BUFFRX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" BUFFRX_TEST_HOOKS)
 target_link_libraries(buffrx-tests PRIVATE user32 gdi32 shell32 advapi32 ole32 comdlg32 wtsapi32 dxgi d2d1 dwrite winmm crypt32 bcrypt winhttp)
+endif()
 
 # The display-replan decisions run without libobs, a GPU or a window.
 add_executable(buffrx-display-tests tests/display_replan_tests.cpp)
@@ -334,11 +340,15 @@ target_link_libraries(buffrx-hdr-thumbnail-tests PRIVATE avutil swscale)
 endif()
 
 enable_testing()
-foreach(check IN ITEMS buffrx-tests buffrx-display-tests buffrx-multi-monitor-tests buffrx-ui-present-tests buffrx-canvas-tests)
+set(BUFFRX_CHECKS buffrx-display-tests buffrx-multi-monitor-tests buffrx-ui-present-tests buffrx-canvas-tests)
+if(WIN32)
+  list(APPEND BUFFRX_CHECKS buffrx-tests)
+endif()
+foreach(check IN LISTS BUFFRX_CHECKS)
   add_test(NAME ${check} COMMAND ${check})
   set_tests_properties(${check} PROPERTIES TIMEOUT 180)
   # Tests-only binaries can run without copying toolchain DLLs into a staged runtime.
-  if(BUFFRX_TESTS_ONLY)
+  if(BUFFRX_TESTS_ONLY AND WIN32)
     target_link_options(${check} PRIVATE -static)
   endif()
 endforeach()

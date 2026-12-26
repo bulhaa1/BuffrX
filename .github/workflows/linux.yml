@@ -1,0 +1,34 @@
+name: Linux
+
+# The Linux port's own checks. Windows pull requests keep pr-checks.yml; this file never gates them.
+on:
+  push:
+    branches: [linux]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: gcc, cxx: g++, flags: '' }
+          - { name: clang, cxx: clang++, flags: '' }
+          - { name: sanitizers, cxx: clang++, flags: '-fsanitize=address,undefined -fno-sanitize-recover=undefined' }
+    name: tests (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: cmake -S . -B build -G Ninja -DBUFFRX_TESTS_ONLY=ON -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
