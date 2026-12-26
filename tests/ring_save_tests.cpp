@@ -17,8 +17,11 @@
 #include <set>
 #include <string>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
+#include "test_support.h"
 #include "../src/engine/ring_parts.h"
 #include "../src/engine/ring_publish.h"
 #include "../src/engine/ring_save.h"
@@ -62,84 +65,53 @@ std::string claim_name(NameSpace& space, const std::string& stem) {
 }
 
 std::string make_scratch_dir() {
-  char root[MAX_PATH] = {0};
-  if (!GetTempPathA(MAX_PATH, root)) return std::string();
-  const std::string path = std::string(root) + "buffrx-ring-save-" + std::to_string(GetCurrentProcessId()) + "-" +
-                           std::to_string(GetTickCount64());
-  if (!CreateDirectoryA(path.c_str(), nullptr)) return std::string();
+  const std::string path = temp_folder() + "buffrx-ring-save-" + std::to_string(process_id()) + "-" +
+                           std::to_string(uptime_ms());
+  if (!fs::make_dir(path)) return std::string();
   return path;
 }
 
 bool write_bytes(const std::string& path, const char* text) {
-  HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return false;
-  DWORD written = 0;
-  const DWORD size = static_cast<DWORD>(std::strlen(text));
-  const bool ok = WriteFile(file, text, size, &written, nullptr) != 0 && written == size;
-  CloseHandle(file);
-  return ok;
+  FILE* file = std::fopen(path.c_str(), "wb");
+  if (!file) return false;
+  const bool written = std::fputs(text, file) >= 0;
+  return std::fclose(file) == 0 && written;
 }
 
-std::string read_bytes(const std::string& path) {
-  std::string text;
-  HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return text;
-  char buffer[256];
-  DWORD got = 0;
-  while (ReadFile(file, buffer, sizeof(buffer), &got, nullptr) && got > 0) text.append(buffer, got);
-  CloseHandle(file);
-  return text;
-}
+std::string read_bytes(const std::string& path) { return file_text(path); }
 
-bool file_exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+bool file_exists(const std::string& path) { return fs::exists(path); }
 
 // A file with footage in it, as ring_output.cpp's file_has_bytes reads it: an empty file is not a clip.
 bool file_has_bytes(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA info{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &info)) return false;
-  return info.nFileSizeHigh != 0 || info.nFileSizeLow != 0;
+  fs::Info info;
+  return fs::info(path, info) && info.size > 0;
 }
 
 // The claim ring_output.cpp makes: CREATE_NEW is the whole check, so the name is taken by creating it and a file that
 // is already there refuses without being touched.
 bool claim_file(const std::string& path) {
-  HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return false;
-  CloseHandle(file);
-  return true;
+  FILE* file = std::fopen(path.c_str(), "wbx");
+  return file && std::fclose(file) == 0;
 }
 
 // Publishing a clip: a rename that never replaces (MOVEFILE_REPLACE_EXISTING is not passed), and MOVEFILE_COPY_ALLOWED
 // so the clip can cross to another volume when the parts are beside the ring's own file.
 bool publish(const std::string& source, const std::string& target) {
-  return MoveFileExA(source.c_str(), target.c_str(), MOVEFILE_COPY_ALLOWED) != 0;
+  return fs::move_file(source, target, fs::Move::anywhere);
 }
 
 // reserve_output_path's rule (library.cpp) against the real folder: the configured name, then a counter, until no file
 // is there. The stems these checks use need none of its cleaning, so this is the whole of what they exercise.
 std::string free_on_disk(const std::string& directory, const std::string& stem, const std::string& suffix) {
-  std::string candidate = directory + "\\" + stem + suffix;
+  std::string candidate = directory + fs::kSep + stem + suffix;
   int counter = 1;
-  while (file_exists(candidate)) candidate = directory + "\\" + stem + " (" + std::to_string(counter++) + ")" + suffix;
+  while (file_exists(candidate)) candidate = directory + fs::kSep + stem + " (" + std::to_string(counter++) + ")" + suffix;
   return candidate;
 }
 
 // Removes a folder these checks made, with whatever refusals and staged files it holds.
-void remove_tree(const std::string& dir) {
-  WIN32_FIND_DATAA entry{};
-  HANDLE find = FindFirstFileA((dir + "\\*").c_str(), &entry);
-  if (find != INVALID_HANDLE_VALUE) {
-    do {
-      const std::string name = entry.cFileName;
-      if (name == "." || name == "..") continue;
-      const std::string path = dir + "\\" + name;
-      if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree(path);
-      else DeleteFileA(path.c_str());
-    } while (FindNextFileA(find, &entry));
-    FindClose(find);
-  }
-  RemoveDirectoryA(dir.c_str());
-}
+void remove_tree(const std::string& dir) { remove_folder_tree(dir); }
 
 // A fixed volume other than the scratch folder's, when this machine has one: a save in parts writes its packet parts
 // beside the ring's own file, which need not be in the clips folder, so publishing one can cross volumes. Empty on a
@@ -147,16 +119,23 @@ void remove_tree(const std::string& dir) {
 std::string other_volume_scratch(const std::string& scratch) {
   if (scratch.empty()) return std::string();
   const char own = static_cast<char>(std::toupper(static_cast<unsigned char>(scratch[0])));
+#ifdef _WIN32
   const DWORD drives = GetLogicalDrives();
   for (int i = 2; i < 26; ++i) {  // A and B were floppies
     const char letter = static_cast<char>('A' + i);
     if (!(drives & (1u << i)) || letter == own) continue;
     const std::string root = std::string(1, letter) + ":\\";
     if (GetDriveTypeA(root.c_str()) != DRIVE_FIXED) continue;
-    const std::string dir = root + "buffrx-ring-save-x" + std::to_string(GetCurrentProcessId());
-    if (!CreateDirectoryA(dir.c_str(), nullptr)) continue;
+    const std::string dir = root + "buffrx-ring-save-x" + std::to_string(process_id());
+    if (!fs::make_dir(dir)) continue;
     return dir;
   }
+#else
+  (void)own;
+  // /dev/shm is memory: another file system than any temp folder on a disk.
+  const std::string dir = "/dev/shm/buffrx-ring-save-x" + std::to_string(process_id());
+  if (scratch.rfind("/dev/shm", 0) != 0 && fs::make_dir(dir)) return dir;
+#endif
   return std::string();
 }
 
@@ -259,7 +238,7 @@ int test_ring_save_publish() {
   // A plain save: another writer creates a file at the chosen name after the save selected it. That writer's bytes are
   // never touched, the save lands on the next name, and the verdict's path is the file that holds the clip.
   {
-    const std::string staged = dir + "\\" + bx::ring_staging_stem(stem, "4242-1") + ".mp4";
+    const std::string staged = dir + fs::kSep + bx::ring_staging_stem(stem, "4242-1") + ".mp4";
     expect(write_bytes(staged, "our footage"), "the save wrote its staging file");
     bool raced = false;
     const std::string published = bx::ring_publish(
@@ -267,12 +246,12 @@ int test_ring_save_publish() {
         [&](const std::string& from, const std::string& to) {
           if (!raced) write_bytes(to, "another writer's clip");  // it lands between the choice and the rename
           raced = true;
-          return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+          return fs::move_file(from, to, fs::Move::keep);
         },
         no_claims);
-    const std::string taken = dir + "\\" + stem + ".mp4";
+    const std::string taken = dir + fs::kSep + stem + ".mp4";
     expect(raced, "the competing writer landed after the destination was chosen");
-    expect(published == dir + "\\" + stem + " (1).mp4", "the save publishes under the next free name");
+    expect(published == dir + fs::kSep + stem + " (1).mp4", "the save publishes under the next free name");
     expect(read_bytes(taken) == "another writer's clip", "the competing writer keeps every byte it wrote");
     expect(read_bytes(published) == "our footage", "the save's footage is published whole");
     expect(!file_exists(staged), "the staging name is renamed, not copied: the clip is one file");
@@ -285,7 +264,7 @@ int test_ring_save_publish() {
   // Every name refused: nothing is published, the footage stays at the save's own staging name, the save is not
   // announced as saved, and the verdict still names the file the footage is in rather than losing it.
   {
-    const std::string staged = dir + "\\" + bx::ring_staging_stem("busy", "4242-2") + ".mp4";
+    const std::string staged = dir + fs::kSep + bx::ring_staging_stem("busy", "4242-2") + ".mp4";
     expect(write_bytes(staged, "our footage"), "a second save wrote its staging file");
     int competing = 0;
     const std::string published = bx::ring_publish(
@@ -309,17 +288,17 @@ int test_ring_save_publish() {
   // A name this process already handed out is skipped, not taken again: the host files the clip into the game's folder
   // and frees the root name while a trim can still be reading the file it moved.
   {
-    const std::string staged = dir + "\\" + bx::ring_staging_stem("Held", "4242-4") + ".mp4";
+    const std::string staged = dir + fs::kSep + bx::ring_staging_stem("Held", "4242-4") + ".mp4";
     expect(write_bytes(staged, "our footage"), "a third save wrote its staging file");
-    const std::string held = dir + "\\Held.mp4";
+    const std::string held = dir + fs::kSep + "Held.mp4";
     const auto holds_that_name = [&](const std::string& key) { return key == bx::ring_name_key(held); };
     const std::string published = bx::ring_publish(
         staged, dir, "Held", ".mp4", free_name,
         [](const std::string& from, const std::string& to) {
-          return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+          return fs::move_file(from, to, fs::Move::keep);
         },
         holds_that_name);
-    expect(published == dir + "\\Held (1).mp4", "a name this process already handed out is skipped");
+    expect(published == dir + fs::kSep + "Held (1).mp4", "a name this process already handed out is skipped");
     expect(!file_exists(held), "nothing is written at the name that is still claimed");
     expect(read_bytes(published) == "our footage", "the clip is published under the next name");
   }
@@ -330,14 +309,14 @@ int test_ring_save_publish() {
   {
     std::string part_dir = other_volume_scratch(dir);
     const bool cross_volume = !part_dir.empty();
-    if (!cross_volume) part_dir = dir + "\\.buffrx";
-    expect(cross_volume || CreateDirectoryA(part_dir.c_str(), nullptr) != 0, "a folder for the packet part");
-    const std::string part = part_dir + "\\part-4242-3-0.mp4";
+    if (!cross_volume) part_dir = dir + fs::kSep + ".buffrx";
+    expect(cross_volume || fs::make_dir(part_dir), "a folder for the packet part");
+    const std::string part = part_dir + fs::kSep + "part-4242-3-0.mp4";
     expect(write_bytes(part, "newest part"), "the newest packet part, beside the ring's file");
     const std::string staged = bx::ring_stage(
-        part, [&](int attempt) { return dir + "\\" + bx::ring_staging_stem("Fallback", "4242-3", attempt) + ".mp4"; },
+        part, [&](int attempt) { return dir + fs::kSep + bx::ring_staging_stem("Fallback", "4242-3", attempt) + ".mp4"; },
         [](const std::string& from, const std::string& to) {
-          return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_COPY_ALLOWED) != 0;  // crosses a volume when it must
+          return fs::move_file(from, to, fs::Move::anywhere);  // crosses a volume when it must
         });
     expect(!staged.empty() && read_bytes(staged) == "newest part", "the part is staged in the destination folder");
     expect(!file_exists(part), "the part moved: the staged file is the clip, not a second copy");
@@ -347,11 +326,11 @@ int test_ring_save_publish() {
         [&](const std::string& from, const std::string& to) {
           if (!raced) write_bytes(to, "a clip the person already had");
           raced = true;
-          return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+          return fs::move_file(from, to, fs::Move::keep);
         },
         no_claims);
-    expect(published == dir + "\\Fallback (1).mp4", "the fallback publishes under the next free name");
-    expect(read_bytes(dir + "\\Fallback.mp4") == "a clip the person already had",
+    expect(published == dir + fs::kSep + "Fallback (1).mp4", "the fallback publishes under the next free name");
+    expect(read_bytes(dir + fs::kSep + "Fallback.mp4") == "a clip the person already had",
            "the clip already at the name keeps its own bytes");
     expect(read_bytes(published) == "newest part", "the fallback clip is the newest part, whole");
     expect(!file_exists(staged), "the staging name is gone: the clip has one name");
@@ -360,7 +339,7 @@ int test_ring_save_publish() {
            "the newest part alone is a save that leaves footage out");
     expect(result.path == published && read_bytes(result.path) == "newest part",
            "the verdict's path is the published fallback clip");
-    if (cross_volume) RemoveDirectoryA(part_dir.c_str());
+    if (cross_volume) fs::remove_dir(part_dir);
   }
 
   remove_tree(dir);
@@ -379,14 +358,14 @@ int test_ring_save_settlement() {
   if (dir.empty()) return g_ring_save_failures - before;
 
   const std::string stem = "2026-11-11 12-00-00";
-  const std::string seen = dir + "\\" + stem + ".mp4";  // the name a person sees
+  const std::string seen = dir + fs::kSep + stem + ".mp4";  // the name a person sees
   const auto free_name = [](const std::string& directory, const std::string& name, const std::string& suffix) {
     return free_on_disk(directory, name, suffix);
   };
   const auto no_claims = [](const std::string&) { return false; };
-  const auto remove_empty = [](const std::string& path) { DeleteFileA(path.c_str()); };
+  const auto remove_empty = [](const std::string& path) { fs::remove_file(path); };
   const auto move_never_replaces = [](const std::string& from, const std::string& to) {
-    return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_COPY_ALLOWED) != 0;
+    return fs::move_file(from, to, fs::Move::anywhere);
   };
   const auto publish_here = [&](const std::string& source) {
     return bx::ring_publish(source, dir, stem, ".mp4", free_name, move_never_replaces, no_claims);
@@ -396,7 +375,7 @@ int test_ring_save_settlement() {
   // the verdict names the hidden staging file that still holds every byte the writer managed.
   std::string failed_stage;
   {
-    const std::string staged = dir + "\\" + bx::ring_staging_stem(stem, "4242-9") + ".mp4";
+    const std::string staged = dir + fs::kSep + bx::ring_staging_stem(stem, "4242-9") + ".mp4";
     failed_stage = staged;
     expect(write_bytes(staged, "truncated footage"), "a failed writer left bytes at its staging name");
     bool publish_asked = false;
@@ -422,7 +401,7 @@ int test_ring_save_settlement() {
 
   // A failed writer that produced nothing: the empty staging file this save created is removed, and no name is announced.
   {
-    const std::string staged = dir + "\\" + bx::ring_staging_stem(stem, "4242-10") + ".mp4";
+    const std::string staged = dir + fs::kSep + bx::ring_staging_stem(stem, "4242-10") + ".mp4";
     expect(claim_file(staged), "the save created its empty staging file");
     const bx::SaveSettlement settled = bx::ring_settle(staged, false, file_has_bytes, remove_empty, publish_here);
     expect(!file_exists(staged), "an empty stage is removed: no 0-byte file is left beside the clips");
@@ -434,7 +413,7 @@ int test_ring_save_settlement() {
   // A finished writer: the file is published under the configured name, and a later save's publication never touches the
   // failed save's kept bytes.
   {
-    const std::string staged = dir + "\\" + bx::ring_staging_stem(stem, "4242-11") + ".mp4";
+    const std::string staged = dir + fs::kSep + bx::ring_staging_stem(stem, "4242-11") + ".mp4";
     expect(write_bytes(staged, "a whole clip"), "a finished writer wrote its staging file");
     const bx::SaveSettlement settled = bx::ring_settle(staged, true, file_has_bytes, remove_empty, publish_here);
     expect(settled.published && !settled.kept, "a finished writer is published");
@@ -451,7 +430,7 @@ int test_ring_save_settlement() {
   // A finished writer no name could be freed for: it stays at the staging name, whole, and is a failed save - the file
   // never reached the name the person asked for.
   {
-    const std::string staged = dir + "\\" + bx::ring_staging_stem("Busy", "4242-12") + ".mp4";
+    const std::string staged = dir + fs::kSep + bx::ring_staging_stem("Busy", "4242-12") + ".mp4";
     expect(write_bytes(staged, "a clip no name was free for"), "a finished writer wrote its staging file");
     const bx::SaveSettlement settled = bx::ring_settle(staged, true, file_has_bytes, remove_empty,
                                                        [](const std::string&) { return std::string(); });
@@ -466,27 +445,27 @@ int test_ring_save_settlement() {
   // The newest packet part kept from a refused join is a valid clip: once staged in the destination folder, a finished
   // writer's settlement publishes it like any other clip and leaves no part behind.
   {
-    const std::string parts_dir = dir + "\\.buffrx";
-    expect(CreateDirectoryA(parts_dir.c_str(), nullptr) != 0, "the folder the packet parts live in");
-    const std::string part = parts_dir + "\\part-4242-13-0.mp4";
+    const std::string parts_dir = dir + fs::kSep + ".buffrx";
+    expect(fs::make_dir(parts_dir), "the folder the packet parts live in");
+    const std::string part = parts_dir + fs::kSep + "part-4242-13-0.mp4";
     expect(write_bytes(part, "the newest part"), "the newest packet part, beside the ring's file");
     const std::string staged = bx::ring_stage(
-        part, [&](int attempt) { return dir + "\\" + bx::ring_staging_stem("Fallback", "4242-13", attempt) + ".mp4"; },
+        part, [&](int attempt) { return dir + fs::kSep + bx::ring_staging_stem("Fallback", "4242-13", attempt) + ".mp4"; },
         move_never_replaces);
     expect(!staged.empty() && read_bytes(staged) == "the newest part", "the part is staged in the destination folder");
     expect(!file_exists(part), "the part moved: the staged file is the clip, not a second copy");
     const bx::SaveSettlement settled = bx::ring_settle(
         staged, true, file_has_bytes, remove_empty,
         [&](const std::string& source) { return bx::ring_publish(source, dir, "Fallback", ".mp4", free_name, move_never_replaces, no_claims); });
-    expect(settled.published && settled.path == dir + "\\Fallback.mp4", "the fallback part is published");
+    expect(settled.published && settled.path == dir + fs::kSep + "Fallback.mp4", "the fallback part is published");
     expect(read_bytes(settled.path) == "the newest part", "the fallback clip holds the newest part, whole");
     expect(!file_exists(staged), "the fallback's staging name is gone: the clip has one name");
     const bx::SaveOutcome result = bx::save_parts_result(5, settled.path, true, false, 0, 7, false, true);
     expect(bx::save_produced_clip(result) && bx::save_left_footage_out(result),
            "the newest part alone is a clip that leaves footage out");
     expect(result.path == settled.path, "the verdict's path is the published fallback clip");
-    DeleteFileA(result.path.c_str());
-    RemoveDirectoryA(parts_dir.c_str());
+    fs::remove_file(result.path);
+    fs::remove_dir(parts_dir);
   }
 
   remove_tree(dir);
@@ -502,14 +481,14 @@ int test_ring_save_claims() {
   if (dir.empty()) return g_ring_save_failures - before;
 
   const std::string stem = "2026-11-11 10-00-00";
-  const std::string existing = dir + "\\" + stem + ".mp4";
+  const std::string existing = dir + fs::kSep + stem + ".mp4";
   expect(write_bytes(existing, "a clip the person already has"), "a clip is already in the folder");
   const auto claim = [&](const std::string& candidate) {
-    const std::string path = dir + "\\" + candidate + ".mp4";
+    const std::string path = dir + fs::kSep + candidate + ".mp4";
     return claim_file(path) ? path : std::string();
   };
   const std::string first = bx::save_path_for(stem, claim);
-  expect(first == dir + "\\" + stem + " (1).mp4", "an existing clip is never the save's path");
+  expect(first == dir + fs::kSep + stem + " (1).mp4", "an existing clip is never the save's path");
   expect(read_bytes(existing) == "a clip the person already has", "the claim never writes into the clip already there");
 
   const std::string second = bx::save_path_for(stem, claim);
@@ -522,18 +501,18 @@ int test_ring_save_claims() {
   expect(read_bytes(first) == "keep", "a refused claim leaves the file it found untouched");
 
   // Publishing the newest part never replaces a file that appeared in the race, and a rename to a name the save owns lands.
-  const std::string part = dir + "\\part.mp4";
+  const std::string part = dir + fs::kSep + "part.mp4";
   expect(write_bytes(part, "newest part"), "a packet part to publish");
   expect(!publish(part, second), "a rename never replaces the file already at the name");
   expect(read_bytes(second).empty(), "the file at that name keeps its own bytes");
-  const std::string target = dir + "\\" + stem + " (3).mp4";
+  const std::string target = dir + fs::kSep + stem + " (3).mp4";
   expect(publish(part, target) && read_bytes(target) == "newest part", "the part lands at a name the save owns");
 
-  DeleteFileA(existing.c_str());
-  DeleteFileA(first.c_str());
-  DeleteFileA(second.c_str());
-  DeleteFileA(target.c_str());
-  RemoveDirectoryA(dir.c_str());
+  fs::remove_file(existing);
+  fs::remove_file(first);
+  fs::remove_file(second);
+  fs::remove_file(target);
+  fs::remove_dir(dir);
   // The publication rules against a real folder: staging, then a rename that never replaces (ring_publish.h).
   test_ring_save_publish();
   // The writer's verdict gates publication, and a failed writer's bytes stay hidden (ring_publish.h's ring_settle).

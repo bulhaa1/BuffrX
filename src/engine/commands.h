@@ -34,6 +34,8 @@
 
 namespace bx {
 
+class PlatformWindow;  // platform_window.h
+
 // The build's version, written once: the panel reports it and `--package-smoke-test` prints it, so a
 // release bump cannot leave one of them on the old number.
 inline constexpr char kEngineVersion[] = BUFFRX_VERSION;

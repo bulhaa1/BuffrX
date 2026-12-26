@@ -2,9 +2,8 @@
 
 #include "../encoder_settings.h"
 #include "../config.h"
+#include "../hotkey_chord.h"
 #include "../recording_watch.h"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -16,7 +15,7 @@
 #include <vector>
 #include <ctime>
 
-#include "../platform.h"
+#include "../../shared/fs.h"
 
 namespace bx::ui {
 
@@ -100,38 +99,19 @@ std::string short_title(const std::string& stem) {
 std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds, bool with_time) {
   if (unix_seconds <= 0) return std::string();
   std::time_t when = static_cast<std::time_t>(unix_seconds), now = static_cast<std::time_t>(now_unix_seconds);
-  std::tm at{}, today{};
-  localtime_s(&at, &when);
-  localtime_s(&today, &now);
+  const std::tm at = local_tm(when), today = local_tm(now);
   auto same_day = [](const std::tm& a, const std::tm& b) {
     return a.tm_year == b.tm_year && a.tm_yday == b.tm_yday;
   };
   // The time of day in the user's own format ("12:46 PM", "12:46").
-  auto time_of_day = [&at]() -> std::string {
-    SYSTEMTIME system{};
-    system.wYear = static_cast<WORD>(at.tm_year + 1900);
-    system.wMonth = static_cast<WORD>(at.tm_mon + 1);
-    system.wDay = static_cast<WORD>(at.tm_mday);
-    system.wHour = static_cast<WORD>(at.tm_hour);
-    system.wMinute = static_cast<WORD>(at.tm_min);
-    wchar_t wide[64] = {0};
-    if (GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &system, nullptr, wide, 64) > 0) {
-      char utf8[128] = {0};
-      WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, sizeof(utf8), nullptr, nullptr);
-      return utf8;
-    }
-    char text[16];
-    std::snprintf(text, sizeof(text), "%d:%02d", at.tm_hour, at.tm_min);
-    return text;
-  };
+  auto time_of_day = [&at] { return time_of_day_text(at); };
   if (same_day(at, today)) return time_of_day();
   const std::string tail = with_time ? ", " + time_of_day() : std::string();
   std::tm yesterday = today;
   yesterday.tm_mday -= 1;
   yesterday.tm_isdst = -1;
   std::time_t yesterday_time = std::mktime(&yesterday);
-  std::tm yesterday_local{};
-  localtime_s(&yesterday_local, &yesterday_time);
+  const std::tm yesterday_local = local_tm(yesterday_time);
   if (same_day(at, yesterday_local)) return "Yesterday" + std::string(tail);
   static const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
   return std::string(months[at.tm_mon]) + " " + std::to_string(at.tm_mday) + tail;
@@ -401,17 +381,17 @@ std::string chord_preview(bool ctrl, bool alt, bool shift, bool win) {
 ChordCapture capture_chord(bool ctrl, bool alt, bool shift, bool win, unsigned virtual_key) {
   ChordCapture capture;
   switch (virtual_key) {
-    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
-    case VK_MENU: case VK_LMENU: case VK_RMENU: case VK_LWIN: case VK_RWIN:
+    case key::any_shift: case key::left_shift: case key::right_shift: case key::any_control: case key::left_control: case key::right_control:
+    case key::any_alt: case key::left_alt: case key::right_alt: case key::left_win: case key::right_win:
       return capture;  // only modifiers so far
     default: break;
   }
   capture.waiting = false;
-  UINT modifiers = 0;
-  if (ctrl) modifiers |= MOD_CONTROL;
-  if (alt) modifiers |= MOD_ALT;
-  if (shift) modifiers |= MOD_SHIFT;
-  if (win) modifiers |= MOD_WIN;
+  uint32_t modifiers = 0;
+  if (ctrl) modifiers |= mod::control;
+  if (alt) modifiers |= mod::alt;
+  if (shift) modifiers |= mod::shift;
+  if (win) modifiers |= mod::win;
   capture.chord = format_chord(modifiers, virtual_key);
   capture.lone_key = modifiers == 0;
   // Three parts at most: Ctrl, Alt and the key. A fourth modifier turns a hotkey into a contortion.

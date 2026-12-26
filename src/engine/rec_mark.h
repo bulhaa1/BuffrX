@@ -16,14 +16,6 @@
 
 namespace bx {
 
-// The dot's alpha at a distance from the middle: solid in the core, gone at the rim, soft in
-// between. Pure, so the shape of the mark can be tested without a screen.
-double dot_falloff(double distance, double core, double radius);
-
-// What the dot marks: a manual recording, or a Timeline clip whose range is still open. Timeline writing
-// by itself is not a recording - nothing has been asked to be kept yet - so it shows no dot.
-bool recording_dot_visible(bool manual_active);
-
 class RecMark {
 public:
   ~RecMark();

@@ -21,8 +21,11 @@
 #include <ctime>
 #include <string>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
+#include "test_support.h"
 #include "../src/engine/library.h"
 #include "../src/engine/link.h"
 #include "../src/engine/link_secret.h"
@@ -146,20 +149,16 @@ bx::Json entry_for(const bx::Json& stored, const std::string& id) {
 class ScopedEnv {
  public:
   explicit ScopedEnv(const char* name) : name_(name) {
-    const DWORD size = GetEnvironmentVariableA(name_.c_str(), nullptr, 0);
-    if (size == 0) return;
-    std::string value(size, '\0');
-    const DWORD read = GetEnvironmentVariableA(name_.c_str(), value.data(), size);
-    if (read == 0 || read >= size) return;
-    value.resize(read);
-    value_ = value;
-    had_ = true;
+    if (const char* value = std::getenv(name_.c_str())) {
+      value_ = value;
+      had_ = true;
+    }
   }
-  ~ScopedEnv() { SetEnvironmentVariableA(name_.c_str(), had_ ? value_.c_str() : nullptr); }
+  ~ScopedEnv() { set_env(name_.c_str(), had_ ? value_.c_str() : nullptr); }
   ScopedEnv(const ScopedEnv&) = delete;
   ScopedEnv& operator=(const ScopedEnv&) = delete;
 
-  void set(const char* value) { SetEnvironmentVariableA(name_.c_str(), value); }
+  void set(const char* value) { set_env(name_.c_str(), value); }
 
  private:
   std::string name_, value_;
@@ -168,30 +167,24 @@ class ScopedEnv {
 
 // A throwaway data root (and its clips folder), named after this process so two runs never share one.
 std::string make_root(const char* tag, std::string& clips) {
-  char temp[MAX_PATH] = {0};
-  GetTempPathA(MAX_PATH, temp);
   char name[96] = {0};
-  std::snprintf(name, sizeof(name), "buffrx-link-%s-%lu", tag, static_cast<unsigned long>(GetCurrentProcessId()));
-  const std::string root = std::string(temp) + name;
-  clips = root + "\\clips";
-  CreateDirectoryA(root.c_str(), nullptr);
-  CreateDirectoryA(clips.c_str(), nullptr);
+  std::snprintf(name, sizeof(name), "buffrx-link-%s-%lu", tag, static_cast<unsigned long>(process_id()));
+  const std::string root = temp_folder() + name;
+  clips = root + fs::kSep + "clips";
+  fs::make_dir(root);
+  fs::make_dir(clips);
   return root;
 }
 
 void remove_root(const std::string& root, const std::string& clips) {
-  DeleteFileA((root + "\\links.json").c_str());
-  WIN32_FIND_DATAA found{};
-  HANDLE search = FindFirstFileA((clips + "\\*").c_str(), &found);
-  if (search != INVALID_HANDLE_VALUE) {
-    do {
-      if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-      DeleteFileA((clips + "\\" + found.cFileName).c_str());
-    } while (FindNextFileA(search, &found));
-    FindClose(search);
+  fs::remove_file(root + fs::kSep + "links.json");
+  std::vector<fs::Entry> entries;
+  fs::list(clips, entries);
+  for (const fs::Entry& entry : entries) {
+    if (!entry.dir) fs::remove_file(clips + fs::kSep + entry.name);
   }
-  RemoveDirectoryA(clips.c_str());
-  RemoveDirectoryA(root.c_str());
+  fs::remove_dir(clips);
+  fs::remove_dir(root);
 }
 
 // What the short-link fields of one entry in links.json open to, after a write.
@@ -224,7 +217,7 @@ bool write_links_file(const std::string& root, const std::vector<bx::Json>& entr
   bx::Json links = bx::Json::array();
   for (const bx::Json& item : entries) links.push(item);
   stored.set("links", links);
-  return write_all(root + "\\links.json", stored.dump(2));
+  return write_all(root + fs::kSep + "links.json", stored.dump(2));
 }
 
 }  // namespace
@@ -240,17 +233,15 @@ bool write_links_file(const std::string& root, const std::vector<bx::Json>& entr
 // Returns how many checks failed.
 int test_link_short_secret_migration() {
   const int before = g_short_secret_failures;
-  char temp[MAX_PATH] = {0};
-  GetTempPathA(MAX_PATH, temp);
   char name[64] = {0};
-  std::snprintf(name, sizeof(name), "buffrx-link-secret-%lu", static_cast<unsigned long>(GetCurrentProcessId()));
-  const std::string root = std::string(temp) + name;
-  const std::string clips = root + "\\clips";
-  const std::string links_file = root + "\\links.json";
-  const std::string live_file = clips + "\\live.mp4";
-  const std::string away_file = clips + "\\away.mp4";  // the drive it sits on is not plugged in
-  CreateDirectoryA(root.c_str(), nullptr);
-  CreateDirectoryA(clips.c_str(), nullptr);
+  std::snprintf(name, sizeof(name), "buffrx-link-secret-%lu", static_cast<unsigned long>(process_id()));
+  const std::string root = temp_folder() + name;
+  const std::string clips = root + fs::kSep + "clips";
+  const std::string links_file = root + fs::kSep + "links.json";
+  const std::string live_file = clips + fs::kSep + "live.mp4";
+  const std::string away_file = clips + fs::kSep + "away.mp4";  // the drive it sits on is not plugged in
+  fs::make_dir(root);
+  fs::make_dir(clips);
   expect(write_all(live_file, std::string(16, 'x')), "the migration fixture can make its clip");
 
   // A link counts only while BuffrX's library owns its file. The folders are put back afterwards so the
@@ -260,8 +251,8 @@ int test_link_short_secret_migration() {
   bx::LibraryPaths paths;
   paths.clips_dir = clips;
   paths.screenshots_dir = clips;
-  paths.thumbnails_dir = root + "\\thumbnails";
-  paths.recordings_dir = root + "\\recordings";
+  paths.thumbnails_dir = root + fs::kSep + "thumbnails";
+  paths.recordings_dir = root + fs::kSep + "recordings";
   bx::library_init(paths);
 
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
@@ -322,7 +313,7 @@ int test_link_short_secret_migration() {
 
   {
     // The first start: the plaintext fields make this write a migration, and it carries the rest through.
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json state = service.list();
     bool live_active = false, away_active = false, kept_active = false, foreign_active = false;
     std::string handed_out;
@@ -382,7 +373,7 @@ int test_link_short_secret_migration() {
     // was made from. The revoke goes to a closed loopback port, never to the product's service.
     ScopedEnv shorten_url("BUFFRX_SHORTEN_URL");
     shorten_url.set("http://127.0.0.1:9/api/shorten");
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json restarted = service.list();
     std::string handed_out;
     for (const bx::Json& link : restarted["links"].items()) {
@@ -404,10 +395,10 @@ int test_link_short_secret_migration() {
   expect(occurrences(after_stop, away_id) == 1,
          "stopping a link leaves the entry that could not be served where it was");
 
-  DeleteFileA(links_file.c_str());
-  DeleteFileA(live_file.c_str());
-  RemoveDirectoryA(clips.c_str());
-  RemoveDirectoryA(root.c_str());
+  fs::remove_file(links_file);
+  fs::remove_file(live_file);
+  fs::remove_dir(clips);
+  fs::remove_dir(root);
   bx::library_init(saved_paths);
   return g_short_secret_failures - before;
 }
@@ -425,12 +416,12 @@ int test_link_short_secret_replaced() {
   bx::LibraryPaths paths;
   paths.clips_dir = clips;
   paths.screenshots_dir = clips;
-  paths.thumbnails_dir = root + "\\thumbnails";
-  paths.recordings_dir = root + "\\recordings";
+  paths.thumbnails_dir = root + fs::kSep + "thumbnails";
+  paths.recordings_dir = root + fs::kSep + "recordings";
   bx::library_init(paths);
 
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
-  const std::string live_file = clips + "\\live.mp4";
+  const std::string live_file = clips + fs::kSep + "live.mp4";
   expect(write_all(live_file, std::string(16, 'x')), "the replaced-seal fixture can make its clip");
   const std::string id(32, '1');
   bx::Json item = fixture_entry(id, bx::protect_secret(std::string(32, 'f')), live_file, now - 60, now + 3600);
@@ -441,7 +432,7 @@ int test_link_short_secret_replaced() {
   const std::string url = "https://buffrx.app/s/replacedseal";
   const std::string ticket = "payload-replaced?n=Test";
   {
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json state = service.list();
     bool active = false;
     for (const bx::Json& link : state["links"].items()) {
@@ -453,7 +444,7 @@ int test_link_short_secret_replaced() {
 
   bx::Json written;
   std::string error;
-  const std::string text = read_all(root + "\\links.json");
+  const std::string text = read_all(root + fs::kSep + "links.json");
   expect(bx::Json::parse(text, written, error), "the replaced links.json is still JSON");
   expect(opens_to(written, id, "short_url", false, url),
          "the short link the service just handed back is what links.json keeps");
@@ -463,7 +454,7 @@ int test_link_short_secret_replaced() {
   {
     ScopedEnv shorten_url("BUFFRX_SHORTEN_URL");
     shorten_url.set("http://127.0.0.1:9/api/shorten");
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json restarted = service.list();
     std::string handed_out;
     for (const bx::Json& link : restarted["links"].items()) {
@@ -479,7 +470,7 @@ int test_link_short_secret_replaced() {
     }
     expect(!still_offered, "the replaced link is not offered once it is stopped");
   }
-  const std::string stopped_text = read_all(root + "\\links.json");
+  const std::string stopped_text = read_all(root + fs::kSep + "links.json");
   expect(stopped_text.find(id) == std::string::npos,
          "the replaced link leaves links.json when it is stopped");
 
@@ -500,13 +491,13 @@ int test_link_short_secret_duplicate() {
   bx::LibraryPaths paths;
   paths.clips_dir = clips;
   paths.screenshots_dir = clips;
-  paths.thumbnails_dir = root + "\\thumbnails";
-  paths.recordings_dir = root + "\\recordings";
+  paths.thumbnails_dir = root + fs::kSep + "thumbnails";
+  paths.recordings_dir = root + fs::kSep + "recordings";
   bx::library_init(paths);
 
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
-  const std::string live_file = clips + "\\live.mp4";
-  const std::string away_file = clips + "\\away.mp4";  // the drive it sits on is not plugged in
+  const std::string live_file = clips + fs::kSep + "live.mp4";
+  const std::string away_file = clips + fs::kSep + "away.mp4";  // the drive it sits on is not plugged in
   expect(write_all(live_file, std::string(16, 'x')), "the duplicate fixture can make its clip");
   const std::string id(32, '2');
   const std::string away_id(32, '3');
@@ -518,7 +509,7 @@ int test_link_short_secret_duplicate() {
   expect(write_links_file(root, {live, duplicate, away}), "the duplicate fixture writes links.json");
 
   {
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json state = service.list();
     int offered = 0;
     for (const bx::Json& link : state["links"].items()) {
@@ -529,7 +520,7 @@ int test_link_short_secret_duplicate() {
     expect(service.stop(id, stop_error), "the duplicated id can be stopped");
   }
 
-  const std::string text = read_all(root + "\\links.json");
+  const std::string text = read_all(root + fs::kSep + "links.json");
   expect(text.find(id) == std::string::npos, "stopping an id drops the duplicate entry carried for it");
   expect(occurrences(text, away_id) == 1, "stopping a link leaves an unavailable link with another id alone");
 
@@ -552,13 +543,13 @@ int test_link_short_secret_helper_expired() {
   bx::LibraryPaths paths;
   paths.clips_dir = clips;
   paths.screenshots_dir = clips;
-  paths.thumbnails_dir = root + "\\thumbnails";
-  paths.recordings_dir = root + "\\recordings";
+  paths.thumbnails_dir = root + fs::kSep + "thumbnails";
+  paths.recordings_dir = root + fs::kSep + "recordings";
   bx::library_init(paths);
 
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
-  const std::string live_file = clips + "\\live.mp4";
-  const std::string away_file = clips + "\\away.mp4";  // the drive it sits on is not plugged in
+  const std::string live_file = clips + fs::kSep + "live.mp4";
+  const std::string away_file = clips + fs::kSep + "away.mp4";  // the drive it sits on is not plugged in
   expect(write_all(live_file, std::string(16, 'x')), "the helper-expiry fixture can make its clip");
   const std::string id(32, '6');
   const std::string away_id(32, '7');
@@ -570,7 +561,7 @@ int test_link_short_secret_helper_expired() {
   expect(write_links_file(root, {live, duplicate, away}), "the helper-expiry fixture writes links.json");
 
   {
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json state = service.list();
     int offered = 0;
     for (const bx::Json& link : state["links"].items()) {
@@ -583,12 +574,12 @@ int test_link_short_secret_helper_expired() {
     service.on_event(event);
   }
 
-  const std::string text = read_all(root + "\\links.json");
+  const std::string text = read_all(root + fs::kSep + "links.json");
   expect(text.find(id) == std::string::npos, "a link the helper ended takes its carried duplicate with it");
   expect(occurrences(text, away_id) == 1, "ending one link leaves an unavailable link with another id alone");
 
   {
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json state = service.list();
     bool served = false;
     for (const bx::Json& link : state["links"].items()) {
@@ -614,13 +605,13 @@ int test_link_short_secret_local_expired() {
   bx::LibraryPaths paths;
   paths.clips_dir = clips;
   paths.screenshots_dir = clips;
-  paths.thumbnails_dir = root + "\\thumbnails";
-  paths.recordings_dir = root + "\\recordings";
+  paths.thumbnails_dir = root + fs::kSep + "thumbnails";
+  paths.recordings_dir = root + fs::kSep + "recordings";
   bx::library_init(paths);
 
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
-  const std::string live_file = clips + "\\live.mp4";
-  const std::string away_file = clips + "\\away.mp4";  // the drive it sits on is not plugged in
+  const std::string live_file = clips + fs::kSep + "live.mp4";
+  const std::string away_file = clips + fs::kSep + "away.mp4";  // the drive it sits on is not plugged in
   expect(write_all(live_file, std::string(16, 'x')), "the local-expiry fixture can make its clip");
   const std::string id(32, '8');
   const std::string away_id(32, '9');
@@ -632,7 +623,7 @@ int test_link_short_secret_local_expired() {
   expect(write_links_file(root, {live, duplicate, away}), "the local-expiry fixture writes links.json");
 
   {
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json state = service.list();
     int offered = 0;
     for (const bx::Json& link : state["links"].items()) {
@@ -641,17 +632,17 @@ int test_link_short_secret_local_expired() {
     expect(offered == 1, "the link that is about to run out is offered once");
     // The service's own tick does this once a second; calling it here keeps the test on the rule and not
     // on the ticker's beat.
-    const uint64_t deadline = GetTickCount64() + 8000;
-    while (static_cast<int64_t>(std::time(nullptr)) <= expires && GetTickCount64() < deadline) Sleep(50);
+    const uint64_t deadline = uptime_ms() + 8000;
+    while (static_cast<int64_t>(std::time(nullptr)) <= expires && uptime_ms() < deadline) sleep_ms(50);
     service.tick();
   }
 
-  const std::string text = read_all(root + "\\links.json");
+  const std::string text = read_all(root + fs::kSep + "links.json");
   expect(text.find(id) == std::string::npos, "a link that ran out takes its carried duplicate with it");
   expect(occurrences(text, away_id) == 1, "expiry leaves an unavailable link with another id alone");
 
   {
-    bx::LinkService service(root, root + "\\no-helper.exe");
+    bx::LinkService service(root, root + fs::kSep + "no-helper.exe");
     const bx::Json state = service.list();
     bool served = false;
     for (const bx::Json& link : state["links"].items()) {

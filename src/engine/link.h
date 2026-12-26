@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,6 +29,7 @@
 
 #include "../shared/json.h"
 #include "link_idle.h"
+#include "child_process.h"
 
 namespace bx {
 
@@ -161,7 +163,7 @@ private:
   bool start_helper_locked(std::string& error);
   bool helper_dead();
   void stop_helper();
-  void reader_loop(void* read_pipe);
+  void reader_loop(PipedChild& child);
   bool send_locked(const Json& command);
   // False when the helper did not take the command: the link is then not being served.
   bool serve_locked(const Link& link);
@@ -203,15 +205,9 @@ private:
   bool online_ = false;     // the helper reached a relay: a link of this PC's can be found
   uint64_t last_tick_ = 0;   // the tick clock at the last tick, sleep included
   uint64_t last_awake_ = 0;  // the unbiased clock then, sleep left out: the difference is a sleep
-  void* process_ = nullptr;
-  void* job_ = nullptr;
-  void* stdin_ = nullptr;
+  std::unique_ptr<PipedChild> child_;  // the helper; read by `reader_`, so stop_helper frees it only after the join
   std::thread reader_;
   std::atomic<bool> reader_done_{true};
-  // The helper's stdout, read by `reader_`. Owned here, not by the reader: stop_helper cancels a read on it
-  // that will not end by itself and closes it after the join, so the handle is never cancelled after its
-  // value could have been reused.
-  void* out_read_ = nullptr;
   // Expiry and the helper's idle stop run here, once a second, never on the engine's window thread.
   std::thread ticker_;
   std::condition_variable ticker_cv_;

@@ -67,6 +67,7 @@
 #include "hdr_status_json.h"
 #include "recovery_policy.h"
 #include "sound_sets.h"
+#include "platform_window.h"
 #include "toast.h"
 
 namespace bx {

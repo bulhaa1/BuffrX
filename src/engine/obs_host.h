@@ -1466,7 +1466,7 @@ private:
   std::atomic<bool> device_probe_pending_{false};
   std::atomic<bool> device_probe_queued_{false};
   bool capture_device_recovering() const;
-  HRESULT capture_device_removed_reason();
+  long capture_device_removed_reason();  // an HRESULT
   void note_output_stop_code(long long code);
   uint32_t last_fault_ms() const;
   // Video that will not start is retried with a backoff (driver_fault.h), and the person is told once each way.

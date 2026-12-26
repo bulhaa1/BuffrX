@@ -14,7 +14,7 @@
 
 #include "../src/engine/config.h"
 #include "../src/engine/sound_sets.h"
-#include "../src/engine/toast.h"
+#include "../src/engine/notice.h"
 
 namespace sound_test_detail {
 

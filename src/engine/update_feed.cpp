@@ -1,12 +1,10 @@
 ﻿#include "update_feed.h"
 
-#include <windows.h>
-#include <winhttp.h>
-
 #include <cstdlib>
 #include <algorithm>
 #include <string>
 
+#include "../shared/fs.h"
 #include "../shared/json.h"
 #include "update_http.h"
 #include "update_math.h"
@@ -14,51 +12,25 @@
 namespace bx {
 namespace {
 
-std::wstring wide(const std::string& text) {
-  if (text.empty()) return std::wstring();
-  const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-  std::wstring out(static_cast<size_t>(size), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
-  return out;
-}
-
 // One GET into a string. False with `error` set when the request, the connection or the status fails.
 // `status` is 0 when the request never reached a server, which the caller reads as "no network".
-bool http_get(const std::string& url, int timeout_ms, ULONGLONG deadline, size_t max_bytes, std::string& body, DWORD& status,
+bool http_get(const std::string& url, int timeout_ms, uint64_t deadline, size_t max_bytes, std::string& body, int& status,
               std::string& error, const std::string& user_agent) {
   body.clear();
   status = 0;
-  const std::wstring target = wide(url);
-  URL_COMPONENTS parts{};
-  parts.dwStructSize = sizeof(parts);
-  wchar_t host[256] = {0};
-  wchar_t path[2048] = {0};
-  wchar_t extra[4096] = {0};
-  parts.lpszHostName = host;
-  parts.dwHostNameLength = 255;
-  parts.lpszUrlPath = path;
-  parts.dwUrlPathLength = 2047;
-  parts.lpszExtraInfo = extra;
-  parts.dwExtraInfoLength = 4095;
-  const bool local = is_loopback_url(url);
-  if (!WinHttpCrackUrl(target.c_str(), 0, 0, &parts) ||
-      (parts.nScheme != INTERNET_SCHEME_HTTPS && !(local && parts.nScheme == INTERNET_SCHEME_HTTP))) {
+  if (url.compare(0, 8, "https://") != 0 && !(is_loopback_url(url) && url.compare(0, 7, "http://") == 0)) {
     error = "not an https address";
     return false;
   }
 
-  const std::wstring object = std::wstring(path) + extra;
   // The API answers directly; anything that points elsewhere is not our release and is not followed.
   UpdateHttp request;
-  const std::wstring agent = wide(user_agent);
-  if (!request.open(host, parts.nPort, object.c_str(), parts.nScheme == INTERNET_SCHEME_HTTPS,
-                    agent.c_str(), WINHTTP_OPTION_REDIRECT_POLICY_NEVER, timeout_ms, deadline)) {
+  if (!request.open(url, user_agent, UpdateHttp::Redirects::never, timeout_ms, deadline)) {
     error = "could not open the request";
     return false;
   }
 
-  const std::wstring headers = L"Accept: application/vnd.github+json";
-  if (!request.send(headers.c_str())) {
+  if (!request.send("Accept: application/vnd.github+json")) {
     error = "could not send the request";
     return false;
   }
@@ -76,7 +48,7 @@ bool http_get(const std::string& url, int timeout_ms, ULONGLONG deadline, size_t
   }
 
   char buffer[8192];
-  DWORD read = 0;
+  size_t read = 0;
   while (true) {
     if (!request.read(buffer, sizeof(buffer), read)) {
       error = "the answer was interrupted";
@@ -148,11 +120,11 @@ UpdateFeed parse_update_feed(const std::string& payload, const std::string& asse
 UpdateFeed fetch_update_feed(const std::string& url, int timeout_ms, const std::string& user_agent) {
   UpdateFeed feed;
   std::string body;
-  DWORD status = 0;
-  const ULONGLONG deadline = GetTickCount64() + 15000;
+  int status = 0;
+  const uint64_t deadline = uptime_ms() + 15000;
   const int phase_ms = std::max(1, std::min(timeout_ms, 5000));
   if (!http_get(url, phase_ms, deadline, 1024 * 1024, body, status, feed.error, user_agent)) {
-    if ((status != 0 && status < 500) || GetTickCount64() >= deadline ||
+    if ((status != 0 && status < 500) || uptime_ms() >= deadline ||
         !http_get(url, phase_ms, deadline, 1024 * 1024, body, status, feed.error, user_agent)) return feed;
   }
   feed.error.clear();

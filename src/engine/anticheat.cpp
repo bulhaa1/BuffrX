@@ -1,8 +1,8 @@
 #include "anticheat.h"
 
-#include <windows.h>
-
 #include <cctype>
+
+#include "../shared/fs.h"
 
 namespace bx {
 
@@ -49,13 +49,9 @@ std::string anticheat_near(const std::string& exe_path) {
     for (const char* name : kShared) shared = shared || leaf == name;
     if (shared) break;
     std::vector<std::string> names;
-    WIN32_FIND_DATAA entry{};
-    HANDLE find = FindFirstFileExA((folder + "\\*").c_str(), FindExInfoBasic, &entry, FindExSearchNameMatch, nullptr, 0);
-    if (find == INVALID_HANDLE_VALUE) continue;
-    do {
-      names.emplace_back(entry.cFileName);
-    } while (FindNextFileA(find, &entry));
-    FindClose(find);
+    std::vector<fs::Entry> entries;
+    fs::list(folder, entries);
+    for (const fs::Entry& entry : entries) names.push_back(entry.name);
     const std::string found = anticheat_from_names(names);
     if (!found.empty()) return found;
   }

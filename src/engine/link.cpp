@@ -2,10 +2,6 @@
 #define BX_LOG_AREA "share"
 #include "link.h"
 
-#include <windows.h>
-#include <bcrypt.h>
-#include <winhttp.h>
-
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -14,13 +10,14 @@
 #include <ctime>
 
 #include "../shared/files.h"
+#include "../shared/fs.h"
 #include "../shared/log.h"
 #include "clip_check.h"
 #include "library.h"
 #include "link_math.h"
 #include "link_secret.h"
-#include "short_link.h"
 #include "platform.h"
+#include "short_link.h"
 
 namespace bx {
 namespace {
@@ -40,28 +37,11 @@ constexpr int kHelperReadySeconds = 35;
 
 int64_t now_unix() { return static_cast<int64_t>(std::time(nullptr)); }
 
-// The proxy Windows is set to use for this account (Settings > Network > Proxy, or a school's or an
-// office's policy), as one http:// address, or "". The helper falls back to HTTP_PROXY when it is "".
-// shortcut: a PAC script setting (lpszAutoConfigUrl) is not evaluated; use WinHttpGetProxyForUrl if a
-// network that only offers a PAC script and blocks direct HTTPS turns up.
-std::string windows_proxy() {
-  WINHTTP_CURRENT_USER_IE_PROXY_CONFIG config{};
-  if (!WinHttpGetIEProxyConfigForCurrentUser(&config)) return std::string();
-  std::string setting;
-  if (config.lpszProxy) {
-    for (const wchar_t* c = config.lpszProxy; *c; ++c) setting += *c < 128 ? static_cast<char>(*c) : '?';
-  }
-  if (config.lpszProxy) GlobalFree(config.lpszProxy);
-  if (config.lpszProxyBypass) GlobalFree(config.lpszProxyBypass);
-  if (config.lpszAutoConfigUrl) GlobalFree(config.lpszAutoConfigUrl);
-  return proxy_from_windows(setting);
-}
-
-// "" when Windows' random source failed: a key or a token made of zeros is guessable, so a caller
+// "" when the system's random source failed: a key or a token made of zeros is guessable, so a caller
 // refuses to make or serve a link rather than use one.
 std::string random_hex(size_t bytes) {
   std::vector<uint8_t> data(bytes);
-  if (BCryptGenRandom(nullptr, data.data(), static_cast<ULONG>(data.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+  if (!random_bytes(data.data(), data.size())) {
     BX_LOG_WARN("the system random source failed");
     return std::string();
   }
@@ -69,9 +49,8 @@ std::string random_hex(size_t bytes) {
 }
 
 int64_t file_size(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return -1;
-  return (static_cast<int64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+  fs::Info info;
+  return fs::info(path, info) ? info.size : -1;
 }
 
 std::string base_name(const std::string& path) {
@@ -309,26 +288,20 @@ void LinkService::load() {
   // incoming can be resumed after a restart, and a dot-part can be gigabytes. The posters go with them
   // (a frame of a friend's clip, or of this PC's own, that a killed engine never got to delete). Only the
   // *.part and *.jpg files directly in that one folder are removed; nothing else there is touched.
-  const std::string incoming = data_root_ + "\\incoming";
-  WIN32_FIND_DATAA found{};
-  for (const char* pattern : {"\\*.part", "\\*.jpg"}) {
-  HANDLE search = FindFirstFileA((incoming + pattern).c_str(), &found);
-  if (search != INVALID_HANDLE_VALUE) {
-    do {
-      if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-      const std::string stale = incoming + "\\" + found.cFileName;
-      if (DeleteFileA(stale.c_str())) {
-        BX_LOG_NOTE("removed a part file an earlier run left behind: %s", found.cFileName);
-      } else {
-        BX_LOG_WARN("a part file an earlier run left behind could not be removed: %s", found.cFileName);
-      }
-    } while (FindNextFileA(search, &found));
-    FindClose(search);
-  }
+  const std::string incoming = data_root_ + fs::kSep + "incoming";
+  std::vector<fs::Entry> entries;
+  fs::list(incoming, entries);
+  for (const fs::Entry& entry : entries) {
+    if (entry.dir || !(entry.name.ends_with(".part") || entry.name.ends_with(".jpg"))) continue;
+    if (fs::remove_file(incoming + fs::kSep + entry.name)) {
+      BX_LOG_NOTE("removed a part file an earlier run left behind: %s", entry.name.c_str());
+    } else {
+      BX_LOG_WARN("a part file an earlier run left behind could not be removed: %s", entry.name.c_str());
+    }
   }
   Json stored;
   std::string error;
-  const std::string text = read_text(data_root_ + "\\links.json");
+  const std::string text = read_text(data_root_ + fs::kSep + "links.json");
   // A file an older build wrote holds the short link and its ticket in the clear. Opening one is not a
   // failure: it works as it is, and one write below seals every entry that is kept.
   bool migrated = false;
@@ -477,7 +450,7 @@ void LinkService::save_locked() {
     links.push(item);
   }
   stored.set("links", links);
-  if (!write_file_atomic(data_root_ + "\\links.json", stored.dump(2))) BX_LOG_WARN("links.json could not be written");
+  if (!write_file_atomic(data_root_ + fs::kSep + "links.json", stored.dump(2))) BX_LOG_WARN("links.json could not be written");
 }
 
 // ---------------------------------------------------------------- the helper process
@@ -490,11 +463,7 @@ int LinkService::upload_kbps_locked() const {
 }
 
 bool LinkService::send_locked(const Json& command) {
-  if (!stdin_) return false;
-  const std::string line = command.dump() + "\n";
-  DWORD written = 0;
-  return WriteFile(static_cast<HANDLE>(stdin_), line.data(), static_cast<DWORD>(line.size()), &written, nullptr) &&
-         written == line.size();
+  return child_ && child_->write(command.dump() + "\n");
 }
 
 bool LinkService::serve_locked(const Link& link) {
@@ -514,7 +483,7 @@ bool LinkService::serve_locked(const Link& link) {
 
 bool LinkService::helper_dead() {
   std::lock_guard<std::mutex> lock(mutex_);
-  return process_ && WaitForSingleObject(static_cast<HANDLE>(process_), 0) == WAIT_OBJECT_0;
+  return child_ && !child_->running();
 }
 
 bool LinkService::ensure_helper(std::string& error) {
@@ -530,8 +499,8 @@ bool LinkService::ensure_helper(std::string& error) {
     error = "the engine is shutting down";
     return false;
   }
-  if (!process_ && !start_helper_locked(error)) return false;
-  if (!ready_cv_.wait_for(lock, std::chrono::seconds(kHelperReadySeconds), [this] { return ready_ || !process_ || stopping_; }) || !ready_) {
+  if (!child_ && !start_helper_locked(error)) return false;
+  if (!ready_cv_.wait_for(lock, std::chrono::seconds(kHelperReadySeconds), [this] { return ready_ || !child_ || stopping_; }) || !ready_) {
     if (stopping_) {
       error = "the engine is shutting down";
       return false;
@@ -547,71 +516,26 @@ bool LinkService::start_helper_locked(std::string& error) {
     error = "the sharing helper is restarting - try again";
     return false;
   }
-  last_start_ = GetTickCount64();
+  last_start_ = uptime_ms();
   idle_.reset();  // a new helper is idle for its first seconds; the old one's clock must not stop it
   {
-    if (GetFileAttributesA(helper_exe_.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!fs::exists(helper_exe_)) {
       error = "the sharing helper is missing from this install";
       return false;
     }
-    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    HANDLE in_read = nullptr, in_write = nullptr, out_read = nullptr, out_write = nullptr;
-    if (!CreatePipe(&in_read, &in_write, &inherit, 0)) {
+    child_ = PipedChild::start(helper_exe_);
+    if (!child_) {
       error = "the sharing helper could not be started";
       return false;
     }
-    if (!CreatePipe(&out_read, &out_write, &inherit, 0)) {
-      // The first pair was opened and nothing will use it: both handles go back.
-      CloseHandle(in_read);
-      CloseHandle(in_write);
-      error = "the sharing helper could not be started";
-      return false;
-    }
-    SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
-    STARTUPINFOA startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = in_read;
-    startup.hStdOutput = out_write;
-    startup.hStdError = nul;
-    std::string command = "\"" + helper_exe_ + "\"";
-    PROCESS_INFORMATION process{};
-    // Suspended until it is in the job: killed with the engine, whatever way the engine ends.
-    const BOOL started = CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE,
-                                       CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
-                                       nullptr, &startup, &process);
-    CloseHandle(in_read);
-    CloseHandle(out_write);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!started) {
-      CloseHandle(in_write);
-      CloseHandle(out_read);
-      error = "the sharing helper could not be started";
-      return false;
-    }
-    HANDLE job = CreateJobObjectA(nullptr, nullptr);
-    if (job) {
-      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-      SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
-      AssignProcessToJobObject(job, process.hProcess);
-    }
-    ResumeThread(process.hThread);
-    CloseHandle(process.hThread);
-    process_ = process.hProcess;
-    job_ = job;
-    stdin_ = in_write;
     ready_ = false;
     reader_done_ = false;
-    out_read_ = out_read;
-    reader_ = std::thread([this, out_read] { reader_loop(out_read); });
+    reader_ = std::thread([this, child = child_.get()] { reader_loop(*child); });
     Json init = Json::object();
     init.set("op", Json("init"));
     init.set("secret", Json(secret_));
     init.set("rate_kbps", Json(upload_kbps_locked()));
-    const std::string proxy = windows_proxy();
+    const std::string proxy = system_proxy();
     init.set("proxy", Json(proxy));
     send_locked(init);
     online_ = false;
@@ -621,22 +545,18 @@ bool LinkService::start_helper_locked(std::string& error) {
 }
 
 void LinkService::stop_helper() {
-  HANDLE process = nullptr, job = nullptr, out_read = nullptr;
+  std::unique_ptr<PipedChild> child;
   std::thread reader;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     // Every download was this helper's: no count it left behind is still true, and a stuck one would
     // keep an expired link in the list and in the LIVE LINK pane.
     for (auto& [id, link] : links_) link.watching = 0;
-    if (helper_stopping_ || (!process_ && !reader_.joinable())) return;
+    if (helper_stopping_ || (!child_ && !reader_.joinable())) return;
     helper_stopping_ = true;
     // Closing its stdin is the helper's signal to close its connections and end.
-    if (stdin_) CloseHandle(static_cast<HANDLE>(stdin_));
-    stdin_ = nullptr;
-    process = static_cast<HANDLE>(process_);
-    job = static_cast<HANDLE>(job_);
-    process_ = nullptr;
-    job_ = nullptr;
+    if (child_) child_->close_input();
+    child = std::move(child_);
     ready_ = false;
     // The endpoint was this helper's to carry: a link handed out from it would lead nowhere.
     endpoint_.clear();
@@ -644,14 +564,8 @@ void LinkService::stop_helper() {
     idle_.reset();
     // The reader is joined after the lock is let go: joining under it deadlocks against on_event.
     reader = std::move(reader_);
-    out_read = static_cast<HANDLE>(out_read_);
-    out_read_ = nullptr;
   }
-  if (process) {
-    if (WaitForSingleObject(process, 5000) != WAIT_OBJECT_0) TerminateProcess(process, 1);
-    CloseHandle(process);
-  }
-  if (job) CloseHandle(job);
+  if (child) child->finish(5000);
   if (reader.joinable()) {
     // The pipe only ends when every copy of its write end is closed, and a child libobs started in the same
     // instant (a muxer, which runs for a whole Timeline session) can have inherited one. The helper is gone by
@@ -659,12 +573,12 @@ void LinkService::stop_helper() {
     // process. Only the pipe's read: the reader may be filing a clip that just arrived, and its file work is
     // never cancelled, only waited for.
     for (int waited = 0; !reader_done_; waited += 50) {
-      if (waited >= 1000 && out_read) CancelIoEx(out_read, nullptr);
-      Sleep(50);
+      if (waited >= 1000 && child) child->cancel_read();
+      sleep_ms(50);
     }
     reader.join();
   }
-  if (out_read) CloseHandle(out_read);
+  child.reset();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     helper_stopping_ = false;
@@ -673,12 +587,10 @@ void LinkService::stop_helper() {
   BX_LOG_NOTE("sharing helper stopped");
 }
 
-void LinkService::reader_loop(void* read_pipe) {
-  HANDLE pipe = static_cast<HANDLE>(read_pipe);  // closed by stop_helper, after this thread is joined
+void LinkService::reader_loop(PipedChild& child) {  // stop_helper keeps it until this thread is joined
   std::string pending;
   char buffer[4096];
-  DWORD read = 0;
-  while (ReadFile(pipe, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+  while (const size_t read = child.read(buffer, sizeof(buffer))) {
     pending.append(buffer, read);
     if (pending.size() > 1024 * 1024) pending.clear();  // a line this long is not one the helper writes
     size_t newline = 0;
@@ -791,7 +703,7 @@ void LinkService::on_event(const Json& event) {
         if (receive.bytes > 0) {
           BX_LOG_NOTE("link receive %s: resuming at byte %lld", receive.id.c_str(), static_cast<long long>(receive.bytes));
         }
-        receive.progress = GetTickCount64();
+        receive.progress = uptime_ms();
         // The poster rode in the header, so it is here before the first video byte: the sheet shows what
         // is coming while the bytes are still on their way.
         const std::string poster = event["poster"].as_string();
@@ -800,31 +712,26 @@ void LinkService::on_event(const Json& event) {
           // The sender chose these bytes: only a JPEG is kept, or FFmpeg would pick a reader by their content.
           if (base64url_decode(poster, bytes) && bytes.size() > 128 && bytes.size() <= 40000 &&
               received_image_ok("poster.jpg", bytes.data(), bytes.size())) {
-            const std::string shot = data_root_ + "\\incoming\\" + receive.id + ".jpg";
-            HANDLE handle = CreateFileA(shot.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                        FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (handle != INVALID_HANDLE_VALUE) {
-              DWORD written = 0;
-              if (WriteFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
-                  written == bytes.size()) {
-                receive.thumbnail = shot;
-              }
-              CloseHandle(handle);
+            const std::string shot = data_root_ + fs::kSep + "incoming" + fs::kSep + receive.id + ".jpg";
+            if (FILE* out = std::fopen(shot.c_str(), "wb")) {
+              const bool written = std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+              if (std::fclose(out) == 0 && written) receive.thumbnail = shot;
             }
           }
         }
-        ULARGE_INTEGER free{};
         // The space this needs is the disk the part file lands on, which is not the clips folder's: clips
         // may sit on D: while the data root (and so incoming) is on C:.
         const size_t slash = receive.part.find_last_of("\\/");
         const std::string part_dir = slash == std::string::npos ? receive.part : receive.part.substr(0, slash);
+        // A folder that is not there says nothing about its disk, and is not refused here.
+        auto no_room = [&](const std::string& folder) {
+          return fs::exists(folder) && fs::free_bytes(folder) < receive.size + kSpareSpace;
+        };
         if (receive.name.empty()) {
           receive_failed_locked(receive, "not_a_clip");
-        } else if (GetDiskFreeSpaceExA(part_dir.c_str(), &free, nullptr, nullptr) &&
-                   static_cast<int64_t>(free.QuadPart) < receive.size + kSpareSpace) {
+        } else if (no_room(part_dir)) {
           receive_failed_locked(receive, "no_space");
-        } else if (GetDiskFreeSpaceExA(receive.clips_dir.c_str(), &free, nullptr, nullptr) &&
-                   static_cast<int64_t>(free.QuadPart) < receive.size + kSpareSpace) {
+        } else if (no_room(receive.clips_dir)) {
           // Where it is filed needs the room too, when that is another disk.
           receive_failed_locked(receive, "no_space");
         } else {
@@ -833,13 +740,13 @@ void LinkService::on_event(const Json& event) {
       } else if (kind == "progress") {
         const int64_t count = event["bytes"].as_int(0);
         // Only new bytes move the stall clock, so a progress line cannot keep a dead wire alive.
-        if (receive_clock_moves(receive.bytes, count, event["checking"].as_bool())) receive.progress = GetTickCount64();
+        if (receive_clock_moves(receive.bytes, count, event["checking"].as_bool())) receive.progress = uptime_ms();
       } else if (kind == "done") {
         receive.bytes = event["bytes"].as_int(0);
         // The frame came from the sender's clip and has done its job: the clip itself is here now, so
         // nothing of the preview stays on this disk.
         if (!receive.thumbnail.empty()) {
-          DeleteFileA(receive.thumbnail.c_str());
+          fs::remove_file(receive.thumbnail);
           receive.thumbnail.clear();
         }
         done_id = receive.id;
@@ -851,7 +758,7 @@ void LinkService::on_event(const Json& event) {
             receive.state = "cancelled";
             receive.retry_at = 0;
           }
-          DeleteFileA(receive.part.c_str());
+          fs::remove_file(receive.part);
         } else {
           receive_failed_locked(receive, reason);
         }
@@ -867,7 +774,7 @@ void LinkService::receive_failed_locked(Receive& receive, const std::string& rea
   if (receive.state == "failed" || receive.state == "cancelled" || receive.state == "done") return;
   // The poster came from the sender's clip: a receive that ends without it ends without that too.
   if (!receive.thumbnail.empty()) {
-    DeleteFileA(receive.thumbnail.c_str());
+    fs::remove_file(receive.thumbnail);
     receive.thumbnail.clear();
   }
   // Whatever the helper was doing with this one stops here, and its half file goes with it: nothing
@@ -887,12 +794,12 @@ void LinkService::receive_failed_locked(Receive& receive, const std::string& rea
     // file stays, and the next fetch asks only for what is missing.
     receive.state = "retrying";
     receive.error.clear();
-    receive.retry_at = GetTickCount64() + receive_backoff_ms(receive.tries);
+    receive.retry_at = uptime_ms() + receive_backoff_ms(receive.tries);
     BX_LOG_WARN("link receive %s: %s - trying again (attempt %d of %d)", receive.id.c_str(), reason.c_str(),
                 receive.tries + 1, tries);
     return;
   }
-  DeleteFileA(receive.part.c_str());
+  fs::remove_file(receive.part);
   receive.bytes = 0;
   receive.state = "failed";
   receive.error = reason;
@@ -929,14 +836,14 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
     const auto found = receives_.find(id);
     if (found == receives_.end()) return;
     if (found->second.state == "cancelled") {
-      DeleteFileA(found->second.part.c_str());
+      fs::remove_file(found->second.part);
       return;
     }
     // A "done" that arrives after the user cancelled, or while a retry is fetching a new part, is
     // stale: filing it would take a file the receive no longer owns. A download nobody asked to keep
     // (still asking or connecting) leaves its part behind unless it is removed here.
     if (found->second.state == "asking" || found->second.state == "connecting") {
-      DeleteFileA(found->second.part.c_str());
+      fs::remove_file(found->second.part);
       return;
     }
     if (found->second.state != "receiving") return;
@@ -957,11 +864,10 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
   } else if (is_image(name)) {
     // A picture must begin as the picture its name says it is: nothing else is filed under that name.
     uint8_t head[8] = {0};
-    DWORD read = 0;
-    HANDLE handle = CreateFileA(part.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle != INVALID_HANDLE_VALUE) {
-      ReadFile(handle, head, sizeof(head), &read, nullptr);
-      CloseHandle(handle);
+    size_t read = 0;
+    if (FILE* in = std::fopen(part.c_str(), "rb")) {
+      read = std::fread(head, 1, sizeof(head), in);
+      std::fclose(in);
     }
     if (!received_image_ok(name, head, read)) failure = "not_a_clip";
   }
@@ -971,7 +877,7 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = receives_.find(id);
     if (found == receives_.end() || found->second.state != "receiving" || found->second.part != part) {
-      DeleteFileA(part.c_str());
+      fs::remove_file(part);
       return;
     }
     base = is_image(name) ? found->second.screenshots_dir : clips_dir;
@@ -981,9 +887,9 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
   }
   if (failure.empty()) {
     // Keep the sender provenance in the folder, including after a rename or restart.
-    const std::string folder = base + "\\" + kReceivedFolder;
-    CreateDirectoryA(base.c_str(), nullptr);
-    CreateDirectoryA(folder.c_str(), nullptr);
+    const std::string folder = base + fs::kSep + kReceivedFolder;
+    fs::make_dir(base);
+    fs::make_dir(folder);
     const size_t dot = name.find_last_of('.');
     // reserve_output_path never returns a name that is taken, and nothing here replaces a file. The
     // check and the move are two steps though: two friends sending the same name at once can reserve
@@ -994,17 +900,17 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
     for (int attempt = 0; attempt < 2 && target.empty(); ++attempt) {
       target = reserve_output_path(folder, stem, suffix);
       if (target.empty()) break;
-      if (!MoveFileExA(part.c_str(), target.c_str(), MOVEFILE_COPY_ALLOWED)) target.clear();
+      if (!fs::move_file(part, target, fs::Move::anywhere)) target.clear();
     }
     if (target.empty()) failure = "io";
   }
-  if (failure.empty() || !receive_retryable(failure)) DeleteFileA(part.c_str());  // a retryable part is kept for the resume
+  if (failure.empty() || !receive_retryable(failure)) fs::remove_file(part);  // a retryable part is kept for the resume
   std::unique_lock<std::mutex> lock(mutex_);
   const auto found = receives_.find(id);
   if (found == receives_.end() || found->second.state != "receiving" || found->second.part != part) {
     // Cancelled while the file was being moved: it is not kept.
-    if (!target.empty()) DeleteFileA(target.c_str());
-    DeleteFileA(part.c_str());
+    if (!target.empty()) fs::remove_file(target);
+    fs::remove_file(part);
     return;
   }
   {
@@ -1093,7 +999,7 @@ Json LinkService::state_json_locked() {
   state.set("receives", receives);
   // How long ago the last pass of the tick ran. A stalled receive with a stale number here means the
   // timer stopped, not the wire; a fresh one means the transfer itself is what stopped.
-  if (last_tick_ != 0) state.set("tick_age_ms", Json(static_cast<int64_t>(GetTickCount64() - last_tick_)));
+  if (last_tick_ != 0) state.set("tick_age_ms", Json(static_cast<int64_t>(uptime_ms() - last_tick_)));
   state.set("page_set", Json(!page_.empty()));
   return state;
 }
@@ -1176,7 +1082,7 @@ bool LinkService::share(const std::string& file, int minutes, Json& reply, std::
       // stopped or crashed helper leaves its endpoint behind and the link would go nowhere.
       if (link.file == file && link.expires > now_unix() &&
           link_window_matches(link.created, link.expires, static_cast<int64_t>(minutes) * 60) &&
-          link_reuse_allowed(ready_, process_ && WaitForSingleObject(static_cast<HANDLE>(process_), 0) == WAIT_TIMEOUT, endpoint_,
+          link_reuse_allowed(ready_, child_ && child_->running(), endpoint_,
                        online_)) {
         reply = Json::object();
         reply.set("id", Json(link.id));
@@ -1206,27 +1112,17 @@ bool LinkService::share(const std::string& file, int minutes, Json& reply, std::
     // every link.list, the panel's own, would wait with it) and before the helper is asked for, so nothing
     // slow sits between "the helper is ready" and "the link is served".
     if (make_poster) {
-      CreateDirectoryA((data_root_ + "\\incoming").c_str(), nullptr);
-      const std::string shot = data_root_ + "\\incoming\\link-" + link.id + ".jpg";
+      fs::make_dir(data_root_ + fs::kSep + "incoming");
+      const std::string shot = data_root_ + fs::kSep + "incoming" + fs::kSep + "link-" + link.id + ".jpg";
       std::string ignored;
       if (make_poster(file, shot, ignored)) {
-        HANDLE handle = CreateFileA(shot.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle != INVALID_HANDLE_VALUE) {
-          LARGE_INTEGER length{};
-          std::vector<uint8_t> bytes;
-          // 30000 bytes is 40000 base64 characters, which is where the helper cuts a poster: a larger one
-          // reached the receiver as the first three quarters of a JPEG.
-          if (GetFileSizeEx(handle, &length) && length.QuadPart > 0 && length.QuadPart <= 30000) {
-            bytes.resize(static_cast<size_t>(length.QuadPart));
-            DWORD read = 0;
-            if (ReadFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) && read == bytes.size()) {
-              link.poster = base64url_encode(bytes);
-            }
-          }
-          CloseHandle(handle);
+        // 30000 bytes is 40000 base64 characters, which is where the helper cuts a poster: a larger one
+        // reached the receiver as the first three quarters of a JPEG.
+        const std::string bytes = read_text(shot);
+        if (!bytes.empty() && bytes.size() <= 30000 && static_cast<int64_t>(bytes.size()) == file_size(shot)) {
+          link.poster = base64url_encode(std::vector<uint8_t>(bytes.begin(), bytes.end()));
         }
-        DeleteFileA(shot.c_str());
+        fs::remove_file(shot);
       }
     }
     if (!ensure_helper(error)) return false;
@@ -1286,7 +1182,7 @@ bool LinkService::stop(const std::string& id, std::string& error) {
     command.set("op", Json("unserve"));
     command.set("share", Json(id));
     // With no helper running nothing is being served, and the next one is only offered the links left.
-    const bool running = stdin_ != nullptr;
+    const bool running = child_ != nullptr;
     sent = !running || send_locked(command);
     save_locked();
   }
@@ -1309,7 +1205,7 @@ bool LinkService::open(const std::string& url, const std::string& clips_dir, con
     {
       std::lock_guard<std::mutex> lock(mutex_);
       Receive receive;
-      receive.id = "r" + std::to_string(GetTickCount64()) + "-" + std::to_string(++next_id_);
+      receive.id = "r" + std::to_string(uptime_ms()) + "-" + std::to_string(++next_id_);
       receive.state = "failed";
       receive.error = error;
       receives_[receive.id] = receive;
@@ -1376,13 +1272,13 @@ bool LinkService::open_link(const std::string& url, const std::string& clips_dir
   std::string id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    id = "r" + std::to_string(GetTickCount64()) + "-" + std::to_string(++next_id_);
-    const std::string incoming = data_root_ + "\\incoming";
-    CreateDirectoryA(incoming.c_str(), nullptr);
+    id = "r" + std::to_string(uptime_ms()) + "-" + std::to_string(++next_id_);
+    const std::string incoming = data_root_ + fs::kSep + "incoming";
+    fs::make_dir(incoming);
     Receive receive;
     receive.id = id;
     receive.state = "connecting";
-    receive.part = incoming + "\\" + id + ".part";
+    receive.part = incoming + fs::kSep + id + ".part";
     receive.clips_dir = clips_dir;
     receive.screenshots_dir = screenshots_dir;
     receive.url = url;
@@ -1406,7 +1302,7 @@ void LinkService::send_fetch_locked(Receive& receive) {
   // One part file for every attempt: a retry continues it when the sharer's file is unchanged (the tag),
   // and the helper starts it again when not. Events from an earlier attempt carry its helper id, which
   // no longer matches, so a late "done" from it is never filed.
-  if (receive.tag.empty()) DeleteFileA(receive.part.c_str());
+  if (receive.tag.empty()) fs::remove_file(receive.part);
   ++receive.attempt;
   receive.helper_id = receive.id + "-" + std::to_string(receive.attempt);
   Json command = Json::object();
@@ -1420,7 +1316,7 @@ void LinkService::send_fetch_locked(Receive& receive) {
   command.set("max_bytes", Json(kMaxBytes));
   command.set("auto_bytes", Json(receive.accepted ? kMaxBytes : kAskAbove));
   command.set("resume_tag", Json(receive.tag));
-  const uint64_t now = GetTickCount64();
+  const uint64_t now = uptime_ms();
   receive.progress = now;
   receive.retry_at = 0;
   receive.error.clear();
@@ -1445,8 +1341,8 @@ bool LinkService::answer(const std::string& id, bool accept, std::string& error)
     }
     receive.state = accept ? "receiving" : "cancelled";
     receive.accepted = accept;
-    receive.progress = GetTickCount64();
-    if (!accept) DeleteFileA(receive.part.c_str());
+    receive.progress = uptime_ms();
+    if (!accept) fs::remove_file(receive.part);
     Json command = Json::object();
     command.set("op", Json("answer"));
     command.set("id", Json(receive.helper_id));
@@ -1471,7 +1367,7 @@ bool LinkService::cancel(const std::string& id, std::string& error) {
       receive.state = "cancelled";
       receive.retry_at = 0;
       receive.url.clear();
-      DeleteFileA(receive.part.c_str());
+      fs::remove_file(receive.part);
       Json command = Json::object();
       command.set("op", Json("cancel"));
       command.set("id", Json(receive.helper_id));
@@ -1483,7 +1379,7 @@ bool LinkService::cancel(const std::string& id, std::string& error) {
 }
 
 void LinkService::tick() {
-  const uint64_t began = GetTickCount64();
+  const uint64_t began = uptime_ms();
   bool changed = false;
   bool stop = false;
   bool restart = false;
@@ -1504,11 +1400,9 @@ void LinkService::tick() {
     // drift apart by exactly that long. (A tick held up by a slow wait moves both and is not a sleep.)
     // The helper is told at once, so it looks for paths again instead of on its own next timer.
     std::lock_guard<std::mutex> lock(mutex_);
-    const uint64_t clock = GetTickCount64();
-    ULONGLONG unbiased = 0;
-    QueryUnbiasedInterruptTime(&unbiased);
-    const uint64_t awake = unbiased / 10000;  // 100 ns units to ms
-    if (last_tick_ != 0 && process_ != nullptr) {
+    const uint64_t clock = uptime_ms();
+    const uint64_t awake = awake_ms();
+    if (last_tick_ != 0 && child_) {
       const uint64_t slept = (clock - last_tick_) - std::min(clock - last_tick_, awake - last_awake_);
       if (slept > 10000) {
         BX_LOG_NOTE("sharing: the PC was asleep for %llu s; looking for the network again",
@@ -1545,7 +1439,7 @@ void LinkService::tick() {
     }
     if (changed) save_locked();
     // The watchdog: a receive that never connects, or one that stops arriving, is not left hanging.
-    const uint64_t clock = GetTickCount64();
+    const uint64_t clock = uptime_ms();
     for (auto& [id, receive] : receives_) {
       if (receive.state == "retrying") {
         if (receive.retry_at != 0 && clock >= receive.retry_at) retries.push_back(id);
@@ -1564,12 +1458,12 @@ void LinkService::tick() {
         busy = true;
       }
     }
-    stop = idle_.should_stop(busy, process_ != nullptr, clock);
+    stop = idle_.should_stop(busy, child_ != nullptr, clock);
     if (busy) {
       // Live links from before a restart (or after a crash): the helper comes back by itself to keep
       // serving them, at most once every ten seconds so a missing helper is not retried every tick,
       // and a receiver's retries still find it inside their own window.
-      if (!process_ && !links_.empty() && (last_start_ == 0 || clock - last_start_ > 10000)) {
+      if (!child_ && !links_.empty() && (last_start_ == 0 || clock - last_start_ > 10000)) {
         std::string ignored;
         start_helper_locked(ignored);
       }
@@ -1605,7 +1499,7 @@ void LinkService::tick() {
   if (changed) publish();
   // A pass that takes seconds is doing something no pass should: it is the only way a receive can sit
   // past its stall limit unnoticed, so it names itself here instead of being guessed at later.
-  const uint64_t took = GetTickCount64() - began;
+  const uint64_t took = uptime_ms() - began;
   if (took > 5000) BX_LOG_WARN("sharing: one pass of the link tick took %llu ms", static_cast<unsigned long long>(took));
 }
 

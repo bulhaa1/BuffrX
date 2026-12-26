@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include <windows.h>
 
 #include "../src/engine/audio_layout.h"
 #include "../src/shared/files.h"
@@ -48,9 +47,9 @@ void test_isolated_layout() {
   using namespace isolated_layout_test;
   std::printf("isolated audio layout\n");
 
-  const std::string root = temp_directory() + "\\isolated-layout";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  CreateDirectoryA(root.c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "isolated-layout";
+  fs::make_dir(temp_directory());
+  fs::make_dir(root);
 
   // A bound sidecar with an isolated stem round trips with its role and sources: track 1 is the
   // desktop/microphone mix, while the isolated programs are recorded beside it and not mixed into it.
@@ -62,7 +61,7 @@ void test_isolated_layout() {
       label(3, "microphone", "BuffrX Microphone", {"microphone"}),
       label(4, "isolated", "BuffrX Spotify", {"app:Spotify.exe"}),
   };
-  const std::string clip = root + "\\playable.mp4";
+  const std::string clip = root + fs::kSep + "playable.mp4";
   write_file_atomic(clip, "playback endpoint and isolated app bytes");
   check(write_audio_layout(clip, playable), "a layout with an isolated stem is written bound");
   const AudioLayout read = read_audio_layout(clip, 4);
@@ -87,7 +86,7 @@ void test_isolated_layout() {
   missing.tracks[2].role = "empty";
   missing.tracks[2].title = "BuffrX Track 3";
   missing.tracks[2].sources.clear();
-  const std::string missing_file = root + "\\missing-stem.mp4";
+  const std::string missing_file = root + fs::kSep + "missing-stem.mp4";
   write_file_atomic(missing_file, "missing microphone stem bytes");
   check(write_audio_layout(missing_file, missing), "an incomplete layout with an isolated stem is written");
   const AudioLayout incomplete = read_audio_layout(missing_file, 4);
@@ -103,7 +102,7 @@ void test_isolated_layout() {
       label(2, "desktop", "BuffrX Desktop", {"desktop"}),
       label(3, "application", "BuffrX Discord", {"app:Discord.exe"}),
   };
-  const std::string unrelated_file = root + "\\unrelated.mp4";
+  const std::string unrelated_file = root + fs::kSep + "unrelated.mp4";
   write_file_atomic(unrelated_file, "unrelated non-isolated stem bytes");
   check(write_audio_layout(unrelated_file, unrelated), "an unrelated non-isolated stem can be written");
   check(!read_audio_layout(unrelated_file, 3).complete,
@@ -117,7 +116,7 @@ void test_isolated_layout() {
       label(3, "desktop", "BuffrX Desktop", {"desktop"}),
       label(4, "isolated", "BuffrX Spotify", {"app:Spotify.exe"}),
   };
-  const std::string duplicate_file = root + "\\duplicate.mp4";
+  const std::string duplicate_file = root + fs::kSep + "duplicate.mp4";
   write_file_atomic(duplicate_file, "duplicate membership bytes");
   check(write_audio_layout(duplicate_file, duplicate), "a duplicated mix source can be written");
   check(!read_audio_layout(duplicate_file, 4).complete,
@@ -131,7 +130,7 @@ void test_isolated_layout() {
       label(1, "isolated", "BuffrX Spotify", {"app:Spotify.exe"}),
       label(2, "mix", "BuffrX Mix", {"desktop"}),
   };
-  const std::string isolated_first_file = root + "\\isolated-first.mp4";
+  const std::string isolated_first_file = root + fs::kSep + "isolated-first.mp4";
   write_file_atomic(isolated_first_file, "isolated before mix bytes");
   check(write_audio_layout(isolated_first_file, isolated_first), "an isolated-before-mix sidecar can be written");
   check(!read_audio_layout(isolated_first_file, 2).buffrx,
@@ -143,7 +142,7 @@ void test_isolated_layout() {
       label(1, "desktop", "BuffrX Desktop", {"desktop"}),
       label(2, "isolated", "BuffrX Spotify", {"app:Spotify.exe"}),
   };
-  const std::string isolated_without_mix_file = root + "\\isolated-without-mix.mp4";
+  const std::string isolated_without_mix_file = root + fs::kSep + "isolated-without-mix.mp4";
   write_file_atomic(isolated_without_mix_file, "isolated without mix bytes");
   check(write_audio_layout(isolated_without_mix_file, isolated_without_mix),
         "an isolated-without-mix sidecar can be written");
@@ -152,7 +151,7 @@ void test_isolated_layout() {
 
   AudioLayout empty_isolated = playable;
   empty_isolated.tracks[3].sources.clear();
-  const std::string empty_isolated_file = root + "\\empty-isolated.mp4";
+  const std::string empty_isolated_file = root + fs::kSep + "empty-isolated.mp4";
   write_file_atomic(empty_isolated_file, "empty isolated sources bytes");
   check(write_audio_layout(empty_isolated_file, empty_isolated), "an empty isolated stem can be written");
   check(!read_audio_layout(empty_isolated_file, 4).buffrx,
@@ -160,7 +159,7 @@ void test_isolated_layout() {
 
   AudioLayout overlapping_isolated = playable;
   overlapping_isolated.tracks[3].sources = {"app:Spotify.exe", "desktop"};
-  const std::string overlapping_isolated_file = root + "\\overlapping-isolated.mp4";
+  const std::string overlapping_isolated_file = root + fs::kSep + "overlapping-isolated.mp4";
   write_file_atomic(overlapping_isolated_file, "overlapping isolated mix source bytes");
   check(write_audio_layout(overlapping_isolated_file, overlapping_isolated),
         "an overlapping isolated stem can be written");
@@ -201,7 +200,7 @@ void test_isolated_layout() {
             !has_source(relabeled.layout.tracks[0].sources, "app:Music.exe") &&
             !has_source(relabeled.layout.tracks[0].sources, "join:track:4"),
         "a changed isolated program is excluded from the joined mix");
-  const std::string joined_file = root + "\\joined-isolated.mp4";
+  const std::string joined_file = root + fs::kSep + "joined-isolated.mp4";
   write_file_atomic(joined_file, "joined isolated layout bytes");
   check(write_audio_layout(joined_file, relabeled.layout), "the joined isolated layout is written bound");
   const AudioLayout joined_read = read_audio_layout(joined_file, 4);
@@ -242,7 +241,7 @@ void test_isolated_layout() {
       label(2, "microphone", "BuffrX Microphone", {"microphone"}),
       label(3, "desktop", "BuffrX Desktop", {"desktop"}),
   };
-  const std::string spare_file = root + "\\spare-mix.mp4";
+  const std::string spare_file = root + fs::kSep + "spare-mix.mp4";
   write_file_atomic(spare_file, "backup copy mix bytes");
   check(write_audio_layout(spare_file, spare_mix), "a mix made from the backup copy is written");
   const AudioLayout spare_read = read_audio_layout(spare_file, 3);
@@ -256,7 +255,7 @@ void test_isolated_layout() {
         "a level change rebuilds a backup-copy mix from its tracks");
   AudioLayout spare_only = spare_mix;
   spare_only.tracks[0].sources = {"spare"};
-  const std::string spare_only_file = root + "\\spare-only.mp4";
+  const std::string spare_only_file = root + fs::kSep + "spare-only.mp4";
   write_file_atomic(spare_only_file, "backup copy only bytes");
   check(write_audio_layout(spare_only_file, spare_only), "a mix naming only the backup copy is written");
   check(!read_audio_layout(spare_only_file, 3).complete, "a mix naming only the backup copy is not complete");
@@ -268,7 +267,7 @@ void test_isolated_layout() {
       LeakInterval{LeakKind::blocked, "Discord", 3000, 3500},
       LeakInterval{LeakKind::unavailable, "", 4000, 4200},
   };
-  const std::string leaked_file = root + "\\leaked.mp4";
+  const std::string leaked_file = root + fs::kSep + "leaked.mp4";
   write_file_atomic(leaked_file, "chunk with leak spans bytes");
   check(write_audio_layout_pending(leaked_file, leaked), "a pending layout with leak spans is written");
   check(bind_audio_layout(leaked_file), "the pending sidecar binds to the final bytes");
@@ -283,7 +282,7 @@ void test_isolated_layout() {
         "leak spans survive a pending write, bind and read");
 
   // A malformed leaks field is ignored and never makes the tracks an import.
-  const std::string bad_leaks_file = root + "\\bad-leaks.mp4";
+  const std::string bad_leaks_file = root + fs::kSep + "bad-leaks.mp4";
   write_file_atomic(bad_leaks_file, "chunk with malformed leaks bytes");
   check(write_audio_layout(bad_leaks_file, leaked), "a layout with leaks is written bound");
   std::string sidecar_text;

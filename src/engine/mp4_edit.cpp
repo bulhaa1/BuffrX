@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../shared/files.h"
+
 namespace bx {
 namespace {
 
@@ -256,7 +258,7 @@ struct FileBox {
 
 bool read_file_box(FILE* file, int64_t file_size, int64_t at, FileBox& box) {
   if (at < 0 || at + 8 > file_size) return false;
-  if (_fseeki64(file, at, SEEK_SET) != 0) return false;
+  if (file_seek(file, at, SEEK_SET) != 0) return false;
   uint8_t header[16] = {0};
   if (std::fread(header, 1, 8, file) != 8) return false;
   int64_t size = int64_t(read32(header));
@@ -281,11 +283,11 @@ MoovBox mp4_find_moov(const std::string& path) {
   MoovBox result;
   FILE* file = std::fopen(path.c_str(), "rb");
   if (!file) return result;
-  if (_fseeki64(file, 0, SEEK_END) != 0) {
+  if (file_seek(file, 0, SEEK_END) != 0) {
     std::fclose(file);
     return result;
   }
-  const int64_t file_size = _ftelli64(file);
+  const int64_t file_size = file_tell(file);
   int64_t at = 0;
   while (at + 8 <= file_size) {
     FileBox box;
@@ -398,7 +400,7 @@ bool mp4_head_trim(const std::string& path, double head_seconds, std::string& er
     return false;
   }
   std::vector<uint8_t> moov(static_cast<size_t>(index.size));
-  if (_fseeki64(file, index.begin, SEEK_SET) != 0 || std::fread(moov.data(), 1, moov.size(), file) != moov.size()) {
+  if (file_seek(file, index.begin, SEEK_SET) != 0 || std::fread(moov.data(), 1, moov.size(), file) != moov.size()) {
     std::fclose(file);
     error = "the file has no index to trim";
     return false;
@@ -412,9 +414,9 @@ bool mp4_head_trim(const std::string& path, double head_seconds, std::string& er
   }
 
   const int64_t end = index.begin + static_cast<int64_t>(trimmed.size());
-  const bool written = _fseeki64(file, index.begin, SEEK_SET) == 0 &&
+  const bool written = file_seek(file, index.begin, SEEK_SET) == 0 &&
                        std::fwrite(trimmed.data(), 1, trimmed.size(), file) == trimmed.size() &&
-                       std::fflush(file) == 0 && _chsize_s(_fileno(file), end) == 0;
+                       std::fflush(file) == 0 && file_truncate(file, end);
   std::fclose(file);
   if (!written) {
     error = "the trimmed index is larger than the file can hold";

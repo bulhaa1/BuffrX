@@ -1,0 +1,124 @@
+// Files and folders for the shared engine code: the few operations it needs, with one version per system
+// (src/platform/win/fs.cpp, src/platform/linux/fs.cpp). Paths are UTF-8. A path the engine builds uses kSep;
+// one it is given may hold either separator on Windows, and only `/` separates on Linux.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+#include <string>
+#include <vector>
+
+namespace bx::fs {
+
+#ifdef _WIN32
+inline constexpr char kSep = '\\';
+#else
+inline constexpr char kSep = '/';
+#endif
+
+// Why the last call on this thread failed: `last_error` is the system's own number, for a log line.
+unsigned long last_error();
+bool error_is_exists(unsigned long error);
+bool error_is_busy(unsigned long error);     // another program holds the file for a moment (Windows only)
+bool error_is_missing(unsigned long error);  // the file or its folder is not there
+
+bool exists(const std::string& path);
+bool is_dir(const std::string& path);
+bool make_dir(const std::string& path);    // one level; false when it is already there
+bool remove_file(const std::string& path);
+bool remove_dir(const std::string& path);  // an empty folder only
+
+enum class Move {
+  keep,      // refuses when `to` exists
+  replace,   // takes the place of `to`
+  anywhere,  // refuses when `to` exists, and copies when `to` is on another volume
+};
+bool move_file(const std::string& from, const std::string& to, Move how);
+bool copy_file(const std::string& from, const std::string& to, bool replace);
+
+struct Info {
+  bool dir = false;
+  bool link = false;  // a symlink or a junction
+  bool hidden = false;  // Windows' hidden or system attribute; false on Linux, where a leading dot says it
+  int64_t size = 0;
+  int64_t modified_ms = 0;  // since 1970, UTC
+};
+struct Entry : Info {
+  std::string name;
+};
+bool info(const std::string& path, Info& out);
+// The folder's entries without "." and "..", in the system's order. False when the folder cannot be read;
+// `out` then holds what was read before the failure.
+bool list(const std::string& directory, std::vector<Entry>& out);
+
+// The absolute path with `.` and `..` resolved, without asking the disk. Empty on failure.
+std::string full_path(const std::string& path);
+// What two spellings of one path share: Windows ignores case and the kind of separator, Linux neither.
+std::string path_key(const std::string& path);
+int64_t free_bytes(const std::string& path);  // what this user may still write there; 0 when unknown
+
+// The first and last `bytes` of a file, its size and its write time, all read from one open file. False when it changed
+// meanwhile. `modified_ticks` counts 100 ns from 1601 on both systems, so a value stored by one is right on the other.
+struct Ends {
+  uint64_t size = 0;
+  uint64_t modified_ticks = 0;
+  std::vector<uint8_t> head;
+  std::vector<uint8_t> tail;  // empty when the head already holds the whole file
+};
+bool read_ends(const std::string& path, size_t bytes, Ends& out);
+
+// Whether nobody holds the file open for writing. False when it is not there.
+bool writer_closed(const std::string& path);
+
+// Creates `path`, which must not exist, and removes it again: whether this folder really takes a file.
+// A file of a fixed size mapped into the process: the system owns the pages, so what is written there reaches the disk even when the
+// process is killed. What the file held is kept, up to that size.
+class MappedFile {
+public:
+  MappedFile() = default;
+  ~MappedFile() { close(); }
+  MappedFile(const MappedFile&) = delete;
+  MappedFile& operator=(const MappedFile&) = delete;
+  bool open(const std::string& path, size_t bytes);
+  char* data() const { return view_; }
+  void close();
+
+private:
+  char* view_ = nullptr;
+#ifdef _WIN32
+  void* file_ = nullptr;
+  void* mapping_ = nullptr;
+#else
+  size_t bytes_ = 0;
+#endif
+};
+
+bool probe_write(const std::string& path);
+// Moves a file to the person's Recycle Bin or Trash. False, with the reason in the log, when that is not possible; the file is
+// then still where it was, never deleted.
+bool trash_file(const std::string& path);
+// A path's length the way the system's own limit counts it: UTF-16 units on Windows, bytes on Linux.
+size_t path_length(const std::string& path);
+
+// Makes every missing level of `path`. True when the folder is there afterwards.
+bool make_dirs(const std::string& path);
+
+std::string executable_dir();
+bool videos_dir(std::string& out);      // the person's Videos folder
+bool app_data_root(std::string& out);   // where BuffrX keeps its settings, index and logs; not created here
+
+}  // namespace bx::fs
+
+namespace bx {
+
+void sleep_ms(unsigned milliseconds);
+uint32_t process_id();
+std::tm local_now();
+std::tm local_tm(std::time_t when);
+std::string time_of_day_text(const std::tm& at);  // hours and minutes in this person's own format: "12:46 PM", "12:46"
+bool random_bytes(void* out, size_t size);
+uint64_t uptime_ms();  // a steady clock: GetTickCount64 on Windows, CLOCK_BOOTTIME on Linux; both count time asleep
+uint64_t awake_ms();   // the same without the time asleep: the difference between the two is a sleep
+
+}  // namespace bx

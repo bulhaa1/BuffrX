@@ -6,10 +6,11 @@
 // still happening ("the engine lock is held by game.state for 41 s").
 #pragma once
 
-#include <windows.h>
-
+#include <cstdint>
 #include <mutex>
 #include <string>
+
+#include "../shared/fs.h"
 
 namespace bx {
 
@@ -18,7 +19,7 @@ public:
   void hold(const std::string& what) {
     std::lock_guard<std::mutex> lock(mutex_);
     holder_ = what;
-    since_ = GetTickCount();
+    since_ = static_cast<uint32_t>(uptime_ms());
   }
   void release() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -29,7 +30,7 @@ public:
   std::string describe() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (holder_.empty()) return "free";
-    return holder_ + " for " + std::to_string(GetTickCount() - since_) + " ms";
+    return holder_ + " for " + std::to_string(static_cast<uint32_t>(uptime_ms()) - since_) + " ms";
   }
 
   // Marks the lock held by `what` for as long as the scope lasts.

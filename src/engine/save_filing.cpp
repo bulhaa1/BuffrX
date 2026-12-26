@@ -2,10 +2,10 @@
 
 #include <algorithm>
 
+#include "../shared/files.h"
 #include "../shared/log.h"
 #include "library.h"
 #include "media_math.h"
-#include "platform.h"
 
 namespace bx {
 
@@ -13,8 +13,8 @@ SaveFiling file_saved_clip(const std::string& saved_path, int seconds, bool whol
                            const std::string& folder, const std::string& stem, const SaveFilingMedia& media) {
   SaveFiling result;
   std::string path = saved_path;
-  // Windows paths from here on: the file is ours now, not libobs's.
-  std::replace(path.begin(), path.end(), '/', '\\');
+  // The system's own separator from here on: the file is ours now, not libobs's.
+  path = native_path(path);
   const MediaInfo info = media.probe(path);
   result.video_kbps = info.video_kbps;
   result.audio_streams = info.audio_stream_count;
@@ -29,11 +29,11 @@ SaveFiling file_saved_clip(const std::string& saved_path, int seconds, bool whol
     const std::string trimmed = path + ".trim" + path.substr(path.find_last_of('.'));
     std::string trim_error;
     if (media.trim(path, trimmed, start, static_cast<double>(seconds) + 1.0, trim_error) &&
-        MoveFileExA(trimmed.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        fs::move_file(trimmed, path, fs::Move::replace)) {
       result.trimmed = true;
       BX_LOG_INFO("clip trimmed to its last %d s (ring held %.1f s)", seconds, info.duration_seconds);
     } else {
-      DeleteFileA(trimmed.c_str());
+      fs::remove_file(trimmed);
       BX_LOG_WARN("clip kept at its full %.1f s: the trim failed (%s)", info.duration_seconds, trim_error.c_str());
     }
   }
@@ -43,10 +43,9 @@ SaveFiling file_saved_clip(const std::string& saved_path, int seconds, bool whol
     BX_LOG_ERROR("clip saved but did not verify (%s): %s", check.reason.c_str(), path.c_str());
     // A file with nothing in it (the muxer died before its first byte) is not footage to keep: left where it
     // was, the library listed it as a clip that cannot play. Anything with bytes stays, it is the person's.
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data) && data.nFileSizeHigh == 0 &&
-        data.nFileSizeLow == 0) {
-      DeleteFileA(path.c_str());
+    fs::Info data;
+    if (fs::info(path, data) && data.size == 0) {
+      fs::remove_file(path);
     }
     result.path = path;
     result.error = "the saved clip did not verify: " + check.reason;
@@ -55,16 +54,16 @@ SaveFiling file_saved_clip(const std::string& saved_path, int seconds, bool whol
   // Filed under the game it came from: <clips>\<folder>\Replay <time>.<ext>. A failed move keeps the
   // clip where OBS wrote it (still in the library, at the root) rather than losing it.
   if (!folder.empty() && !stem.empty()) {
-    const size_t slash = path.find_last_of('\\');
+    const size_t slash = path.find_last_of(fs::kSep);
     const std::string root = slash == std::string::npos ? std::string() : path.substr(0, slash);
     const size_t dot = path.find_last_of('.');
     const std::string extension = dot == std::string::npos ? std::string() : path.substr(dot);
-    const std::string target = reserve_output_path(root + "\\" + folder, stem, extension);
-    if (MoveFileExA(path.c_str(), target.c_str(), MOVEFILE_COPY_ALLOWED)) {
+    const std::string target = reserve_output_path(root + fs::kSep + folder, stem, extension);
+    if (fs::move_file(path, target, fs::Move::anywhere)) {
       path = target;
       result.filed = true;
     } else {
-      BX_LOG_WARN("clip left at %s: could not move it to %s (%lu)", path.c_str(), target.c_str(), GetLastError());
+      BX_LOG_WARN("clip left at %s: could not move it to %s (%lu)", path.c_str(), target.c_str(), fs::last_error());
     }
   }
   result.path = path;

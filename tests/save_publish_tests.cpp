@@ -17,8 +17,11 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
+#include "test_support.h"
 #include "../src/engine/library.h"
 #include "../src/engine/media.h"
 #include "../src/engine/save_publish.h"
@@ -52,7 +55,7 @@ std::string read_file(const std::string& path) {
   return bytes;
 }
 
-bool exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+bool exists(const std::string& path) { return fs::exists(path); }
 
 // The name reserve_output_path would hand out for one attempt: the configured stem, then " (n)" for a name that
 // is already on disk. It is the caller's own counter step, exactly as commands.cpp's claim loop does it.
@@ -62,21 +65,18 @@ std::string free_name(const std::string& directory, const std::string& stem, con
 
 // A rename that never replaces, exactly the call the engine makes.
 bool move_no_replace(const std::string& from, const std::string& to, unsigned long* error) {
-  if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
-  if (error) *error = GetLastError();
+  if (fs::move_file(from, to, fs::Move::keep)) return true;
+  if (error) *error = static_cast<unsigned long>(fs::last_error());
   return false;
 }
 
 // A file created only when nothing holds the name, exactly the call the engine makes: the creation is the claim.
 bool create_new_file(const std::string& path) {
-  HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return false;
-  CloseHandle(file);
-  return true;
+  FILE* file = std::fopen(path.c_str(), "wbx");
+  return file && std::fclose(file) == 0;
 }
 
-void remove_file(const std::string& path) { DeleteFileA(path.c_str()); }
+void remove_file(const std::string& path) { fs::remove_file(path); }
 
 // The whole set one staged copy owns, as commands.cpp asks for it: the copy first, then the two sidecars a join
 // child writes beside it. media.h names the sidecars, so the test and the engine cannot drift apart.
@@ -94,26 +94,13 @@ struct TempFolder {
   bool ok = false;
 
   TempFolder() {
-    char base[MAX_PATH] = {};
-    const DWORD got = GetTempPathA(MAX_PATH, base);
-    if (got == 0 || got >= MAX_PATH) return;
-    folder = std::string(base) + "buffrx-save-publish-" + std::to_string(GetCurrentProcessId()) + "-" +
-             std::to_string(GetTickCount64());
-    ok = CreateDirectoryA(folder.c_str(), nullptr) != 0 || GetLastError() == ERROR_ALREADY_EXISTS;
+    folder = temp_folder() + "buffrx-save-publish-" + std::to_string(process_id()) + "-" +
+             std::to_string(uptime_ms());
+    ok = fs::make_dir(folder) || fs::error_is_exists(fs::last_error());
   }
 
   ~TempFolder() {
-    if (folder.empty()) return;
-    WIN32_FIND_DATAA entry{};
-    HANDLE find = FindFirstFileA((folder + "\\*").c_str(), &entry);
-    if (find != INVALID_HANDLE_VALUE) {
-      do {
-        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        DeleteFileA((folder + "\\" + entry.cFileName).c_str());
-      } while (FindNextFileA(find, &entry));
-      FindClose(find);
-    }
-    RemoveDirectoryA(folder.c_str());
+    if (!folder.empty()) remove_folder_tree(folder);
   }
 };
 
@@ -142,14 +129,14 @@ void test_competing_final_creator() {
   expect(staged.size() > 4 && staged.compare(staged.size() - 4, 4, ".mp4") == 0, "a staged copy keeps the container extension");
   expect(write_file(staged, "STAGED-FOOTAGE"), "the staged copy is written");
   // The replay saver (or any other program) takes the name this save would have published under.
-  const std::string taken = temp.folder + "\\Clip.mp4";
+  const std::string taken = temp.folder + fs::kSep + "Clip.mp4";
   expect(write_file(taken, "OTHER-WRITERS-CLIP"), "the competing clip is written");
 
   NameClaim claim{"Clip"};
   const bx::SavePublishResult published = bx::publish_staged_clip(
       staged, [&] { return claim.next(temp.folder, ".mp4"); }, move_no_replace);
 
-  expect(published.path == temp.folder + "\\Clip (1).mp4", "the copy is published under the next configured name");
+  expect(published.path == temp.folder + fs::kSep + "Clip (1).mp4", "the copy is published under the next configured name");
   expect(read_file(taken) == "OTHER-WRITERS-CLIP", "the competing clip keeps every byte");
   expect(read_file(published.path) == "STAGED-FOOTAGE", "the published clip is the staged footage");
   expect(!exists(staged), "the staged copy is gone once it is published");
@@ -164,7 +151,7 @@ void test_keeps_foreign_part() {
     return;
   }
   // The name attempt 1 would take, held by a part an earlier crash left.
-  const std::string foreign = temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 1) + ".mp4";
+  const std::string foreign = temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 1) + ".mp4";
   expect(write_file(foreign, "EARLIER-PART"), "the earlier part is written");
 
   const std::string staged = bx::reserve_output_path(temp.folder, bx::save_staging_stem("Clip", 4242, 1), ".mp4");
@@ -175,7 +162,7 @@ void test_keeps_foreign_part() {
   const bx::SavePublishResult published = bx::publish_staged_clip(
       staged, [&] { return claim.next(temp.folder, ".mp4"); }, move_no_replace);
 
-  expect(published.path == temp.folder + "\\Clip.mp4", "the copy is published under the free configured name");
+  expect(published.path == temp.folder + fs::kSep + "Clip.mp4", "the copy is published under the free configured name");
   expect(read_file(published.path) == "THIS-SAVES-FOOTAGE", "the published clip is this save's footage");
   expect(exists(foreign) && read_file(foreign) == "EARLIER-PART", "the earlier part is never deleted or opened over");
 }
@@ -195,14 +182,14 @@ void test_failed_publication_keeps_staged() {
   const bx::SavePublishResult published = bx::publish_staged_clip(
       staged, [&] { return claim.next(temp.folder, ".mp4"); },
       [](const std::string&, const std::string&, unsigned long* error) {
-        if (error) *error = ERROR_ACCESS_DENIED;
+        if (error) *error = 5;
         return false;
       });
 
   expect(published.path.empty(), "a refused publication has no name");
-  expect(published.error == ERROR_ACCESS_DENIED, "the refusal's own error is reported");
+  expect(published.error == 5, "the refusal's own error is reported");
   expect(exists(staged) && read_file(staged) == "VERIFIED-FOOTAGE", "the verified footage is kept, not deleted");
-  expect(!exists(temp.folder + "\\Clip.mp4"), "no empty clip is left under the configured name");
+  expect(!exists(temp.folder + fs::kSep + "Clip.mp4"), "no empty clip is left under the configured name");
 }
 
 // Running out of names is the same failure: every name offered is another writer's, and the copy still has its bytes.
@@ -212,17 +199,17 @@ void test_every_name_taken() {
     expect(false, "the test folder is created");
     return;
   }
-  expect(write_file(temp.folder + "\\Clip.mp4", "TAKEN"), "the competing clip is written");
+  expect(write_file(temp.folder + fs::kSep + "Clip.mp4", "TAKEN"), "the competing clip is written");
   const std::string staged = bx::reserve_output_path(temp.folder, bx::save_staging_stem("Clip", 4242, 4), ".mp4");
   expect(write_file(staged, "FOOTAGE"), "the staged copy is written");
 
   const bx::SavePublishResult published = bx::publish_staged_clip(
-      staged, [&] { return temp.folder + "\\Clip.mp4"; },  // the one name every attempt is refused on
+      staged, [&] { return temp.folder + fs::kSep + "Clip.mp4"; },  // the one name every attempt is refused on
       move_no_replace, 4);
 
   expect(published.path.empty(), "no name is published when every attempt is refused");
   expect(exists(staged) && read_file(staged) == "FOOTAGE", "the copy keeps its bytes when no name is free");
-  expect(read_file(temp.folder + "\\Clip.mp4") == "TAKEN", "no competing clip is replaced");
+  expect(read_file(temp.folder + fs::kSep + "Clip.mp4") == "TAKEN", "no competing clip is replaced");
 }
 
 // A staged name another writer's part already holds is not this save's: the creation refuses it, that part keeps its
@@ -233,9 +220,9 @@ void test_foreign_staged_copy_refused() {
     expect(false, "the test folder is created");
     return;
   }
-  const std::string foreign = temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 20) + ".mp4";
+  const std::string foreign = temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 20) + ".mp4";
   expect(write_file(foreign, "OTHER-WRITERS-PART"), "the other writer's part is written");
-  const std::string mine = temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 21) + ".mp4";
+  const std::string mine = temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 21) + ".mp4";
 
   int asked = 0;
   const std::string staged = bx::claim_staging_path(
@@ -256,8 +243,8 @@ void test_staging_race_between_choice_and_create() {
     expect(false, "the test folder is created");
     return;
   }
-  const std::string raced = temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 22) + ".mp4";
-  const std::string mine = temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 23) + ".mp4";
+  const std::string raced = temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 22) + ".mp4";
+  const std::string mine = temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 23) + ".mp4";
 
   int attempt = 0;
   const std::string staged = bx::claim_staging_path(
@@ -281,10 +268,10 @@ void test_foreign_sidecar_refused() {
     expect(false, "the test folder is created");
     return;
   }
-  const std::string first = temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 24) + ".mp4";
+  const std::string first = temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 24) + ".mp4";
   const std::string foreign_sidecar = bx::media_join_result_path(first);
   expect(write_file(foreign_sidecar, "EARLIER-OUTCOME"), "a sidecar an earlier writer left is written");
-  const std::string mine = temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 25) + ".mp4";
+  const std::string mine = temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 25) + ".mp4";
 
   int asked = 0;
   const std::string staged = bx::claim_staging_path(
@@ -305,7 +292,7 @@ void test_staging_names_exhausted() {
   }
   std::vector<std::string> taken;
   for (int index = 0; index < 3; ++index) {
-    const std::string copy = temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 30u + static_cast<unsigned>(index)) + ".mp4";
+    const std::string copy = temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 30u + static_cast<unsigned>(index)) + ".mp4";
     expect(write_file(copy, "TAKEN-" + std::to_string(index)), "a candidate name is another writer's file");
     taken.push_back(copy);
   }
@@ -388,13 +375,13 @@ void test_range_export_publication() {
   int asked = 0;
   const std::string staged = bx::claim_staging_path(
       [&] {
-        return staging_set(temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 40u + static_cast<unsigned>(asked++)),
+        return staging_set(temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 40u + static_cast<unsigned>(asked++)),
                            /*join_sidecars=*/false);
       },
       create_new_file, remove_file);
   expect(!staged.empty(), "the export owns a staged name");
   expect(write_file(staged, "EXPORTED-FOOTAGE"), "the export writes and verifies its staged copy");
-  const std::string taken = temp.folder + "\\Clip.mp4";
+  const std::string taken = temp.folder + fs::kSep + "Clip.mp4";
   expect(write_file(taken, "REPLAY-SAVE"), "another writer takes the configured name first");
 
   std::set<std::string> in_flight;
@@ -412,7 +399,7 @@ void test_range_export_publication() {
       },
       move_no_replace);
 
-  expect(published.path == temp.folder + "\\Clip (1).mp4", "the export publishes under the next configured name");
+  expect(published.path == temp.folder + fs::kSep + "Clip (1).mp4", "the export publishes under the next configured name");
   expect(read_file(published.path) == "EXPORTED-FOOTAGE", "the published clip is the export's verified footage");
   expect(read_file(taken) == "REPLAY-SAVE", "the writer that took the configured name keeps every byte");
   expect(!exists(staged), "the staged copy is gone once it is published");
@@ -426,7 +413,7 @@ void test_exhausted_publication_keeps_staged() {
     return;
   }
   const std::string staged = bx::claim_staging_path(
-      [&] { return staging_set(temp.folder + "\\" + bx::save_staging_stem("Clip", 4242, 50), false); },
+      [&] { return staging_set(temp.folder + fs::kSep + bx::save_staging_stem("Clip", 4242, 50), false); },
       create_new_file, remove_file);
   expect(!staged.empty() && write_file(staged, "VERIFIED-FOOTAGE"), "the export's staged copy is written");
 

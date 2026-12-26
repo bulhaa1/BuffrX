@@ -1,7 +1,5 @@
 #include "audio_layout.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -20,11 +18,7 @@ constexpr size_t kMaxSidecarBytes = 64 * 1024;
 constexpr size_t kMaxTracks = 16;
 constexpr size_t kMaxSources = 16;
 constexpr size_t kMaxText = 120;
-constexpr DWORD kIdentityBytes = 16 * 1024;
-
-uint64_t filetime_ticks(const FILETIME& time) {
-  return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | static_cast<uint64_t>(time.dwLowDateTime);
-}
+constexpr size_t kIdentityBytes = 16 * 1024;
 
 uint64_t fnv1a(const uint8_t* data, size_t count) {
   uint64_t hash = 1469598103934665603ull;
@@ -33,15 +27,6 @@ uint64_t fnv1a(const uint8_t* data, size_t count) {
     hash *= 1099511628211ull;
   }
   return hash;
-}
-
-// One read at one offset, from an already open handle.
-bool read_at(HANDLE file, uint64_t offset, uint8_t* buffer, DWORD count) {
-  LARGE_INTEGER at{};
-  at.QuadPart = static_cast<LONGLONG>(offset);
-  if (!SetFilePointerEx(file, at, nullptr, FILE_BEGIN)) return false;
-  DWORD read = 0;
-  return ReadFile(file, buffer, count, &read, nullptr) != 0 && read == count;
 }
 
 std::string hex64(uint64_t value) {
@@ -172,7 +157,7 @@ bool declares_buffrx(const Json& json) {
 // True when a file exists at the sidecar name and this product did not write it. Such a file is never
 // opened over or deleted.
 bool foreign_sidecar(const std::string& sidecar, bool& exists) {
-  exists = GetFileAttributesA(sidecar.c_str()) != INVALID_FILE_ATTRIBUTES;
+  exists = fs::exists(sidecar);
   if (!exists) return false;
   std::string text;
   Json json;
@@ -315,36 +300,12 @@ bool write_layout(const std::string& media_path, const AudioLayout& layout, bool
 
 bool media_identity(const std::string& path, MediaIdentity& identity) {
   identity = MediaIdentity{};
-  if (path.empty()) return false;
-  HANDLE file = CreateFileW(wide_path(path).c_str(), GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return false;
-  BY_HANDLE_FILE_INFORMATION before{};
-  if (!GetFileInformationByHandle(file, &before)) {
-    CloseHandle(file);
-    return false;
-  }
-  const uint64_t size = (static_cast<uint64_t>(before.nFileSizeHigh) << 32) | static_cast<uint64_t>(before.nFileSizeLow);
-  const uint64_t mtime = filetime_ticks(before.ftLastWriteTime);
-  const DWORD head_len = static_cast<DWORD>(std::min<uint64_t>(size, kIdentityBytes));
-  const DWORD tail_len =
-      size > kIdentityBytes ? static_cast<DWORD>(std::min<uint64_t>(size - kIdentityBytes, kIdentityBytes)) : 0;
-  std::vector<uint8_t> head(head_len);
-  std::vector<uint8_t> tail(tail_len);
-  const bool read = (head_len == 0 || read_at(file, 0, head.data(), head_len)) &&
-                    (tail_len == 0 || read_at(file, size - tail_len, tail.data(), tail_len));
-  BY_HANDLE_FILE_INFORMATION after{};
-  const bool stable = GetFileInformationByHandle(file, &after) &&
-                      size == ((static_cast<uint64_t>(after.nFileSizeHigh) << 32) |
-                               static_cast<uint64_t>(after.nFileSizeLow)) &&
-                      mtime == filetime_ticks(after.ftLastWriteTime);
-  CloseHandle(file);
-  if (!read || !stable) return false;
-  identity.size = static_cast<int64_t>(size);
-  identity.mtime = static_cast<int64_t>(mtime);
-  identity.head = fnv1a(head.data(), head.size());
-  identity.tail = fnv1a(tail.data(), tail.size());
+  fs::Ends ends;
+  if (path.empty() || !fs::read_ends(path, kIdentityBytes, ends)) return false;
+  identity.size = static_cast<int64_t>(ends.size);
+  identity.mtime = static_cast<int64_t>(ends.modified_ticks);
+  identity.head = fnv1a(ends.head.data(), ends.head.size());
+  identity.tail = fnv1a(ends.tail.data(), ends.tail.size());
   identity.valid = true;
   return true;
 }
@@ -439,7 +400,7 @@ bool bind_audio_layout(const std::string& media_path) {
   std::string text;
   if (!read_text(sidecar, text)) {
     // No sidecar is not a failure: a single-track recording never had one.
-    return GetFileAttributesA(sidecar.c_str()) == INVALID_FILE_ATTRIBUTES;
+    return !fs::exists(sidecar);
   }
   Json json;
   std::string parse_error;
@@ -475,7 +436,7 @@ void remove_audio_layout(const std::string& media_path) {
   Json json;
   std::string parse_error;
   if (!Json::parse(text, json, parse_error) || !declares_buffrx(json)) return;
-  DeleteFileA(sidecar.c_str());
+  fs::remove_file(sidecar);
 }
 
 bool same_audio_layout(const AudioLayout& left, const AudioLayout& right) {

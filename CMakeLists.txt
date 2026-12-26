@@ -49,6 +49,18 @@ set(BUFFRX_SHARED_SOURCES
   src/shared/log.h
   src/shared/pipe.h
 )
+# What the shared code asks of the system, once per system: files and clocks, web requests, hashes, child processes, window lists.
+# src/engine keeps the rules, src/platform/<system> the calls.
+set(BUFFRX_PLATFORM_UNITS fs capture_enum gpu child_process process_tuning processes ring_disk sha256 update_http update_installer)
+if(WIN32)
+  list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/win/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
+  list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
+  list(APPEND BUFFRX_PLATFORM_SOURCES src/engine/platform.cpp)
+else()
+  list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
+  list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
+  list(APPEND BUFFRX_PLATFORM_SOURCES src/platform/linux/platform.cpp)
+endif()
 
 # ---------------------------------------------------------------- interface library
 if(NOT BUFFRX_TESTS_ONLY)
@@ -89,6 +101,7 @@ add_executable(buffrx-engine
   src/engine/encoder_settings.cpp
   src/engine/file_final.cpp
   src/engine/gamepad.cpp
+  src/engine/hotkey_chord.cpp
   src/engine/gamepad_poll.cpp
   src/engine/gpu.cpp
   src/engine/library.cpp
@@ -121,7 +134,6 @@ add_executable(buffrx-engine
   src/engine/crash_log.cpp
   src/engine/libobs_guard.cpp
   src/engine/hook_files.cpp
-  src/engine/platform.cpp
   src/engine/screenshot.cpp
   src/engine/session_store.cpp
   src/engine/share.cpp
@@ -135,6 +147,7 @@ add_executable(buffrx-engine
   src/engine/update_apply.cpp
   src/engine/discord_webhook.cpp
   src/engine/toast.cpp
+  src/engine/notice.cpp
   src/engine/game_watch.cpp
   src/engine/process_tuning.cpp
   src/engine/sleep_patch.cpp
@@ -143,7 +156,6 @@ add_executable(buffrx-engine
   src/engine/obs_host_controller.cpp
   src/engine/obs_host_compat.cpp
   src/engine/compat_selftest.cpp
-  src/engine/ring_disk.cpp
   src/engine/performance.cpp
   src/engine/video_probe.cpp
   src/engine/ui/ui_bridge.cpp
@@ -162,6 +174,7 @@ add_executable(buffrx-engine
   src/engine/ui/ui_theme.cpp
   src/engine/ui/ui_tray.cpp
   src/engine/ui/ui_widgets.cpp
+  ${BUFFRX_PLATFORM_SOURCES}
   ${BUFFRX_SHARED_SOURCES}
 )
 
@@ -217,6 +230,7 @@ set(BUFFRX_TEST_SOURCES
   src/engine/encoder_settings.cpp
   src/engine/file_final.cpp
   src/engine/gamepad.cpp
+  src/engine/hotkey_chord.cpp
   src/engine/gpu.cpp
   src/engine/library.cpp
   src/engine/library_layout.cpp
@@ -227,22 +241,20 @@ set(BUFFRX_TEST_SOURCES
   src/engine/export_job_json.cpp
   src/engine/stitch_plan.cpp
   src/engine/mp4_edit.cpp
-  src/engine/platform.cpp
-  src/engine/rec_mark.cpp
   src/engine/session_store.cpp
   src/engine/share_math.cpp
   src/engine/link.cpp
   src/engine/link_math.cpp
   src/engine/short_link.cpp
-  src/engine/toast.cpp
+  src/engine/notice.cpp
   src/engine/game_watch.cpp
   src/engine/process_tuning.cpp
-  src/engine/ring_disk.cpp
   src/engine/performance.cpp
   src/engine/update_feed.cpp
   src/engine/update_download.cpp
   src/engine/update_pending.cpp
   src/engine/update_apply.cpp
+  tests/test_support.cpp
   tests/link_secret_tests.cpp
   tests/ring_save_tests.cpp
   tests/save_publish_tests.cpp
@@ -250,14 +262,21 @@ set(BUFFRX_TEST_SOURCES
   tests/audio_source_tests.cpp
   tests/audio_watch_tests.cpp
   tests/audio_auto_tests.cpp
+  ${BUFFRX_PLATFORM_SOURCES}
   ${BUFFRX_SHARED_SOURCES}
 )
-if(WIN32)
-add_executable(buffrx-tests tests/engine_tests.cpp src/engine/clean_restart.cpp src/engine/crash_log.cpp ${BUFFRX_TEST_SOURCES})
+add_executable(buffrx-tests tests/engine_tests.cpp ${BUFFRX_TEST_SOURCES})
 target_include_directories(buffrx-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 # The tests read ui/src/themes.css to hold the editor page to the engine's theme table.
 target_compile_definitions(buffrx-tests PRIVATE BUFFRX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" BUFFRX_TEST_HOOKS)
-target_link_libraries(buffrx-tests PRIVATE user32 gdi32 shell32 advapi32 ole32 comdlg32 wtsapi32 dxgi d2d1 dwrite winmm crypt32 bcrypt winhttp)
+if(WIN32)
+  target_sources(buffrx-tests PRIVATE src/engine/clean_restart.cpp src/engine/crash_log.cpp)
+  target_link_libraries(buffrx-tests PRIVATE user32 gdi32 shell32 advapi32 ole32 comdlg32 wtsapi32 dxgi d2d1 dwrite winmm crypt32 bcrypt winhttp)
+else()
+  find_package(Threads REQUIRED)
+  find_package(CURL REQUIRED)
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  target_link_libraries(buffrx-tests PRIVATE CURL::libcurl OpenSSL::Crypto Threads::Threads)
 endif()
 
 # The display-replan decisions run without libobs, a GPU or a window.
@@ -340,10 +359,7 @@ target_link_libraries(buffrx-hdr-thumbnail-tests PRIVATE avutil swscale)
 endif()
 
 enable_testing()
-set(BUFFRX_CHECKS buffrx-display-tests buffrx-multi-monitor-tests buffrx-ui-present-tests buffrx-canvas-tests)
-if(WIN32)
-  list(APPEND BUFFRX_CHECKS buffrx-tests)
-endif()
+set(BUFFRX_CHECKS buffrx-tests buffrx-display-tests buffrx-multi-monitor-tests buffrx-ui-present-tests buffrx-canvas-tests)
 foreach(check IN LISTS BUFFRX_CHECKS)
   add_test(NAME ${check} COMMAND ${check})
   set_tests_properties(${check} PROPERTIES TIMEOUT 180)

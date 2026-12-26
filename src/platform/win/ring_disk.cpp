@@ -1,9 +1,9 @@
-#include "ring_disk.h"
+#include "../../engine/ring_disk.h"
 
 #include <windows.h>
 
-#include "../shared/files.h"
-#include "../shared/log.h"
+#include "../../shared/files.h"
+#include "../../shared/log.h"
 
 namespace bx {
 

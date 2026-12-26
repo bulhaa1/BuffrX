@@ -30,17 +30,6 @@ UINT monitor_dpi(HMONITOR monitor) {
 
 }  // namespace
 
-// The dot's alpha at a distance from the middle: solid in the core, gone at the rim.
-double dot_falloff(double distance, double core, double radius) {
-  if (distance <= core) return 1.0;
-  const double edge = (distance - core) / (radius - core);
-  if (edge >= 1.0) return 0.0;
-  const double soft = 1.0 - edge;
-  return soft * soft;
-}
-
-bool recording_dot_visible(bool manual_active) { return manual_active; }
-
 RecMark::~RecMark() { destroy(); }
 
 bool RecMark::create() {

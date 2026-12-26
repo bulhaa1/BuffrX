@@ -1,4 +1,4 @@
-// Win32 window enumeration for the capture pickers and the persisted-target check.
+// Window enumeration for the capture pickers and the persisted-target check.
 //
 // This replaces what used to be done by creating a temporary libobs capture source and reading its
 // property list — the path that crashed inside win-capture.dll. Pure Win32, no libobs, so it is
@@ -24,9 +24,17 @@ struct WindowInfo {
   bool included_windowed = false;  // admitted by the Games only windowed-game rules
 };
 
+struct WindowIdentity {
+  std::string title;
+  std::string window_class;
+  std::string exe;
+};
+
 std::string encode_window_part(const std::string& part);
 std::string decode_window_part(const std::string& value);
 std::string make_window_id(const std::string& title, const std::string& window_class, const std::string& exe);
+// Splits a configured id into its three decoded parts. False for an empty one.
+bool split_window_key(const std::string& key, WindowIdentity& out);
 
 // Top-level windows the user could pick from: visible, not a tool or child window, with a title. A
 // minimised window is listed (it is still one of the user's open apps) and marked as such. Includes

@@ -1,7 +1,5 @@
 #include "update_pending.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -14,23 +12,9 @@
 namespace bx {
 namespace {
 
-std::string lower(std::string text) {
-  for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return text;
-}
-
-// Windows' own resolved path, lower-cased for a comparison that does not care about the casing a person typed.
-// An empty string means it could not be resolved, which the containment check treats as refused.
-std::string full_path(const std::string& path) {
-  if (path.empty()) return {};
-  const DWORD needed = GetFullPathNameA(path.c_str(), 0, nullptr, nullptr);
-  if (needed == 0) return {};
-  std::string buffer(needed, '\0');
-  const DWORD length = GetFullPathNameA(path.c_str(), needed, buffer.data(), nullptr);
-  if (length == 0 || length >= needed) return {};
-  buffer.resize(length);
-  return lower(buffer);
-}
+// The system's own resolved path, in the form two spellings of it share. An empty string means it could not be resolved,
+// which the containment check treats as refused.
+std::string full_path(const std::string& path) { return fs::path_key(fs::full_path(path)); }
 
 bool read_text(const std::string& path, std::string& text) {
   FILE* file = std::fopen(path.c_str(), "rb");
@@ -45,12 +29,12 @@ bool read_text(const std::string& path, std::string& text) {
 
 }  // namespace
 
-std::string update_dir(const std::string& data_root) { return data_root + "\\update"; }
-std::string update_installer_path(const std::string& data_root) { return update_dir(data_root) + "\\BuffrX-Setup.exe"; }
-std::string update_pending_path(const std::string& data_root) { return update_dir(data_root) + "\\pending.json"; }
-std::string update_apply_marker(const std::string& data_root) { return update_dir(data_root) + "\\apply"; }
-std::string update_install_log(const std::string& data_root) { return update_dir(data_root) + "\\install.log"; }
-std::string update_failure_path(const std::string& data_root) { return update_dir(data_root) + "\\failed"; }
+std::string update_dir(const std::string& data_root) { return data_root + fs::kSep + "update"; }
+std::string update_installer_path(const std::string& data_root) { return update_dir(data_root) + fs::kSep + "BuffrX-Setup.exe"; }
+std::string update_pending_path(const std::string& data_root) { return update_dir(data_root) + fs::kSep + "pending.json"; }
+std::string update_apply_marker(const std::string& data_root) { return update_dir(data_root) + fs::kSep + "apply"; }
+std::string update_install_log(const std::string& data_root) { return update_dir(data_root) + fs::kSep + "install.log"; }
+std::string update_failure_path(const std::string& data_root) { return update_dir(data_root) + fs::kSep + "failed"; }
 
 bool update_path_is_inside(const std::string& data_root, const std::string& path) {
   if (path.empty()) return false;
@@ -117,29 +101,29 @@ bool update_pending_verify(const PendingUpdate& pending, std::string& error) {
 }
 
 bool update_pending_write(const std::string& data_root, const PendingUpdate& pending) {
-  CreateDirectoryA(update_dir(data_root).c_str(), nullptr);
+  fs::make_dir(update_dir(data_root));
   return write_file_atomic(update_pending_path(data_root), update_pending_to_json(pending).dump(2));
 }
 
 void update_pending_clear(const std::string& data_root) {
-  DeleteFileA(update_pending_path(data_root).c_str());
-  DeleteFileA(update_failure_path(data_root).c_str());
+  fs::remove_file(update_pending_path(data_root));
+  fs::remove_file(update_failure_path(data_root));
   update_drop_apply_marker(data_root);
 }
 
 bool update_marker_exists(const std::string& data_root) {
-  return GetFileAttributesA(update_apply_marker(data_root).c_str()) != INVALID_FILE_ATTRIBUTES;
+  return fs::exists(update_apply_marker(data_root));
 }
 
 bool update_make_apply_marker(const std::string& data_root) {
-  CreateDirectoryA(update_dir(data_root).c_str(), nullptr);
+  fs::make_dir(update_dir(data_root));
   const std::string path = update_apply_marker(data_root);
   FILE* file = std::fopen(path.c_str(), "wb");
   if (file == nullptr) return false;
   return std::fclose(file) == 0;
 }
 
-void update_drop_apply_marker(const std::string& data_root) { DeleteFileA(update_apply_marker(data_root).c_str()); }
+void update_drop_apply_marker(const std::string& data_root) { fs::remove_file(update_apply_marker(data_root)); }
 
 void update_cleanup_applied(const std::string& data_root, const std::string& running_version) {
   PendingUpdate pending;
@@ -149,8 +133,8 @@ void update_cleanup_applied(const std::string& data_root, const std::string& run
   const Version pending_version = parse_version(pending.version);
   if (!running.valid || !pending_version.valid) return;
   if (compare_versions(running, pending_version) < 0) return;
-  DeleteFileA(pending.setup.c_str());
-  DeleteFileA(update_install_log(data_root).c_str());
+  fs::remove_file(pending.setup);
+  fs::remove_file(update_install_log(data_root));
   update_pending_clear(data_root);
 }
 

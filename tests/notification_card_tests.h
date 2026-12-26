@@ -3,7 +3,7 @@
 #pragma once
 
 #include "../src/engine/config.h"
-#include "../src/engine/toast.h"
+#include "../src/engine/notice.h"
 
 void test_notification_cards() {
   using bx::ToastCardDecision;

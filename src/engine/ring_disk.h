@@ -1,4 +1,4 @@
-// The ring's file on a real disk (Windows). Where it may live (pure rules, tested), and the file itself: reserved once with SetEndOfFile (the
+// The ring's file on a real disk. Where it may live (pure rules, tested), and the file itself: reserved once with SetEndOfFile (the
 // clusters are owned, nothing is written), opened without the file cache so the footage takes no extra RAM, with one 8 MB block moved per call,
 // and removed by Windows when the handle closes - on a clean stop and on a crash alike. See ring_spill.h for what is written and why.
 #pragma once
@@ -32,7 +32,16 @@ inline std::string spill_folder_problem(const SpillFolderFacts& facts, int64_t n
     std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return a == b;
   };
-  if (!same(facts.filesystem, "NTFS") && !same(facts.filesystem, "REFS")) return "the drive is " + (facts.filesystem.empty() ? std::string("not NTFS or ReFS") : facts.filesystem + ", not NTFS or ReFS");
+#ifdef _WIN32
+  const bool known = same(facts.filesystem, "NTFS") || same(facts.filesystem, "REFS");
+  const std::string wanted = "not NTFS or ReFS";
+#else
+  // The ones that reserve space without writing it and take unbuffered writes. ZFS does neither well; tmpfs is memory.
+  const bool known = same(facts.filesystem, "EXT4") || same(facts.filesystem, "XFS") || same(facts.filesystem, "BTRFS") ||
+                     same(facts.filesystem, "F2FS") || same(facts.filesystem, "BCACHEFS");
+  const std::string wanted = "not ext4, XFS, Btrfs or F2FS";
+#endif
+  if (!known) return "the drive is " + (facts.filesystem.empty() ? wanted : facts.filesystem + ", " + wanted);
   if (facts.network) return "the folder is on a network drive";
   if (facts.cloud_synced) return "the folder is synced to the cloud";
   if (facts.compressed_or_encrypted) return "the folder is compressed or encrypted";
@@ -66,7 +75,7 @@ inline bool path_in_cloud_sync(const std::string& path, const std::vector<std::s
   return false;
 }
 
-// ---------------------------------------------------------------- the file (Windows)
+// ---------------------------------------------------------------- the file (src/platform/<system>/ring_disk.cpp)
 
 // A page-aligned block of memory for the unbuffered calls; null when it cannot be had.
 uint8_t* alloc_aligned_block();
@@ -105,14 +114,14 @@ public:
 
   // Creates the file `bytes` long (a multiple of the block size). Nothing is written. False, with `error` set, when it cannot be had.
   bool open(const std::string& path_utf8, int64_t bytes, std::string& error);
-  bool is_open() const { return handle_ != nullptr; }
+  bool is_open() const { return size_ > 0; }
 
   bool write_block(int64_t logical_offset, const uint8_t* data) override;
   bool read_block(int64_t logical_offset, uint8_t* destination) override;
 
   // Ends every call in flight (and refuses new ones), so a disk that has stopped answering cannot hold up a rebuild or a quit.
   void cancel();
-  // Closes the handle; Windows deletes the file. Nothing may be using it.
+  // Closes the file, and the system deletes it. Nothing may be using it.
   void close();
 
   int64_t bytes_written() const { return written_.load(); }
@@ -121,9 +130,13 @@ public:
 private:
   bool transfer(bool write, int64_t logical_offset, uint8_t* buffer);
 
+#ifdef _WIN32
   void* handle_ = nullptr;
   void* write_event_ = nullptr;
   void* read_event_ = nullptr;
+#else
+  int file_ = -1;
+#endif
   int64_t size_ = 0;
   std::atomic<bool> cancelled_{false};
   std::atomic<int64_t> written_{0};

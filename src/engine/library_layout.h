@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "../shared/fs.h"
+
 namespace bx {
 
 inline constexpr const char* kTimelineFolder = "Timeline";
@@ -226,7 +228,7 @@ inline LayoutPlan plan_layout(const LayoutSnapshot& snapshot) {
     if (!layout_same(edit.folder, kLegacyEditsFolder)) continue;
     const std::string source = edit_source_stem(layout_stem(edit.name));
     if (source.empty()) {
-      plan.left.push_back(std::string(kLegacyEditsFolder) + "\\" + edit.name + ": not named like an edit, no source to follow");
+      plan.left.push_back(std::string(kLegacyEditsFolder) + fs::kSep + edit.name + ": not named like an edit, no source to follow");
       continue;
     }
     const bool image = layout_is_image(edit.name);
@@ -248,7 +250,7 @@ inline LayoutPlan plan_layout(const LayoutSnapshot& snapshot) {
       where = candidate.folder;
     }
     if (found != 1) {
-      plan.left.push_back(std::string(kLegacyEditsFolder) + "\\" + edit.name +
+      plan.left.push_back(std::string(kLegacyEditsFolder) + fs::kSep + edit.name +
                           (found == 0 ? ": no clip of that name to follow" : ": more than one clip of that name"));
       continue;
     }

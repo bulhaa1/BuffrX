@@ -19,7 +19,9 @@
 #include "media_math.h"
 #include "media_color.h"
 #include "media_gate.h"
+#include "child_process.h"
 #include "platform.h"
+#include "../shared/fs.h"
 #include "../shared/json.h"
 
 struct AVCodecContext;
@@ -251,31 +253,14 @@ struct MediaJoinResult {
   std::vector<std::string> missed;  // sound heard that no clean track carries (audio_leak.h)
 };
 
-// The command line a join child is started as, by a test that must exercise the deadline without a real
-// copy. Empty means this engine: `"<this exe>" --media-join "<spec>"`. Test builds only.
+// The command a join child is started as, by a test that must exercise the deadline without a real copy. Empty means this engine:
+// `<this exe> --media-join <spec>`. Test builds only.
 #ifdef BUFFRX_TEST_HOOKS
-inline std::string& media_join_child_override() {
-  static std::string command;
+inline std::vector<std::string>& media_join_child_override() {
+  static std::vector<std::string> command;
   return command;
 }
 #endif
-
-// A UTF-8 path as the wide string a Windows call takes, with no terminating NUL of its own: one left in
-// ended the child's command line at the first quote, so the child started as an ordinary engine.
-inline std::wstring media_join_wide(const std::string& text) {
-  const int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
-  std::wstring out(static_cast<size_t>(length > 0 ? length : 0), L'\0');
-  if (length > 1) MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, out.data(), length);
-  if (!out.empty()) out.pop_back();  // the NUL MultiByteToWideChar wrote is the terminator, not a character
-  return out;
-}
-
-// The command line a join child is started as: the exe quoted, the flag, the spec path quoted. Kept here
-// so it can be checked without starting a process: a wide string that still carried its terminating NUL
-// ended the child's command line at the first quote, and the child then started as an ordinary engine.
-inline std::wstring media_join_command(const std::wstring& executable, const std::wstring& spec_path) {
-  return L"\"" + executable + L"\" --media-join \"" + spec_path + L"\"";
-}
 
 // Runs a join in a child process (`buffrx-engine.exe --media-join <spec>`), so the engine's own media
 // lock stays free while the copy runs and listings, thumbnails and other saves keep answering. The spec
@@ -289,7 +274,7 @@ inline bool media_join_process(const MediaJoinRequest& request, MediaJoinResult&
   result = MediaJoinResult();
   const std::string result_path = media_join_result_path(request.output);
   const std::string spec_path = media_join_spec_path(request.output);
-  DeleteFileA(result_path.c_str());  // an outcome from an earlier attempt is not this one's
+  fs::remove_file(result_path);  // an outcome from an earlier attempt is not this one's
 
   Json spec = Json::object();
   Json files = Json::array();
@@ -311,7 +296,7 @@ inline bool media_join_process(const MediaJoinRequest& request, MediaJoinResult&
   if (!request.spare_spans.empty())
     spec.set("spare_spans", Json(format_spare_spans(request.spare_track, request.spare_spans)));
   const std::string dumped = spec.dump();
-  FILE* spec_file = _wfopen(media_join_wide(spec_path).c_str(), L"wb");
+  FILE* spec_file = std::fopen(spec_path.c_str(), "wb");
   if (!spec_file) {
     error = "the join spec could not be written";
     return false;
@@ -319,92 +304,46 @@ inline bool media_join_process(const MediaJoinRequest& request, MediaJoinResult&
   std::fwrite(dumped.data(), 1, dumped.size(), spec_file);
   std::fclose(spec_file);
 
+  std::vector<std::string> command = {executable_path(), "--media-join", spec_path};
 #ifdef BUFFRX_TEST_HOOKS
-  const std::string& override = media_join_child_override();
-  std::wstring command = override.empty()
-                             ? media_join_command(media_join_wide(executable_path()), media_join_wide(spec_path))
-                             : media_join_wide(override);
-#else
-  std::wstring command = media_join_command(media_join_wide(executable_path()), media_join_wide(spec_path));
+  if (!media_join_child_override().empty()) command = media_join_child_override();
 #endif
-  // The child's own JSON line is not the answer (the result file is), and it must not land on a console
-  // the person is reading.
-  SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-  HANDLE sink = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING,
-                            0, nullptr);
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESTDHANDLES;
-  startup.hStdOutput = sink;
-  startup.hStdError = sink;
-  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-  PROCESS_INFORMATION info{};
-  const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
-                                      CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &startup,
-                                      &info);
-  if (sink != INVALID_HANDLE_VALUE) CloseHandle(sink);
-  if (!started) {
-    DeleteFileW(media_join_wide(spec_path).c_str());
+  const ChildResult child = run_child(command, timeout_ms);
+  if (!child.started) {
+    fs::remove_file(spec_path);
     error = "the join could not be started";
     return false;
   }
-  CloseHandle(info.hThread);
-
-  // A join outliving its engine is a copy nobody is waiting for: the job ends the child with this process.
-  HANDLE job = CreateJobObjectW(nullptr, nullptr);
-  if (job) {
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
-        !AssignProcessToJobObject(job, info.hProcess)) {
-      CloseHandle(job);
-      job = nullptr;
-    }
-  }
-
-  const DWORD waited = WaitForSingleObject(info.hProcess, timeout_ms);
-  const bool stopped = waited != WAIT_OBJECT_0;
-  if (stopped) {
-    TerminateProcess(info.hProcess, 1);
-    WaitForSingleObject(info.hProcess, 5000);
-  }
-  // What the child said when it left without a result: 2 is a command line it could not read, 3 a join it
-  // refused, anything else is a crash. Without it "no result" is the whole answer and a save that fails has
-  // no cause.
-  DWORD child_exit = 0;
-  GetExitCodeProcess(info.hProcess, &child_exit);
-  CloseHandle(info.hProcess);
-  if (job) CloseHandle(job);
 
   // Whatever the child left: a spec, and an output a stopped child did not clean up itself.
-  DeleteFileW(media_join_wide(spec_path).c_str());
-  if (stopped || GetFileAttributesA(result_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    DeleteFileA(request.output.c_str());
-    DeleteFileA((request.output + ".part").c_str());
-    DeleteFileA(result_path.c_str());
-    if (stopped) {
-      error = waited == WAIT_TIMEOUT ? "the join took longer than it may and was stopped" : "the join stopped early";
+  fs::remove_file(spec_path);
+  if (child.timed_out || !fs::exists(result_path)) {
+    fs::remove_file(request.output);
+    fs::remove_file(request.output + ".part");
+    fs::remove_file(result_path);
+    if (child.timed_out) {
+      error = "the join took longer than it may and was stopped";
     } else {
       // A spec the child could not read writes no result at all, so a missing file is a failed join. The
       // child's exit code names which: 2 the command line, 3 a join it refused, anything else a crash.
-      error = "the join did not report a result (the join process exited with " + std::to_string(child_exit) + ")";
+      error = "the join did not report a result (the join process exited with " + std::to_string(child.exit_code) + ")";
     }
     return false;
   }
 
   std::string text;
-  if (FILE* file = _wfopen(media_join_wide(result_path).c_str(), L"rb")) {
+  if (FILE* file = std::fopen(result_path.c_str(), "rb")) {
     char buffer[4096];
     size_t read = 0;
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
     std::fclose(file);
   }
-  DeleteFileA(result_path.c_str());
+  fs::remove_file(result_path);
   Json reply;
   std::string parse_error;
   if (text.empty() || !Json::parse(text, reply, parse_error)) {
-    DeleteFileA(request.output.c_str());
-    DeleteFileA((request.output + ".part").c_str());
+    fs::remove_file(request.output);
+    fs::remove_file(request.output + ".part");
     error = "the join did not report a result";
     return false;
   }
@@ -419,8 +358,8 @@ inline bool media_join_process(const MediaJoinRequest& request, MediaJoinResult&
     }
   }
   if (!result.ok) {
-    DeleteFileA(request.output.c_str());
-    DeleteFileA((request.output + ".part").c_str());
+    fs::remove_file(request.output);
+    fs::remove_file(request.output + ".part");
     error = result.error.empty() ? "the join failed" : result.error;
     return false;
   }

@@ -1,35 +1,17 @@
 #include "short_link.h"
 
-#include <windows.h>
-#include <winhttp.h>
-
 #include <cstdlib>
 #include <chrono>
 #include <future>
 #include <memory>
 #include <thread>
 
+#include "../shared/fs.h"
 #include "../shared/json.h"
+#include "update_http.h"
 
 namespace bx {
 namespace {
-
-// Irohs and Windows both hand back UTF-16; the endpoint is ASCII but the path is not ours to assume.
-std::wstring wide(const std::string& text) {
-  if (text.empty()) return std::wstring();
-  const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-  if (size <= 0) return std::wstring();
-  std::wstring out(static_cast<size_t>(size), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
-  return out;
-}
-
-struct Handle {
-  HINTERNET handle = nullptr;
-  ~Handle() {
-    if (handle) WinHttpCloseHandle(handle);
-  }
-};
 
 std::string quoted(const std::string& text) {
   std::string out = "\"";
@@ -75,73 +57,20 @@ bool attempt(const std::string& endpoint, const std::string& body, std::string& 
              bool& retry) {
   failure = kUnavailable;
   retry = true;
-  const std::wstring target = wide(endpoint);
-  URL_COMPONENTS parts{};
-  parts.dwStructSize = sizeof(parts);
-  wchar_t host[256] = {0};
-  wchar_t path[1024] = {0};
-  parts.lpszHostName = host;
-  parts.dwHostNameLength = 255;
-  parts.lpszUrlPath = path;
-  parts.dwUrlPathLength = 1023;
-  wchar_t extra[512] = {0};
-  parts.lpszExtraInfo = extra;
-  parts.dwExtraInfoLength = 511;
-  if (!WinHttpCrackUrl(target.c_str(), 0, 0, &parts) ||
-      (parts.nScheme != INTERNET_SCHEME_HTTPS && parts.nScheme != INTERNET_SCHEME_HTTP)) {
+  // No redirect: an answer that points elsewhere is an error, never a second place a ticket goes. Every wait is the same short one:
+  // nothing here may hold a share.
+  UpdateHttp request;
+  if (!request.open(endpoint, "BuffrX", UpdateHttp::Redirects::never, kShortLinkTimeoutMs, uptime_ms() + 4ull * kShortLinkTimeoutMs)) {
     retry = false;
     return false;
   }
-  const std::wstring object = std::wstring(path) + extra;
-
-  Handle session;
-#ifdef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-  session.handle = WinHttpOpen(L"BuffrX", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                               WINHTTP_NO_PROXY_BYPASS, 0);
-#endif
-  if (!session.handle) {
-    session.handle = WinHttpOpen(L"BuffrX", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
-                                 WINHTTP_NO_PROXY_BYPASS, 0);
-  }
-  if (!session.handle) return false;
-  // Every wait is the same short one: nothing here may hold a share.
-  WinHttpSetTimeouts(session.handle, kShortLinkTimeoutMs, kShortLinkTimeoutMs, kShortLinkTimeoutMs, kShortLinkTimeoutMs);
-
-  Handle connection;
-  connection.handle = WinHttpConnect(session.handle, host, parts.nPort, 0);
-  if (!connection.handle) return false;
-
-  const DWORD flags = parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-  Handle request;
-  request.handle = WinHttpOpenRequest(connection.handle, L"POST", object.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                      WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-  if (!request.handle) return false;
-  // No redirect: an answer that points elsewhere is an error, never a second place a ticket goes.
-  DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-  WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
-
-  const std::wstring headers = L"Content-Type: application/json";
-  if (!WinHttpSendRequest(request.handle, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA,
-                          0, static_cast<DWORD>(body.size()), 0)) {
-    const DWORD code = GetLastError();
-    failure = (code == ERROR_WINHTTP_NAME_NOT_RESOLVED || code == ERROR_WINHTTP_CANNOT_CONNECT)
-                  ? kNoConnection
-                  : (code == ERROR_WINHTTP_TIMEOUT ? kTimedOut : kUnavailable);
+  int status = 0;
+  if (!request.post("Content-Type: application/json", body) || !request.receive(status)) {
+    failure = request.failure() == UpdateHttp::Failure::no_connection ? kNoConnection
+              : request.failure() == UpdateHttp::Failure::timed_out   ? kTimedOut
+                                                                      : kUnavailable;
     return false;
   }
-  DWORD written = 0;
-  if (!WinHttpWriteData(request.handle, body.data(), static_cast<DWORD>(body.size()), &written) ||
-      written != body.size()) {
-    failure = kNoConnection;
-    return false;
-  }
-  if (!WinHttpReceiveResponse(request.handle, nullptr)) {
-    failure = GetLastError() == ERROR_WINHTTP_TIMEOUT ? kTimedOut : kUnavailable;
-    return false;
-  }
-  DWORD status = 0, size = sizeof(status);
-  WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                      WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
   if (status != 200) {
     // A 400 says our own request was wrong: asking again cannot help, and it would double the wait.
     retry = status >= 500;
@@ -150,8 +79,8 @@ bool attempt(const std::string& endpoint, const std::string& body, std::string& 
   }
   std::string text;
   char buffer[1024];
-  DWORD read = 0;
-  while (WinHttpReadData(request.handle, buffer, sizeof(buffer), &read) && read > 0) {
+  size_t read = 0;
+  while (request.read(buffer, sizeof(buffer), read) && read > 0) {
     text.append(buffer, read);
     if (text.size() > 8192) {  // an answer this long is not ours
       retry = false;

@@ -62,6 +62,7 @@
 #include "obs_host.h"
 #include "saved_replay.h"
 #include "platform.h"
+#include "platform_window.h"
 #include "recovery_policy.h"
 #include "speed_check.h"
 #include "screenshot.h"

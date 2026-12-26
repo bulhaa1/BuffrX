@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "../shared/files.h"
+
 namespace bx {
 
 enum class SilenceResult {
@@ -49,7 +51,7 @@ inline SilenceResult overwrite_packets(const std::string& path, const std::vecto
   std::vector<uint8_t> seen;
   for (const SilencePacket& packet : packets) {
     seen.assign(packet.head.size(), 0);
-    if (_fseeki64(file, packet.offset, SEEK_SET) != 0) continue;
+    if (file_seek(file, packet.offset, SEEK_SET) != 0) continue;
     const size_t read = std::fread(seen.data(), 1, seen.size(), file);
     if (std::memcmp(seen.data(), packet.head.data(), read) != 0) {
       std::fclose(file);
@@ -57,8 +59,8 @@ inline SilenceResult overwrite_packets(const std::string& path, const std::vecto
       return SilenceResult::failed;
     }
   }
-  _fseeki64(file, 0, SEEK_END);
-  const int64_t length = _ftelli64(file);
+  file_seek(file, 0, SEEK_END);
+  const int64_t length = file_tell(file);
   bool written = true;
   std::vector<uint8_t> silence;
   for (const SilencePacket& packet : packets) {
@@ -66,7 +68,7 @@ inline SilenceResult overwrite_packets(const std::string& path, const std::vecto
     if (room < static_cast<int64_t>(frame.size())) continue;
     silence.assign(static_cast<size_t>(room), 0);
     std::copy(frame.begin(), frame.end(), silence.begin());
-    written = written && _fseeki64(file, packet.offset, SEEK_SET) == 0 &&
+    written = written && file_seek(file, packet.offset, SEEK_SET) == 0 &&
               std::fwrite(silence.data(), 1, silence.size(), file) == silence.size();
   }
   written = std::fclose(file) == 0 && written;

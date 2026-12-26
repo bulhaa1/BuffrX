@@ -4,15 +4,17 @@
 #include <cstdio>
 #include <vector>
 
+#include "../shared/files.h"
+
 namespace bx {
 namespace {
 
 constexpr size_t kHeadBytes = 4 * 1024 * 1024;  // Matroska keeps its header, tracks and first cluster up front
 
 int64_t file_size_of(FILE* file) {
-  if (_fseeki64(file, 0, SEEK_END) != 0) return -1;
-  const int64_t size = _ftelli64(file);
-  _fseeki64(file, 0, SEEK_SET);
+  if (file_seek(file, 0, SEEK_END) != 0) return -1;
+  const int64_t size = file_tell(file);
+  file_seek(file, 0, SEEK_SET);
   return size;
 }
 
@@ -199,7 +201,7 @@ struct Box {
 bool read_box(FILE* file, int64_t file_size, int64_t at, Box& box) {
   uint8_t header[16] = {0};
   if (at < 0 || at + 8 > file_size) return false;
-  if (_fseeki64(file, at, SEEK_SET) != 0) return false;
+  if (file_seek(file, at, SEEK_SET) != 0) return false;
   if (std::fread(header, 1, 8, file) != 8) return false;
   int64_t size = (static_cast<int64_t>(header[0]) << 24) | (static_cast<int64_t>(header[1]) << 16) |
                  (static_cast<int64_t>(header[2]) << 8) | static_cast<int64_t>(header[3]);
@@ -229,7 +231,7 @@ bool mp4_find_video_handler(FILE* file, int64_t file_size, int64_t begin, int64_
     if (!read_box(file, file_size, at, box)) return false;
     if (box.type == 0x68646C72u) {  // hdlr: version+flags, pre_defined, then the handler type
       uint8_t handler[12] = {0};
-      if (_fseeki64(file, box.begin, SEEK_SET) == 0 && std::fread(handler, 1, 12, file) == 12) {
+      if (file_seek(file, box.begin, SEEK_SET) == 0 && std::fread(handler, 1, 12, file) == 12) {
         if (handler[8] == 'v' && handler[9] == 'i' && handler[10] == 'd' && handler[11] == 'e') return true;
       }
     } else if (box.type == 0x6D6F6F76u || box.type == 0x7472616Bu || box.type == 0x6D646961u ||
@@ -271,7 +273,7 @@ ClipCheck check_mp4(FILE* file, int64_t file_size) {
 // The 32-bit number at `at`, or 0 when it cannot be read.
 uint32_t read_word(FILE* file, int64_t at) {
   uint8_t bytes[4] = {0};
-  if (_fseeki64(file, at, SEEK_SET) != 0 || std::fread(bytes, 1, 4, file) != 4) return 0;
+  if (file_seek(file, at, SEEK_SET) != 0 || std::fread(bytes, 1, 4, file) != 4) return 0;
   return (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
          (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
 }
@@ -347,7 +349,7 @@ ClipCheck check_clip_file(const std::string& path) {
 
   uint8_t magic[4] = {0};
   const size_t read = std::fread(magic, 1, sizeof(magic), file);
-  _fseeki64(file, 0, SEEK_SET);
+  file_seek(file, 0, SEEK_SET);
   if (read == sizeof(magic) && magic[0] == 0x1A && magic[1] == 0x45 && magic[2] == 0xDF && magic[3] == 0xA3) {
     std::vector<uint8_t> head;
     if (!read_head(file, size, head)) {

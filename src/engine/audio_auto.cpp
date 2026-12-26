@@ -1,16 +1,6 @@
 // The automatic routing policy. See audio_auto.h for the rules; nothing here touches Windows audio.
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0A00
-#endif
-
 #include "audio_auto.h"
 #include "audio_router.h"
-
-#include <windows.h>
-#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cctype>
@@ -32,15 +22,6 @@ std::string lower_ascii(std::string text) {
 std::string file_name_of(const std::string& path) {
   const size_t slash = path.find_last_of("\\/");
   return slash == std::string::npos ? path : path.substr(slash + 1);
-}
-
-std::string narrow(const wchar_t* text) {
-  if (!text) return std::string();
-  const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
-  if (size <= 1) return std::string();
-  std::string out(static_cast<size_t>(size - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), size, nullptr, nullptr);
-  return out;
 }
 
 struct Group {
@@ -198,38 +179,6 @@ bool auto_bus_track(const std::string& source, int& track) {
   if (value < 3 || value > 6) return false;
   track = value;
   return true;
-}
-
-std::vector<AutoProcessNode> auto_process_snapshot() {
-  std::vector<AutoProcessNode> out;
-  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (snapshot == INVALID_HANDLE_VALUE) return out;
-  PROCESSENTRY32 entry{};
-  entry.dwSize = sizeof(entry);
-  if (Process32First(snapshot, &entry)) {
-    do {
-      AutoProcessNode node;
-      node.pid = entry.th32ProcessID;
-      node.parent_pid = entry.th32ParentProcessID;
-      node.exe = narrow(entry.szExeFile);
-      // Creation time is the identity a reused process id cannot fake. It is read only for the snapshot
-      // the grouping already takes, never on a timer of its own.
-      HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, node.pid);
-      if (process) {
-        FILETIME creation{}, exit{}, kernel{}, user{};
-        if (GetProcessTimes(process, &creation, &exit, &kernel, &user)) {
-          ULARGE_INTEGER ticks{};
-          ticks.LowPart = creation.dwLowDateTime;
-          ticks.HighPart = creation.dwHighDateTime;
-          node.created_ms = ticks.QuadPart / 10000ULL;
-        }
-        CloseHandle(process);
-      }
-      out.push_back(std::move(node));
-    } while (Process32Next(snapshot, &entry));
-  }
-  CloseHandle(snapshot);
-  return out;
 }
 
 std::vector<std::string> auto_session_identities(const std::vector<AutoAudioSession>& sessions) {

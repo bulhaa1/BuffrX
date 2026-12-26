@@ -29,6 +29,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends libcurl4-openssl-dev libssl-dev
       - run: cmake -S . -B build -G Ninja -DBUFFRX_TESTS_ONLY=ON -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure

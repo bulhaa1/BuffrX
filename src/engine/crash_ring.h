@@ -9,14 +9,13 @@
 // Cost per line: one copy of at most 240 bytes into already-resident pages. No system call, no flush.
 #pragma once
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
+#include "../shared/fs.h"
 #include "../shared/log.h"
 
 namespace bx {
@@ -139,47 +138,27 @@ public:
   }
 
   bool start(const std::string& path, const std::string& run) {
-    file_ = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file_ == INVALID_HANDLE_VALUE) return false;
-    mapping_ = CreateFileMappingA(file_, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(kCrashRingBytes), nullptr);
-    if (!mapping_) return fail();
-    view_ = static_cast<char*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, kCrashRingBytes));
-    if (!view_) return fail();
-    crash_ring_init(view_, kCrashRingBytes, run);
+    if (!file_.open(path, kCrashRingBytes)) return false;
+    crash_ring_init(file_.data(), kCrashRingBytes, run);
     return true;
   }
 
   void append(int64_t ms, LogLevel level, const char* tag, const std::string& text) {
-    if (!view_) return;
+    if (!file_.data()) return;
     char line[256];
     const size_t length = crash_ring_format(line, 240, ms, level, tag, text);
-    crash_ring_append(view_, kCrashRingBytes, line, length);
+    crash_ring_append(file_.data(), kCrashRingBytes, line, length);
   }
 
   // A clean exit: the mapping is released (the pages are written by the system) and the file removed, so it is not read as
   // the trace of a crash next time.
   void finish(const std::string& path) {
-    if (view_) UnmapViewOfFile(view_);
-    if (mapping_) CloseHandle(mapping_);
-    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-    view_ = nullptr;
-    mapping_ = nullptr;
-    file_ = INVALID_HANDLE_VALUE;
-    DeleteFileA(path.c_str());
+    file_.close();
+    fs::remove_file(path);
   }
 
 private:
-  bool fail() {
-    if (mapping_) CloseHandle(mapping_);
-    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-    mapping_ = nullptr;
-    file_ = INVALID_HANDLE_VALUE;
-    return false;
-  }
-  HANDLE file_ = INVALID_HANDLE_VALUE;
-  HANDLE mapping_ = nullptr;
-  char* view_ = nullptr;
+  fs::MappedFile file_;
 };
 
 inline void crash_ring_sink(int64_t ms, LogLevel level, const char* tag, const std::string& text) {

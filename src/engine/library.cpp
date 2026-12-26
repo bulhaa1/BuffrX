@@ -1,12 +1,5 @@
 #include "library.h"
 
-#include <windows.h>
-#include <shobjidl.h>
-#include <shellapi.h>
-#ifndef FOFX_RECYCLEONDELETE
-#define FOFX_RECYCLEONDELETE 0x00080000
-#endif
-
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -33,14 +26,10 @@ LibraryPaths paths_now() {
   return g_paths;
 }
 
-// Saves in flight (library_hold): compared case-insensitively, as Windows paths are.
+// Saves in flight (library_hold): compared the way the system compares paths.
 std::vector<std::string> g_held;
 std::mutex g_held_mutex;
-std::string held_key(const std::string& file) {
-  std::string key;
-  for (char c : file) key.push_back(c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  return key;
-}
+std::string held_key(const std::string& file) { return fs::path_key(file); }
 
 std::string lower(const std::string& value) {
   std::string out = value;
@@ -48,28 +37,7 @@ std::string lower(const std::string& value) {
   return out;
 }
 
-bool is_directory(const std::string& path) {
-  DWORD attributes = GetFileAttributesA(path.c_str());
-  return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-bool ensure_directory(const std::string& path) {
-  if (path.empty()) return false;
-  if (is_directory(path)) return true;
-  std::string partial;
-  for (size_t i = 0; i < path.size(); ++i) {
-    partial.push_back(path[i]);
-    const bool last = i + 1 == path.size();
-    if (path[i] == '\\' || path[i] == '/' || last) {
-      if (partial.size() <= 3) continue;
-      if (!is_directory(partial) && !CreateDirectoryA(partial.c_str(), nullptr) &&
-          GetLastError() != ERROR_ALREADY_EXISTS) {
-        return false;
-      }
-    }
-  }
-  return is_directory(path);
-}
+bool ensure_directory(const std::string& path) { return fs::make_dirs(path); }
 
 bool has_extension(const std::string& file, const std::vector<std::string>& extensions) {
   const std::string lower_file = lower(file);
@@ -80,21 +48,6 @@ bool has_extension(const std::string& file, const std::vector<std::string>& exte
     }
   }
   return false;
-}
-
-int64_t file_size(const WIN32_FIND_DATAA& entry) {
-  LARGE_INTEGER size;
-  size.HighPart = static_cast<LONG>(entry.nFileSizeHigh);
-  size.LowPart = entry.nFileSizeLow;
-  return size.QuadPart;
-}
-
-int64_t file_modified(const WIN32_FIND_DATAA& entry) {
-  ULARGE_INTEGER time;
-  time.HighPart = entry.ftLastWriteTime.dwHighDateTime;
-  time.LowPart = entry.ftLastWriteTime.dwLowDateTime;
-  // FILETIME is 100 ns ticks since 1601; convert to unix seconds.
-  return static_cast<int64_t>(time.QuadPart / 10000000ULL) - 11644473600LL;
 }
 
 std::string stem_of(const std::string& file) {
@@ -155,7 +108,7 @@ LibraryPaths library_paths_from(const Config& config, const std::string& data_ro
   LibraryPaths paths;
   paths.clips_dir = config.clips_dir;
   paths.screenshots_dir = config.screenshots_dir;
-  paths.thumbnails_dir = data_root + "\\thumbnails";
+  paths.thumbnails_dir = data_root + fs::kSep + "thumbnails";
   paths.recordings_dir = recordings_base_dir(config);
   return paths;
 }
@@ -235,9 +188,8 @@ std::string timestamped_stem(const std::string& prefix, int year, int month, int
 }
 
 std::string timestamped_stem_now(const std::string& prefix) {
-  SYSTEMTIME now{};
-  GetLocalTime(&now);
-  return timestamped_stem(prefix, now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+  const std::tm now = local_now();
+  return timestamped_stem(prefix, now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_hour, now.tm_min, now.tm_sec);
 }
 
 std::string reserve_output_path(const std::string& directory, const std::string& stem, const std::string& extension) {
@@ -263,10 +215,10 @@ std::string reserve_output_path(const std::string& directory, const std::string&
        device[3] <= '9')) {
     cleaned = "_" + cleaned;
   }
-  std::string candidate = directory + "\\" + cleaned + extension;
+  std::string candidate = directory + fs::kSep + cleaned + extension;
   int counter = 1;
-  while (GetFileAttributesA(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
-    candidate = directory + "\\" + cleaned + " (" + std::to_string(counter++) + ")" + extension;
+  while (fs::exists(candidate)) {
+    candidate = directory + fs::kSep + cleaned + " (" + std::to_string(counter++) + ")" + extension;
   }
   return candidate;
 }
@@ -280,16 +232,8 @@ namespace {
 // `..` is resolved before the comparison: a prefix test alone let "<clips>\..\..\anything" and a
 // sibling folder named "<clips>-old" pass as library paths, and delete, rename and open trust this.
 std::string normalise_path(const std::string& path) {
-  if (path.empty()) return std::string();
-  const DWORD needed = GetFullPathNameA(path.c_str(), 0, nullptr, nullptr);
-  if (needed == 0) return std::string();
-  std::string out(needed, '\0');
-  const DWORD written = GetFullPathNameA(path.c_str(), needed, out.data(), nullptr);
-  if (written == 0 || written >= needed) return std::string();
-  out.resize(written);
-  out = lower(out);
-  std::replace(out.begin(), out.end(), '/', '\\');
-  while (out.size() > 1 && out.back() == '\\') out.pop_back();
+  std::string out = fs::path_key(fs::full_path(path));
+  while (out.size() > 1 && out.back() == fs::kSep) out.pop_back();
   return out;
 }
 
@@ -300,7 +244,7 @@ bool path_inside_root(const std::string& path, const std::string& root) {
   const std::string normal_path = normalise_path(path);
   const std::string normal_root = normalise_path(root);
   return !normal_root.empty() && normal_path.size() > normal_root.size() + 1 &&
-         normal_path.compare(0, normal_root.size(), normal_root) == 0 && normal_path[normal_root.size()] == '\\';
+         normal_path.compare(0, normal_root.size(), normal_root) == 0 && normal_path[normal_root.size()] == fs::kSep;
 }
 
 }  // namespace
@@ -317,25 +261,23 @@ std::vector<MediaItem> list_directory(const std::string& directory, const std::v
                                       const std::string& folder = std::string()) {
   std::vector<MediaItem> items;
   if (directory.empty()) return items;
-  WIN32_FIND_DATAA entry{};
-  HANDLE find = FindFirstFileA((directory + "\\*").c_str(), &entry);
-  if (find == INVALID_HANDLE_VALUE) return items;
-  do {
-    if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-    const std::string name = entry.cFileName;
+  std::vector<fs::Entry> entries;
+  fs::list(directory, entries);
+  for (const fs::Entry& entry : entries) {
+    if (entry.dir) continue;
+    const std::string& name = entry.name;
     if (!has_extension(name, extensions)) continue;
     // A save's trim writes beside the clip before it replaces it; never list the half-made copy.
     if (lower(name).find(".trim.") != std::string::npos || lower(name).find(".part") != std::string::npos) continue;
     MediaItem item;
-    item.file = directory + "\\" + name;
+    item.file = directory + fs::kSep + name;
     if (library_is_held(item.file)) continue;  // the save pipeline is still trimming and moving it
     item.name = stem_of(item.file);
-    item.size = file_size(entry);
-    item.modified = file_modified(entry);
+    item.size = entry.size;
+    item.modified = entry.modified_ms / 1000;
     item.folder = folder;
     items.push_back(item);
-  } while (FindNextFileA(find, &entry));
-  FindClose(find);
+  }
   std::sort(items.begin(), items.end(),
             [](const MediaItem& a, const MediaItem& b) { return a.modified > b.modified; });
   return items;
@@ -394,14 +336,12 @@ std::vector<MediaItem> list_clips() {
   const std::string sessions = lower(session_store_root());
   const std::string screenshots = lower(paths.screenshots_dir);
   const std::string thumbnails = lower(paths.thumbnails_dir);
-  WIN32_FIND_DATAA entry{};
-  HANDLE find = FindFirstFileA((paths.clips_dir + "\\*").c_str(), &entry);
-  if (find == INVALID_HANDLE_VALUE) return items;
-  do {
-    if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-    const std::string name = entry.cFileName;
-    if (name == "." || name == ".." || name[0] == '.') continue;
-    const std::string folder_path = paths.clips_dir + "\\" + name;
+  std::vector<fs::Entry> entries;
+  fs::list(paths.clips_dir, entries);
+  for (const fs::Entry& entry : entries) {
+    const std::string& name = entry.name;
+    if (!entry.dir || name[0] == '.') continue;
+    const std::string folder_path = paths.clips_dir + fs::kSep + name;
     const std::string lower_path = lower(folder_path);
     if (lower(name) == lower(kRecordingsFolder) || lower(name) == lower(kScreenshotsFolder) ||
         lower(name) == lower(kLegacySessionsFolder) || lower(name) == lower(kTimelineFolder) || lower_path == sessions ||
@@ -410,8 +350,7 @@ std::vector<MediaItem> list_clips() {
     }
     const std::vector<MediaItem> inside = clip_directory(folder_path, name);
     items.insert(items.end(), inside.begin(), inside.end());
-  } while (FindNextFileA(find, &entry));
-  FindClose(find);
+  }
   std::sort(items.begin(), items.end(),
             [](const MediaItem& a, const MediaItem& b) { return a.modified > b.modified; });
   return items;
@@ -431,34 +370,30 @@ std::vector<MediaItem> list_recordings() {
     }
   };
   // New recordings: <recordings>\Recordings. Any name there is a recording, including one the person renamed.
-  add(list_directory(paths.recordings_dir + "\\" + kRecordingsFolder, extensions, kRecordingsFolder));
+  add(list_directory(paths.recordings_dir + fs::kSep + kRecordingsFolder, extensions, kRecordingsFolder));
 
   // Legacy recordings: older builds filed "Recording ..." under a game folder, Desktop or the clips root.
   // Those folders are still where the clips live; only the recording prefix is claimed here, and never
   // from Received/Shared with me (a friend's own file keeps the clip tab).
   if (!paths.clips_dir.empty()) {
     std::vector<MediaItem> legacy = list_directory(paths.clips_dir, extensions, std::string());
-    const std::string recordings_lower = held_key(paths.recordings_dir + "\\" + kRecordingsFolder);
-    WIN32_FIND_DATAA entry{};
-    HANDLE find = FindFirstFileA((paths.clips_dir + "\\*").c_str(), &entry);
-    if (find != INVALID_HANDLE_VALUE) {
-      do {
-        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        const std::string name = entry.cFileName;
-        if (name == "." || name == ".." || name[0] == '.') continue;
-        if (lower(name) == lower(kRecordingsFolder) || lower(name) == lower(kScreenshotsFolder) ||
-            lower(name) == lower(kLegacySessionsFolder) || lower(name) == lower(kTimelineFolder) ||
-            shared_folder_name(name)) {
-          continue;
-        }
-        const std::vector<MediaItem> inside = list_directory(paths.clips_dir + "\\" + name, extensions, name);
-        legacy.insert(legacy.end(), inside.begin(), inside.end());
-      } while (FindNextFileA(find, &entry));
-      FindClose(find);
+    const std::string recordings_lower = held_key(paths.recordings_dir + fs::kSep + kRecordingsFolder);
+    std::vector<fs::Entry> entries;
+    fs::list(paths.clips_dir, entries);
+    for (const fs::Entry& entry : entries) {
+      const std::string& name = entry.name;
+      if (!entry.dir || name[0] == '.') continue;
+      if (lower(name) == lower(kRecordingsFolder) || lower(name) == lower(kScreenshotsFolder) ||
+          lower(name) == lower(kLegacySessionsFolder) || lower(name) == lower(kTimelineFolder) ||
+          shared_folder_name(name)) {
+        continue;
+      }
+      const std::vector<MediaItem> inside = list_directory(paths.clips_dir + fs::kSep + name, extensions, name);
+      legacy.insert(legacy.end(), inside.begin(), inside.end());
     }
     for (MediaItem& item : legacy) {
       if (!recording_file_name(item.name)) continue;
-      if (held_key(item.file).rfind(recordings_lower + "\\", 0) == 0) continue;
+      if (held_key(item.file).rfind(recordings_lower + fs::kSep, 0) == 0) continue;
       add({std::move(item)});
     }
   }
@@ -493,17 +428,12 @@ std::vector<MediaItem> list_screenshots() {
   const std::string root = paths_now().screenshots_dir;
   if (root.empty()) return {};
   std::vector<MediaItem> items = list_directory(root, {".png", ".jpg", ".jpeg"});
-  WIN32_FIND_DATAA entry{};
-  HANDLE find = FindFirstFileA((root + "\\*").c_str(), &entry);
-  if (find != INVALID_HANDLE_VALUE) {
-    do {
-      if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-      const std::string name = entry.cFileName;
-      if (name == "." || name == ".." || name[0] == '.') continue;
-      const auto inside = list_directory(root + "\\" + name, {".png", ".jpg", ".jpeg"}, name);
-      items.insert(items.end(), inside.begin(), inside.end());
-    } while (FindNextFileA(find, &entry));
-    FindClose(find);
+  std::vector<fs::Entry> entries;
+  fs::list(root, entries);
+  for (const fs::Entry& entry : entries) {
+    if (!entry.dir || entry.name[0] == '.') continue;
+    const auto inside = list_directory(root + fs::kSep + entry.name, {".png", ".jpg", ".jpeg"}, entry.name);
+    items.insert(items.end(), inside.begin(), inside.end());
   }
   std::sort(items.begin(), items.end(), [](const MediaItem& a, const MediaItem& b) { return a.modified > b.modified; });
   return items;
@@ -516,10 +446,10 @@ namespace {
 void delete_cached_images(const std::string& file) {
   char key[64];
   std::snprintf(key, sizeof(key), "%016llx.jpg", static_cast<unsigned long long>(fnv1a(file)));
-  DeleteFileA((paths_now().thumbnails_dir + "\\" + key).c_str());
+  fs::remove_file(paths_now().thumbnails_dir + fs::kSep + key);
   for (int i = 0; i < kPreviewFrames; ++i) {
     std::snprintf(key, sizeof(key), "%016llx-f%d.jpg", static_cast<unsigned long long>(fnv1a(file)), i);
-    DeleteFileA((paths_now().thumbnails_dir + "\\" + key).c_str());
+    fs::remove_file(paths_now().thumbnails_dir + fs::kSep + key);
   }
 }
 
@@ -527,7 +457,7 @@ void delete_cached_images(const std::string& file) {
 
 bool library_delete(const std::string& file) {
   if (!library_can_remove(file)) return false;
-  if (!retry_while_shared([&] { return DeleteFileA(file.c_str()) != FALSE; })) return false;
+  if (!retry_while_shared([&] { return fs::remove_file(file); })) return false;
   // Its thumbnail and preview frames, if any, go with it; the labels are this product's own, and a
   // stranger's file at that name is left alone (remove_audio_layout decides).
   delete_cached_images(file);
@@ -546,54 +476,13 @@ bool library_can_remove(const std::string& file) {
     BX_LOG_WARN("refusing to delete one chunk of a session: %s", file.c_str());
     return false;
   }
-  const DWORD attributes = GetFileAttributesA(file.c_str());
-  return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+  fs::Info info;
+  return fs::info(file, info) && !info.dir;
 }
 
 bool library_trash(const std::string& file) {
   if (!library_can_remove(file)) return false;
-  // The shell item this goes through refuses a path that mixes the engine's two separators.
-  const std::string native = bx::native_path(file);
-  const std::wstring wide = utf8_to_wide(native);
-
-  // IFileOperation is apartment-threaded. A command worker has no COM yet; a thread that already has
-  // it in another mode keeps it, because the operation still works through COM's own marshalling.
-  const HRESULT initialised = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-  const bool uninitialise = initialised == S_OK || initialised == S_FALSE;
-  bool recycled = false;
-  HRESULT create = E_FAIL;
-  HRESULT item_result = E_FAIL;
-  HRESULT flags_result = E_FAIL;
-  HRESULT delete_result = E_FAIL;
-  HRESULT perform_result = E_FAIL;
-  BOOL aborted = FALSE;
-  IFileOperation* operation = nullptr;
-  IShellItem* item = nullptr;
-  create = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&operation));
-  if (SUCCEEDED(create)) item_result = SHCreateItemFromParsingName(wide.c_str(), nullptr, IID_PPV_ARGS(&item));
-  if (SUCCEEDED(create) && SUCCEEDED(item_result)) {
-    // FOFX_RECYCLEONDELETE makes a volume without a Recycle Bin fail instead of deleting for good.
-    const DWORD flags = FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-    flags_result = operation->SetOperationFlags(flags);
-    if (SUCCEEDED(flags_result)) delete_result = operation->DeleteItem(item, nullptr);
-    if (SUCCEEDED(delete_result)) perform_result = operation->PerformOperations();
-    if (SUCCEEDED(perform_result)) perform_result = operation->GetAnyOperationsAborted(&aborted);
-    if (SUCCEEDED(perform_result)) recycled = aborted == FALSE && GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES;
-  }
-  if (item) item->Release();
-  if (operation) operation->Release();
-  if (uninitialise) CoUninitialize();
-  if (!recycled) {
-    // The numbers are what says why: a COM mode the worker already had, a shell item that would not parse, or
-    // an operation the shell refused. One line, so a person's "it did not delete" has an answer in the log.
-    BX_LOG_WARN("could not move a file to the Recycle Bin: %s (com 0x%08lx, create 0x%08lx, item 0x%08lx, flags 0x%08lx, "
-                "delete 0x%08lx, perform 0x%08lx, aborted %d)",
-                file.c_str(), static_cast<unsigned long>(initialised), static_cast<unsigned long>(create),
-                static_cast<unsigned long>(item_result), static_cast<unsigned long>(flags_result),
-                static_cast<unsigned long>(delete_result), static_cast<unsigned long>(perform_result),
-                static_cast<int>(aborted));
-    return false;
-  }
+  if (!fs::trash_file(file)) return false;
   delete_cached_images(file);
   // The track labels are a file of their own beside the clip. A clip in the Recycle Bin without its
   // labels still sounds right (the mix is the first track), so a refused sidecar never fails the delete;
@@ -634,24 +523,24 @@ bool library_rename(const std::string& file, const std::string& new_name, std::s
   const std::string directory = slash == std::string::npos ? std::string() : file.substr(0, slash);
   size_t dot = file.find_last_of('.');
   const std::string extension = dot == std::string::npos ? std::string() : file.substr(dot);
-  const std::string target = directory + "\\" + cleaned + extension;
+  const std::string target = directory + fs::kSep + cleaned + extension;
   // A name the file already has is not a collision: the Rename sheet reopens with the stem in its field, so its second
   // press sends that same name and must answer the file. A change of case alone is a real rename, which MoveFileA
   // applies to the same file; only a different file already sitting at the target is refused.
-  const bool same_name = lower(target) == lower(file);
+  const bool same_name = fs::path_key(target) == fs::path_key(file);
   if (same_name && target == file) {
     result_path = file;
     return true;
   }
-  if (!same_name && GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+  if (!same_name && fs::exists(target)) return false;
   // A sidecar already at the target belongs to another file (or is a stranger's): the rename is refused
   // whole, so the clip keeps its own labels and that file is never replaced. A medialess orphan at the
   // target is still not ours to overwrite.
-  if (!same_name && GetFileAttributesA((target + kAudioLayoutSuffix).c_str()) != INVALID_FILE_ATTRIBUTES) {
+  if (!same_name && fs::exists(target + kAudioLayoutSuffix)) {
     BX_LOG_WARN("refusing a rename whose track labels would replace a file already there: %s", target.c_str());
     return false;
   }
-  if (!retry_while_shared([&] { return MoveFileA(file.c_str(), target.c_str()) != FALSE; })) return false;
+  if (!retry_while_shared([&] { return fs::move_file(file, target, fs::Move::anywhere); })) return false;
   // The caches are keyed by the old path, so the new name starts without them and nothing else
   // would ever free the old ones.
   delete_cached_images(file);
@@ -659,7 +548,7 @@ bool library_rename(const std::string& file, const std::string& new_name, std::s
   // 1) and generic labels, so the rename itself still succeeds.
   const std::string old_sidecar = file + kAudioLayoutSuffix;
   if (audio_sidecar_is_ours(file) &&
-      !MoveFileExA(old_sidecar.c_str(), (target + kAudioLayoutSuffix).c_str(), 0)) {
+      !fs::move_file(old_sidecar, target + kAudioLayoutSuffix, fs::Move::keep)) {
     BX_LOG_WARN("the audio track labels did not follow the rename: %s", old_sidecar.c_str());
   }
   result_path = target;
@@ -677,12 +566,7 @@ void library_storage_usage(int64_t& clips_bytes, int64_t& screenshots_bytes, int
   for (const auto& item : shots) screenshots_bytes += item.size;
 }
 
-int64_t volume_free_bytes(const std::string& path) {
-  if (path.empty()) return 0;
-  ULARGE_INTEGER free_to_caller{};
-  if (!GetDiskFreeSpaceExA(path.c_str(), &free_to_caller, nullptr, nullptr)) return 0;
-  return static_cast<int64_t>(free_to_caller.QuadPart);
-}
+int64_t volume_free_bytes(const std::string& path) { return fs::free_bytes(path); }
 
 }  // namespace bx
 

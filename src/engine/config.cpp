@@ -9,9 +9,6 @@
 #include "sound_sets.h"
 #include "themes.h"
 
-#include <windows.h>
-#include <shlobj.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -27,10 +24,7 @@
 namespace bx {
 namespace {
 
-bool directory_exists(const std::string& path) {
-  DWORD attributes = GetFileAttributesA(path.c_str());
-  return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
-}
+bool directory_exists(const std::string& path) { return fs::is_dir(path); }
 
 // A directory that merely exists may still be unwritable: a copy unzipped into Program Files passes an
 // existence check and then every write fails. Ask for a real write before calling it usable.
@@ -39,60 +33,17 @@ bool directory_writable(const std::string& path) {
   // Each check owns its file; CREATE_NEW also preserves any file left by a reused process ID.
   static std::atomic<unsigned long long> sequence{0};
   for (int attempt = 0; attempt < 16; ++attempt) {
-    const std::string probe = path + "\\.buffrx-write-" + std::to_string(GetCurrentProcessId()) + "-" +
+    const std::string probe = path + fs::kSep + ".buffrx-write-" + std::to_string(process_id()) + "-" +
                               std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
-    HANDLE file = CreateFileA(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-      CloseHandle(file);  // FILE_FLAG_DELETE_ON_CLOSE removes the probe
-      return true;
-    }
-    if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    if (fs::probe_write(probe)) return true;
+    if (!fs::error_is_exists(fs::last_error())) return false;
   }
   return false;
 }
 
 bool ensure_directory(const std::string& path) {
   if (path.empty()) return false;
-  if (directory_exists(path)) return directory_writable(path);
-  std::string partial;
-  for (size_t i = 0; i < path.size(); ++i) {
-    partial.push_back(path[i]);
-    const bool last = i + 1 == path.size();
-    if (path[i] == '\\' || path[i] == '/' || last) {
-      if (partial.size() <= 3) continue;  // skip "C:\" style prefixes
-      if (!directory_exists(partial) && !CreateDirectoryA(partial.c_str(), nullptr)) {
-        if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
-      }
-    }
-  }
-  return directory_exists(path) && directory_writable(path);
-}
-
-std::string executable_directory() {
-  char buffer[MAX_PATH] = {0};
-  DWORD length = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
-  std::string path(buffer, length);
-  size_t slash = path.find_last_of("\\/");
-  return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
-}
-
-bool read_known_folder(REFKNOWNFOLDERID id, std::string& out) {
-  PWSTR wide = nullptr;
-  if (FAILED(SHGetKnownFolderPath(id, 0, nullptr, &wide)) || !wide) return false;
-  const int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
-  if (needed <= 0) {
-    // The conversion found nothing to write, so there is no buffer to fill: `&value[0]` on an empty
-    // string would be out of bounds.
-    CoTaskMemFree(wide);
-    return false;
-  }
-  std::string value(static_cast<size_t>(needed), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, wide, -1, &value[0], needed, nullptr, nullptr);
-  CoTaskMemFree(wide);
-  if (!value.empty() && value.back() == '\0') value.pop_back();
-  out = value;
-  return !out.empty();
+  return fs::make_dirs(path) && directory_writable(path);
 }
 
 Json strings_to_json(const std::vector<std::string>& values) {
@@ -828,25 +779,23 @@ bool valid_mixer_sources(const Json& array, std::string& error, bool group_layou
 }
 
 bool resolve_data_root(std::string& data_root, bool& portable) {
-  const std::string exe_dir = executable_directory();
-  const std::string marker = exe_dir + "\\portable.flag";
-  if (directory_exists(exe_dir) && GetFileAttributesA(marker.c_str()) != INVALID_FILE_ATTRIBUTES) {
+  const std::string exe_dir = fs::executable_dir();
+  const std::string marker = exe_dir + fs::kSep + "portable.flag";
+  if (directory_exists(exe_dir) && fs::exists(marker)) {
     portable = true;
-    data_root = exe_dir + "\\data";
+    data_root = exe_dir + fs::kSep + "data";
     return ensure_directory(data_root);
   }
   portable = false;
-  char local[MAX_PATH] = {0};
-  if (GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH) == 0) return false;
-  data_root = std::string(local) + "\\BuffrX";
+  if (!fs::app_data_root(data_root)) return false;
   return ensure_directory(data_root);
 }
 
 void apply_path_defaults(Config& config, const std::string& data_root) {
   std::string videos;
-  if (!read_known_folder(FOLDERID_Videos, videos)) videos = data_root + "\\media";
-  if (config.clips_dir.empty()) config.clips_dir = videos + "\\BuffrX";
-  if (config.screenshots_dir.empty()) config.screenshots_dir = config.clips_dir + "\\Screenshots";
+  if (!fs::videos_dir(videos)) videos = data_root + fs::kSep + "media";
+  if (config.clips_dir.empty()) config.clips_dir = videos + fs::kSep + "BuffrX";
+  if (config.screenshots_dir.empty()) config.screenshots_dir = config.clips_dir + fs::kSep + "Screenshots";
 }
 
 void encoder_size(int output_width, int output_height, int canvas_width, int canvas_height, int& width, int& height) {
@@ -886,7 +835,7 @@ std::string recordings_base_dir(const Config& config) {
 std::string long_folder_refusal(const Config& before, const Config& after) {
   const auto too_long = [](const std::string& was, const std::string& now, size_t limit) {
     // Windows stops at 259: 110 leaves room for a game folder of 100 characters and the file name inside it.
-    return now != was && utf8_to_wide(now).size() > limit;
+    return now != was && fs::path_length(now) > limit;
   };
   // Choosing a clips folder also sets screenshots to "<clips>\Screenshots" (12 more characters), and
   // screenshot file names are short: the screenshots folder is allowed 122 characters.
@@ -896,12 +845,12 @@ std::string long_folder_refusal(const Config& before, const Config& after) {
   return {};
 }
 
-std::string recordings_folder(const Config& config) { return recordings_base_dir(config) + "\\" + kRecordingsFolder; }
+std::string recordings_folder(const Config& config) { return recordings_base_dir(config) + fs::kSep + kRecordingsFolder; }
 
 namespace {
 std::string lower_path(std::string path) {
-  for (char& c : path) c = c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  while (path.size() > 3 && path.back() == '\\') path.pop_back();
+  path = fs::path_key(path);
+  while (path.size() > 3 && path.back() == fs::kSep) path.pop_back();
   return path;
 }
 }  // namespace
@@ -912,16 +861,16 @@ std::string manual_recording_dir(const Config& config, const std::string& game_f
   // recording's metadata, never its folder.
   (void)game_folder;
   const bool same = !config.recordings_dir.empty() && lower_path(config.recordings_dir) == lower_path(config.clips_dir);
-  return config.recordings_dir.empty() || same ? config.clips_dir + "\\" + kRecordingsFolder : recordings_folder(config);
+  return config.recordings_dir.empty() || same ? config.clips_dir + fs::kSep + kRecordingsFolder : recordings_folder(config);
 }
 
 std::string sessions_dir(const Config& config) {
   const std::string base = recordings_base_dir(config);
-  const std::string timeline = base + "\\" + kTimelineFolder;
-  const std::string legacy = base + "\\" + kLegacySessionsFolder;
+  const std::string timeline = base + fs::kSep + kTimelineFolder;
+  const std::string legacy = base + fs::kSep + kLegacySessionsFolder;
   // Footage the one-time tidy has not renamed yet (or could not: a program held the folder) is used where it is, so none of it
   // is ever out of sight.
-  if (GetFileAttributesA(timeline.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(legacy.c_str()) != INVALID_FILE_ATTRIBUTES) {
+  if (!fs::exists(timeline) && fs::exists(legacy)) {
     return legacy;
   }
   return timeline;
@@ -1425,10 +1374,10 @@ bool load_config(const std::string& path, Config& config, std::string& error) {
     // back by hand and the reason looked at. A second unreadable file does not go on top of the first:
     // that copy is what the person had before, and the only record of it.
     std::string kept = path + ".unreadable";
-    for (int n = 2; n < 100 && GetFileAttributesA(kept.c_str()) != INVALID_FILE_ATTRIBUTES; ++n) {
+    for (int n = 2; n < 100 && fs::exists(kept); ++n) {
       kept = path + ".unreadable-" + std::to_string(n);
     }
-    if (CopyFileA(path.c_str(), kept.c_str(), FALSE)) error += "; the file was kept as " + kept;
+    if (fs::copy_file(path, kept, true)) error += "; the file was kept as " + kept;
     apply_first_run_audio(config);
     return false;
   }

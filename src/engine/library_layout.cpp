@@ -5,8 +5,6 @@
 // written over: the file takes a free one ("name (2).mp4").
 #include "library_layout.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cstdio>
 #include <set>
@@ -22,15 +20,10 @@ namespace bx {
 
 namespace {
 
-bool exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
-
-bool is_directory(const std::string& path) {
-  const DWORD attributes = GetFileAttributesA(path.c_str());
-  return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-}
+bool is_directory(const std::string& path) { return fs::is_dir(path); }
 
 std::string join(const std::string& directory, const std::string& name) {
-  return name.empty() ? directory : directory + "\\" + name;
+  return name.empty() ? directory : directory + fs::kSep + name;
 }
 
 const std::string& root_of(const LayoutRoots& roots, LayoutRoot root) {
@@ -38,16 +31,12 @@ const std::string& root_of(const LayoutRoots& roots, LayoutRoot root) {
 }
 
 void list_directory(const std::string& directory, std::vector<std::string>& folders, std::vector<std::string>& files) {
-  WIN32_FIND_DATAA entry{};
-  HANDLE find = FindFirstFileA((directory + "\\*").c_str(), &entry);
-  if (find == INVALID_HANDLE_VALUE) return;
-  do {
-    const std::string name = entry.cFileName;
-    if (name == "." || name == "..") continue;
-    if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;  // a link out of the tree is never followed
-    (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? folders : files).push_back(name);
-  } while (FindNextFileA(find, &entry));
-  FindClose(find);
+  std::vector<fs::Entry> entries;
+  fs::list(directory, entries);
+  for (const fs::Entry& entry : entries) {
+    if (entry.link) continue;  // a link out of the tree is never followed
+    (entry.dir ? folders : files).push_back(entry.name);
+  }
 }
 
 // A name the library never lists and a sidecar is not a clip: neither is the source of anything.
@@ -60,37 +49,36 @@ bool partial_name(const std::string& name) {
 
 bool make_directory(const std::string& path) {
   if (is_directory(path)) return true;
-  const size_t cut = path.find_last_of('\\');
-  if (cut != std::string::npos && cut > 2 && !is_directory(path.substr(0, cut))) CreateDirectoryA(path.substr(0, cut).c_str(), nullptr);
-  return CreateDirectoryA(path.c_str(), nullptr) != FALSE || is_directory(path);
+  const size_t cut = path.find_last_of(fs::kSep);
+  if (cut != std::string::npos && cut > 2 && !is_directory(path.substr(0, cut))) fs::make_dir(path.substr(0, cut));
+  return fs::make_dir(path) || is_directory(path);
 }
 
 // A rename, never a copy: MOVEFILE_COPY_ALLOWED is left off, so another volume refuses instead of duplicating and then
 // deleting. A program holding the file for a moment is waited out.
 bool rename_path(const std::string& from, const std::string& to) {
   for (int attempt = 0; attempt < 5; ++attempt) {
-    if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
-    const DWORD error = GetLastError();
-    if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) return false;
-    Sleep(100);
+    if (fs::move_file(from, to, fs::Move::keep)) return true;
+    if (!fs::error_is_busy(fs::last_error())) return false;
+    sleep_ms(100);
   }
   return false;
 }
 
 // A name nothing is called yet in `directory`: the file's own, else "stem (2).ext".
 std::string free_name(const std::string& directory, const std::string& name) {
-  if (!exists(join(directory, name))) return name;
+  if (!fs::exists(join(directory, name))) return name;
   const std::string stem = layout_stem(name);
   const std::string extension = name.substr(stem.size());
   for (int counter = 2; counter < 1000; ++counter) {
     const std::string candidate = stem + " (" + std::to_string(counter) + ")" + extension;
-    if (!exists(join(directory, candidate))) return candidate;
+    if (!fs::exists(join(directory, candidate))) return candidate;
   }
   return std::string();
 }
 
 bool inside(const std::string& path_lower, const std::string& folder) {
-  const std::string prefix = layout_lower(folder) + "\\";
+  const std::string prefix = layout_lower(folder) + fs::kSep;
   return path_lower.compare(0, prefix.size(), prefix) == 0;
 }
 
@@ -102,7 +90,7 @@ bool move_file(const std::string& from, const std::string& directory, const std:
   const std::string to = join(directory, target_name);
   if (!rename_path(from, to)) return false;
   const std::string sidecar = from + kAudioLayoutSuffix;
-  if (exists(sidecar) && !exists(to + kAudioLayoutSuffix) && !rename_path(sidecar, to + kAudioLayoutSuffix)) {
+  if (fs::exists(sidecar) && !fs::exists(to + kAudioLayoutSuffix) && !rename_path(sidecar, to + kAudioLayoutSuffix)) {
     BX_LOG_WARN("the audio track labels did not follow %s", to.c_str());
   }
   landed = to;
@@ -202,7 +190,7 @@ LayoutReport layout_apply(const LayoutRoots& roots, const LayoutPlan& plan, cons
   for (const LayoutRename& rename : plan.renames) {
     const std::string from = join(root_of(roots, rename.root), rename.from);
     const std::string to = join(root_of(roots, rename.root), rename.to);
-    if (exists(to)) {
+    if (fs::exists(to)) {
       BX_LOG_WARN("layout: %s was not renamed to %s, which exists now", from.c_str(), rename.to.c_str());
       ++report.failed;
       continue;
@@ -237,13 +225,13 @@ LayoutReport layout_apply(const LayoutRoots& roots, const LayoutPlan& plan, cons
         BX_LOG_WARN("layout: %s was not moved to %s", join(from, name).c_str(), to.c_str());
       }
     }
-    if (all) RemoveDirectoryA(from.c_str());  // empty only; the call refuses a folder with anything left in it
+    if (all) fs::remove_dir(from);  // empty only; the call refuses a folder with anything left in it
     BX_LOG_NOTE("layout: %s was held, its files were moved one by one to %s", from.c_str(), to.c_str());
   }
 
   for (const LayoutMove& move : plan.moves) {
     const std::string from = join(join(root_of(roots, move.from_root), move.from_folder), move.name);
-    if (!exists(from)) continue;
+    if (!fs::exists(from)) continue;
     if (keep.count(layout_lower(from)) != 0) {
       BX_LOG_NOTE("layout: %s stays: a share link points at it", from.c_str());
       ++report.left;
@@ -262,7 +250,7 @@ LayoutReport layout_apply(const LayoutRoots& roots, const LayoutPlan& plan, cons
   }
 
   for (const LayoutRename& empty : plan.empties) {
-    RemoveDirectoryA(join(root_of(roots, empty.root), empty.from).c_str());
+    fs::remove_dir(join(root_of(roots, empty.root), empty.from));
   }
   report.left += static_cast<int>(plan.left.size());
   for (const std::string& line : plan.left) BX_LOG_NOTE("layout: left in place: %s", line.c_str());
@@ -274,7 +262,7 @@ bool layout_timeline_root(const std::string& base_dir, LayoutReport& report) {
   const std::string old_root = join(base_dir, kLegacySessionsFolder);
   const std::string new_root = join(base_dir, kTimelineFolder);
   bool ok = true;
-  if (is_directory(old_root) && !exists(new_root)) {
+  if (is_directory(old_root) && !fs::exists(new_root)) {
     if (rename_path(old_root, new_root)) {
       BX_LOG_NOTE("layout: renamed %s to %s", old_root.c_str(), new_root.c_str());
       ++report.renamed;
@@ -291,7 +279,7 @@ bool layout_timeline_root(const std::string& base_dir, LayoutReport& report) {
     std::vector<std::string> folders, files;
     list_directory(old_root, folders, files);
     for (const std::string& id : folders) {
-      if (exists(join(new_root, id))) {
+      if (fs::exists(join(new_root, id))) {
         BX_LOG_NOTE("layout: session %s is in both Timeline folders; the old copy stays", id.c_str());
         ++report.left;
       } else if (rename_path(join(old_root, id), join(new_root, id))) {
@@ -302,7 +290,7 @@ bool layout_timeline_root(const std::string& base_dir, LayoutReport& report) {
         ok = false;
       }
     }
-    RemoveDirectoryA(old_root.c_str());
+    fs::remove_dir(old_root);
   }
   if (is_directory(new_root)) {
     const int rebased = rebase_session_indexes(new_root, old_root);

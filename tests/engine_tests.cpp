@@ -16,7 +16,9 @@
 #include <ctime>
 #include <fstream>
 #include <future>
+#ifdef _WIN32
 #include <io.h>
+#endif
 #include <iterator>
 #include <limits>
 #include <map>
@@ -28,9 +30,19 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#ifndef _WIN32
+#include <spawn.h>
+#include <unistd.h>
+#endif
+
+#include "test_support.h"
 #include "../src/engine/clean_restart_args.h"
+#ifdef _WIN32
 #include "../src/engine/clean_restart.h"
+#endif
 #include "../src/engine/motion_blur.h"
 #include "../src/engine/display_recovery.h"
 
@@ -39,14 +51,8 @@
 static std::string source_root() {
   const char* env = std::getenv("BUFFRX_SOURCE_DIR");
   if (env && *env) return env;
-  char exe[MAX_PATH] = {0};
-  if (GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0) {
-    std::string dir(exe);
-    const size_t slash = dir.find_last_of("\\/");
-    if (slash != std::string::npos) dir.resize(slash);
-    const std::string parent = dir + "\\..";
-    if (GetFileAttributesA((parent + "\\docs\\protocol.md").c_str()) != INVALID_FILE_ATTRIBUTES) return parent;
-  }
+  const std::string parent = fs::executable_dir() + fs::kSep + "..";
+  if (fs::exists(parent + "/docs/protocol.md")) return parent;
 #ifdef BUFFRX_SOURCE_DIR
   return BUFFRX_SOURCE_DIR;
 #else
@@ -135,8 +141,12 @@ static std::string source_root() {
 #include "../src/engine/export_job_json.h"
 #include "../src/engine/stitch_plan.h"
 #include "../src/engine/platform.h"
+#ifdef _WIN32
+#include "../src/engine/platform_window.h"
+#endif
+#include "../src/engine/hotkey_chord.h"
 #include "../src/engine/protocol_commands.h"
-#include "../src/engine/rec_mark.h"
+#include "../src/engine/rec_mark_math.h"
 #include "../src/engine/session_store.h"
 #include "../src/engine/share_math.h"
 #include "../src/engine/webhook_list.h"
@@ -157,7 +167,7 @@ static std::string source_root() {
 #include "../src/engine/timeline_state.h"
 #include "../src/engine/timeline_loudness.h"
 #include "../src/engine/timeline_thumbs.h"
-#include "../src/engine/toast.h"
+#include "../src/engine/notice.h"
 #include "../src/engine/ui/ui_audio_math.h"
 #include "../src/engine/ui/ui_format.h"
 #include "../src/engine/ui/ui_about_math.h"
@@ -171,12 +181,16 @@ static std::string source_root() {
 #include "../src/engine/ui/ui_pad_nav.h"
 #include "../src/shared/json.h"
 #include "../src/shared/log.h"
+#ifdef _WIN32
 #include "../src/shared/pipe.h"
+#endif
 #include "../src/engine/crash_ring.h"
 #include "../src/engine/hdr_policy.h"
 #include "../src/engine/hdr_encoder.h"
 #include "../src/tools/hdr_fixture.h"
+#ifdef _WIN32
 #include "../src/engine/hdr_source.h"
+#endif
 #include "../src/engine/media_color.h"
 #include <atomic>
 #include <thread>
@@ -197,10 +211,7 @@ void check(bool condition, const char* name) {
 }
 
 std::string temp_directory() {
-  char buffer[512] = {0};
-  DWORD length = GetEnvironmentVariableA("TEMP", buffer, sizeof(buffer));
-  std::string root = length > 0 ? std::string(buffer, length) : std::string(".");
-  return root + "\\buffrx-tests";
+  return temp_folder() + "buffrx-tests";
 }
 
 // The leases a sweep honours are one list per process, read under the retention gate (timeline_retention.h): point it at
@@ -211,23 +222,7 @@ void set_test_leases(std::vector<bx::TimelinePin> pins) {
 
 // Every run starts from an empty directory: a leftover file from the previous run made the
 // reservation check depend on the order the tests were last run in.
-void remove_tree(const std::string& root) {
-  WIN32_FIND_DATAA data{};
-  HANDLE find = FindFirstFileA((root + "\\*").c_str(), &data);
-  if (find == INVALID_HANDLE_VALUE) return;
-  do {
-    const std::string name = data.cFileName;
-    if (name == "." || name == "..") continue;
-    const std::string path = root + "\\" + name;
-    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-      remove_tree(path);
-    } else {
-      DeleteFileA(path.c_str());
-    }
-  } while (FindNextFileA(find, &data));
-  FindClose(find);
-  RemoveDirectoryA(root.c_str());
-}
+void remove_tree(const std::string& root) { remove_folder_tree(root); }
 
 void test_json() {
   std::printf("json\n");
@@ -323,8 +318,8 @@ void test_config() {
   {
     // A config that cannot be read is kept beside itself before defaults take over: the next save
     // writes the defaults, and without the copy the user's own settings would be gone for good.
-    CreateDirectoryA(temp_directory().c_str(), nullptr);
-    const std::string path = temp_directory() + "\\broken-config.json";
+    fs::make_dir(temp_directory());
+    const std::string path = temp_directory() + fs::kSep + "broken-config.json";
     if (FILE* file = std::fopen(path.c_str(), "wb")) {
       std::fputs("{\"buffer_seconds\": 90, \"desktop_volume\": nan}", file);
       std::fclose(file);
@@ -332,7 +327,7 @@ void test_config() {
     bx::Config broken;
     std::string error;
     check(!bx::load_config(path, broken, error), "an unreadable config is reported");
-    check(GetFileAttributesA((path + ".unreadable").c_str()) != INVALID_FILE_ATTRIBUTES,
+    check(fs::exists(path + ".unreadable"),
           "and kept as .unreadable before anything can overwrite it");
     check(error.find(".unreadable") != std::string::npos, "the error says where it was kept");
     // A second unreadable config keeps its own copy: the first one is the settings the person had
@@ -344,9 +339,9 @@ void test_config() {
     bx::Config broken_again;
     std::string second_error;
     check(!bx::load_config(path, broken_again, second_error), "a second unreadable config is reported");
-    check(GetFileAttributesA((path + ".unreadable").c_str()) != INVALID_FILE_ATTRIBUTES,
+    check(fs::exists(path + ".unreadable"),
           "the first kept copy stays");
-    check(GetFileAttributesA((path + ".unreadable-2").c_str()) != INVALID_FILE_ATTRIBUTES,
+    check(fs::exists(path + ".unreadable-2"),
           "and the second write is kept beside it, not on top of it");
     std::string first_kept;
     if (FILE* file = std::fopen((path + ".unreadable").c_str(), "rb")) {
@@ -736,28 +731,28 @@ void test_config() {
   bx::config_from_json(odd, odd_read);
   check(odd_read.screenshot_format == "png", "an unknown screenshot format reads as PNG");
 
-  const std::string profiles_path = temp_directory() + "\\config-profiles.json";
+  const std::string profiles_path = temp_directory() + fs::kSep + "config-profiles.json";
   std::string profiles_error;
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  fs::make_dir(temp_directory());
   check(bx::save_config(profiles_path, profiled, profiles_error), "profiled config saves to disk");
   bx::Config profiles_from_disk;
   check(bx::load_config(profiles_path, profiles_from_disk, profiles_error), "profiled config reloads from disk");
   check(profiles_from_disk.chunk_seconds == 60 && profiles_from_disk.recordings_budget_gb == 40,
         "chunk and retention numbers survive a save and reload");
 
-  const std::string missing = temp_directory() + "\\does-not-exist.json";
+  const std::string missing = temp_directory() + fs::kSep + "does-not-exist.json";
   bx::Config loaded;
   std::string error;
   check(bx::load_config(missing, loaded, error), "a missing file is not an error");
   check(loaded.capture_fps == 60, "defaults stand when no file exists");
 
-  const std::string path = temp_directory() + "\\config-round-trip.json";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string path = temp_directory() + fs::kSep + "config-round-trip.json";
+  fs::make_dir(temp_directory());
   check(bx::save_config(path, config, error), "config saves");
   bx::Config reloaded;
   check(bx::load_config(path, reloaded, error), "config reloads");
   check(reloaded.buffer_seconds == 45 && reloaded.codec == "av1", "saved values come back");
-  check(GetFileAttributesA((path + ".tmp").c_str()) == INVALID_FILE_ATTRIBUTES, "the temporary file is gone");
+  check(!fs::exists(path + ".tmp"), "the temporary file is gone");
 
   bx::Config invalid;
   std::string invalid_error;
@@ -834,8 +829,8 @@ void test_config_change_bits() {
 // was: a refused save is not a reset.
 void test_audio_prefs_persistence() {
   std::printf("audio prefs persistence\n");
-  const std::string path = temp_directory() + "\\config-audio-prefs.json";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string path = temp_directory() + fs::kSep + "config-audio-prefs.json";
+  fs::make_dir(temp_directory());
 
   bx::Config config;
   bx::AutoAudioPref discord;
@@ -878,7 +873,7 @@ void test_audio_prefs_persistence() {
         "the group settings and unrelated keys survive the startup save");
 
   // Read-only: the file the person has loads as it is, and the refused write changes nothing.
-  SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_READONLY);
+  set_file_read_only(path, true);
   auto bytes_of = [](const std::string& file) {
     std::string text;
     if (FILE* handle = std::fopen(file.c_str(), "rb")) {
@@ -900,11 +895,11 @@ void test_audio_prefs_persistence() {
   bx::Config still_there;
   check(bx::load_config(path, still_there, error) && still_there.audio_app_prefs == config.audio_app_prefs,
         "the same file still loads its prefs after the refused write");
-  SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+  set_file_read_only(path, false);
 
   // A pre-v13 file keeps the mode it recorded with through a direct upgrade to the mixer, keeps the
   // prefs it already carries, and seeds only the programs its old routes list.
-  const std::string old_path = temp_directory() + "\\config-audio-prefs-old.json";
+  const std::string old_path = temp_directory() + fs::kSep + "config-audio-prefs-old.json";
   bx::Json old_file = bx::config_to_json(config);
   old_file.set("config_version", bx::Json(11));
   old_file.set("audio_capture_mode", bx::Json("apps"));
@@ -1086,12 +1081,12 @@ void test_audio_routing() {
   // No game, then game A, then game B, then no game again: every file describes the same lanes, so chunks
   // joined across those transitions carry one honest layout instead of reopening as imports.
   {
-    const std::string root = temp_directory() + "\\audio-game-transition";
-    CreateDirectoryA(root.c_str(), nullptr);
+    const std::string root = temp_directory() + fs::kSep + "audio-game-transition";
+    fs::make_dir(root);
     const bx::AudioRoutingPlan plans[3] = {waiting, game_plan, other_plan};
     std::vector<bx::AudioLayout> layouts;
     for (int i = 0; i < 3; ++i) {
-      const std::string file = root + "\\part" + std::to_string(i) + ".mp4";
+      const std::string file = root + fs::kSep + "part" + std::to_string(i) + ".mp4";
       bx::write_file_atomic(file, "chunk " + std::to_string(i));
       check(bx::write_audio_sidecar(file, plans[i]), "each segment of a game transition writes its labels");
       layouts.push_back(bx::read_audio_layout(file, plans[i].track_count));
@@ -1319,8 +1314,8 @@ void test_audio_routing() {
   check(older_choice.audio_capture_mode == "auto" && older_choice.audio_capture_legacy_mode == "desktop" &&
             older_choice.config_version == bx::Config::kConfigVersion,
         "an explicit stored desktop mode is preserved as history and its enabled desktop derives auto");
-  const std::string mode_path = temp_directory() + "\\config-audio-mode.json";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string mode_path = temp_directory() + fs::kSep + "config-audio-mode.json";
+  fs::make_dir(temp_directory());
   bx::Json older_file = bx::config_to_json(older_choice);
   older_file.set("config_version", bx::Json(9));  // what a downgraded or hand-edited file still says
   bx::write_file_atomic(mode_path, older_file.dump());
@@ -1398,19 +1393,19 @@ void test_audio_routing() {
             sidecar["tracks"].items()[0]["role"].as_string() == "mix" &&
             sidecar["tracks"].items()[3]["index"].as_int(0) == 4,
         "the sidecar counts tracks from 1 like the mixer");
-  const std::string root = temp_directory() + "\\audio";
-  CreateDirectoryA(root.c_str(), nullptr);
-  const std::string clip = root + "\\multitrack.mp4";
+  const std::string root = temp_directory() + fs::kSep + "audio";
+  fs::make_dir(root);
+  const std::string clip = root + fs::kSep + "multitrack.mp4";
   bx::write_file_atomic(clip, "recorded bytes");
   check(bx::write_audio_sidecar(clip, game_plan), "a multitrack clip gets its sidecar");
   const bx::AudioLayout round_trip = bx::read_audio_layout(clip, 4);
   check(round_trip.buffrx && round_trip.tracks[3].title == "BuffrX Game" &&
             round_trip.tracks[3].sources.size() == 1 && round_trip.tracks[3].sources[0] == "app:game",
         "the game track reads back generically, with no stale executable in it");
-  check(GetFileAttributesA((clip + bx::kAudioSidecarSuffix).c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(clip + bx::kAudioSidecarSuffix),
         "the sidecar sits beside the media file");
-  check(bx::write_audio_sidecar(root + "\\single.mp4", bx::plan_audio_routing(bx::Config{})) &&
-            GetFileAttributesA((root + "\\single.mp4" + bx::kAudioSidecarSuffix).c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(bx::write_audio_sidecar(root + fs::kSep + "single.mp4", bx::plan_audio_routing(bx::Config{})) &&
+            !fs::exists(root + fs::kSep + "single.mp4" + bx::kAudioSidecarSuffix),
         "a single-track clip writes no sidecar, so an old file is never mistaken for a BuffrX mix");
 }
 
@@ -1597,8 +1592,8 @@ void test_audio_health() {
 // both make, from the file, never from the capture settings of today.
 void test_audio_layout() {
   std::printf("audio layout\n");
-  const std::string root = temp_directory() + "\\audio-layout";
-  CreateDirectoryA(root.c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "audio-layout";
+  fs::make_dir(root);
 
   // A desktop + microphone recording: mix, desktop, microphone.
   bx::Config config;
@@ -1622,7 +1617,7 @@ void test_audio_layout() {
   };
   const bx::AudioLayout expected = layout_of(plan);
   // A manual recording or a replay save: the file is final before its labels are written.
-  const std::string clip = root + "\\desktop-mic.mp4";
+  const std::string clip = root + fs::kSep + "desktop-mic.mp4";
   bx::write_file_atomic(clip, "final desktop and microphone bytes");
   check(bx::write_audio_sidecar(clip, plan), "a desktop and microphone clip writes its sidecar");
   const bx::AudioLayout layout = bx::read_audio_layout(clip, 3);
@@ -1643,7 +1638,7 @@ void test_audio_layout() {
   check(std::string(bx::kAudioLayoutSuffix) == bx::kAudioSidecarSuffix,
         "the editor's sidecar name is the recorder's, so one file is never two");
   // An export writes its own output, then binds the labels to that final file.
-  const std::string mirrored = root + "\\mirrored.mp4";
+  const std::string mirrored = root + fs::kSep + "mirrored.mp4";
   bx::write_file_atomic(mirrored, "an exported clip");
   check(bx::write_audio_layout(mirrored, layout), "the editor writer writes a layout");
   check(bx::same_audio_layout(bx::read_audio_layout(mirrored, 3), layout), "the export's round trip is the same layout");
@@ -1654,7 +1649,7 @@ void test_audio_layout() {
         "an edited aggregate is rebuilt from its sources");
 
   // An import: no sidecar, or one that does not match the file, is generic and never an aggregate.
-  const std::string imported = root + "\\imported.mp4";
+  const std::string imported = root + fs::kSep + "imported.mp4";
   bx::write_file_atomic(imported, "an imported file");
   const bx::AudioLayout from_nothing = bx::read_audio_layout(imported, 3);
   check(!from_nothing.buffrx && !from_nothing.aggregate && from_nothing.tracks.size() == 3 &&
@@ -1666,42 +1661,33 @@ void test_audio_layout() {
         "a sidecar that does not match the file's tracks is stale, not believed");
 
   // Identity, not track count: the same number of streams in a different file must not inherit a mix.
-  const std::string replaced = root + "\\replaced.mp4";
+  const std::string replaced = root + fs::kSep + "replaced.mp4";
   bx::write_file_atomic(replaced, "AAAA");
   check(bx::write_audio_layout(replaced, expected), "a clip is bound to its own bytes");
   bx::MediaIdentity bound;
   check(bx::media_identity(replaced, bound) && bound.valid, "its identity can be measured");
   bx::write_file_atomic(replaced, "BBBB");  // same size, same stream count, different file
-  auto set_mtime = [](const std::string& path, int64_t ticks) {
-    HANDLE file = CreateFileA(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    FILETIME time{static_cast<DWORD>(ticks), static_cast<DWORD>(static_cast<uint64_t>(ticks) >> 32)};
-    const bool ok = SetFileTime(file, nullptr, nullptr, &time) != 0;
-    CloseHandle(file);
-    return ok;
-  };
-  check(set_mtime(replaced, bound.mtime), "the replacement keeps the old last-write time");
+  check(set_file_time(replaced, bound.mtime), "the replacement keeps the old last-write time");
   check(!bx::read_audio_layout(replaced, 3).buffrx,
         "media replaced with the same track count, size and time is refused, not described by the old sidecar");
-  check(GetFileAttributesA((replaced + bx::kAudioLayoutSuffix).c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(replaced + bx::kAudioLayoutSuffix),
         "the old labels are left where they were, and the media is untouched");
 
-  const std::string sized = root + "\\sized.mp4";
+  const std::string sized = root + fs::kSep + "sized.mp4";
   bx::write_file_atomic(sized, "12345");
   check(bx::write_audio_layout(sized, expected), "a sized clip is bound");
   bx::write_file_atomic(sized, "123456");
   check(!bx::read_audio_layout(sized, 3).buffrx, "a file whose size changed is not the file the sidecar names");
-  const std::string timed = root + "\\timed.mp4";
+  const std::string timed = root + fs::kSep + "timed.mp4";
   bx::write_file_atomic(timed, "unchanged bytes");
   check(bx::write_audio_layout(timed, expected), "a timed clip is bound");
   bx::MediaIdentity timed_identity;
-  check(bx::media_identity(timed, timed_identity) && set_mtime(timed, timed_identity.mtime + 10000000),
+  check(bx::media_identity(timed, timed_identity) && set_file_time(timed, timed_identity.mtime + 10000000),
         "its last-write time is moved by one second");
   check(!bx::read_audio_layout(timed, 3).buffrx, "a file whose last-write time changed is not believed");
 
   // A legacy sidecar cannot name its bytes. It stays on disk, and the clip is an import.
-  const std::string legacy = root + "\\legacy.mp4";
+  const std::string legacy = root + fs::kSep + "legacy.mp4";
   bx::write_file_atomic(legacy, "legacy bytes");
   bx::write_file_atomic(legacy + bx::kAudioLayoutSuffix,
                         R"({"version":1,"generator":"BuffrX","tracks":[
@@ -1709,11 +1695,11 @@ void test_audio_layout() {
                             {"index":2,"role":"desktop","title":"BuffrX Desktop","sources":["desktop"]}]})");
   check(!bx::read_audio_layout(legacy, 2).buffrx && !bx::read_audio_layout(legacy, 2).aggregate,
         "a version 1 sidecar without media identity reads as an import");
-  check(GetFileAttributesA((legacy + bx::kAudioLayoutSuffix).c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(legacy + bx::kAudioLayoutSuffix),
         "the unverifiable sidecar is kept, not deleted");
 
   // A chunk's labels are written while it grows, and bound when its writer closes. Unbound is an import.
-  const std::string pending = root + "\\pending.mp4";
+  const std::string pending = root + fs::kSep + "pending.mp4";
   bx::write_file_atomic(pending, "a chunk still growing");
   check(bx::write_audio_sidecar_pending(pending, plan), "a growing chunk writes its labels pending");
   check(!bx::read_audio_layout(pending, 3).buffrx, "pending labels are not believed until the file is final");
@@ -1721,7 +1707,7 @@ void test_audio_layout() {
   check(bx::read_audio_layout(pending, 3).buffrx, "a bound chunk describes its final bytes");
 
   // A foreign or broken file is not BuffrX either, and is never deleted or overwritten.
-  const std::string foreign = root + "\\foreign.mp4";
+  const std::string foreign = root + fs::kSep + "foreign.mp4";
   bx::write_file_atomic(foreign, "somebody else's media");
   const std::string foreign_text = R"({"version":1,"generator":"Other","tracks":[]})";
   bx::write_file_atomic(foreign + bx::kAudioLayoutSuffix, foreign_text);
@@ -1746,14 +1732,14 @@ void test_audio_layout() {
   }
   check(media_kept == "somebody else's media", "a failed label write leaves the media valid");
   bx::remove_audio_layout(foreign);
-  check(GetFileAttributesA((foreign + bx::kAudioLayoutSuffix).c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(foreign + bx::kAudioLayoutSuffix),
         "a file this product did not write is left alone");
   bx::write_file_atomic(imported + bx::kAudioLayoutSuffix, "{not json");
   check(!bx::read_audio_layout(imported, 3).buffrx, "a broken sidecar reads as an import");
 
   // A mix that names a source no track holds cannot be rebuilt, and a level change is refused rather
   // than written to a file whose ordinary sound would then be wrong.
-  const std::string partial_file = root + "\\partial.mp4";
+  const std::string partial_file = root + fs::kSep + "partial.mp4";
   bx::write_file_atomic(partial_file, "partial mix bytes");
   bx::AudioLayout partial_layout = expected;
   partial_layout.tracks[2].sources.clear();
@@ -1767,7 +1753,7 @@ void test_audio_layout() {
         "changing its levels is refused with a reason, never silently dropped");
 
   // The same source on two tracks is ambiguous: its contribution cannot be known, so it is not rebuilt.
-  const std::string duplicate_file = root + "\\duplicate.mp4";
+  const std::string duplicate_file = root + fs::kSep + "duplicate.mp4";
   bx::write_file_atomic(duplicate_file, "duplicate source bytes");
   bx::AudioLayout duplicate_layout = expected;
   duplicate_layout.tracks[1].role = "desktop";
@@ -1787,38 +1773,38 @@ void test_audio_layout() {
 
   // A rename moves the labels with the clip; a sidecar already at the target is never replaced.
   {
-    const std::string rename_root = root + "\\rename";
-    CreateDirectoryA(rename_root.c_str(), nullptr);
+    const std::string rename_root = root + fs::kSep + "rename";
+    fs::make_dir(rename_root);
     bx::LibraryPaths paths;
     paths.clips_dir = rename_root;
-    paths.screenshots_dir = rename_root + "\\screenshots";
-    paths.thumbnails_dir = rename_root + "\\thumbs";
+    paths.screenshots_dir = rename_root + fs::kSep + "screenshots";
+    paths.thumbnails_dir = rename_root + fs::kSep + "thumbs";
     bx::library_init(paths);
-    const std::string source = rename_root + "\\source.mp4";
+    const std::string source = rename_root + fs::kSep + "source.mp4";
     bx::write_file_atomic(source, "a clip that renames");
     check(bx::write_audio_layout(source, expected), "the clip to rename has bound labels");
     std::string renamed;
     check(bx::library_rename(source, "renamed", renamed), "a clip with labels renames");
-    check(GetFileAttributesA((renamed + bx::kAudioLayoutSuffix).c_str()) != INVALID_FILE_ATTRIBUTES &&
+    check(fs::exists(renamed + bx::kAudioLayoutSuffix) &&
               bx::read_audio_layout(renamed, 3).buffrx,
           "the labels follow the rename and still bind to the same bytes");
-    check(GetFileAttributesA((source + bx::kAudioLayoutSuffix).c_str()) == INVALID_FILE_ATTRIBUTES,
+    check(!fs::exists(source + bx::kAudioLayoutSuffix),
           "nothing is left beside the old name");
-    const std::string taken_sidecar = rename_root + "\\taken.mp4" + bx::kAudioLayoutSuffix;
+    const std::string taken_sidecar = rename_root + fs::kSep + "taken.mp4" + bx::kAudioLayoutSuffix;
     bx::write_file_atomic(taken_sidecar, R"({"version":1,"generator":"Other","tracks":[]})");
     std::string refused;
     check(!bx::library_rename(renamed, "taken", refused), "a rename refuses a target whose sidecar belongs to another file");
-    check(GetFileAttributesA(renamed.c_str()) != INVALID_FILE_ATTRIBUTES &&
+    check(fs::exists(renamed) &&
               bx::read_audio_layout(renamed, 3).buffrx,
           "the refusal leaves the clip and its labels where they were");
-    check(GetFileAttributesA(taken_sidecar.c_str()) != INVALID_FILE_ATTRIBUTES, "the other file is never replaced");
+    check(fs::exists(taken_sidecar), "the other file is never replaced");
   }
 
-  const std::string removable = root + "\\removable.mp4";
+  const std::string removable = root + fs::kSep + "removable.mp4";
   bx::write_file_atomic(removable, "bytes that go");
   check(bx::write_audio_layout(removable, expected), "a clip that will be removed has bound labels");
   bx::remove_audio_layout(removable);
-  check(GetFileAttributesA((removable + bx::kAudioLayoutSuffix).c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(removable + bx::kAudioLayoutSuffix),
         "a BuffrX sidecar goes when its file does");
 }
 
@@ -2002,29 +1988,27 @@ void test_config_timeline() {
 
   bx::Config paths;
   bx::apply_path_defaults(paths, "C:\\tmp\\root");
-  check(!paths.clips_dir.empty() && paths.screenshots_dir == paths.clips_dir + "\\Screenshots",
+  check(!paths.clips_dir.empty() && paths.screenshots_dir == paths.clips_dir + fs::kSep + "Screenshots",
         "the default folders are filled and screenshots follow the clips folder");
   bx::Config preset_paths;
   preset_paths.clips_dir = "C:\\tmp\\clips";
   bx::apply_path_defaults(preset_paths, "C:\\tmp\\root");
   check(preset_paths.screenshots_dir == "C:\\tmp\\clips\\Screenshots", "a chosen clips folder keeps its screenshots beside it");
 
-  char exe[MAX_PATH] = {0};
-  check(GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0, "the test executable has a path");
-  std::string exe_dir(exe);
-  const size_t exe_slash = exe_dir.find_last_of("\\/");
-  if (exe_slash != std::string::npos) exe_dir.resize(exe_slash);
-  const std::string marker = exe_dir + "\\portable.flag";
-  const std::string portable_root = exe_dir + "\\data";
-  const bool data_existed = GetFileAttributesA(portable_root.c_str()) != INVALID_FILE_ATTRIBUTES;
+  const std::string exe_dir = fs::executable_dir();
+  check(!exe_dir.empty(), "the test executable has a path");
+  const std::string marker = exe_dir + fs::kSep + "portable.flag";
+  const std::string portable_root = exe_dir + fs::kSep + "data";
+  const bool data_existed = fs::exists(portable_root);
   FILE* flag = std::fopen(marker.c_str(), "wb");
   check(flag != nullptr, "a portable marker can be written beside the test executable");
   if (flag) std::fclose(flag);
   std::string root;
   bool portable = false;
   check(bx::resolve_data_root(root, portable), "the data root resolves with a portable marker");
-  check(portable && root.size() >= 5 && root.compare(root.size() - 5, 5, "\\data") == 0, "the marker selects <exe>\\data");
-  const std::string held_probe = root + "\\.buffrx-write";
+  check(portable && root.size() >= 5 && root.compare(root.size() - 5, 5, here("\\data")) == 0, "the marker selects <exe>\\data");
+  const std::string held_probe = root + fs::kSep + ".buffrx-write";
+#ifdef _WIN32
   HANDLE held = CreateFileA(held_probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
   check(held != INVALID_HANDLE_VALUE, "an overlapping launch can hold the old write probe");
@@ -2032,6 +2016,7 @@ void test_config_timeline() {
     check(bx::resolve_data_root(root, portable), "an overlapping write probe does not reject a writable data root");
     CloseHandle(held);
   }
+#endif
   std::atomic<int> resolved{0};
   std::vector<std::thread> launches;
   for (int i = 0; i < 8; ++i) launches.emplace_back([&] {
@@ -2045,7 +2030,7 @@ void test_config_timeline() {
   for (auto& launch : launches) launch.join();
   check(resolved == 256, "concurrent launches independently accept the same writable data root");
   std::remove(marker.c_str());
-  if (!data_existed) RemoveDirectoryA(portable_root.c_str());
+  if (!data_existed) fs::remove_dir(portable_root);
   root.clear();
   portable = true;
   check(bx::resolve_data_root(root, portable), "the data root resolves without a portable marker");
@@ -2099,19 +2084,11 @@ void test_no_process_poking() {
   size_t scanned = 0;
   std::string hits;
   const std::function<void(const std::string&)> walk = [&](const std::string& folder) {
-    WIN32_FIND_DATAA data{};
-    HANDLE find = FindFirstFileA((folder + "\\*").c_str(), &data);
-    if (find == INVALID_HANDLE_VALUE) return;
-    do {
-      const std::string name = data.cFileName;
-      if (name == "." || name == "..") continue;
-      const std::string path = folder + "\\" + name;
-      if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-        walk(path);
-        continue;
-      }
-      const size_t dot = name.find_last_of('.');
-      const std::string extension = dot == std::string::npos ? std::string() : name.substr(dot);
+    std::vector<std::string> files;
+    files_below(folder, files);
+    for (const std::string& path : files) {
+      const size_t dot = path.find_last_of('.');
+      const std::string extension = dot == std::string::npos ? std::string() : path.substr(dot);
       if (extension != ".cpp" && extension != ".h") continue;
       std::string text;
       if (FILE* file = std::fopen(path.c_str(), "rb")) {
@@ -2147,26 +2124,11 @@ void test_no_process_poking() {
           at += std::strlen(word);
         }
       }
-    } while (FindNextFileA(find, &data));
-    FindClose(find);
+    }
   };
   // The repository root: up from the test executable until the folder that holds src\engine.
-  std::string root;
-  {
-    char exe[MAX_PATH] = {0};
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string folder = exe;
-    for (int up = 0; up < 6 && !folder.empty(); ++up) {
-      const size_t cut = folder.find_last_of("\\/");
-      if (cut == std::string::npos) break;
-      folder.resize(cut);
-      if (GetFileAttributesA((folder + "\\src\\engine").c_str()) != INVALID_FILE_ATTRIBUTES) {
-        root = folder;
-        break;
-      }
-    }
-  }
-  walk(root + "\\src\\engine");
+  const std::string root = source_root();
+  walk(root + here("\\src\\engine"));
   check(scanned > 100, "the scan reads the engine's source");
   if (!hits.empty()) std::printf("%s", hits.c_str());
   check(hits.empty(), "no engine source opens a process for memory access, writes into one, or lists its modules");
@@ -2179,16 +2141,11 @@ void test_game_capture_single_creation_path() {
   size_t scanned = 0;
   std::string hits;
   const std::function<void(const std::string&)> walk = [&](const std::string& folder) {
-    WIN32_FIND_DATAA data{};
-    HANDLE find = FindFirstFileA((folder + "\\*").c_str(), &data);
-    if (find == INVALID_HANDLE_VALUE) return;
-    do {
-      const std::string name = data.cFileName;
-      if (name == "." || name == "..") continue;
-      const std::string path = folder + "\\" + name;
-      if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { walk(path); continue; }
-      const size_t dot = name.find_last_of('.');
-      const std::string extension = dot == std::string::npos ? std::string() : name.substr(dot);
+    std::vector<std::string> files;
+    files_below(folder, files);
+    for (const std::string& path : files) {
+      const size_t dot = path.find_last_of('.');
+      const std::string extension = dot == std::string::npos ? std::string() : path.substr(dot);
       if (extension != ".cpp" && extension != ".h") continue;
       std::string text;
       if (FILE* file = std::fopen(path.c_str(), "rb")) {
@@ -2210,22 +2167,10 @@ void test_game_capture_single_creation_path() {
       const bool approved = path.find("\\obs_host.cpp") != std::string::npos &&
                             text.find("game_capture_settings(") != std::string::npos;
       if (!approved) hits += path + ": game_capture created outside configure_capture\n";
-    } while (FindNextFileA(find, &data));
-    FindClose(find);
-  };
-  std::string root;
-  {
-    char exe[MAX_PATH] = {0};
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string folder = exe;
-    for (int up = 0; up < 6 && !folder.empty(); ++up) {
-      const size_t cut = folder.find_last_of("\\/");
-      if (cut == std::string::npos) break;
-      folder.resize(cut);
-      if (GetFileAttributesA((folder + "\\src\\engine").c_str()) != INVALID_FILE_ATTRIBUTES) { root = folder; break; }
     }
-  }
-  walk(root + "\\src\\engine");
+  };
+  const std::string root = source_root();
+  walk(root + here("\\src\\engine"));
   check(scanned > 100, "the creation-path scan reads the engine source");
   if (!hits.empty()) std::printf("%s", hits.c_str());
   check(hits.empty(), "only configure_capture creates game_capture, through game_capture_settings");
@@ -2233,28 +2178,28 @@ void test_game_capture_single_creation_path() {
 
 void test_chords() {
   std::printf("hotkeys\n");
-  UINT modifiers = 0;
-  UINT key = 0;
+  uint32_t modifiers = 0;
+  uint32_t key = 0;
   std::string problem;
-  check(bx::parse_chord("Alt+C", modifiers, key, problem) && key == 'C' && (modifiers & MOD_ALT),
+  check(bx::parse_chord("Alt+C", modifiers, key, problem) && key == 'C' && (modifiers & bx::mod::alt),
         "Alt+letter parses");
-  check(bx::parse_chord("Ctrl+Shift+F10", modifiers, key, problem) && key == VK_F10 &&
-            (modifiers & MOD_CONTROL) && (modifiers & MOD_SHIFT),
+  check(bx::parse_chord("Ctrl+Shift+F10", modifiers, key, problem) && key == bx::key::f10 &&
+            (modifiers & bx::mod::control) && (modifiers & bx::mod::shift),
         "multi-modifier function key parses");
   check(!bx::parse_chord("C", modifiers, key, problem), "a lone letter is rejected");
   // Issue 3: skippable keys (F1-F24, Pause, Scroll Lock) may stand alone; every typing or navigation key may not.
-  check(bx::parse_chord("F8", modifiers, key, problem) && key == VK_F8 && (modifiers & MOD_NOREPEAT) && problem.empty(),
-        "F8 alone is accepted, with MOD_NOREPEAT");
-  check(bx::parse_chord("Pause", modifiers, key, problem) && key == VK_PAUSE && problem.empty(), "Pause alone is accepted");
-  check(bx::parse_chord("ScrollLock", modifiers, key, problem) && key == VK_SCROLL && problem.empty(),
+  check(bx::parse_chord("F8", modifiers, key, problem) && key == bx::key::f8 && (modifiers & bx::mod::no_repeat) && problem.empty(),
+        "F8 alone is accepted, with bx::mod::no_repeat");
+  check(bx::parse_chord("Pause", modifiers, key, problem) && key == bx::key::pause && problem.empty(), "Pause alone is accepted");
+  check(bx::parse_chord("ScrollLock", modifiers, key, problem) && key == bx::key::scroll_lock && problem.empty(),
         "Scroll Lock alone is accepted");
-  check(bx::parse_chord("Ctrl+F8", modifiers, key, problem) && key == VK_F8 && (modifiers & MOD_CONTROL),
+  check(bx::parse_chord("Ctrl+F8", modifiers, key, problem) && key == bx::key::f8 && (modifiers & bx::mod::control),
         "a modifier plus F8 still parses");
   check(!bx::parse_chord("1", modifiers, key, problem), "a lone digit is rejected");
   check(!bx::parse_chord("Space", modifiers, key, problem), "a lone space is rejected");
   check(!bx::parse_chord("Tab", modifiers, key, problem), "a lone tab is rejected");
   check(!bx::parse_chord("Left", modifiers, key, problem), "a lone arrow is rejected");
-  check(bx::parse_chord("Delete", modifiers, key, problem) && key == VK_DELETE && problem.empty(),
+  check(bx::parse_chord("Delete", modifiers, key, problem) && key == bx::key::del && problem.empty(),
         "Delete alone is accepted: the owner chose the editing keys");
   check(!bx::parse_chord("Enter", modifiers, key, problem) && !bx::parse_chord("Backspace", modifiers, key, problem) &&
             !bx::parse_chord("Esc", modifiers, key, problem) && !bx::parse_chord("Up", modifiers, key, problem),
@@ -2262,12 +2207,12 @@ void test_chords() {
   check(!bx::parse_chord("F25", modifiers, key, problem), "a function key beyond F24 is rejected");
   check(!bx::parse_chord("F8junk", modifiers, key, problem), "a function key with trailing text is rejected");
   check(!bx::parse_chord("F8+", modifiers, key, problem), "a lone key with a dangling separator is rejected");
-  check(bx::lone_key_allowed(VK_F1) && bx::lone_key_allowed(VK_F24) && bx::lone_key_allowed(VK_PAUSE) &&
-            bx::lone_key_allowed(VK_SCROLL),
+  check(bx::lone_key_allowed(bx::key::f1) && bx::lone_key_allowed(bx::key::f24) && bx::lone_key_allowed(bx::key::pause) &&
+            bx::lone_key_allowed(bx::key::scroll_lock),
         "the lone-key policy names F1-F24, Pause and Scroll Lock");
-  check(bx::lone_key_allowed(VK_INSERT) && bx::lone_key_allowed(VK_NUMPAD0) && bx::lone_key_allowed(VK_NUMPAD9) &&
-            bx::parse_chord("Num5", modifiers, key, problem) && key == VK_NUMPAD5 && problem.empty() &&
-            bx::parse_chord("Insert", modifiers, key, problem) && key == VK_INSERT,
+  check(bx::lone_key_allowed(bx::key::insert) && bx::lone_key_allowed(bx::key::numpad0) && bx::lone_key_allowed(bx::key::numpad9) &&
+            bx::parse_chord("Num5", modifiers, key, problem) && key == bx::key::numpad5 && problem.empty() &&
+            bx::parse_chord("Insert", modifiers, key, problem) && key == bx::key::insert,
         "Insert and the numpad digits may stand alone");
   {
     // The owner's list (2026-11-15): editing keys, numpad operators, and . , [ ]. Each names itself and comes back.
@@ -2275,24 +2220,24 @@ void test_chords() {
                            "Period", "Comma", "LBracket", "RBracket"};
     bool all_alone = true;
     for (const char* name : alone) {
-      UINT mods = 0, vk = 0;
+      uint32_t mods = 0, vk = 0;
       std::string why;
-      if (!bx::parse_chord(name, mods, vk, why) || !bx::lone_key_allowed(vk) || bx::format_chord(mods & ~MOD_NOREPEAT, vk) != name)
+      if (!bx::parse_chord(name, mods, vk, why) || !bx::lone_key_allowed(vk) || bx::format_chord(mods & ~bx::mod::no_repeat, vk) != name)
         all_alone = false;
     }
     check(all_alone, "every owner-chosen lone key parses alone and is written back under the same name");
-    check(bx::parse_chord("Ctrl+Period", modifiers, key, problem) && key == VK_OEM_PERIOD && (modifiers & MOD_CONTROL),
+    check(bx::parse_chord("Ctrl+Period", modifiers, key, problem) && key == bx::key::period && (modifiers & bx::mod::control),
           "a modifier plus a punctuation key still parses");
   }
-  check(!bx::lone_key_allowed('K') && !bx::lone_key_allowed('1') && !bx::lone_key_allowed(VK_LEFT) &&
-            !bx::lone_key_allowed(VK_TAB) && !bx::lone_key_allowed(VK_SPACE),
+  check(!bx::lone_key_allowed('K') && !bx::lone_key_allowed('1') && !bx::lone_key_allowed(bx::key::left) &&
+            !bx::lone_key_allowed(bx::key::tab) && !bx::lone_key_allowed(bx::key::space),
         "letters, digits and navigation keys are not lone keys");
-  const bool shifted_f8 = bx::parse_chord("Shift+F8", modifiers, key, problem) && (modifiers & MOD_SHIFT) &&
-                          (modifiers & MOD_NOREPEAT);
+  const bool shifted_f8 = bx::parse_chord("Shift+F8", modifiers, key, problem) && (modifiers & bx::mod::shift) &&
+                          (modifiers & bx::mod::no_repeat);
   check(shifted_f8, "an existing modified F-key chord stays valid");
   check(!bx::parse_chord("Ctrl+NotAKey", modifiers, key, problem), "an unknown key is rejected");
   check(!bx::parse_chord("Ctrl+", modifiers, key, problem), "a dangling modifier is rejected");
-  check(bx::format_chord(MOD_CONTROL | MOD_ALT, 'Z') == "Ctrl+Alt+Z", "chords format back");
+  check(bx::format_chord(bx::mod::control | bx::mod::alt, 'Z') == "Ctrl+Alt+Z", "chords format back");
   check(bx::ui::chord_preview(true, false, false, false) == "Ctrl", "a held modifier shows itself");
   check(bx::ui::chord_preview(true, true, false, false) == "Ctrl+Alt", "two modifiers show in order");
   check(bx::ui::chord_preview(false, false, false, false).empty(), "nothing held shows nothing");
@@ -2439,13 +2384,13 @@ void test_library_guards() {
   std::printf("library\n");
   const std::string root = temp_directory();
   bx::LibraryPaths paths;
-  paths.clips_dir = root + "\\clips";
-  paths.screenshots_dir = root + "\\shots";
-  paths.thumbnails_dir = root + "\\thumbs";
+  paths.clips_dir = root + fs::kSep + "clips";
+  paths.screenshots_dir = root + fs::kSep + "shots";
+  paths.thumbnails_dir = root + fs::kSep + "thumbs";
   bx::library_init(paths);
 
-  check(bx::library_owns_path(paths.clips_dir + "\\clip.mkv"), "a clip inside the library is owned");
-  check(bx::library_owns_path(paths.screenshots_dir + "\\shot.png"), "a screenshot is owned");
+  check(bx::library_owns_path(paths.clips_dir + fs::kSep + "clip.mkv"), "a clip inside the library is owned");
+  check(bx::library_owns_path(paths.screenshots_dir + fs::kSep + "shot.png"), "a screenshot is owned");
   check(!bx::library_owns_path("C:\\Windows\\System32\\drivers\\etc\\hosts"), "a system path is refused");
   check(!bx::library_owns_path(root + "\\..\\outside.mkv"), "a path outside the roots is refused");
   check(!bx::library_owns_path(paths.clips_dir + "\\..\\..\\outside.mkv"), "a traversal out of the clips folder is refused");
@@ -2479,26 +2424,25 @@ void test_library_guards() {
   check(!bx::library_delete("C:\\Windows\\notepad.exe"), "delete refuses a path outside the library");
 
   // The Recycle Bin path shares the delete guards; the unit harness checks the policy, never the bin itself.
-  CreateDirectoryA(paths.clips_dir.c_str(), nullptr);
-  const std::string removable = paths.clips_dir + "\\removable.mkv";
+  fs::make_dir(paths.clips_dir);
+  const std::string removable = paths.clips_dir + fs::kSep + "removable.mkv";
   if (FILE* clip = std::fopen(removable.c_str(), "wb")) std::fclose(clip);
   check(bx::library_can_remove(removable), "a file inside the library can be removed");
-  check(!bx::library_can_remove(paths.clips_dir + "\\missing.mkv"), "a missing file cannot be removed");
+  check(!bx::library_can_remove(paths.clips_dir + fs::kSep + "missing.mkv"), "a missing file cannot be removed");
   check(!bx::library_can_remove("C:\\Windows\\notepad.exe"), "removal refuses a path outside the library");
   check(!bx::library_can_remove(paths.clips_dir), "removal refuses a directory");
 
   // A reader that holds the clip for a moment (the engine reading its length after a save, a thumbnail
   // decode) must not make a rename fail: the acceptance harness hit "could not be renamed" this way.
   {
-    CreateDirectoryA(paths.clips_dir.c_str(), nullptr);
-    const std::string held = paths.clips_dir + "\\held clip.mkv";
+    fs::make_dir(paths.clips_dir);
+    const std::string held = paths.clips_dir + fs::kSep + "held clip.mkv";
     if (FILE* clip = std::fopen(held.c_str(), "wb")) std::fclose(clip);
-    HANDLE reader = CreateFileA(held.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
-    check(reader != INVALID_HANDLE_VALUE, "a reader holds the clip without sharing delete");
-    std::thread release([reader] {
-      Sleep(300);
-      CloseHandle(reader);
+    HeldFile reader(held, HeldFile::As::reader);
+    check(reader.held(), "a reader holds the clip without sharing delete");
+    std::thread release([&reader] {
+      sleep_ms(300);
+      reader.release();
     });
     std::string renamed;
     check(bx::library_rename(held, "renamed while held", renamed), "a rename waits out a reader that lets go");
@@ -2520,30 +2464,22 @@ void test_library_guards() {
   check(bx::timestamped_stem("Replay", 2026, 10, 9, 7, 5, 3) == "Replay 2026-10-09 07-05-03",
         "the stem is the prefix and a zero-padded local time");
 
-  const std::string game_dir = paths.clips_dir + "\\Counter-Strike 2";
-  CreateDirectoryA(game_dir.c_str(), nullptr);
-  for (const std::string& path : {game_dir + "\\Replay 2026-10-19 00-00-01.mp4",
-                                  paths.clips_dir + "\\legacy.mkv"}) {
+  const std::string game_dir = paths.clips_dir + fs::kSep + "Counter-Strike 2";
+  fs::make_dir(game_dir);
+  for (const std::string& path : {game_dir + fs::kSep + "Replay 2026-10-19 00-00-01.mp4",
+                                  paths.clips_dir + fs::kSep + "legacy.mkv"}) {
     if (FILE* made = std::fopen(path.c_str(), "wb")) std::fclose(made);
   }
-  const std::string recordings_dir = paths.clips_dir + "\\Recordings";
-  CreateDirectoryA(recordings_dir.c_str(), nullptr);
-  if (FILE* made = std::fopen((recordings_dir + "\\Recording 2026-10-19 00-00-02.mp4").c_str(), "wb")) std::fclose(made);
-  const std::string legacy_path = paths.clips_dir + "\\legacy.mkv";
+  const std::string recordings_dir = paths.clips_dir + fs::kSep + "Recordings";
+  fs::make_dir(recordings_dir);
+  if (FILE* made = std::fopen((recordings_dir + fs::kSep + "Recording 2026-10-19 00-00-02.mp4").c_str(), "wb")) std::fclose(made);
+  const std::string legacy_path = paths.clips_dir + fs::kSep + "legacy.mkv";
   if (FILE* made = std::fopen(legacy_path.c_str(), "wb")) {
     std::fwrite("fixture", 1, 7, made);
     std::fclose(made);
   }
   constexpr int64_t legacy_modified = 1750000000;
-  ULARGE_INTEGER legacy_ticks{};
-  legacy_ticks.QuadPart = (legacy_modified + 11644473600ULL) * 10000000ULL;
-  const FILETIME legacy_write_time{legacy_ticks.LowPart, legacy_ticks.HighPart};
-  HANDLE legacy = CreateFileA(legacy_path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-  check(legacy != INVALID_HANDLE_VALUE, "the library metadata fixture opens");
-  if (legacy != INVALID_HANDLE_VALUE) {
-    check(SetFileTime(legacy, nullptr, nullptr, &legacy_write_time), "the library metadata fixture has a known write time");
-    CloseHandle(legacy);
-  }
+  check(set_file_time(legacy_path, ticks_of_unix_ms(legacy_modified * 1000)), "the library metadata fixture has a known write time");
   const std::vector<bx::MediaItem> listed = bx::list_clips();
   bool game_clip = false, legacy_clip = false, recording_listed = false;
   for (const bx::MediaItem& item : listed) {
@@ -2557,11 +2493,11 @@ void test_library_guards() {
   check(game_clip, "a clip in a game folder is listed with that folder");
   check(legacy_clip, "a clip at the root (older builds) is still listed");
   check(!recording_listed, "recordings are not listed as clips (list_recordings owns them)");
-  CreateDirectoryA(paths.screenshots_dir.c_str(), nullptr);
-  const std::string game_shots = paths.screenshots_dir + "\\Counter-Strike 2";
-  CreateDirectoryA(game_shots.c_str(), nullptr);
-  const std::string game_shot = game_shots + "\\game.png";
-  const std::string legacy_shot = paths.screenshots_dir + "\\legacy.png";
+  fs::make_dir(paths.screenshots_dir);
+  const std::string game_shots = paths.screenshots_dir + fs::kSep + "Counter-Strike 2";
+  fs::make_dir(game_shots);
+  const std::string game_shot = game_shots + fs::kSep + "game.png";
+  const std::string legacy_shot = paths.screenshots_dir + fs::kSep + "legacy.png";
   for (const std::string& path : {game_shot, legacy_shot}) {
     if (FILE* made = std::fopen(path.c_str(), "wb")) std::fclose(made);
   }
@@ -2571,10 +2507,10 @@ void test_library_guards() {
     if (item.file == legacy_shot) legacy_shot_found = item.folder.empty();
   }
   check(game_shot_found && legacy_shot_found, "screenshots list their game folder and keep older root files");
-  const std::string shared_shots = paths.screenshots_dir + "\\Shared with me";
-  CreateDirectoryA(shared_shots.c_str(), nullptr);
-  const std::string shared_shot = shared_shots + "\\from a friend.png";
-  DeleteFileA((shared_shots + "\\renamed friend.png").c_str());
+  const std::string shared_shots = paths.screenshots_dir + fs::kSep + "Shared with me";
+  fs::make_dir(shared_shots);
+  const std::string shared_shot = shared_shots + fs::kSep + "from a friend.png";
+  fs::remove_file(shared_shots + fs::kSep + "renamed friend.png");
   if (FILE* made = std::fopen(shared_shot.c_str(), "wb")) std::fclose(made);
   bool shared_shot_found = false;
   for (const bx::MediaItem& item : bx::list_screenshots()) {
@@ -2597,10 +2533,10 @@ void test_library_guards() {
   check(bx::library_rename(renamed_shot, "Renamed Friend", cased_shot), "a change of case alone is a rename");
   bool cased_listed = false;
   for (const bx::MediaItem& item : bx::list_screenshots()) {
-    if (item.file == shared_shots + "\\Renamed Friend.png") cased_listed = true;
+    if (item.file == shared_shots + fs::kSep + "Renamed Friend.png") cased_listed = true;
   }
   check(cased_listed, "the change of case reaches the disk");
-  check(bx::library_owns_path(game_dir + "\\Replay 2026-10-19 00-00-01.mp4"), "a game folder is inside the library");
+  check(bx::library_owns_path(game_dir + fs::kSep + "Replay 2026-10-19 00-00-01.mp4"), "a game folder is inside the library");
 }
 
 // The library's highest-consequence file rule: nothing that may still be written is opened. A refactor
@@ -2808,8 +2744,8 @@ void test_display_target() {
 namespace {
 
 std::string file_bytes(const std::vector<uint8_t>& bytes) {
-  const std::string path = temp_directory() + "\\integrity.bin";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string path = temp_directory() + fs::kSep + "integrity.bin";
+  fs::make_dir(temp_directory());
   FILE* file = std::fopen(path.c_str(), "wb");
   if (file) {
     if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), file);
@@ -3101,13 +3037,13 @@ void test_sound_only_piece() {
   check(!bx::mp4_video_missing(file({2, 1})), "one video fragment is a picture");
   check(!bx::mp4_video_missing(file({})), "a file with no fragments is not judged");
   check(!bx::mp4_video_missing(file_bytes({1, 2, 3})), "nor is a file that is not an MP4");
-  check(!bx::mp4_video_missing(temp_directory() + "\\not-there.mp4"), "nor one that cannot be read");
+  check(!bx::mp4_video_missing(temp_directory() + fs::kSep + "not-there.mp4"), "nor one that cannot be read");
 }
 
 void test_clip_check() {
   std::printf("clip integrity\n");
 
-  const bx::ClipCheck missing = bx::check_clip_file(temp_directory() + "\\not-there.mkv");
+  const bx::ClipCheck missing = bx::check_clip_file(temp_directory() + fs::kSep + "not-there.mkv");
   check(!missing.ok, "a file that does not exist is not a clip");
   check(!missing.reason.empty(), "and the check says why");
 
@@ -3144,8 +3080,8 @@ void test_clip_check() {
 // A clip over 2 GiB must be sized and walked with 64-bit offsets: `long` is 32 bits on Windows, and a size that came back -1 made the
 // engine call a good file empty (which deleted received link clips and Timeline saves).
 void test_clip_check_large() {
-  const std::string path = temp_directory() + "\\large-clip.mp4";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string path = temp_directory() + fs::kSep + "large-clip.mp4";
+  fs::make_dir(temp_directory());
   const std::vector<uint8_t> head = concat({box("ftyp", {0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00, 0x02, 0x00}),
                                             box("moov", box("trak", box("hdlr", {0, 0, 0, 0, 0, 0, 0, 0, 'v', 'i', 'd', 'e'})))});
   const uint64_t media = 3ull * 1024 * 1024 * 1024;  // 3 GiB of media the file is only given the length of, never written
@@ -3156,7 +3092,7 @@ void test_clip_check_large() {
   if (made) {
     const int64_t total = static_cast<int64_t>(head.size() + mdat.size() + media);
     made = std::fwrite(head.data(), 1, head.size(), file) == head.size() && std::fwrite(mdat.data(), 1, mdat.size(), file) == mdat.size() &&
-           _chsize_s(_fileno(file), static_cast<__int64>(total)) == 0;
+           bx::file_truncate(file, total);
     std::fclose(file);
   }
   if (made) {
@@ -3166,7 +3102,7 @@ void test_clip_check_large() {
   } else {
     std::printf("  [skip] the file system would not give a file a length over 2 GiB\n");
   }
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
 }
 
 // The two pieces of media arithmetic: the thumbnail box and the part of a file a trim copies. Both are
@@ -3814,31 +3750,40 @@ void test_media_join_spec() {
 // the deadline the test shortens is the same one the product uses.
 void test_media_join_process() {
   std::printf("media join process\n");
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string folder = temp_directory() + "\\join-process";
-  CreateDirectoryA(folder.c_str(), nullptr);
-  const std::string output = folder + "\\joined.mp4";
+  fs::make_dir(temp_directory());
+  const std::string folder = temp_directory() + fs::kSep + "join-process";
+  fs::make_dir(folder);
+  const std::string output = folder + fs::kSep + "joined.mp4";
   const std::string result_path = bx::media_join_result_path(output);
   check(result_path == output + ".join.json", "a join reports beside the video it made");
   check(bx::media_join_result_path("C:/a/b/clip.mkv") == "C:/a/b/clip.mkv.join.json",
         "and the file ends with .join.json whatever the container");
-  // The command line a real child gets. A wide string that still carried its terminating NUL ended the
-  // child's command line at the first quote, and the child started as an ordinary engine instead of a join.
-  check(bx::media_join_wide("C:/a b/exe") == L"C:/a b/exe" && bx::media_join_wide("C:/a b/exe").size() == 10,
-        "a path becomes a wide string with no terminating null in it");
-  const std::wstring command = bx::media_join_command(L"C:\\a b\\buffrx-engine.exe", L"C:\\c d\\join.json");
-  check(command == L"\"C:\\a b\\buffrx-engine.exe\" --media-join \"C:\\c d\\join.json\"",
+#ifdef _WIN32
+  // The command line a real child gets: every argument whole, whatever is in it.
+  check(bx::child_command_line({"C:\\a b\\buffrx-engine.exe", "--media-join", "C:\\c d\\join.json"}) ==
+            "\"C:\\a b\\buffrx-engine.exe\" --media-join \"C:\\c d\\join.json\"",
         "the join child's command line quotes the engine and the spec");
-  check(command.find(L'\0') == std::wstring::npos, "and carries no null inside it, which would cut it short");
-  DeleteFileA(output.c_str());
+  check(bx::child_command_line({"x", "", "a\"b", "c d\\"}) == "\"x\" \"\" \"a\\\"b\" \"c d\\\\\"",
+        "an empty argument, a quote and a backslash before the closing quote survive");
+#endif
+  fs::remove_file(output);
 
   bx::MediaJoinRequest request;
-  request.files = {folder + "\\a.mp4", folder + "\\b.mp4"};
+  request.files = {folder + fs::kSep + "a.mp4", folder + fs::kSep + "b.mp4"};
   request.output = output;
   request.end_in_last_seconds = 5.0;
 
+  const auto stand_in = [](const std::string& windows, const std::string& linux) -> std::vector<std::string> {
+#ifdef _WIN32
+    (void)linux;
+    return {"cmd.exe", "/c", windows};
+#else
+    (void)windows;
+    return {"/bin/sh", "-c", linux};
+#endif
+  };
   // A child that outlives its deadline: it waits on itself for a minute, so the deadline is what ends it.
-  bx::media_join_child_override() = "cmd.exe /c ping -n 60 127.0.0.1 > nul";
+  bx::media_join_child_override() = stand_in("ping -n 60 127.0.0.1", "sleep 60");
   std::string error;
   bx::MediaJoinResult result;
   const auto started = std::chrono::steady_clock::now();
@@ -3847,48 +3792,48 @@ void test_media_join_process() {
   check(!error.empty() && error.find("longer") != std::string::npos, "and says the join was stopped");
   check(!result.ok, "and reports no join");
   check(spent.count() < 30000, "and does not wait for the child's own minute");
-  check(GetFileAttributesA(output.c_str()) == INVALID_FILE_ATTRIBUTES, "and leaves no output file");
-  check(GetFileAttributesA((output + ".part").c_str()) == INVALID_FILE_ATTRIBUTES, "and no part file");
-  check(GetFileAttributesA(result_path.c_str()) == INVALID_FILE_ATTRIBUTES, "and no result file");
-  check(GetFileAttributesA((output + ".join-spec.json").c_str()) == INVALID_FILE_ATTRIBUTES, "and no spec file");
+  check(!fs::exists(output), "and leaves no output file");
+  check(!fs::exists(output + ".part"), "and no part file");
+  check(!fs::exists(result_path), "and no result file");
+  check(!fs::exists(output + ".join-spec.json"), "and no spec file");
 
   // A child that exits without writing one: a spec it could not read leaves no result at all, which is a
   // failed join and never a quiet success.
-  bx::media_join_child_override() = "cmd.exe /c exit 0";
+  bx::media_join_child_override() = stand_in("exit 0", "exit 0");
   check(!bx::media_join_process(request, result, error, 30000), "a child that reports nothing fails the join");
   check(error.find("report") != std::string::npos, "and says the join reported no result");
-  check(GetFileAttributesA((output + ".join-spec.json").c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(output + ".join-spec.json"),
         "and that attempt leaves no spec file either");
 
   // A stand-in child that does what a real one does: makes the video it was asked for and writes the
   // outcome beside it, with the keys the child itself writes (media.cpp) and the parent reads here.
-  const std::string good = folder + "\\joined-ok.mp4";
-  const std::string script = folder + "\\join-stand-in.cmd";
-  DeleteFileA(good.c_str());
+  const std::string good = folder + fs::kSep + "joined-ok.mp4";
+  const std::string script = folder + fs::kSep + "join-stand-in.cmd";
+  fs::remove_file(good);
   if (FILE* file = std::fopen(script.c_str(), "wb")) {
-    std::fprintf(file,
-                 "@echo off\n"
-                 "echo.>\"%s\"\n"
-                 "echo {\"ok\":true,\"error\":\"\",\"first_keyframe\":1.25,\"dropped_head\":2,"
-                 "\"missed\":[\"Spotify\",\"Discord\"]}>\"%s\"\n",
-                 good.c_str(), bx::media_join_result_path(good).c_str());
+    const char* outcome = "{\"ok\":true,\"error\":\"\",\"first_keyframe\":1.25,\"dropped_head\":2,\"missed\":[\"Spotify\",\"Discord\"]}";
+#ifdef _WIN32
+    std::fprintf(file, "@echo off\necho.>\"%s\"\necho %s>\"%s\"\n", good.c_str(), outcome, bx::media_join_result_path(good).c_str());
+#else
+    std::fprintf(file, "echo > '%s'\necho '%s' > '%s'\n", good.c_str(), outcome, bx::media_join_result_path(good).c_str());
+#endif
     std::fclose(file);
   }
   bx::MediaJoinRequest joined;
-  joined.files = {folder + "\\a.mp4", folder + "\\b.mp4"};
+  joined.files = {folder + fs::kSep + "a.mp4", folder + fs::kSep + "b.mp4"};
   joined.output = good;
   joined.end_in_last_seconds = 5.0;
-  bx::media_join_child_override() = "cmd.exe /c \"" + script + "\"";
+  bx::media_join_child_override() = stand_in(script, ". '" + script + "'");
   check(bx::media_join_process(joined, result, error, 30000), "a join that reports success is a success");
   check(result.ok && result.error.empty(), "with the outcome the child wrote");
   check(result.dropped_head == 2, "and the chunks a layout change left out");
   check(result.missed == std::vector<std::string>{"Spotify", "Discord"},
         "and the missed sound names the child reported");
   check(std::fabs(result.first_keyframe_seconds - 1.25) < 1e-9, "and the first keyframe the copy began on");
-  check(GetFileAttributesA(good.c_str()) != INVALID_FILE_ATTRIBUTES, "and the video it made is kept");
-  check(GetFileAttributesA(bx::media_join_result_path(good).c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(good), "and the video it made is kept");
+  check(!fs::exists(bx::media_join_result_path(good)),
         "while the result file is cleaned away");
-  check(GetFileAttributesA((good + ".join-spec.json").c_str()) == INVALID_FILE_ATTRIBUTES, "and the spec with it");
+  check(!fs::exists(good + ".join-spec.json"), "and the spec with it");
   bx::media_join_child_override().clear();
   remove_tree(folder);
 }
@@ -4435,9 +4380,9 @@ void test_startup_speed_check() {
   changed.encoder_options.set("preset", bx::Json("p1"));
   check(bx::speed_check_key(changed, gpu) != key, "an encoder-options field changes the key");
 
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string path = temp_directory() + "\\speed-check-test.json";
-  DeleteFileA(path.c_str());
+  fs::make_dir(temp_directory());
+  const std::string path = temp_directory() + fs::kSep + "speed-check-test.json";
+  fs::remove_file(path);
   bx::Config other = base;
   other.codec = "av1";
   const std::string other_key = bx::speed_check_key(other, gpu);
@@ -4516,9 +4461,7 @@ void test_audio_meter() {
 // Free bytes on the volume a folder sits on: the Usage section's denominator.
 void test_volume_free_bytes() {
   std::printf("volume free space\n");
-  char temp[512] = {0};
-  GetEnvironmentVariableA("TEMP", temp, sizeof(temp));
-  check(bx::volume_free_bytes(temp) > 0, "a real directory reports free bytes");
+  check(bx::volume_free_bytes(temp_folder()) > 0, "a real directory reports free bytes");
   check(bx::volume_free_bytes("C:\\no-such-drive-xyz\\deeper") == 0, "a path with no volume reports 0");
 }
 
@@ -4617,10 +4560,10 @@ void test_save_check() {
 
 void test_save_filing() {
   std::printf("save filing\n");
-  const std::string root = temp_directory() + "\\save-filing";
+  const std::string root = temp_directory() + fs::kSep + "save-filing";
   remove_tree(root);
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  CreateDirectoryA(root.c_str(), nullptr);
+  fs::make_dir(temp_directory());
+  fs::make_dir(root);
 
   auto make_file = [](const std::string& path) {
     FILE* file = std::fopen(path.c_str(), "wb");
@@ -4668,7 +4611,7 @@ void test_save_filing() {
   };
 
   // A ring longer than the length asked for is cut to its tail before it is filed.
-  const std::string clip = root + "\\clip.mp4";
+  const std::string clip = root + fs::kSep + "clip.mp4";
   make_file(clip);
   bx::SaveFiling trimmed = bx::file_saved_clip(clip, 30, false, 2, "", "", media);
   check(probes == 1 && probe_path == clip, "the clip is probed once");
@@ -4676,7 +4619,7 @@ void test_save_filing() {
   check(trimmed.trimmed && trimmed.error.empty(), "a trimmed clip is still the clip, with no error");
   check(trimmed.path == clip && !trimmed.filed, "with nowhere to file it, it stays where the ring wrote it");
   check(trimmed.video_kbps == 1400, "the filing carries the probe's rate for the black-clip guard");
-  check(GetFileAttributesA((clip + ".trim.mp4").c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(clip + ".trim.mp4"),
         "the trimmed file took the clip's place, so no temporary is left beside it");
 
   // The whole ring is never cut, however long it is.
@@ -4689,7 +4632,7 @@ void test_save_filing() {
   trim_succeeds = false;
   bx::SaveFiling untrimmed = bx::file_saved_clip(clip, 30, false, 2, "", "", media);
   check(trims == 1 && !untrimmed.trimmed && untrimmed.error.empty(), "a failed trim keeps the whole clip, without failing the save");
-  check(GetFileAttributesA((clip + ".trim.mp4").c_str()) == INVALID_FILE_ATTRIBUTES, "a failed trim leaves no part behind");
+  check(!fs::exists(clip + ".trim.mp4"), "a failed trim leaves no part behind");
 
   // A file appearing is not a clip: a container that does not verify is the one real failure.
   verify_succeeds = false;
@@ -4697,43 +4640,44 @@ void test_save_filing() {
   check(verifies > 0 && unverified.error == "the saved clip did not verify: no video track",
         "a clip that does not verify says exactly why");
   check(unverified.path == clip && !unverified.filed, "and is left where it is, never filed under a game");
-  check(GetFileAttributesA(clip.c_str()) != INVALID_FILE_ATTRIBUTES, "a file with bytes in it is kept: it is the person's footage");
+  check(fs::exists(clip), "a file with bytes in it is kept: it is the person's footage");
   {
     // The muxer died before its first byte: nothing to keep, and the library must not list it.
-    const std::string empty = root + "\\empty.mp4";
+    const std::string empty = root + fs::kSep + "empty.mp4";
     FILE* file = std::fopen(empty.c_str(), "wb");
     check(file != nullptr, "the empty file is there to begin with");
     if (file) std::fclose(file);
     const bx::SaveFiling nothing = bx::file_saved_clip(empty, 30, false, 2, "", "", media);
     check(!nothing.error.empty(), "an empty file is not a saved clip");
-    check(GetFileAttributesA(empty.c_str()) == INVALID_FILE_ATTRIBUTES, "and an empty file is removed instead of listed as a clip");
+    check(!fs::exists(empty), "and an empty file is removed instead of listed as a clip");
   }
 
   // A verified clip is filed under the game it came from.
   verify_succeeds = true;
-  CreateDirectoryA((root + "\\Game").c_str(), nullptr);
+  fs::make_dir(root + fs::kSep + "Game");
   bx::SaveFiling filed = bx::file_saved_clip(clip, 30, false, 2, "Game", "Replay 12", media);
   check(filed.filed && filed.error.empty(), "a verified clip is filed");
   check(filed.path == root + "\\Game\\Replay 12.mp4", "under the game, under the name the save asked for");
-  check(GetFileAttributesA(filed.path.c_str()) != INVALID_FILE_ATTRIBUTES, "with the file really there");
+  check(fs::exists(filed.path), "with the file really there");
 
   remove_tree(root);
 }
 
+#ifdef _WIN32
 void test_pipe_server() {
   std::printf("pipe server\n");
-  const std::string name = "\\\\.\\pipe\\buffrx-tests-" + std::to_string(GetCurrentProcessId());
+  const std::string name = "\\\\.\\pipe\\buffrx-tests-" + std::to_string(process_id());
   bx::PipeServer server;
   check(server.start(name, [](int, const std::string&) {}, [](int) {}), "the pipe server starts");
 
   bx::PipeClient wedged;
   check(wedged.connect(name, 2000), "a client connects");
-  for (int i = 0; i < 100 && server.client_count() < 1; ++i) Sleep(20);
+  for (int i = 0; i < 100 && server.client_count() < 1; ++i) sleep_ms(20);
   check(server.client_count() == 1, "the server registers the client");
 
   bx::PipeClient reader;
   check(reader.connect(name, 2000), "a second client connects");
-  for (int i = 0; i < 100 && server.client_count() < 2; ++i) Sleep(20);
+  for (int i = 0; i < 100 && server.client_count() < 2; ++i) sleep_ms(20);
   check(server.client_count() == 2, "the server registers both clients");
 
   std::atomic<int> frames_read{0};
@@ -4743,14 +4687,14 @@ void test_pipe_server() {
   });
 
   const std::string frame(4096, 'x');
-  const DWORD started = GetTickCount();
+  const uint64_t started = uptime_ms();
   for (int i = 0; i < 96; ++i) server.broadcast(frame);  // 384 KB, more than the 64 KB pipe buffer
-  const DWORD elapsed = GetTickCount() - started;
+  const uint64_t elapsed = uptime_ms() - started;
   check(elapsed < 4000, "a client that stopped reading cannot stall a broadcast");
   check(server.dropped_clients() == 1, "the client that stopped reading is dropped");
   check(server.client_count() == 1, "and only the client that reads is left");
 
-  for (int i = 0; i < 200 && frames_read.load() < 96; ++i) Sleep(20);
+  for (int i = 0; i < 200 && frames_read.load() < 96; ++i) sleep_ms(20);
   check(frames_read.load() == 96, "the client that keeps reading receives every frame");
 
   server.stop();
@@ -4763,13 +4707,13 @@ void test_pipe_server() {
 // waits - and the wait lands on that client's own connection, not on the engine or another client.
 void test_pipe_queue_bounded() {
   std::printf("pipe command queue\n");
-  const std::string name = "\\\\.\\pipe\\buffrx-tests-queue-" + std::to_string(GetCurrentProcessId());
+  const std::string name = "\\\\.\\pipe\\buffrx-tests-queue-" + std::to_string(process_id());
   std::atomic<bool> open{false};
   std::atomic<int> handled{0};
   bx::PipeServer server;
   check(server.start(name,
                      [&](int, const std::string&) {
-                       while (!open.load()) Sleep(1);
+                       while (!open.load()) sleep_ms(1);
                        ++handled;
                      },
                      [](int) {}),
@@ -4788,12 +4732,12 @@ void test_pipe_queue_bounded() {
   });
   // Two workers hold the first two commands; the queue takes the rest and no more. The pipe's own
   // 64 KB buffer and the calls in flight add a handful of frames to the cap.
-  for (int i = 0; i < 200 && sent.load() < static_cast<int>(bx::kMaxPendingCommands); ++i) Sleep(20);
-  Sleep(500);
+  for (int i = 0; i < 200 && sent.load() < static_cast<int>(bx::kMaxPendingCommands); ++i) sleep_ms(20);
+  sleep_ms(500);
   check(sent.load() <= static_cast<int>(bx::kMaxPendingCommands) + 16,
         "a client that floods the queue waits at its cap");
   open = true;
-  for (int i = 0; i < 500 && handled.load() < total; ++i) Sleep(20);
+  for (int i = 0; i < 500 && handled.load() < total; ++i) sleep_ms(20);
   check(handled.load() == total, "every command the client sent is answered once the queue drains");
   flooding.join();
   check(sent.load() == total, "and every send completed");
@@ -4804,7 +4748,7 @@ void test_pipe_queue_bounded() {
 // them held both workers and nothing else was answered until one ended.
 void test_pipe_long_lane() {
   std::printf("pipe long commands\n");
-  const std::string name = "\\\\.\\pipe\\buffrx-tests-long-" + std::to_string(GetCurrentProcessId());
+  const std::string name = "\\\\.\\pipe\\buffrx-tests-long-" + std::to_string(process_id());
   std::atomic<bool> open{false};
   std::atomic<int> saved{0};
   std::atomic<int> quick{0};
@@ -4812,7 +4756,7 @@ void test_pipe_long_lane() {
   check(server.start(name,
                      [&](int, const std::string& payload) {
                        if (payload == "save") {
-                         while (!open.load()) Sleep(1);
+                         while (!open.load()) sleep_ms(1);
                          ++saved;
                        } else {
                          ++quick;
@@ -4824,10 +4768,10 @@ void test_pipe_long_lane() {
   check(sender.connect(name, 2000), "a client connects");
   for (int i = 0; i < 3; ++i) check(sender.send("save"), "a save is sent");
   check(sender.send("quick"), "a quick command is sent after them");
-  for (int i = 0; i < 100 && quick.load() < 1; ++i) Sleep(20);
+  for (int i = 0; i < 100 && quick.load() < 1; ++i) sleep_ms(20);
   check(quick.load() == 1, "long commands never hold the workers the quick ones need");
   open = true;
-  for (int i = 0; i < 200 && saved.load() < 3; ++i) Sleep(20);
+  for (int i = 0; i < 200 && saved.load() < 3; ++i) sleep_ms(20);
   check(saved.load() == 3, "every long command is still run");
   server.stop();
 }
@@ -4838,7 +4782,7 @@ void test_pipe_long_lane() {
 // a second time.
 void test_pipe_client_leaves() {
   std::printf("pipe client leaves\n");
-  const std::string name = "\\\\.\\pipe\\buffrx-tests-leave-" + std::to_string(GetCurrentProcessId());
+  const std::string name = "\\\\.\\pipe\\buffrx-tests-leave-" + std::to_string(process_id());
   std::mutex mutex;
   std::vector<int> seen;
   std::vector<int> closed;
@@ -4862,14 +4806,14 @@ void test_pipe_client_leaves() {
     bx::PipeClient editor;
     check(editor.connect(name, 2000), "the first client connects");
     check(editor.send("{\"cmd\":\"hello\"}"), "and sends a frame");
-    for (int i = 0; i < 100 && count(seen) < 1; ++i) Sleep(20);
+    for (int i = 0; i < 100 && count(seen) < 1; ++i) sleep_ms(20);
     check(count(seen) == 1, "the frame reaches the handler");
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (!seen.empty()) first_id = seen[0];
     }
   }  // the client goes away
-  for (int i = 0; i < 100 && count(closed) < 1; ++i) Sleep(20);
+  for (int i = 0; i < 100 && count(closed) < 1; ++i) sleep_ms(20);
   check(count(closed) == 1, "a client that leaves is reported closed");
   {
     std::lock_guard<std::mutex> lock(mutex);
@@ -4879,9 +4823,9 @@ void test_pipe_client_leaves() {
     bx::PipeClient again;
     check(again.connect(name, 2000), "a later client connects");
     check(again.send("{\"cmd\":\"hello\"}"), "and sends a frame");
-    for (int i = 0; i < 100 && count(seen) < static_cast<size_t>(round + 2); ++i) Sleep(20);
+    for (int i = 0; i < 100 && count(seen) < static_cast<size_t>(round + 2); ++i) sleep_ms(20);
   }
-  for (int i = 0; i < 100 && count(closed) < 7; ++i) Sleep(20);
+  for (int i = 0; i < 100 && count(closed) < 7; ++i) sleep_ms(20);
   {
     std::lock_guard<std::mutex> lock(mutex);
     check(seen.size() == 7 && closed.size() == 7, "every client that came and went is reported closed");
@@ -4891,6 +4835,8 @@ void test_pipe_client_leaves() {
   check(server.client_count() == 0, "nobody is counted once they have all gone");
   server.stop();
 }
+
+#endif
 
 // Window enumeration now runs on Win32 alone ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â no temporary libobs capture source, which is the
 // win-capture.dll crash this replaces. The ids must stay byte-compatible with what libobs's property
@@ -4904,6 +4850,7 @@ void test_capture_enum() {
   check(bx::decode_window_part(bx::encode_window_part("a:b#c:d")) == "a:b#c:d", "encode then decode round-trips");
   check(bx::decode_window_part(bx::encode_window_part("plain")) == "plain", "text without escapes survives");
 
+#ifdef _WIN32
   // A real window: a colon and a hash in the title, a private window class, our own process.
   const char* kTitle = "BuffrX: enum #1 test";
   WNDCLASSEXA wc{};
@@ -4966,6 +4913,7 @@ void test_capture_enum() {
     DestroyWindow(window);
     UnregisterClassA("BuffrXTestCls", GetModuleHandleA(nullptr));
   }
+#endif
 }
 
 // A persisted capture target must survive contact with reality at load: a saved window or game that
@@ -4974,6 +4922,7 @@ void test_capture_enum() {
 void test_validate_capture_target() {
   std::printf("capture target validation\n");
 
+#ifdef _WIN32
   const char* kTitle = "BuffrX: enum #2 test";
   WNDCLASSEXA wc{};
   wc.cbSize = sizeof(wc);
@@ -4995,6 +4944,7 @@ void test_validate_capture_target() {
   // process, so the kept path for window mode is exercised on hardware and via display/any-fullscreen
   // below. What the load check must never do is capture ourselves or a vanished target.
 
+#endif
   bx::Config gone;
   gone.capture_mode = "window";
   gone.window_id = "Missing:Nope:gone.exe";
@@ -5010,6 +4960,7 @@ void test_validate_capture_target() {
   check(!bx::validate_capture_target(invalid_window, reason) && invalid_window.capture_mode == "display",
         "a malformed saved window id is still rejected");
 
+#ifdef _WIN32
   bx::Config own;
   own.capture_mode = "window";
   own.window_id = id;
@@ -5022,6 +4973,7 @@ void test_validate_capture_target() {
   check(!bx::validate_capture_target(not_a_game, reason), "a plain window saved as the game target flips to display");
   check(not_a_game.capture_mode == "display", "and the mode is display");
 
+#endif
   bx::Config game_gone;
   game_gone.capture_mode = "game";
   game_gone.game_title = "Missing:Nope:gone.exe";
@@ -5037,14 +4989,16 @@ void test_validate_capture_target() {
   any_fullscreen.game_title.clear();
   check(bx::validate_capture_target(any_fullscreen, reason), "'any fullscreen game' is always kept");
 
+#ifdef _WIN32
   DestroyWindow(window);
   UnregisterClassA("BuffrXTestCls2", GetModuleHandleA(nullptr));
+#endif
 }
 
 // A file of a known size, so the store's byte accounting has something real to measure.
 void write_bytes(const std::string& path, size_t count) {
   const size_t slash = path.find_last_of("\\/");
-  if (slash != std::string::npos) CreateDirectoryA(path.substr(0, slash).c_str(), nullptr);
+  if (slash != std::string::npos) fs::make_dir(path.substr(0, slash));
   FILE* file = std::fopen(path.c_str(), "wb");
   if (!file) return;
   const std::vector<char> buffer(count, 'x');
@@ -5067,39 +5021,33 @@ FileStamp file_stamp(const std::string& path) {
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) stamp.bytes.append(buffer, read);
     std::fclose(file);
   }
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) {
-    ULARGE_INTEGER written{};
-    written.HighPart = data.ftLastWriteTime.dwHighDateTime;
-    written.LowPart = data.ftLastWriteTime.dwLowDateTime;
-    stamp.mtime = static_cast<int64_t>(written.QuadPart);
-  }
+  fs::Ends ends;
+  if (fs::read_ends(path, 1, ends)) stamp.mtime = static_cast<int64_t>(ends.modified_ticks);
   return stamp;
 }
 
 // A helper with pipes but no network, so the link service's failure paths can be exercised deterministically.
 int link_test_helper(const std::string& mode) {
   if (mode == "hold-output") {
-    char parent_id[32] = {}, ready_name[128] = {}, dead_name[128] = {};
-    GetEnvironmentVariableA("BUFFRX_LINK_TEST_PARENT", parent_id, sizeof(parent_id));
-    GetEnvironmentVariableA("BUFFRX_LINK_TEST_HOLDER_READY", ready_name, sizeof(ready_name));
-    GetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER_DEAD", dead_name, sizeof(dead_name));
-    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(std::strtoul(parent_id, nullptr, 10)));
-    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ready_name);
-    HANDLE dead = OpenEventA(EVENT_MODIFY_STATE, FALSE, dead_name);
-    if (ready) { SetEvent(ready); CloseHandle(ready); }
+    const std::string ready = env_text("BUFFRX_LINK_TEST_HOLDER_READY"), dead = env_text("BUFFRX_LINK_TEST_HELPER_DEAD");
+#ifdef _WIN32
+    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, std::strtoul(env_text("BUFFRX_LINK_TEST_PARENT").c_str(), nullptr, 10));
+    bx::write_file_atomic(ready, "x");
     if (parent) { WaitForSingleObject(parent, 5000); CloseHandle(parent); }
-    if (dead) { SetEvent(dead); CloseHandle(dead); }
-    Sleep(20000);  // keep the helper's stdout open until the service stops its job
+#else
+    const pid_t parent = static_cast<pid_t>(std::strtol(env_text("BUFFRX_LINK_TEST_PARENT").c_str(), nullptr, 10));
+    bx::write_file_atomic(ready, "x");
+    for (int i = 0; i < 500 && ::getppid() == parent; ++i) sleep_ms(10);
+#endif
+    bx::write_file_atomic(dead, "x");
+    sleep_ms(20000);  // keep the helper's stdout open until the service stops its job
     return 0;
   }
   std::string behavior = mode;
   if (mode == "dead-ready") {
-    char marker[32768] = {};
-    GetEnvironmentVariableA("BUFFRX_LINK_TEST_MARKER", marker, sizeof(marker));
-    HANDLE first = CreateFileA(marker, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (first == INVALID_HANDLE_VALUE) behavior = "healthy";
-    else CloseHandle(first);
+    FILE* first = std::fopen(env_text("BUFFRX_LINK_TEST_MARKER").c_str(), "wbx");
+    if (!first) behavior = "healthy";
+    else std::fclose(first);
   }
   char line[8192];
   const auto viewer = [](const bx::Json& id) {
@@ -5117,25 +5065,28 @@ int link_test_helper(const std::string& mode) {
     const std::string op = command["op"].as_string();
     if (op == "init") {
       if (behavior == "expiry") {
-        char id[64] = {}, expiry[32] = {};
-        GetEnvironmentVariableA("BUFFRX_LINK_TEST_EXPIRED_ID", id, sizeof(id));
-        GetEnvironmentVariableA("BUFFRX_LINK_TEST_EXPIRY", expiry, sizeof(expiry));
+        const std::string id = env_text("BUFFRX_LINK_TEST_EXPIRED_ID"), expiry = env_text("BUFFRX_LINK_TEST_EXPIRY");
         viewer(bx::Json(id));
-        while (static_cast<int64_t>(std::time(nullptr)) <= std::strtoll(expiry, nullptr, 10)) Sleep(20);
+        while (static_cast<int64_t>(std::time(nullptr)) <= std::strtoll(expiry.c_str(), nullptr, 10)) sleep_ms(20);
       }
       std::printf("{\"ev\":\"ready\",\"endpoint\":\"%s\",\"online\":true}\n", std::string(64, 'a').c_str());
       std::fflush(stdout);
     } else if (op == "serve") {
-      if (behavior == "closed-input") CloseHandle(GetStdHandle(STD_INPUT_HANDLE));
+      if (behavior == "closed-input") {
+#ifdef _WIN32
+        CloseHandle(GetStdHandle(STD_INPUT_HANDLE));
+#else
+        ::close(0);
+#endif
+      }
       viewer(command["share"]);
       if (behavior == "dead-ready") {
-        char executable[32768] = {}, ready_name[128] = {};
-        GetModuleFileNameA(nullptr, executable, sizeof(executable));
-        GetEnvironmentVariableA("BUFFRX_LINK_TEST_HOLDER_READY", ready_name, sizeof(ready_name));
-        const std::string parent_id = std::to_string(GetCurrentProcessId());
-        SetEnvironmentVariableA("BUFFRX_LINK_TEST_PARENT", parent_id.c_str());
-        SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", "hold-output");
-        std::string command_line = "\"" + std::string(executable) + "\"";
+        const std::string executable = bx::executable_path();
+        const std::string parent_id = std::to_string(process_id());
+        set_env("BUFFRX_LINK_TEST_PARENT", parent_id.c_str());
+        set_env("BUFFRX_LINK_TEST_HELPER", "hold-output");
+#ifdef _WIN32
+        std::string command_line = "\"" + executable + "\"";
         STARTUPINFOA startup{};
         startup.cb = sizeof(startup);
         startup.dwFlags = STARTF_USESTDHANDLES;
@@ -5147,23 +5098,22 @@ int link_test_helper(const std::string& mode) {
                            &startup, &child)) {
           CloseHandle(child.hThread);
           CloseHandle(child.hProcess);
-          HANDLE ready = OpenEventA(SYNCHRONIZE, FALSE, ready_name);
-          if (ready) { WaitForSingleObject(ready, 5000); CloseHandle(ready); }
         }
+#else
+        // Its stdout is this one's, and it goes on after this one is gone.
+        pid_t holder = -1;
+        char* const arguments[] = {const_cast<char*>(executable.c_str()), nullptr};
+        posix_spawn(&holder, executable.c_str(), nullptr, nullptr, arguments, environ);
+#endif
+        wait_for_file(env_text("BUFFRX_LINK_TEST_HOLDER_READY"), 5000);
         return 1;
       }
       if (behavior == "crash") {
-        char event_name[128] = {};
-        GetEnvironmentVariableA("BUFFRX_LINK_TEST_CRASH_EVENT", event_name, sizeof(event_name));
-        HANDLE event = OpenEventA(SYNCHRONIZE, FALSE, event_name);
-        if (event) {
-          WaitForSingleObject(event, 5000);
-          CloseHandle(event);
-        }
+        wait_for_file(env_text("BUFFRX_LINK_TEST_CRASH_EVENT"), 5000);
         return 1;
       }
       if (behavior == "closed-input") {
-        Sleep(20000);
+        sleep_ms(20000);
         return 0;
       }
     }
@@ -5173,19 +5123,18 @@ int link_test_helper(const std::string& mode) {
 
 void test_link_helper_failures() {
   std::printf("link helper failures\n");
-  const std::string root = temp_directory() + "\\link-helper";
-  CreateDirectoryA(root.c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "link-helper";
+  fs::make_dir(root);
   bx::LibraryPaths paths;
-  paths.clips_dir = root + "\\clips";
-  paths.screenshots_dir = root + "\\screenshots";
-  paths.thumbnails_dir = root + "\\thumbs";
+  paths.clips_dir = root + fs::kSep + "clips";
+  paths.screenshots_dir = root + fs::kSep + "screenshots";
+  paths.thumbnails_dir = root + fs::kSep + "thumbs";
   bx::library_init(paths);
-  const std::string file = paths.clips_dir + "\\clip.mp4";
+  const std::string file = paths.clips_dir + fs::kSep + "clip.mp4";
   write_bytes(file, 16);
-  char executable[32768] = {};
-  const DWORD length = GetModuleFileNameA(nullptr, executable, sizeof(executable));
-  check(length > 0 && length < sizeof(executable), "the test helper executable is available");
-  if (length == 0 || length >= sizeof(executable)) return;
+  const std::string executable = bx::executable_path();
+  check(!executable.empty(), "the test helper executable is available");
+  if (executable.empty()) return;
 
   const auto watching = [](bx::LinkService& service, const std::string& id) {
     const bx::Json state = service.list();
@@ -5195,17 +5144,17 @@ void test_link_helper_failures() {
     return -1;
   };
   const auto wait_for_watching = [&](bx::LinkService& service, const std::string& id, int expected) {
-    const uint64_t deadline = GetTickCount64() + 5000;
-    while (GetTickCount64() < deadline) {
+    const uint64_t deadline = uptime_ms() + 5000;
+    while (uptime_ms() < deadline) {
       if (watching(service, id) == expected) return true;
-      Sleep(10);
+      sleep_ms(10);
     }
     return false;
   };
 
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", "closed-input");
-  const std::string stopped_root = root + "\\stop";
-  CreateDirectoryA(stopped_root.c_str(), nullptr);
+  set_env("BUFFRX_LINK_TEST_HELPER", "closed-input");
+  const std::string stopped_root = root + fs::kSep + "stop";
+  fs::make_dir(stopped_root);
   {
     bx::LinkService service(stopped_root, executable);
     bx::Json reply;
@@ -5222,13 +5171,11 @@ void test_link_helper_failures() {
     }
   }
 
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", "crash");
-  const std::string event_name = "Local\\BuffrXLinkTestCrash-" + std::to_string(GetCurrentProcessId());
-  HANDLE crash_event = CreateEventA(nullptr, TRUE, FALSE, event_name.c_str());
-  check(crash_event != nullptr, "the helper crash can be signalled");
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_CRASH_EVENT", event_name.c_str());
-  const std::string crashed_root = root + "\\crash";
-  CreateDirectoryA(crashed_root.c_str(), nullptr);
+  set_env("BUFFRX_LINK_TEST_HELPER", "crash");
+  const std::string crash_signal = root + fs::kSep + "crash-now";
+  set_env("BUFFRX_LINK_TEST_CRASH_EVENT", crash_signal.c_str());
+  const std::string crashed_root = root + fs::kSep + "crash";
+  fs::make_dir(crashed_root);
   {
     bx::LinkService service(crashed_root, executable);
     bx::Json reply;
@@ -5238,34 +5185,29 @@ void test_link_helper_failures() {
     if (shared) {
       const std::string id = reply["id"].as_string();
       check(wait_for_watching(service, id, 1), "the helper reports a download before it exits");
-      if (crash_event) SetEvent(crash_event);
+      check(bx::write_file_atomic(crash_signal, "x"), "the helper crash can be signalled");
       check(wait_for_watching(service, id, 0), "helper exit clears the active download count");
     }
   }
-  if (crash_event) CloseHandle(crash_event);
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_CRASH_EVENT", nullptr);
+  set_env("BUFFRX_LINK_TEST_CRASH_EVENT", nullptr);
 
   // Leave stdout open after the helper exits: the reader cannot observe EOF before the next share.
-  const std::string holder_ready_name = "Local\\BuffrXLinkHolderReady-" + std::to_string(GetCurrentProcessId());
-  const std::string helper_dead_name = "Local\\BuffrXLinkHelperDead-" + std::to_string(GetCurrentProcessId());
-  HANDLE holder_ready = CreateEventA(nullptr, TRUE, FALSE, holder_ready_name.c_str());
-  HANDLE helper_dead = CreateEventA(nullptr, TRUE, FALSE, helper_dead_name.c_str());
-  check(holder_ready && helper_dead, "the dead-helper test events can be created");
-  const std::string dead_root = root + "\\dead-ready";
-  CreateDirectoryA(dead_root.c_str(), nullptr);
-  const std::string marker = dead_root + "\\started";
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", "dead-ready");
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_MARKER", marker.c_str());
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HOLDER_READY", holder_ready_name.c_str());
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER_DEAD", helper_dead_name.c_str());
-  if (holder_ready && helper_dead) {
+  const std::string dead_root = root + fs::kSep + "dead-ready";
+  fs::make_dir(dead_root);
+  const std::string marker = dead_root + fs::kSep + "started", holder_ready = dead_root + fs::kSep + "holder-ready",
+                    helper_dead = dead_root + fs::kSep + "helper-dead";
+  set_env("BUFFRX_LINK_TEST_HELPER", "dead-ready");
+  set_env("BUFFRX_LINK_TEST_MARKER", marker.c_str());
+  set_env("BUFFRX_LINK_TEST_HOLDER_READY", holder_ready.c_str());
+  set_env("BUFFRX_LINK_TEST_HELPER_DEAD", helper_dead.c_str());
+  {
     bx::LinkService service(dead_root, executable);
     bx::Json first;
     std::string error;
     const bool shared = service.share(file, 10, first, error);
     check(shared, "the helper serves a link before exiting with stdout held open");
     if (shared) {
-      const bool exited = WaitForSingleObject(helper_dead, 5000) == WAIT_OBJECT_0;
+      const bool exited = wait_for_file(helper_dead, 5000);
       check(exited, "the helper process has exited while its stdout is still open");
       if (exited) {
         bx::Json again;
@@ -5274,15 +5216,13 @@ void test_link_helper_failures() {
       }
     }
   }
-  if (holder_ready) CloseHandle(holder_ready);
-  if (helper_dead) CloseHandle(helper_dead);
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_MARKER", nullptr);
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HOLDER_READY", nullptr);
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER_DEAD", nullptr);
+  set_env("BUFFRX_LINK_TEST_MARKER", nullptr);
+  set_env("BUFFRX_LINK_TEST_HOLDER_READY", nullptr);
+  set_env("BUFFRX_LINK_TEST_HELPER_DEAD", nullptr);
 
   // Keep an expiring link visible with an active viewer until the replacement helper says ready.
-  const std::string expiry_root = root + "\\expiry";
-  CreateDirectoryA(expiry_root.c_str(), nullptr);
+  const std::string expiry_root = root + fs::kSep + "expiry";
+  fs::make_dir(expiry_root);
   const std::string expired_id(32, 'a');
   const int64_t expires = static_cast<int64_t>(std::time(nullptr)) + 3;
   bx::Json stored = bx::Json::object();
@@ -5297,17 +5237,17 @@ void test_link_helper_failures() {
   bx::Json links = bx::Json::array();
   links.push(old);
   stored.set("links", links);
-  FILE* saved = std::fopen((expiry_root + "\\links.json").c_str(), "wb");
+  FILE* saved = std::fopen((expiry_root + fs::kSep + "links.json").c_str(), "wb");
   check(saved != nullptr, "the expiring link fixture can be written");
   if (saved) {
     const std::string json = stored.dump();
     std::fwrite(json.data(), 1, json.size(), saved);
     std::fclose(saved);
-    SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", "expiry");
-    SetEnvironmentVariableA("BUFFRX_LINK_TEST_EXPIRED_ID", expired_id.c_str());
+    set_env("BUFFRX_LINK_TEST_HELPER", "expiry");
+    set_env("BUFFRX_LINK_TEST_EXPIRED_ID", expired_id.c_str());
     const std::string expiry_text = std::to_string(expires);
-    SetEnvironmentVariableA("BUFFRX_LINK_TEST_EXPIRY", expiry_text.c_str());
-    const std::string fresh_file = paths.clips_dir + "\\fresh.mp4";
+    set_env("BUFFRX_LINK_TEST_EXPIRY", expiry_text.c_str());
+    const std::string fresh_file = paths.clips_dir + fs::kSep + "fresh.mp4";
     write_bytes(fresh_file, 16);
     bx::LinkService service(expiry_root, executable);
     bx::Json reply;
@@ -5319,13 +5259,13 @@ void test_link_helper_failures() {
       check(watching(service, expired_id) == 1, "the expired link is not served again when the helper becomes ready");
     }
   }
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_EXPIRED_ID", nullptr);
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_EXPIRY", nullptr);
+  set_env("BUFFRX_LINK_TEST_EXPIRED_ID", nullptr);
+  set_env("BUFFRX_LINK_TEST_EXPIRY", nullptr);
 
   // The picture that comes ahead of a clip is the sender's bytes: only a JPEG is written for FFmpeg to open.
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", "healthy");
-  const std::string poster_root = root + "\\poster";
-  CreateDirectoryA(poster_root.c_str(), nullptr);
+  set_env("BUFFRX_LINK_TEST_HELPER", "healthy");
+  const std::string poster_root = root + fs::kSep + "poster";
+  fs::make_dir(poster_root);
   {
     bx::LinkService service(poster_root, executable);
     bx::LinkTicket ticket;
@@ -5354,14 +5294,14 @@ void test_link_helper_failures() {
     check(poster_kept(1, {0xFF, 0xD8, 0xFF}) == 1, "a JPEG sent with a clip is shown while it arrives");
     check(poster_kept(2, {0x80, 0x00, 0x00, 0x20}) == 0, "other data sent as the clip's picture is not written");
   }
-  SetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", nullptr);
+  set_env("BUFFRX_LINK_TEST_HELPER", nullptr);
 
   // A resolved short link is written the moment the service answers. A restart before the next change used
   // to hand out the long link again, which is the symptom this keeps fixed.
-  const std::string short_root = root + "\\short";
-  CreateDirectoryA(short_root.c_str(), nullptr);
+  const std::string short_root = root + fs::kSep + "short";
+  fs::make_dir(short_root);
   const std::string short_id(32, 'd');
-  const std::string short_file = paths.clips_dir + "\\short.mp4";
+  const std::string short_file = paths.clips_dir + fs::kSep + "short.mp4";
   write_bytes(short_file, 16);
   const std::string short_url = "https://buffrx.app/s/abcdefghjk";
   const std::string short_ticket = "payload?n=Test";
@@ -5378,7 +5318,7 @@ void test_link_helper_failures() {
   bx::Json kept_links = bx::Json::array();
   kept_links.push(one);
   keep.set("links", kept_links);
-  FILE* kept = std::fopen((short_root + "\\links.json").c_str(), "wb");
+  FILE* kept = std::fopen((short_root + fs::kSep + "links.json").c_str(), "wb");
   check(kept != nullptr, "the short-link fixture can be written");
   if (kept) {
     const std::string json = keep.dump();
@@ -5398,7 +5338,7 @@ void test_link_helper_failures() {
       check(url == short_url, "a short link written once is the link a restarted engine hands out");
     }
     std::string stored_text;
-    if (FILE* read_back = std::fopen((short_root + "\\links.json").c_str(), "rb")) {
+    if (FILE* read_back = std::fopen((short_root + fs::kSep + "links.json").c_str(), "rb")) {
       char buffer[4096] = {0};
       const size_t read = std::fread(buffer, 1, sizeof(buffer) - 1, read_back);
       stored_text.assign(buffer, read);
@@ -5537,7 +5477,7 @@ void test_command_policy() {
 
 void test_session_store() {
   using bx::SessionEntry;
-  const std::string root = temp_directory() + "\\sessions";
+  const std::string root = temp_directory() + fs::kSep + "sessions";
   bx::session_store_init(root);
   std::string error;
 
@@ -5546,7 +5486,7 @@ void test_session_store() {
   check(!session.id.empty() && !session.closed, "a new session is open and named");
   check(!session.hdr, "a session starts SDR unless HDR is passed");
 
-  const std::string chunk_a = bx::session_media_dir(session.id) + "\\chunk-a.mkv";
+  const std::string chunk_a = bx::session_media_dir(session.id) + fs::kSep + "chunk-a.mkv";
   write_bytes(chunk_a, 1024);
   check(index_test_chunk(session, chunk_a, 1000, 31000, error), "the first chunk is recorded");
   check(bx::session_store_add_marker(session, "clip", "BuffrX 20s", 21000, error), "a marker is recorded");
@@ -5571,7 +5511,7 @@ void test_session_store() {
   SessionEntry crashed;
   check(bx::session_store_begin("recording", crashed, error, true), "a second session begins with HDR");
   check(crashed.id != session.id, "a second session in the same second gets its own directory");
-  const std::string chunk_b = bx::session_media_dir(crashed.id) + "\\chunk-b.mkv";
+  const std::string chunk_b = bx::session_media_dir(crashed.id) + fs::kSep + "chunk-b.mkv";
   write_bytes(chunk_b, 2048);
   check(index_test_chunk(crashed, chunk_b, 1000, 31000, error),
         "its chunk is recorded while it stays open");
@@ -5598,20 +5538,20 @@ void test_session_store() {
         "session ids are checked before they become directory names");
 
   // A tampered index must not turn a delete into a file shredder.
-  const std::string keep_file = temp_directory() + "\\outside-session.txt";
+  const std::string keep_file = temp_directory() + fs::kSep + "outside-session.txt";
   write_bytes(keep_file, 16);
   SessionEntry tampered;
   tampered.id = "BuffrX 2026-10-18 14-03-22";
   tampered.chunks.push_back({keep_file, 16, 0, 1000});
   check(bx::session_store_delete(tampered, error), "a session with only an outside chunk still deletes");
-  check(GetFileAttributesA(keep_file.c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(keep_file),
         "a chunk path outside the session is left alone");
 
   // A chunk that goes takes this product's labels and leaves a stranger's file alone.
   SessionEntry labelled;
   check(bx::session_store_begin("timeline", labelled, error), "a session begins for the label cleanup");
-  const std::string own_chunk = bx::session_media_dir(labelled.id) + "\\own.mp4";
-  const std::string foreign_chunk = bx::session_media_dir(labelled.id) + "\\foreign.mp4";
+  const std::string own_chunk = bx::session_media_dir(labelled.id) + fs::kSep + "own.mp4";
+  const std::string foreign_chunk = bx::session_media_dir(labelled.id) + fs::kSep + "foreign.mp4";
   write_bytes(own_chunk, 32);
   write_bytes(foreign_chunk, 32);
   check(index_test_chunk(labelled, own_chunk, 1000, 2000, error) &&
@@ -5622,28 +5562,28 @@ void test_session_store() {
   const std::string foreign_labels = R"({"version":1,"generator":"Other","tracks":[]})";
   bx::write_file_atomic(foreign_chunk + bx::kAudioLayoutSuffix, foreign_labels);
   check(bx::session_store_delete(labelled, error), "the labelled session deletes");
-  check(GetFileAttributesA((own_chunk + bx::kAudioLayoutSuffix).c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(own_chunk + bx::kAudioLayoutSuffix),
         "this product's chunk labels go with the session");
-  check(GetFileAttributesA((foreign_chunk + bx::kAudioLayoutSuffix).c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(foreign_chunk + bx::kAudioLayoutSuffix),
         "a file somebody else put at the label name is not deleted");
 
   // A text prefix is not containment: a chunk path inside the session by spelling but holding `..`
   // resolved outside it, so a tampered index could delete any file the account can reach.
   const std::string traversal_id = "BuffrX 2026-01-01 00-00-00-traversal";
   const std::string traversal_media = bx::session_media_dir(traversal_id);
-  CreateDirectoryA(traversal_media.c_str(), nullptr);
-  const std::string traversal_victim = temp_directory() + "\\outside-traversal.txt";
+  fs::make_dir(traversal_media);
+  const std::string traversal_victim = temp_directory() + fs::kSep + "outside-traversal.txt";
   write_bytes(traversal_victim, 16);
   SessionEntry traversal;
   traversal.id = traversal_id;
   traversal.chunks.push_back({traversal_media + "\\..\\..\\..\\outside-traversal.txt", 16, 0, 1000});
   check(bx::session_store_delete(traversal, error), "a session with a parent-component chunk still deletes");
-  check(GetFileAttributesA(traversal_victim.c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(traversal_victim),
         "a chunk path with .. cannot reach outside the sessions root");
 
   // The id inside the index is what builds this session's thumbs and media paths, so an index that
   // names another folder is refused by the loader every reader goes through.
-  const std::string tampered_index = bx::session_store_root() + "\\" + session.id + "\\index.json";
+  const std::string tampered_index = bx::session_store_root() + fs::kSep + session.id + fs::kSep + "index.json";
   const FileStamp index_text = file_stamp(tampered_index);
   bx::Json tampered_json = bx::session_entry_json(session);
   tampered_json.set("id", bx::Json("..\\..\\outside"));
@@ -5664,18 +5604,18 @@ void test_session_store() {
   // the index, which is the file every chunk append already rewrites.
   SessionEntry marker_session;
   check(bx::session_store_begin("recording", marker_session, error), "a session begins for the marker file");
-  const std::string marker_chunk = bx::session_media_dir(marker_session.id) + "\\chunk-marker.mkv";
+  const std::string marker_chunk = bx::session_media_dir(marker_session.id) + fs::kSep + "chunk-marker.mkv";
   write_bytes(marker_chunk, 777);
   check(index_test_chunk(marker_session, marker_chunk, 0, 5000, error), "its chunk is indexed");
-  const std::string marker_index_path = bx::session_store_root() + "\\" + marker_session.id + "\\index.json";
-  const std::string marker_sidecar_path = bx::session_store_root() + "\\" + marker_session.id + "\\markers.json";
+  const std::string marker_index_path = bx::session_store_root() + fs::kSep + marker_session.id + fs::kSep + "index.json";
+  const std::string marker_sidecar_path = bx::session_store_root() + fs::kSep + marker_session.id + fs::kSep + "markers.json";
   const FileStamp index_before = file_stamp(marker_index_path);
   check(bx::session_store_add_marker(marker_session, "clip", "one", 1000, error), "a marker is added");
   const FileStamp index_after_add = file_stamp(marker_index_path);
   check(!index_before.bytes.empty() && index_before.bytes == index_after_add.bytes &&
             index_before.mtime == index_after_add.mtime,
         "adding a marker leaves the chunk index byte for byte, and untimed");
-  check(GetFileAttributesA(marker_sidecar_path.c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(marker_sidecar_path),
         "the marker goes into its own file");
 
   // Duplicates are real: two markers at the same millisecond with the same kind and label stay two.
@@ -5695,7 +5635,7 @@ void test_session_store() {
   // A session from before the sidecar keeps its markers inline; the first marker operation migrates them.
   SessionEntry legacy;
   check(bx::session_store_begin("recording", legacy, error), "a session begins for the migration");
-  const std::string legacy_chunk = bx::session_media_dir(legacy.id) + "\\chunk-legacy.mkv";
+  const std::string legacy_chunk = bx::session_media_dir(legacy.id) + fs::kSep + "chunk-legacy.mkv";
   write_bytes(legacy_chunk, 64);
   legacy.markers.push_back({100, "clip", "inline", ""});
   check(index_test_chunk(legacy, legacy_chunk, 0, 1000, error), "an inline marker is written by the index");
@@ -5709,7 +5649,7 @@ void test_session_store() {
         "the inline marker is carried into the sidecar with the new one");
 
   // A sidecar cut short by a crash is ignored: only markers come from it, never a chunk.
-  const std::string legacy_sidecar = bx::session_store_root() + "\\" + legacy.id + "\\markers.json";
+  const std::string legacy_sidecar = bx::session_store_root() + fs::kSep + legacy.id + fs::kSep + "markers.json";
   FILE* cut = std::fopen(legacy_sidecar.c_str(), "wb");
   if (cut) {
     std::fputs("{\"markers\":[{\"at_ms\":2000,\"kind\":\"cl", cut);
@@ -5725,12 +5665,12 @@ void test_session_store() {
   // because a shared CI runner's storage cannot establish a real-hardware performance claim.
   SessionEntry many;
   check(bx::session_store_begin("timeline", many, error), "a session begins for many markers");
-  const DWORD marker_clock = GetTickCount();
+  const uint64_t marker_clock = uptime_ms();
   bool every_marker = true;
   for (int i = 0; i < 2000; ++i) {
     if (!bx::session_store_add_marker(many, "marker", "", static_cast<uint32_t>(i), error)) every_marker = false;
   }
-  const DWORD marker_elapsed = GetTickCount() - marker_clock;
+  const uint64_t marker_elapsed = uptime_ms() - marker_clock;
   check(every_marker, "two thousand markers are recorded");
   const char* performance = std::getenv("BUFFRX_TEST_PERFORMANCE");
   const bool enforce_marker_budget = performance && std::strcmp(performance, "1") == 0;
@@ -5742,8 +5682,8 @@ void test_session_store() {
   check(bx::session_store_load_one(many.id, many_loaded, error) && many_loaded.markers.size() == 2000,
         "every one of them comes back");
   check(bx::session_store_close(many, 3000, error), "the marked session closes");
-  const std::string many_sidecar = bx::session_store_root() + "\\" + many.id + "\\markers.json";
-  check(GetFileAttributesA(many_sidecar.c_str()) == INVALID_FILE_ATTRIBUTES,
+  const std::string many_sidecar = bx::session_store_root() + fs::kSep + many.id + fs::kSep + "markers.json";
+  check(!fs::exists(many_sidecar),
         "closing folds the markers into the index and removes the sidecar");
   SessionEntry many_closed;
   check(bx::session_store_load_one(many.id, many_closed, error) && many_closed.markers.size() == 2000,
@@ -5753,11 +5693,11 @@ void test_session_store() {
   SessionEntry erased_markers;
   check(bx::session_store_begin("timeline", erased_markers, error), "a timeline session begins for the erase");
   check(bx::session_store_add_marker(erased_markers, "clip", "x", 1, error), "it has a marker");
-  const std::string erased_sidecar = bx::session_store_root() + "\\" + erased_markers.id + "\\markers.json";
+  const std::string erased_sidecar = bx::session_store_root() + fs::kSep + erased_markers.id + fs::kSep + "markers.json";
   std::vector<std::string> marker_locked;
   check(bx::session_store_erase_timeline(erased_markers.id, marker_locked, error) && marker_locked.empty(),
         "the marked timeline session erases");
-  check(GetFileAttributesA(erased_sidecar.c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(erased_sidecar),
         "the erase removes the marker file with the session");
 
   // A marker the sidecar refuses must not stay in memory: written into the index by the next chunk
@@ -5767,15 +5707,22 @@ void test_session_store() {
   SessionEntry refused;
   check(bx::session_store_begin("recording", refused, error), "a session begins for a failed marker write");
   check(bx::session_store_add_marker(refused, "clip", "first", 500, error), "its first marker is written");
-  const std::string refused_sidecar = bx::session_store_root() + "\\" + refused.id + "\\markers.json";
-  HANDLE held_sidecar =
-      CreateFileA(refused_sidecar.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  check(held_sidecar != INVALID_HANDLE_VALUE, "the marker file can be held open for the test");
+  const std::string refused_sidecar = bx::session_store_root() + fs::kSep + refused.id + fs::kSep + "markers.json";
+#ifdef _WIN32
+  HeldFile held_sidecar(refused_sidecar, HeldFile::As::alone);
+  check(held_sidecar.held(), "the marker file can be held open for the test");
+#else
+  set_file_read_only(refused_sidecar, true);
+#endif
   const size_t refused_before = refused.markers.size();
   const bool refused_add = bx::session_store_add_marker(refused, "clip", "second", 1500, error);
   check(!refused_add && !error.empty(), "a marker the sidecar refuses is reported as not written");
   check(refused.markers.size() == refused_before, "and it is not left in the caller's session");
-  if (held_sidecar != INVALID_HANDLE_VALUE) CloseHandle(held_sidecar);
+#ifdef _WIN32
+  held_sidecar.release();
+#else
+  set_file_read_only(refused_sidecar, false);
+#endif
   error.clear();
   SessionEntry refused_loaded;
   check(bx::session_store_load_one(refused.id, refused_loaded, error) && refused_loaded.markers.size() == 1 &&
@@ -5903,7 +5850,7 @@ void test_session_store() {
   // refreshed from disk when the session closes and again when it is loaded.
   bx::SessionEntry sized;
   check(bx::session_store_begin("recording", sized, error), "a session begins for the size check");
-  const std::string grown = bx::session_media_dir(sized.id) + "\\grows.mkv";
+  const std::string grown = bx::session_media_dir(sized.id) + fs::kSep + "grows.mkv";
   write_bytes(grown, 100);
   check(index_test_chunk(sized, grown, 0, 1000, error), "a chunk is indexed while it is small");
   write_bytes(grown, 4096);
@@ -5919,13 +5866,13 @@ void test_session_store() {
 
   // Task 8: pruning on disk. Three closed sessions, one crashed, one still being recorded; the budget
   // fits one session. Order on disk is by started_at.
-  const std::string prune_root = temp_directory() + "\\prune";
+  const std::string prune_root = temp_directory() + fs::kSep + "prune";
   bx::session_store_init(prune_root);
   auto disk_session = [&error](int64_t started_at, int64_t size, bool close) {
     SessionEntry entry;
     bx::session_store_begin("recording", entry, error);
     entry.started_at = started_at;
-    const std::string file = bx::session_media_dir(entry.id) + "\\chunk.mkv";
+    const std::string file = bx::session_media_dir(entry.id) + fs::kSep + "chunk.mkv";
     write_bytes(file, static_cast<size_t>(size));
     index_test_chunk(entry, file, 0, 1000, error);
     if (close) bx::session_store_close(entry, 2000, error);
@@ -5957,18 +5904,18 @@ void test_session_store() {
   // longer names; the retention pass sweeps it and the emptied session goes with it.
   SessionEntry p_leftover;
   check(bx::session_store_begin("timeline", p_leftover, error), "a timeline session begins for the leftover check");
-  const std::string leftover_file = bx::session_media_dir(p_leftover.id) + "\\leftover.mp4";
+  const std::string leftover_file = bx::session_media_dir(p_leftover.id) + fs::kSep + "leftover.mp4";
   write_bytes(leftover_file, 512);
   check(index_test_chunk(p_leftover, leftover_file, 0, 1000, error), "the leftover chunk is indexed");
   check(bx::session_store_close(p_leftover, 2000, error), "the leftover session closes");
   const int64_t leftover_end = p_leftover.chunks.front().wall_end_ms;
   std::vector<bx::DroppedChunk> leftover_jobs;
   check(bx::session_store_drop_chunks(p_leftover, {0}, leftover_jobs, error), "the closed chunk drops from the index");
-  check(GetFileAttributesA((leftover_file + ".expired").c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(leftover_file + ".expired"),
         "the drop renames the footage before it is deleted");
   check(bx::session_store_prune_timeline(30, leftover_end + 30 * 60000 + 1, error, ""),
         "the retention pass succeeds");
-  check(GetFileAttributesA((leftover_file + ".expired").c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(leftover_file + ".expired"),
         "retention sweeps footage an interrupted prune renamed");
   check(!bx::session_store_load_one(p_leftover.id, gone, error), "the emptied session is gone");
 
@@ -5980,7 +5927,7 @@ void test_session_store() {
   check(bx::session_store_begin("timeline", p_forward, error), "a session begins under a forward-slash root");
   const std::string forward_file = [&] {
     // The splitter answers with one spelling of the path, backslash everywhere, whatever the output folder was set to.
-    std::string file = bx::session_media_dir(p_forward.id) + "\\chunk.mp4";
+    std::string file = bx::session_media_dir(p_forward.id) + fs::kSep + "chunk.mp4";
     std::replace(file.begin(), file.end(), '/', '\\');
     return file;
   }();
@@ -5989,10 +5936,10 @@ void test_session_store() {
   check(bx::session_store_close(p_forward, 2000, error), "the forward-root session closes");
   std::vector<bx::DroppedChunk> forward_jobs;
   check(bx::session_store_drop_chunks(p_forward, {0}, forward_jobs, error), "the forward-root chunk drops");
-  check(GetFileAttributesA((forward_file + ".expired").c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(forward_file + ".expired"),
         "a forward-slash root still renames the footage it drops");
   check(bx::session_store_prune_timeline(30, 3000, error, ""), "retention sweeps under a forward-slash root");
-  check(GetFileAttributesA((forward_file + ".expired").c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(forward_file + ".expired"),
         "the footage renamed under a forward-slash root is deleted");
   check(!bx::session_store_load_one(p_forward.id, gone, error), "the emptied forward-root session is gone");
 
@@ -6116,7 +6063,7 @@ void test_audio_silence() {
   std::vector<uint8_t> frame;
   check(!bx::silent_aac_frame(6, frame), "silence: no frame for a layout this does not know");
   check(bx::silent_aac_frame(2, frame) && frame.size() == 7, "silence: a stereo frame");
-  const std::string path = temp_directory() + "\\silence.bin";
+  const std::string path = temp_directory() + fs::kSep + "silence.bin";
   std::vector<uint8_t> bytes(40, 0x55);
   { std::ofstream out(path, std::ios::binary); out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }
   const auto read = [&path]() {
@@ -6136,24 +6083,24 @@ void test_audio_silence() {
   for (size_t i = 0; i < 10; ++i) expected[i] = i < frame.size() ? frame[i] : 0;
   for (size_t i = 0; i < 10; ++i) expected[30 + i] = i < frame.size() ? frame[i] : 0;
   check(read() == expected, "silence: the packet bytes only, same length");
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
 }
 
 void test_session_store_append_retry() {
   using bx::SessionChunk;
   using bx::SessionEntry;
   std::printf("session store append retry\n");
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  bx::session_store_init(temp_directory() + "\\append-retry");
+  fs::make_dir(temp_directory());
+  bx::session_store_init(temp_directory() + fs::kSep + "append-retry");
   std::string error;
 
   SessionEntry session;
   check(bx::session_store_begin("timeline", session, error), "a session begins for the append retry");
-  const std::string index_path = bx::session_store_root() + "\\" + session.id + "\\index.json";
-  DeleteFileA(index_path.c_str());
-  check(CreateDirectoryA(index_path.c_str(), nullptr) != 0, "the index path is blocked by a directory");
+  const std::string index_path = bx::session_store_root() + fs::kSep + session.id + fs::kSep + "index.json";
+  fs::remove_file(index_path);
+  check(fs::make_dir(index_path), "the index path is blocked by a directory");
 
-  const std::string file = bx::session_media_dir(session.id) + "\\chunk-1.mp4";
+  const std::string file = bx::session_media_dir(session.id) + fs::kSep + "chunk-1.mp4";
   write_bytes(file, 4096);
   SessionChunk chunk;
   chunk.file = file;
@@ -6165,14 +6112,14 @@ void test_session_store_append_retry() {
   check(!bx::session_store_append_chunk(session, chunk, error), "a failed index write is reported");
   check(session.chunks.size() == before, "a failed index write leaves the entry's chunks unchanged");
 
-  check(RemoveDirectoryA(index_path.c_str()) != 0, "the obstacle is removed");
+  check(fs::remove_dir(index_path), "the obstacle is removed");
   check(bx::session_store_append_chunk(session, chunk, error), "the append succeeds on retry");
   SessionEntry loaded;
   check(bx::session_store_load_one(session.id, loaded, error), "the session loads after the retry");
   check(loaded.chunks.size() == 1 && loaded.chunks[0].file == file,
         "the retried chunk is in the index exactly once");
 
-  const std::string earlier_file = bx::session_media_dir(session.id) + "\\chunk-0.mp4";
+  const std::string earlier_file = bx::session_media_dir(session.id) + fs::kSep + "chunk-0.mp4";
   write_bytes(earlier_file, 1024);
   SessionChunk earlier;
   earlier.file = earlier_file;
@@ -6264,16 +6211,16 @@ void test_timeline_chunks() {
   std::printf("timeline chunks\n");
   using bx::SessionChunk;
   using bx::SessionEntry;
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string root = temp_directory() + "\\timeline-chunks";
+  fs::make_dir(temp_directory());
+  const std::string root = temp_directory() + fs::kSep + "timeline-chunks";
   bx::session_store_init(root);
   std::string error;
 
   SessionEntry session;
   check(bx::session_store_begin("timeline", session, error), "a timeline session begins");
   session.started_at = 1792310400;  // a whole second: the wall clock is seconds since 1970
-  const std::string first = bx::session_media_dir(session.id) + "\\chunk-1.mp4";
-  const std::string second = bx::session_media_dir(session.id) + "\\chunk-2.mp4";
+  const std::string first = bx::session_media_dir(session.id) + fs::kSep + "chunk-1.mp4";
+  const std::string second = bx::session_media_dir(session.id) + fs::kSep + "chunk-2.mp4";
   write_bytes(first, 4096);
   write_bytes(second, 2048);
 
@@ -6331,7 +6278,7 @@ void test_timeline_chunks() {
       "\",\"kind\":\"recording\",\"started_ms\":9000,\"started_at\":1792310400,\"ended_ms\":96000,"
       "\"closed\":true,\"chunks\":[{\"file\":\"legacy.mkv\",\"bytes\":2048,\"start_ms\":72000,"
       "\"end_ms\":92000}],\"markers\":[]}";
-  check(write_legacy_index(root + "\\" + legacy.id + "\\index.json", legacy_index),
+  check(write_legacy_index(root + fs::kSep + legacy.id + fs::kSep + "index.json", legacy_index),
         "the old index is written");
 
   SessionEntry old;
@@ -6353,7 +6300,7 @@ void test_timeline_chunks() {
       "\",\"kind\":\"recording\",\"started_at\":1792310400,\"closed\":true,"
       "\"chunks\":[{\"file\":\"legacy-old.mkv\",\"bytes\":1024,\"start_ms\":5000,\"end_ms\":25000}],"
       "\"markers\":[]}";
-  check(write_legacy_index(root + "\\" + older.id + "\\index.json", older_index),
+  check(write_legacy_index(root + fs::kSep + older.id + fs::kSep + "index.json", older_index),
         "the older index is written");
   SessionEntry without_start;
   check(bx::session_store_load_one(older.id, without_start, error), "an index without started_ms loads");
@@ -6365,20 +6312,20 @@ void test_timeline_chunks() {
 
 void test_dir_listing() {
   std::printf("directory listing\n");
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  fs::make_dir(temp_directory());
   const std::string dir = temp_directory() + "/listing";
-  CreateDirectoryA(dir.c_str(), nullptr);
-  write_bytes(dir + "\\Chunk-A.mp4", 16);
-  write_bytes(dir + "\\chunk-b.mp4", 16);
+  fs::make_dir(dir);
+  write_bytes(dir + fs::kSep + "Chunk-A.mp4", 16);
+  write_bytes(dir + fs::kSep + "chunk-b.mp4", 16);
   bx::DirListing listing;
-  check(listing.exists(dir + "\\Chunk-A.mp4"), "a listed file is there");
+  check(listing.exists(dir + fs::kSep + "Chunk-A.mp4"), "a listed file is there");
   check(listing.exists(dir + "/chunk-a.MP4"), "a name matches without case and with either slash");
-  check(listing.exists(dir + "\\chunk-b.mp4"), "a second file in the same folder is there");
-  check(!listing.exists(dir + "\\chunk-c.mp4"), "a file that is not there is not");
+  check(listing.exists(dir + fs::kSep + "chunk-b.mp4"), "a second file in the same folder is there");
+  check(!listing.exists(dir + fs::kSep + "chunk-c.mp4"), "a file that is not there is not");
   check(listing.listings() == 1, "one folder is listed once for every name asked");
-  write_bytes(dir + "\\late.mp4", 16);
-  check(listing.exists(dir + "\\late.mp4"), "a file made after the listing is found by its own check");
-  check(listing.size(dir + "\\Chunk-A.mp4") == 16 && listing.size(dir + "\\nothing.mp4") == -1, "a listed file brings its size, an unlisted one says so");
+  write_bytes(dir + fs::kSep + "late.mp4", 16);
+  check(listing.exists(dir + fs::kSep + "late.mp4"), "a file made after the listing is found by its own check");
+  check(listing.size(dir + fs::kSep + "Chunk-A.mp4") == 16 && listing.size(dir + fs::kSep + "nothing.mp4") == -1, "a listed file brings its size, an unlisted one says so");
   check(!listing.exists(temp_directory() + "/no-such-folder/x.mp4"), "a folder that is not there holds nothing");
 }
 
@@ -6389,7 +6336,7 @@ void test_recovery_path_forms() {
   std::printf("recovery path forms\n");
   using bx::SessionChunk;
   using bx::SessionEntry;
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  fs::make_dir(temp_directory());
   const std::string root = temp_directory() + "/timeline-mixed";  // a forward slash in the root, as a configured folder can have
   bx::session_store_init(root);
   std::string error;
@@ -6409,8 +6356,8 @@ void test_recovery_path_forms() {
 
   SessionEntry two;
   check(bx::session_store_begin("timeline", two, error), "a session begins under a root that mixes separators");
-  const std::string first = bx::session_media_dir(two.id) + "\\chunk-1.mp4";
-  const std::string tail = bx::session_media_dir(two.id) + "\\chunk-2.mp4";
+  const std::string first = bx::session_media_dir(two.id) + fs::kSep + "chunk-1.mp4";
+  const std::string tail = bx::session_media_dir(two.id) + fs::kSep + "chunk-2.mp4";
   write_bytes(first, 1024);
   write_bytes(tail, 512);
   SessionChunk indexed;
@@ -6427,7 +6374,7 @@ void test_recovery_path_forms() {
 
   SessionEntry one;
   check(bx::session_store_begin("timeline", one, error), "a second session begins");
-  const std::string only = bx::session_media_dir(one.id) + "\\chunk-1.mp4";
+  const std::string only = bx::session_media_dir(one.id) + fs::kSep + "chunk-1.mp4";
   write_bytes(only, 1024);
   SessionChunk sole;
   sole.file = backslashes(only);
@@ -6450,8 +6397,8 @@ void test_timeline_store_reads() {
   std::printf("timeline store reads\n");
   using bx::SessionEntry;
   using bx::SessionChunk;
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string root = temp_directory() + "\\timeline-live";
+  fs::make_dir(temp_directory());
+  const std::string root = temp_directory() + fs::kSep + "timeline-live";
   bx::session_store_init(root);
   std::string error;
 
@@ -6475,8 +6422,8 @@ void test_timeline_store_reads() {
 
   SessionEntry live;
   check(bx::session_store_begin("timeline", live, error), "a timeline session begins");
-  const std::string indexed = bx::session_media_dir(live.id) + "\\chunk-1.mp4";
-  const std::string in_flight = bx::session_media_dir(live.id) + "\\chunk-2.mp4";
+  const std::string indexed = bx::session_media_dir(live.id) + fs::kSep + "chunk-1.mp4";
+  const std::string in_flight = bx::session_media_dir(live.id) + fs::kSep + "chunk-2.mp4";
   write_bytes(indexed, 1024);
   write_bytes(in_flight, 512);
   SessionChunk chunk;
@@ -6487,7 +6434,7 @@ void test_timeline_store_reads() {
   chunk.wall_end_ms = chunk.wall_start_ms + 5000;
   check(bx::session_store_append_chunk(live, chunk, error), "the writer indexes its first chunk");
 
-  const std::string index_path = root + "\\" + live.id + "\\index.json";
+  const std::string index_path = root + fs::kSep + live.id + fs::kSep + "index.json";
   const std::string before = read_file(index_path);
   check(!before.empty(), "the live session's index is readable");
   SessionEntry read_back;
@@ -6518,8 +6465,8 @@ void test_timeline_store_reads() {
 
   SessionEntry overlap;
   check(bx::session_store_begin("timeline", overlap, error), "an overlapping session begins");
-  const std::string overlap_a = bx::session_media_dir(overlap.id) + "\\chunk-a.mp4";
-  const std::string overlap_b = bx::session_media_dir(overlap.id) + "\\chunk-b.mp4";
+  const std::string overlap_a = bx::session_media_dir(overlap.id) + fs::kSep + "chunk-a.mp4";
+  const std::string overlap_b = bx::session_media_dir(overlap.id) + fs::kSep + "chunk-b.mp4";
   write_bytes(overlap_a, 512);
   write_bytes(overlap_b, 512);
   check(replace_file(bx::session_writer_state_path(overlap.id), "1 1\n"), "the overlap writer dies");
@@ -6531,16 +6478,10 @@ void test_timeline_store_reads() {
   // The filter (the host silences a chunk's backup copy there) is asked before a recovered chunk is filed.
   SessionEntry filtered;
   check(bx::session_store_begin("timeline", filtered, error), "a session to filter begins");
-  const std::string left = bx::session_media_dir(filtered.id) + "\\chunk-a.mp4";
+  const std::string left = bx::session_media_dir(filtered.id) + fs::kSep + "chunk-a.mp4";
   write_bytes(left, 512);
   const int64_t written_ms = filtered.started_at * 1000 + 3000;
-  const auto set_written = [&left](int64_t ms) {
-    const uint64_t ticks = static_cast<uint64_t>(ms + 11644473600000LL) * 10000;
-    const FILETIME time{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
-    const HANDLE file = CreateFileA(left.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    SetFileTime(file, nullptr, nullptr, &time);
-    CloseHandle(file);
-  };
+  const auto set_written = [&left](int64_t ms) { set_file_time(left, ticks_of_unix_ms(ms)); };
   set_written(written_ms);
   check(replace_file(bx::session_writer_state_path(filtered.id), "1 1\n"), "its writer dies");
   bx::session_store_set_recovered_filter([](const std::string&) { return false; });
@@ -6804,13 +6745,13 @@ void test_timeline_thumbs() {
 
   // On disk: the preview's pictures are derived, and they must not keep a session's folder from being erased
   // or pruned. A thumbs folder nobody removed made `timeline.erase` fail after it had deleted the footage.
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string root = temp_directory() + "\\timeline-thumbs";
+  fs::make_dir(temp_directory());
+  const std::string root = temp_directory() + fs::kSep + "timeline-thumbs";
   bx::session_store_init(root);
   std::string error;
   SessionEntry session;
   check(bx::session_store_begin("timeline", session, error), "a timeline session begins for the thumbnails");
-  const std::string chunk_file = bx::session_media_dir(session.id) + "\\chunk-1.mp4";
+  const std::string chunk_file = bx::session_media_dir(session.id) + fs::kSep + "chunk-1.mp4";
   write_bytes(chunk_file, 1024);
   SessionChunk chunk;
   chunk.file = chunk_file;
@@ -6823,19 +6764,19 @@ void test_timeline_thumbs() {
   check(bx::session_store_close(session, session.started_ms + 6000, error), "the session closes");
   const std::string thumbs = bx::session_thumbs_dir(session.id);
   check(thumbs.find("\\thumbs") != std::string::npos, "a session's pictures live in its own thumbs folder");
-  CreateDirectoryA(thumbs.c_str(), nullptr);
-  write_bytes(thumbs + "\\chunk-1.mp4-0.jpg", 64);
-  write_bytes(thumbs + "\\other.mp4-0.jpg", 64);
+  fs::make_dir(thumbs);
+  write_bytes(thumbs + fs::kSep + "chunk-1.mp4-0.jpg", 64);
+  write_bytes(thumbs + fs::kSep + "other.mp4-0.jpg", 64);
   bx::session_thumbs_remove(session.id, "chunk-1.mp4");
-  check(GetFileAttributesA((thumbs + "\\chunk-1.mp4-0.jpg").c_str()) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA((thumbs + "\\other.mp4-0.jpg").c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(thumbs + fs::kSep + "chunk-1.mp4-0.jpg") &&
+            fs::exists(thumbs + fs::kSep + "other.mp4-0.jpg"),
         "one chunk's pictures go without touching another chunk's");
   std::vector<std::string> locked;
   check(bx::session_store_erase_timeline(session.id, locked, error) && locked.empty(),
         "a session with a thumbs folder is erased");
-  check(GetFileAttributesA(thumbs.c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(thumbs),
         "the thumbs folder goes with the session");
-  check(GetFileAttributesA((root + "\\" + session.id).c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(root + fs::kSep + session.id),
         "and the session's own folder is gone with it");
   bx::session_store_init("");
 }
@@ -6944,10 +6885,10 @@ void test_file_finality() {
   std::printf("file finality\n");
   const std::string path = temp_directory() + "\\finality\\open.bin";
   write_bytes(path, 16);
-  HANDLE writer = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  check(writer != INVALID_HANDLE_VALUE, "the test can hold a file the way a writer does");
+  HeldFile writer(path, HeldFile::As::writer);
+  check(writer.held(), "the test can hold a file the way a writer does");
   check(!bx::file_writer_closed(path), "a file some writer still holds is not final");
-  CloseHandle(writer);
+  writer.release();
   check(bx::file_writer_closed(path), "a file nobody holds any more is final");
   check(!bx::file_writer_closed(temp_directory() + "\\finality\\missing.bin"), "a missing file is not final");
 }
@@ -7075,15 +7016,15 @@ void test_timeline_manual_stop() {
   using bx::TimelineEndAction;
   using bx::TimelinePin;
   std::printf("timeline manual stop\n");
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  bx::session_store_init(temp_directory() + "\\timeline-stop");
+  fs::make_dir(temp_directory());
+  bx::session_store_init(temp_directory() + fs::kSep + "timeline-stop");
   std::string error;
 
   SessionEntry session;
   check(bx::session_store_begin("timeline", session, error), "a timeline session begins");
   session.started_at = 1792310400;
   SessionChunk chunk;
-  chunk.file = bx::session_media_dir(session.id) + "\\chunk-1.mp4";
+  chunk.file = bx::session_media_dir(session.id) + fs::kSep + "chunk-1.mp4";
   write_bytes(chunk.file, 4096);
   chunk.bytes = 4096;
   chunk.start_ms = 12000;
@@ -7133,7 +7074,7 @@ void test_timeline_manual_stop() {
         "a save reading the session does not hold the stop");
   save.expires_ms = now;
   check(!bx::timeline_pin_active(save, now), "a save that let go holds nothing");
-  check(GetFileAttributesA(chunk.file.c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(chunk.file),
         "the footage the save read is still on disk after the stop");
   check(bx::timeline_end_action(true, true) == TimelineEndAction::stop_writer,
         "a segment still writing is stopped first, whatever a save holds");
@@ -7185,6 +7126,7 @@ void test_buffer_stop_route() {
 // started the buffer on a machine nobody was sitting at (a logoff, a disconnect, a logon).
 void test_session_lock_commands() {
   std::printf("session lock commands\n");
+#ifdef _WIN32
   check(bx::session_lock_command(bx::kWtsSessionLock) == 100, "the session locking pauses the buffer");
   check(bx::session_lock_command(bx::kWtsSessionUnlock) == 101, "the session unlocking brings it back");
   // WTS_SESSION_LOGON 0x1, WTS_SESSION_LOGOFF 0x6, WTS_SESSION_DISCONNECT 0x2, WTS_CONSOLE_CONNECT 0x4.
@@ -7192,6 +7134,7 @@ void test_session_lock_commands() {
   check(bx::session_lock_command(0x6) == 0, "a logoff is not a lock state");
   check(bx::session_lock_command(0x2) == 0, "a disconnect is not a lock state");
   check(bx::session_lock_command(0x4) == 0, "a console connect is not a lock state");
+#endif
 }
 
 #ifdef BUFFRX_SOURCE_DIR
@@ -7230,7 +7173,7 @@ void test_long_folder_refusal() {
   check(bx::long_folder_refusal(before, after).empty(), "length is counted in characters, not bytes");
   after = before;
   after.clips_dir = "C:\\" + std::string(107, 'a');
-  after.screenshots_dir = after.clips_dir + "\\Screenshots";
+  after.screenshots_dir = after.clips_dir + fs::kSep + "Screenshots";
   check(bx::long_folder_refusal(before, after).empty(), "a clips folder at the limit can be chosen with its screenshots folder");
   after.screenshots_dir = "D:\\" + std::string(120, 's');
   check(!bx::long_folder_refusal(before, after).empty(), "a screenshots folder past 122 characters is refused");
@@ -7285,8 +7228,8 @@ void test_first_run_audio() {
   }
   check(config.mixer_enabled && desktop_source, "first-run audio enables the desktop source");
 
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string path = temp_directory() + "\\config-first-run-audio.json";
+  fs::make_dir(temp_directory());
+  const std::string path = temp_directory() + fs::kSep + "config-first-run-audio.json";
   const std::string json = bx::config_to_json(config).dump();
   if (FILE* file = std::fopen(path.c_str(), "wb")) {
     std::fputs(json.c_str(), file);
@@ -7296,11 +7239,11 @@ void test_first_run_audio() {
   std::string error;
   check(bx::load_config(path, reloaded, error) && reloaded.desktop_enabled,
         "first-run audio survives a save and reload");
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
 
-  const std::string broken_path = temp_directory() + "\\config-first-run-audio-broken.json";
-  DeleteFileA(broken_path.c_str());
-  DeleteFileA((broken_path + ".unreadable").c_str());
+  const std::string broken_path = temp_directory() + fs::kSep + "config-first-run-audio-broken.json";
+  fs::remove_file(broken_path);
+  fs::remove_file(broken_path + ".unreadable");
   if (FILE* file = std::fopen(broken_path.c_str(), "wb")) {
     std::fputs("{ not json", file);
     std::fclose(file);
@@ -7309,8 +7252,8 @@ void test_first_run_audio() {
   std::string broken_error;
   check(!bx::load_config(broken_path, broken, broken_error) && broken.desktop_enabled,
         "an unreadable config still enables the desktop");
-  DeleteFileA(broken_path.c_str());
-  DeleteFileA((broken_path + ".unreadable").c_str());
+  fs::remove_file(broken_path);
+  fs::remove_file(broken_path + ".unreadable");
 #ifdef BUFFRX_SOURCE_DIR
   const std::string commands = read_engine_source("/src/engine/commands.cpp");
   check(commands.find("apply_first_run_audio(defaults)") != std::string::npos,
@@ -7897,7 +7840,7 @@ void test_timeline_retention() {
   using bx::SessionEntry;
   using bx::TimelinePin;
   std::printf("timeline retention\n");
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  fs::make_dir(temp_directory());
   const int64_t now = 1000000000000LL;  // the wall clock, milliseconds since 1970
   const int64_t minute = 60000;
   std::string error;
@@ -7997,7 +7940,7 @@ void test_timeline_retention() {
         "a 30-minute window never expires the live session's open chunk");
 
   // On disk: one normal recording and one timeline session of three chunks, all older than the window.
-  const std::string root = temp_directory() + "\\timeline-retention";
+  const std::string root = temp_directory() + fs::kSep + "timeline-retention";
   bx::session_store_init(root);
   SessionEntry empty_closed;
   check(bx::session_store_begin("timeline", empty_closed, error) && bx::session_store_close(empty_closed, 1, error),
@@ -8009,7 +7952,7 @@ void test_timeline_retention() {
   empty_abandoned.started_at = (now - 60 * minute) / 1000;
   // Markers live outside the index now, so the old start time is written the way the store writes it.
   auto store_start = [](const SessionEntry& entry) {
-    FILE* file = std::fopen((bx::session_store_root() + "\\" + entry.id + "\\index.json").c_str(), "wb");
+    FILE* file = std::fopen((bx::session_store_root() + fs::kSep + entry.id + fs::kSep + "index.json").c_str(), "wb");
     if (!file) return false;
     const std::string text = bx::session_entry_json(entry).dump();
     const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
@@ -8017,14 +7960,14 @@ void test_timeline_retention() {
     return written;
   };
   check(store_start(empty_abandoned), "its old start time is stored");
-  DeleteFileA(bx::session_writer_state_path(empty_abandoned.id).c_str());
+  fs::remove_file(bx::session_writer_state_path(empty_abandoned.id));
   SessionEntry unknown_media;
   check(bx::session_store_begin("timeline", unknown_media, error), "an abandoned session with unknown media begins");
   unknown_media.started_at = (now - 60 * minute) / 1000;
   check(store_start(unknown_media), "its old start time is stored");
-  const std::string unknown_file = bx::session_media_dir(unknown_media.id) + "\\unknown.dat";
+  const std::string unknown_file = bx::session_media_dir(unknown_media.id) + fs::kSep + "unknown.dat";
   write_bytes(unknown_file, 16);
-  DeleteFileA(bx::session_writer_state_path(unknown_media.id).c_str());
+  fs::remove_file(bx::session_writer_state_path(unknown_media.id));
   set_test_leases({});
   check(bx::session_store_prune_timeline(30, now, error), "retention sweeps empty sessions");
   SessionEntry checked_empty;
@@ -8032,12 +7975,12 @@ void test_timeline_retention() {
   check(bx::session_store_load_one(empty_live.id, checked_empty, error), "an active empty timeline is kept");
   check(!bx::session_store_load_one(empty_abandoned.id, checked_empty, error), "an expired empty abandoned timeline is cleaned up");
   check(bx::session_store_load_one(unknown_media.id, checked_empty, error) &&
-            GetFileAttributesA(unknown_file.c_str()) != INVALID_FILE_ATTRIBUTES,
+            fs::exists(unknown_file),
         "unknown media in an abandoned session is preserved");
   SessionEntry recording;
   check(bx::session_store_begin("recording", recording, error), "a normal recording begins");
   recording.started_at = 1792310400;
-  const std::string recording_file = bx::session_media_dir(recording.id) + "\\recording.mkv";
+  const std::string recording_file = bx::session_media_dir(recording.id) + fs::kSep + "recording.mkv";
   write_bytes(recording_file, 1024);
   SessionChunk recording_chunk;
   recording_chunk.file = recording_file;
@@ -8053,7 +7996,7 @@ void test_timeline_retention() {
   timeline.started_at = 1792310401;
   std::vector<std::string> files;
   for (int index = 0; index < 3; ++index) {
-    const std::string file = bx::session_media_dir(timeline.id) + "\\chunk-" + std::to_string(index) + ".mp4";
+    const std::string file = bx::session_media_dir(timeline.id) + fs::kSep + "chunk-" + std::to_string(index) + ".mp4";
     write_bytes(file, 1024);
     SessionChunk chunk;
     chunk.file = file;
@@ -8075,9 +8018,9 @@ void test_timeline_retention() {
   const std::vector<TimelinePin> pins{keep_middle};
   set_test_leases(pins);
   check(bx::session_store_prune_timeline(30, now, error) && error.empty(), "the timeline prune succeeds");
-  check(GetFileAttributesA(files[0].c_str()) == INVALID_FILE_ATTRIBUTES, "the unpinned chunk before the pin is gone");
-  check(GetFileAttributesA(files[2].c_str()) == INVALID_FILE_ATTRIBUTES, "the unpinned chunk after it is gone");
-  check(GetFileAttributesA(files[1].c_str()) != INVALID_FILE_ATTRIBUTES, "the pinned chunk's file stays");
+  check(!fs::exists(files[0]), "the unpinned chunk before the pin is gone");
+  check(!fs::exists(files[2]), "the unpinned chunk after it is gone");
+  check(fs::exists(files[1]), "the pinned chunk's file stays");
   SessionEntry pruned;
   check(bx::session_store_load_one(timeline.id, pruned, error) && pruned.chunks.size() == 1 &&
             pruned.chunks[0].file == files[1],
@@ -8101,7 +8044,7 @@ void test_timeline_retention() {
   std::vector<std::string> locked;
   check(bx::session_store_erase_timeline(timeline.id, locked, error) && locked.empty(),
         "erasing a closed timeline session succeeds");
-  check(GetFileAttributesA(bx::session_media_dir(timeline.id).c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(bx::session_media_dir(timeline.id)),
         "its directory is gone");
   check(!bx::session_store_erase_timeline(recording.id, locked, error) && !error.empty(),
         "a normal recording cannot be erased as a timeline session");
@@ -8109,11 +8052,11 @@ void test_timeline_retention() {
   // A directory left behind means the session still exists: the erase is not reported as done.
   SessionEntry stuck;
   check(bx::session_store_begin("timeline", stuck, error), "a timeline session begins for the leftover check");
-  const std::string leftover = bx::session_media_dir(stuck.id) + "\\leftover";
-  CreateDirectoryA(leftover.c_str(), nullptr);
+  const std::string leftover = bx::session_media_dir(stuck.id) + fs::kSep + "leftover";
+  fs::make_dir(leftover);
   check(!bx::session_store_erase_timeline(stuck.id, locked, error) && !error.empty(),
         "a leftover directory is reported instead of claiming the erase");
-  RemoveDirectoryA(leftover.c_str());
+  fs::remove_dir(leftover);
   check(bx::session_store_erase_timeline(stuck.id, locked, error) && locked.empty(),
         "the erase succeeds once the leftover directory is gone");
 
@@ -8125,7 +8068,7 @@ void test_timeline_retention() {
     std::vector<std::string> live_files;
     const int64_t ends[6] = {now - 90 * minute, now - 80 * minute, now - 70 * minute, now - 20 * minute, now - 10 * minute, now - 1 * minute};
     for (int index = 0; index < 6; ++index) {
-      const std::string file = bx::session_media_dir(live.id) + "\\live-" + std::to_string(index) + ".mp4";
+      const std::string file = bx::session_media_dir(live.id) + fs::kSep + "live-" + std::to_string(index) + ".mp4";
       write_bytes(file, 512);
       SessionChunk chunk;
       chunk.file = file;
@@ -8147,7 +8090,7 @@ void test_timeline_retention() {
     check(bx::session_store_prune_timeline(30, now, error, live.id) && error.empty(), "a sweep that spares the open session succeeds");
     SessionEntry sweep_read;
     check(bx::session_store_load_one(live.id, sweep_read, error) && sweep_read.chunks.size() == 6 &&
-              GetFileAttributesA(live_files[0].c_str()) != INVALID_FILE_ATTRIBUTES,
+              fs::exists(live_files[0]),
           "a sweep leaves the open session's index and files to its writer");
 
     const std::vector<size_t> past = bx::timeline_expired_chunks(live.chunks, 30, now, live_pins, now);
@@ -8155,14 +8098,14 @@ void test_timeline_retention() {
     std::vector<bx::DroppedChunk> dropped;
     check(bx::session_store_drop_chunks(live, past, dropped, error) && live.chunks.size() == 4 && dropped.size() == 2,
           "the tick drops them from the open session's list");
-    check(GetFileAttributesA(live_files[0].c_str()) == INVALID_FILE_ATTRIBUTES &&
-              GetFileAttributesA((live_files[0] + ".expired").c_str()) != INVALID_FILE_ATTRIBUTES,
+    check(!fs::exists(live_files[0]) &&
+              fs::exists(live_files[0] + ".expired"),
           "a dropped file is renamed, so a crash before the delete leaves nothing recovery would index as footage");
     SessionEntry trimmed;
     check(bx::session_store_load_one(live.id, trimmed, error) && trimmed.chunks.size() == 4 && trimmed.chunks[0].file == live_files[1],
           "the index is rewritten once without them");
     SessionChunk next;
-    next.file = bx::session_media_dir(live.id) + "\\live-6.mp4";
+    next.file = bx::session_media_dir(live.id) + fs::kSep + "live-6.mp4";
     write_bytes(next.file, 512);
     next.start_ms = 6000;
     next.end_ms = 7000;
@@ -8173,7 +8116,7 @@ void test_timeline_retention() {
     check(bx::session_store_load_one(live.id, appended, error) && appended.chunks.size() == 5,
           "an append after the trim does not bring the dropped chunks back: N - (K - 1) + 1 entries");
     std::string compact;
-    if (FILE* index_file = std::fopen((root + "\\" + live.id + "\\index.json").c_str(), "rb")) {
+    if (FILE* index_file = std::fopen((root + fs::kSep + live.id + fs::kSep + "index.json").c_str(), "rb")) {
       char buffer[4096];
       size_t got;
       while ((got = std::fread(buffer, 1, sizeof(buffer), index_file)) > 0) compact.append(buffer, got);
@@ -8182,27 +8125,28 @@ void test_timeline_retention() {
     check(!compact.empty() && compact.find("\n  ") == std::string::npos, "the index is written compact, not pretty-printed");
 
     // The deletion is the worker's: a file Windows still holds is handed back to be retried, never lost.
-    HANDLE held_open = CreateFileA((live_files[2] + ".expired").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HeldFile held_open(live_files[2] + ".expired", HeldFile::As::writer);
     std::vector<bx::DroppedChunk> still_held;
     bx::session_store_delete_chunk_files(dropped, still_held);
-    check(GetFileAttributesA(live_files[0].c_str()) == INVALID_FILE_ATTRIBUTES, "a dropped chunk's file is deleted");
-    check(still_held.size() == 1 && still_held[0].chunk.file == live_files[2] && GetFileAttributesA((live_files[2] + ".expired").c_str()) != INVALID_FILE_ATTRIBUTES,
+    check(!fs::exists(live_files[0]), "a dropped chunk's file is deleted");
+    if (kOpenFileStays) check(still_held.size() == 1 && still_held[0].chunk.file == live_files[2] && fs::exists(live_files[2] + ".expired"),
           "a file that is still open is kept and returned for the next sweep");
-    check(GetFileAttributesA(live_files[1].c_str()) != INVALID_FILE_ATTRIBUTES, "the pinned chunk's file stays");
-    if (held_open != INVALID_HANDLE_VALUE) CloseHandle(held_open);
+    check(fs::exists(live_files[1]), "the pinned chunk's file stays");
+    held_open.release();
     std::vector<bx::DroppedChunk> retried;
     bx::session_store_delete_chunk_files(still_held, retried);
-    check(retried.empty() && GetFileAttributesA((live_files[2] + ".expired").c_str()) == INVALID_FILE_ATTRIBUTES, "and is deleted once nothing holds it");
+    check(retried.empty() && !fs::exists(live_files[2] + ".expired"), "and is deleted once nothing holds it");
+    if (kOpenFileStays) {
     // A file Windows holds when the tick wants to drop it cannot be renamed: its chunk stays in the list for the next sweep.
     SessionChunk busy;
-    busy.file = bx::session_media_dir(live.id) + "\\live-busy.mp4";
+    busy.file = bx::session_media_dir(live.id) + fs::kSep + "live-busy.mp4";
     write_bytes(busy.file, 128);
     busy.start_ms = 9000;
     busy.end_ms = 10000;
     busy.wall_start_ms = now - 100 * minute;
     busy.wall_end_ms = now - 99 * minute;
     check(bx::session_store_append_chunk(live, busy, error), "a chunk that will be busy is indexed");
-    HANDLE busy_handle = CreateFileA(busy.file.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HeldFile busy_handle(busy.file, HeldFile::As::writer);
     std::vector<bx::DroppedChunk> none;
     size_t busy_index = live.chunks.size();
     for (size_t i = 0; i < live.chunks.size(); ++i) {
@@ -8213,41 +8157,43 @@ void test_timeline_retention() {
               bx::session_store_drop_chunks(live, std::vector<size_t>{busy_index}, none, error) && none.empty() &&
               live.chunks.size() == before_busy,
           "a file that is open cannot be dropped: the chunk stays listed");
-    if (busy_handle != INVALID_HANDLE_VALUE) CloseHandle(busy_handle);
+    }
   }
 
   // A file Windows still holds comes back in `locked`; the erase is not claimed.
   SessionEntry open;
   check(bx::session_store_begin("timeline", open, error), "a timeline session begins for the open file");
-  const std::string open_file = bx::session_media_dir(open.id) + "\\chunk-0.mp4";
+  const std::string open_file = bx::session_media_dir(open.id) + fs::kSep + "chunk-0.mp4";
   write_bytes(open_file, 4096);
   SessionChunk open_chunk;
   open_chunk.file = open_file;
   open_chunk.start_ms = 1000;
   open_chunk.end_ms = 2000;
   check(bx::session_store_append_chunk(open, open_chunk, error), "its chunk is indexed");
-  HANDLE writer = CreateFileA(open_file.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  check(writer != INVALID_HANDLE_VALUE, "the test holds the chunk the way a writer does");
+  HeldFile writer(open_file, HeldFile::As::writer);
+  check(writer.held(), "the test holds the chunk the way a writer does");
+  if (kOpenFileStays) {
   check(!bx::session_store_erase_timeline(open.id, locked, error) && locked.size() == 1 &&
             locked[0] == open_file && !error.empty(),
         "an open file is reported in locked and the erase does not claim success");
-  check(GetFileAttributesA(open_file.c_str()) != INVALID_FILE_ATTRIBUTES, "the held file is still on disk");
-  CloseHandle(writer);
+  check(fs::exists(open_file), "the held file is still on disk");
+  }
+  writer.release();
   locked.clear();
   check(bx::session_store_erase_timeline(open.id, locked, error) && locked.empty(),
         "the erase succeeds once the writer has let go");
-  check(GetFileAttributesA(bx::session_media_dir(open.id).c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(bx::session_media_dir(open.id)),
         "and the directory is gone");
 
   // The recordings budget counts and prunes real sessions only, so Timeline footage can never be taken
   // by it: a timeline session and two recordings, each 1 KB, against a budget that fits one.
-  const std::string budget_root = temp_directory() + "\\timeline-prune-exclusion";
+  const std::string budget_root = temp_directory() + fs::kSep + "timeline-prune-exclusion";
   bx::session_store_init(budget_root);
   const auto budget_session = [&error](const char* kind, int64_t started_at) {
     SessionEntry entry;
     bx::session_store_begin(kind, entry, error);
     entry.started_at = started_at;
-    const std::string file = bx::session_media_dir(entry.id) + "\\chunk.mkv";
+    const std::string file = bx::session_media_dir(entry.id) + fs::kSep + "chunk.mkv";
     write_bytes(file, 1024);
     index_test_chunk(entry, file, 0, 1000, error);
     bx::session_store_close(entry, 2000, error);
@@ -8267,19 +8213,19 @@ void test_timeline_retention() {
   check(bx::session_store_load_one(recording_new.id, still_there, error), "the newest recording stays");
 
   // The recordings list is the library's, not the Timeline's.
-  const std::string listing_root = temp_directory() + "\\timeline-listing";
-  CreateDirectoryA(listing_root.c_str(), nullptr);
+  const std::string listing_root = temp_directory() + fs::kSep + "timeline-listing";
+  fs::make_dir(listing_root);
   bx::library_init({});
-  bx::session_store_init(listing_root + "\\sessions");
+  bx::session_store_init(listing_root + fs::kSep + "sessions");
   bx::LibraryPaths paths;
   paths.clips_dir = listing_root;
-  paths.screenshots_dir = listing_root + "\\Screenshots";
-  paths.thumbnails_dir = listing_root + "\\thumbnails";
+  paths.screenshots_dir = listing_root + fs::kSep + "Screenshots";
+  paths.thumbnails_dir = listing_root + fs::kSep + "thumbnails";
   bx::library_init(paths);
   const auto listing_session = [&error](const char* kind) {
     SessionEntry entry;
     bx::session_store_begin(kind, entry, error);
-    const std::string file = bx::session_media_dir(entry.id) + "\\chunk.mp4";
+    const std::string file = bx::session_media_dir(entry.id) + fs::kSep + "chunk.mp4";
     write_bytes(file, 1024);
     index_test_chunk(entry, file, 0, 1000, error);
     return file;
@@ -8310,7 +8256,7 @@ void test_timeline_retention_gate() {
   using bx::SessionEntry;
   using bx::TimelinePin;
   std::printf("timeline retention gate\n");
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  fs::make_dir(temp_directory());
   const int64_t now = 1000000000000LL;
   const int64_t minute = 60000;
   std::string error;
@@ -8378,14 +8324,14 @@ void test_timeline_retention_gate() {
   check(bx::timeline_lease_revoke(granted, now), "and released by id");
 
   // The same on disk: a lease the sweep honours keeps its chunk and its index entry, and the rest go.
-  const std::string root = temp_directory() + "\\timeline-retention-gate";
+  const std::string root = temp_directory() + fs::kSep + "timeline-retention-gate";
   remove_tree(root);
   bx::session_store_init(root);
   SessionEntry session;
   check(bx::session_store_begin("timeline", session, error), "a timeline session begins for the gate check");
   std::vector<std::string> files;
   for (int index = 0; index < 3; ++index) {
-    const std::string file = bx::session_media_dir(session.id) + "\\gate-" + std::to_string(index) + ".mp4";
+    const std::string file = bx::session_media_dir(session.id) + fs::kSep + "gate-" + std::to_string(index) + ".mp4";
     write_bytes(file, 512);
     SessionChunk chunk;
     chunk.file = file;
@@ -8403,10 +8349,10 @@ void test_timeline_retention_gate() {
   late.end_ms = session.chunks[1].wall_end_ms;
   set_test_leases({late});
   check(bx::session_store_prune_timeline(30, now, error) && error.empty(), "the gated sweep succeeds");
-  check(GetFileAttributesA(files[0].c_str()) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(files[2].c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(files[0]) &&
+            !fs::exists(files[2]),
         "footage no lease covers is still pruned");
-  check(GetFileAttributesA(files[1].c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(files[1]),
         "the chunk a lease was granted over survives the sweep that was queued before the grant");
   SessionEntry kept;
   check(bx::session_store_load_one(session.id, kept, error) && kept.chunks.size() == 1 &&
@@ -8419,7 +8365,7 @@ void test_timeline_retention_gate() {
   check(bx::session_store_begin("timeline", live, error), "an open session begins for the trim check");
   std::vector<std::string> live_files;
   for (int index = 0; index < 2; ++index) {
-    const std::string file = bx::session_media_dir(live.id) + "\\trim-" + std::to_string(index) + ".mp4";
+    const std::string file = bx::session_media_dir(live.id) + fs::kSep + "trim-" + std::to_string(index) + ".mp4";
     write_bytes(file, 512);
     SessionChunk chunk;
     chunk.file = file;
@@ -8442,7 +8388,7 @@ void test_timeline_retention_gate() {
   check(bx::session_store_drop_expired(live, 30, now, now, dropped, error) && dropped.size() == 1 &&
             live.chunks.size() == 1 && live.chunks[0].file == live_files[0],
         "the trim drops what no lease covers and keeps the leased chunk");
-  check(GetFileAttributesA((live_files[1] + ".expired").c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(live_files[1] + ".expired"),
         "and renames the dropped footage before the worker deletes it");
   check(bx::timeline_reservation_count() == 0, "the trim leaves no removal behind");
 
@@ -8459,8 +8405,8 @@ void test_timeline_retention_no_stall() {
   using bx::SessionEntry;
   using bx::TimelinePin;
   std::printf("timeline retention holds no lock across the disk\n");
-  const std::string root = temp_directory() + "\\timeline-no-stall";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "timeline-no-stall";
+  fs::make_dir(temp_directory());
   remove_tree(root);
   bx::session_store_init(root);
   const int64_t now = 1000000000000LL;
@@ -8472,7 +8418,7 @@ void test_timeline_retention_no_stall() {
   check(bx::session_store_begin("timeline", session, error), "a session begins for the blocked delete");
   std::vector<std::string> files;
   for (int index = 0; index < 2; ++index) {
-    const std::string file = bx::session_media_dir(session.id) + "\\stall-" + std::to_string(index) + ".mp4";
+    const std::string file = bx::session_media_dir(session.id) + fs::kSep + "stall-" + std::to_string(index) + ".mp4";
     write_bytes(file, 512);
     SessionChunk chunk;
     chunk.file = file;
@@ -8526,8 +8472,8 @@ void test_timeline_retention_no_stall() {
   sweeper.join();
   bx::timeline_store_pause_hook() = nullptr;
   check(sweep_error.empty(), "the sweep finishes once the disk answers");
-  check(GetFileAttributesA(files[0].c_str()) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(files[1].c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(files[0]) &&
+            !fs::exists(files[1]),
         "the held delete finishes");
   check(bx::timeline_reservation_count() == 0, "no removal is left in flight");
   SessionEntry pruned;
@@ -8547,8 +8493,8 @@ void test_timeline_dedupe_sweep_concurrent() {
   using bx::SessionEntry;
   using bx::TimelinePin;
   std::printf("dedupe and the sweep hold the same leases\n");
-  const std::string root = temp_directory() + "\\timeline-dedupe-sweep";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "timeline-dedupe-sweep";
+  fs::make_dir(temp_directory());
   remove_tree(root);
   bx::session_store_init(root);
   const int64_t now = 1000000000000LL;
@@ -8560,7 +8506,7 @@ void test_timeline_dedupe_sweep_concurrent() {
   check(bx::session_store_begin("timeline", session, error), "a session begins for the concurrent check");
   std::vector<std::string> files;
   for (int index = 0; index < 3; ++index) {
-    const std::string file = bx::session_media_dir(session.id) + "\\ring-" + std::to_string(index) + ".mp4";
+    const std::string file = bx::session_media_dir(session.id) + fs::kSep + "ring-" + std::to_string(index) + ".mp4";
     write_bytes(file, 512);
     SessionChunk chunk;
     chunk.file = file;
@@ -8600,10 +8546,10 @@ void test_timeline_dedupe_sweep_concurrent() {
   renter.join();
   check(swept && sweep_error.empty(), "the sweep runs beside the renewals");
   check(renewals.load() > 0, "the ring renewed its lease while the sweep ran");
-  check(GetFileAttributesA(files[0].c_str()) != INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(files[1].c_str()) != INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(files[0]) &&
+            fs::exists(files[1]),
         "footage the ring's lease covers is never deleted");
-  check(GetFileAttributesA(files[2].c_str()) == INVALID_FILE_ATTRIBUTES, "and the rest is pruned");
+  check(!fs::exists(files[2]), "and the rest is pruned");
   SessionEntry kept;
   check(bx::session_store_load_one(session.id, kept, error) && kept.chunks.size() == 2,
         "the index keeps exactly the footage the lease covered");
@@ -8613,8 +8559,8 @@ void test_timeline_dedupe_sweep_concurrent() {
   check(bx::timeline_lease_revoke_owner("replay-ring", std::string(), now) == 1, "the ring releases its lease");
   check(bx::session_store_prune_timeline(30, now, sweep_error, "") && sweep_error.empty(),
         "the next sweep runs on the released footage");
-  check(GetFileAttributesA(files[0].c_str()) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(files[1].c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(files[0]) &&
+            !fs::exists(files[1]),
         "the footage goes once nothing holds it");
   check(!bx::session_store_load_one(session.id, kept, error), "and the emptied session is gone");
 
@@ -8632,8 +8578,8 @@ void test_timeline_erase_lease_claim() {
   using bx::SessionEntry;
   using bx::TimelinePin;
   std::printf("timeline erase claims against live leases\n");
-  const std::string root = temp_directory() + "\\timeline-erase-claim";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "timeline-erase-claim";
+  fs::make_dir(temp_directory());
   remove_tree(root);
   bx::session_store_init(root);
   set_test_leases({});
@@ -8643,7 +8589,7 @@ void test_timeline_erase_lease_claim() {
   const int64_t real_now = static_cast<int64_t>(std::time(nullptr)) * 1000;
 
   const auto append = [&](SessionEntry& entry, const std::string& name) {
-    const std::string file = bx::session_media_dir(entry.id) + "\\" + name;
+    const std::string file = bx::session_media_dir(entry.id) + fs::kSep + name;
     write_bytes(file, 512);
     SessionChunk chunk;
     chunk.file = file;
@@ -8671,7 +8617,7 @@ void test_timeline_erase_lease_claim() {
   std::vector<std::string> locked;
   check(!bx::session_store_erase_timeline(leased.id, locked, error) && !error.empty(),
         "an erase asked for while a save reads the footage is refused");
-  check(GetFileAttributesA(leased_file.c_str()) != INVALID_FILE_ATTRIBUTES && locked.empty(),
+  check(fs::exists(leased_file) && locked.empty(),
         "and it deletes nothing");
   SessionEntry still_there;
   check(bx::session_store_load_one(leased.id, still_there, error) && still_there.chunks.size() == 1,
@@ -8690,7 +8636,7 @@ void test_timeline_erase_lease_claim() {
         "the ring's lease is granted");
   locked.clear();
   check(bx::session_store_erase_timeline(leased.id, locked, error) && locked.empty() &&
-            GetFileAttributesA(leased_file.c_str()) == INVALID_FILE_ATTRIBUTES,
+            !fs::exists(leased_file),
         "the ring's renewed lease never blocks the person's erase");
 
   // A lease racing the erase: the erase has claimed the session and is waiting on the disk. The lease is answered at
@@ -8730,7 +8676,7 @@ void test_timeline_erase_lease_claim() {
   eraser.join();
   bx::timeline_store_pause_hook() = nullptr;
   check(erased.load() && erase_error.empty(), "the erase finishes once the disk answers");
-  check(GetFileAttributesA(racing_file.c_str()) == INVALID_FILE_ATTRIBUTES, "and its footage is gone");
+  check(!fs::exists(racing_file), "and its footage is gone");
   check(bx::timeline_reservation_count() == 0, "no removal is left in flight");
 
   set_test_leases({});
@@ -8927,8 +8873,8 @@ void test_timeline_prune_index_races() {
   using bx::SessionChunk;
   using bx::SessionEntry;
   std::printf("timeline prune keeps concurrent index changes\n");
-  const std::string root = temp_directory() + "\\timeline-prune-index";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "timeline-prune-index";
+  fs::make_dir(temp_directory());
   remove_tree(root);
   bx::session_store_init(root);
   set_test_leases({});
@@ -8937,7 +8883,7 @@ void test_timeline_prune_index_races() {
   const int64_t minute = 60000;
 
   const auto append_expired = [&](SessionEntry& entry, const std::string& name, int index, std::vector<std::string>& files) {
-    const std::string file = bx::session_media_dir(entry.id) + "\\" + name;
+    const std::string file = bx::session_media_dir(entry.id) + fs::kSep + name;
     write_bytes(file, 512);
     SessionChunk chunk;
     chunk.file = file;
@@ -8974,7 +8920,7 @@ void test_timeline_prune_index_races() {
   // The writer publishes a chunk while the sweep waits: the same session's index changed under the sweep.
   SessionEntry during;
   check(bx::session_store_load_one(swept.id, during, error), "the index is read while the sweep is paused");
-  const std::string fresh_file = bx::session_media_dir(swept.id) + "\\race-fresh.mp4";
+  const std::string fresh_file = bx::session_media_dir(swept.id) + fs::kSep + "race-fresh.mp4";
   write_bytes(fresh_file, 512);
   SessionChunk fresh;
   fresh.file = fresh_file;
@@ -8991,9 +8937,9 @@ void test_timeline_prune_index_races() {
   check(bx::session_store_load_one(swept.id, after, error) && after.chunks.size() == 1 &&
             after.chunks[0].file == fresh_file,
         "the index keeps the chunk published while the sweep waited, and drops only what it deleted");
-  check(GetFileAttributesA(fresh_file.c_str()) != INVALID_FILE_ATTRIBUTES, "the published chunk's file was never deleted");
-  check(GetFileAttributesA(old_files[0].c_str()) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(old_files[1].c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(fresh_file), "the published chunk's file was never deleted");
+  check(!fs::exists(old_files[0]) &&
+            !fs::exists(old_files[1]),
         "the expired chunks are still deleted");
 
   // A session another route removes while the sweep waits is not written back. The held file keeps its directory
@@ -9004,8 +8950,8 @@ void test_timeline_prune_index_races() {
   append_expired(removed, "gone-0.mp4", 0, gone_files);
   append_expired(removed, "gone-1.mp4", 1, gone_files);
   check(bx::session_store_close(removed, 2000, error), "the removed session closes");
-  HANDLE held = CreateFileA(gone_files[1].c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  check(held != INVALID_HANDLE_VALUE, "the test holds a chunk the way a writer does");
+  HeldFile held(gone_files[1], HeldFile::As::writer);
+  check(held.held(), "the test holds a chunk the way a writer does");
 
   std::promise<void> entered_again;
   std::future<void> entered_again_future = entered_again.get_future();
@@ -9021,18 +8967,18 @@ void test_timeline_prune_index_races() {
   std::thread second([&] { bx::session_store_prune_timeline(30, now, second_error, ""); });
   check(entered_again_future.wait_for(std::chrono::milliseconds(5000)) == std::future_status::ready,
         "the second sweep reaches the index write of the session it will keep finding");
-  const std::string removed_index = root + "\\" + removed.id + "\\index.json";
+  const std::string removed_index = root + fs::kSep + removed.id + fs::kSep + "index.json";
   std::string delete_error;
   check(bx::session_store_delete(removed, delete_error), "another route removes the session while the sweep waits");
-  check(GetFileAttributesA(removed_index.c_str()) == INVALID_FILE_ATTRIBUTES, "the other route took the index");
+  check(!fs::exists(removed_index), "the other route took the index");
   release_again.set_value();
   second.join();
   bx::timeline_store_pause_hook() = nullptr;
-  check(GetFileAttributesA(removed_index.c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(!fs::exists(removed_index),
         "the sweep does not write the removed session's index back");
   SessionEntry resurrected;
   check(!bx::session_store_load_one(removed.id, resurrected, error), "and the session is not resurrected");
-  if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+  held.release();
 
   set_test_leases({});
   bx::session_store_init("");
@@ -9144,35 +9090,35 @@ void test_timeline_leases() {
 // classified as recordings, and clips never list them.
 void test_recordings_separation() {
   std::printf("recordings separation\n");
-  const std::string root = temp_directory() + "\\recordings-separation";
+  const std::string root = temp_directory() + fs::kSep + "recordings-separation";
   remove_tree(root);
-  CreateDirectoryA(root.c_str(), nullptr);
+  fs::make_dir(root);
   bx::Config config;
-  config.clips_dir = root + "\\clips";
+  config.clips_dir = root + fs::kSep + "clips";
   config.screenshots_dir = root + "\\clips\\Screenshots";
   config.recordings_dir.clear();
   check(bx::manual_recording_dir(config, "Counter-Strike 2") == root + "\\clips\\Recordings",
         "a manual recording goes to Recordings, not the game's clip folder");
   check(bx::manual_recording_dir(config, bx::kDisplayFolder) == root + "\\clips\\Recordings",
         "a desktop recording goes to Recordings too");
-  config.recordings_dir = root + "\\own";
+  config.recordings_dir = root + fs::kSep + "own";
   check(bx::manual_recording_dir(config, "Counter-Strike 2") == root + "\\own\\Recordings",
         "a recordings folder of the person's own keeps its Recordings folder");
 
   bx::LibraryPaths paths;
   paths.clips_dir = config.clips_dir;
   paths.screenshots_dir = config.screenshots_dir;
-  paths.thumbnails_dir = root + "\\thumbnails";
+  paths.thumbnails_dir = root + fs::kSep + "thumbnails";
   paths.recordings_dir = config.clips_dir;
   bx::library_init(paths);
-  bx::session_store_init(root + "\\sessions");
-  const std::string game = paths.clips_dir + "\\Counter-Strike 2";
-  CreateDirectoryA((paths.clips_dir + "\\Recordings").c_str(), nullptr);
-  CreateDirectoryA(game.c_str(), nullptr);
-  write_bytes(game + "\\Replay 2026-12-20 10-00-00.mp4", 100);
-  write_bytes(paths.clips_dir + "\\loose.mp4", 100);
-  const std::string legacy_game = game + "\\Recording 2026-12-20 10-00-01.mp4";
-  const std::string legacy_root = paths.clips_dir + "\\Recording 2026-12-20 10-00-02.mp4";
+  bx::session_store_init(root + fs::kSep + "sessions");
+  const std::string game = paths.clips_dir + fs::kSep + "Counter-Strike 2";
+  fs::make_dir(paths.clips_dir + fs::kSep + "Recordings");
+  fs::make_dir(game);
+  write_bytes(game + fs::kSep + "Replay 2026-12-20 10-00-00.mp4", 100);
+  write_bytes(paths.clips_dir + fs::kSep + "loose.mp4", 100);
+  const std::string legacy_game = game + fs::kSep + "Recording 2026-12-20 10-00-01.mp4";
+  const std::string legacy_root = paths.clips_dir + fs::kSep + "Recording 2026-12-20 10-00-02.mp4";
   const std::string filed = paths.clips_dir + "\\Recordings\\Recording 2026-12-20 10-00-03.mp4";
   write_bytes(legacy_game, 200);
   write_bytes(legacy_root, 300);
@@ -9207,18 +9153,18 @@ void test_recordings_separation() {
 
 // Task 4 checks: recordings and sessions are visible to the interface.
 void test_recordings_listing() {
-  const std::string root = temp_directory() + "\\listing";
-  CreateDirectoryA(root.c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "listing";
+  fs::make_dir(root);
   bx::library_init({});
   // Point the store at a root that does not exist yet, so a leftover session directory on this
   // machine cannot make this check pass or fail for the wrong reason.
-  bx::session_store_init(root + "\\sessions");
+  bx::session_store_init(root + fs::kSep + "sessions");
   check(bx::list_recordings().empty(), "an empty clips directory has no recordings");
 
   bx::LibraryPaths paths;
   paths.clips_dir = root;
-  paths.screenshots_dir = root + "\\Screenshots";
-  paths.thumbnails_dir = root + "\\thumbnails";
+  paths.screenshots_dir = root + fs::kSep + "Screenshots";
+  paths.thumbnails_dir = root + fs::kSep + "thumbnails";
   bx::library_init(paths);
 
   // One single-file recording and one session chunk.
@@ -9226,7 +9172,7 @@ void test_recordings_listing() {
   bx::SessionEntry session;
   std::string error;
   check(bx::session_store_begin("recording", session, error), "a session exists for the listing check");
-  const std::string chunk = bx::session_media_dir(session.id) + "\\BuffrX recording.mkv";
+  const std::string chunk = bx::session_media_dir(session.id) + fs::kSep + "BuffrX recording.mkv";
   write_bytes(chunk, 4096);
   check(index_test_chunk(session, chunk, 0, 30000, error), "the chunk is indexed");
 
@@ -9250,7 +9196,7 @@ void test_recordings_listing() {
   // Nor to rename on its own: the index keeps the old name, so the file it names is gone.
   std::string renamed;
   check(!bx::library_rename(chunk, "renamed chunk", renamed), "renaming one chunk of a session is refused");
-  check(GetFileAttributesA(chunk.c_str()) != INVALID_FILE_ATTRIBUTES, "and the chunk keeps its name");
+  check(fs::exists(chunk), "and the chunk keeps its name");
   // A new name that is only an extension leaves no base name: ".mkv" is not a clip name.
   check(!bx::library_rename(root + "\\Recordings\\BuffrX recording.mkv", ".mp4", renamed),
         "a new name that is only an extension is refused");
@@ -9264,30 +9210,30 @@ void test_recordings_listing() {
   nul_name.push_back('\0');
   nul_name += ".mp4";
   check(!bx::library_rename(nul_file, nul_name, renamed), "a new name holding a NUL is refused");
-  check(GetFileAttributesA(nul_file.c_str()) != INVALID_FILE_ATTRIBUTES, "and the file keeps its own name");
+  check(fs::exists(nul_file), "and the file keeps its own name");
   check(bx::library_delete(nul_file), "the NUL test's file deletes");
 
   // The same chunk written the other way: a data root configured with forward slashes makes the
   // sessions root forward-slash while a chunk path comes back with backslashes, so a literal compare
   // let a rename through on a running engine. A second file, so a failing run cannot eat the first.
-  const std::string chunk2 = bx::session_media_dir(session.id) + "\\BuffrX recording 2.mkv";
+  const std::string chunk2 = bx::session_media_dir(session.id) + fs::kSep + "BuffrX recording 2.mkv";
   write_bytes(chunk2, 1024);
   std::string slashed_chunk = chunk2;
   std::replace(slashed_chunk.begin(), slashed_chunk.end(), '\\', '/');
   check(!bx::library_rename(slashed_chunk, "renamed chunk", renamed),
         "renaming a chunk written with forward slashes is refused");
-  check(GetFileAttributesA(chunk2.c_str()) != INVALID_FILE_ATTRIBUTES, "and the slashed chunk keeps its name");
+  check(fs::exists(chunk2), "and the slashed chunk keeps its name");
   check(!bx::library_delete(slashed_chunk), "deleting a chunk written with forward slashes is refused");
-  check(GetFileAttributesA(chunk2.c_str()) != INVALID_FILE_ATTRIBUTES, "and the refused delete left it there");
+  check(fs::exists(chunk2), "and the refused delete left it there");
 
   // A folder whose name merely starts with the sessions root is not the sessions root: it is an
   // ordinary clip folder, and refusing files there would break rename and delete for them.
-  const std::string sibling_dir = root + "\\sessions-old";
-  CreateDirectoryA(sibling_dir.c_str(), nullptr);
-  const std::string sibling = sibling_dir + "\\BuffrX recording.mkv";
+  const std::string sibling_dir = root + fs::kSep + "sessions-old";
+  fs::make_dir(sibling_dir);
+  const std::string sibling = sibling_dir + fs::kSep + "BuffrX recording.mkv";
   write_bytes(sibling, 512);
   check(bx::library_rename(sibling, "kept", renamed), "a file in a folder named like the sessions root plus a suffix renames");
-  check(bx::library_delete(sibling_dir + "\\kept.mkv"), "and that file still deletes");
+  check(bx::library_delete(sibling_dir + fs::kSep + "kept.mkv"), "and that file still deletes");
 
   // A saved replay the save pipeline is still trimming and moving is never listed: a listing that
   // thumbnailed it held the file open, and the trim and the move into its game folder failed.
@@ -9322,7 +9268,7 @@ void test_recordings_listing() {
   check(saw_joining, "a clip is listed");
   check(!saw_staged, "while the copy a save is still joining is not");
   check(bx::library_delete(joining), "and the clip the join finished deletes");
-  DeleteFileA(staged_copy.c_str());
+  fs::remove_file(staged_copy);
 
   bx::library_init({});
 }
@@ -9711,12 +9657,12 @@ void test_work_queue() {
     WorkQueue<int> queue(4);
     std::atomic<int> total{0};
     queue.start([&](int value) {
-      Sleep(20);
+      sleep_ms(20);
       total += value;
     });
     check(queue.push(1), "the first item is accepted");
     check(queue.push(2), "the second item is accepted");
-    Sleep(300);
+    sleep_ms(300);
     check(total.load() == 3, "both items ran");
     check(queue.running(), "the worker is running");
     queue.stop();
@@ -9757,10 +9703,10 @@ void test_work_queue() {
     std::atomic<int> taken{0};
     queue.start([&](int) {
       ++taken;
-      while (!release.load()) Sleep(5);
+      while (!release.load()) sleep_ms(5);
     });
     check(queue.push(1), "one is accepted");
-    Sleep(60);  // let the worker pick it up
+    sleep_ms(60);  // let the worker pick it up
     check(queue.push(2), "two is accepted");
     check(queue.push(3), "three is accepted");
     check(!queue.push(4), "the fourth is refused at the ceiling");
@@ -9778,10 +9724,10 @@ void test_work_queue() {
     WorkQueue<int> queue(1);
     std::atomic<bool> release{false};
     queue.start([&](int) {
-      while (!release.load()) Sleep(5);
+      while (!release.load()) sleep_ms(5);
     });
     check(queue.push(1), "the first is accepted");
-    Sleep(60);  // the worker takes it and blocks
+    sleep_ms(60);  // the worker takes it and blocks
     check(queue.push(2), "a second is accepted while the first is still running");
     check(!queue.push(3), "the third is refused: one is running, one is waiting");
     release = true;
@@ -9850,9 +9796,9 @@ void test_rebuild_gate() {
   std::thread first([&] {
     bx::RebuildGuard guard(gate);
     first_entered = true;
-    while (!release_first.load()) Sleep(5);
+    while (!release_first.load()) sleep_ms(5);
   });
-  while (!first_entered.load()) Sleep(5);
+  while (!first_entered.load()) sleep_ms(5);
 
   std::thread second([&] {
     second_started = true;
@@ -9860,7 +9806,7 @@ void test_rebuild_gate() {
     // If this can be true, the gate did not hold.
     if (first_entered.load() && !release_first.load()) second_entered_while_first_held = false;
   });
-  for (int i = 0; i < 200 && !second_started.load(); ++i) Sleep(5);
+  for (int i = 0; i < 200 && !second_started.load(); ++i) sleep_ms(5);
   check(second_started.load(), "the second rebuild reached the gate");
   check(second_entered_while_first_held.load(), "a second rebuild waits for the first to finish");
   check(gate.busy(), "the gate is still held while the first rebuild runs");
@@ -9941,21 +9887,21 @@ void test_startup_switches() {
 // again until the engine was restarted.
 void test_session_store_root() {
   std::printf("session store root\n");
-  const std::string base = temp_directory() + "\\sessionroot";
+  const std::string base = temp_directory() + fs::kSep + "sessionroot";
   remove_tree(base);
-  CreateDirectoryA(base.c_str(), nullptr);
-  const std::string root = base + "\\sessions";
+  fs::make_dir(base);
+  const std::string root = base + fs::kSep + "sessions";
   bx::session_store_init(root);
-  check(GetFileAttributesA(root.c_str()) != INVALID_FILE_ATTRIBUTES, "the store creates its root at init");
+  check(fs::exists(root), "the store creates its root at init");
 
   // Now the folder goes away, the way a person deleting a folder would.
   remove_tree(root);
-  check(GetFileAttributesA(root.c_str()) == INVALID_FILE_ATTRIBUTES, "the root is really gone");
+  check(!fs::exists(root), "the root is really gone");
   bx::SessionEntry entry;
   std::string error;
   check(bx::session_store_begin("recording", entry, error), "a missing root is created again, not refused");
   check(error.empty(), "and no error is reported");
-  check(GetFileAttributesA(root.c_str()) != INVALID_FILE_ATTRIBUTES, "the root is there again");
+  check(fs::exists(root), "the root is there again");
 
   // A root whose parent does not exist is still refused: nothing may be invented where the user
   // did not ask for it. The refusal has to say which folder is missing.
@@ -11265,9 +11211,9 @@ void test_encoder_governor() {
 // next launch read the remembered one and started stepped anyway.
 void test_capacity_memory() {
   std::printf("capacity memory\n");
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string path = temp_directory() + "\\capacity.json";
-  DeleteFileA(path.c_str());
+  fs::make_dir(temp_directory());
+  const std::string path = temp_directory() + fs::kSep + "capacity.json";
+  fs::remove_file(path);
   const std::string h264 = bx::capacity_key("h264", "nvenc", 2560, 1440, 165, "p7");
   const std::string av1 = bx::capacity_key("av1", "nvenc", 2560, 1440, 165, "p7");
   check(h264 == "h264|nvenc|2560x1440|165|p7", "the key names every input that changes what the encoder must do");
@@ -11285,7 +11231,7 @@ void test_capacity_memory() {
   check(bx::capacity_read_step(path, av1) == 2, "and leaves every other entry alone");
 
   // A file torn by a crash or edited by hand is no memory, not a wrong step.
-  const std::string broken = temp_directory() + "\\capacity-broken.json";
+  const std::string broken = temp_directory() + fs::kSep + "capacity-broken.json";
   FILE* f = std::fopen(broken.c_str(), "wb");
   if (f) {
     std::fputs("{ not json", f);
@@ -11294,7 +11240,7 @@ void test_capacity_memory() {
   check(bx::capacity_read_step(broken, h264) == 0, "an unreadable file is no remembered step");
   bx::capacity_write_step(broken, h264, 5);
   check(bx::capacity_read_step(broken, h264) == 5, "and writing after it repairs the file");
-  DeleteFileA(broken.c_str());
+  fs::remove_file(broken);
 }
 
 // Whether the encoder keeps up with the frames the video thread renders. The numbers are the ones measured
@@ -11510,7 +11456,7 @@ void test_driver_fault() {
         "old history drops and the repeat is not a relaunch");
   check(next.card == "repeated", "the marker asks for the repeated card");
   const std::string marker_path =
-      std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-driver-crash-test.json";
+      std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-driver-crash-test.json";
   bx::write_file_atomic(marker_path, buffrx::crash_marker_to_json(next).dump(2));
   buffrx::CrashMarker back;
   check(buffrx::crash_marker_read(marker_path, back) && back.card == "repeated" && back.history.size() == 2 &&
@@ -11610,7 +11556,7 @@ void test_encoder_ladder() {
         "a new driver asks again");
 
   // The rung is remembered in the capacity file's format.
-  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-ladder-test.json";
+  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-ladder-test.json";
   std::remove(path.c_str());
   const std::string key = buffrx::ladder_key("gpu", "1", "av1", "auto");
   bx::capacity_write_step(path, key, 2);
@@ -11673,23 +11619,21 @@ void test_anticheat_hint() {
         "GameGuard, XIGNCODE3 and Equ8");
   check(bx::anticheat_from_names({"game.exe", "Content", "unins000.exe", "beautiful.dll"}).empty(), "a name that only starts like one is not one");
   check(bx::anticheat_from_names({}).empty(), "no names is not known, which is not 'none'");
-  char temp[MAX_PATH] = {};
-  GetTempPathA(MAX_PATH, temp);
-  const std::string root = std::string(temp) + "buffrx-anticheat-test";
+  const std::string root = temp_folder() + "buffrx-anticheat-test";
   remove_tree(root);
-  CreateDirectoryA(root.c_str(), nullptr);
-  CreateDirectoryA((root + "\\Game").c_str(), nullptr);
-  CreateDirectoryA((root + "\\Game\\Binaries").c_str(), nullptr);
-  CreateDirectoryA((root + "\\Game\\Binaries\\Win64").c_str(), nullptr);
-  CreateDirectoryA((root + "\\Game\\EasyAntiCheat").c_str(), nullptr);
+  fs::make_dir(root);
+  fs::make_dir(root + fs::kSep + "Game");
+  fs::make_dir(root + "\\Game\\Binaries");
+  fs::make_dir(root + "\\Game\\Binaries\\Win64");
+  fs::make_dir(root + "\\Game\\EasyAntiCheat");
   const std::string exe = root + "\\Game\\Binaries\\Win64\\Game-Win64-Shipping.exe";
   check(bx::anticheat_near(exe) == "Easy Anti-Cheat", "found two folders up from the program, where Unreal games keep it");
   check(bx::anticheat_near(root + "\\Elsewhere\\x.exe").empty() && bx::anticheat_near("").empty(), "a program with nothing beside it, or no path, is not known");
   // BattlEye keeps its own data folder under AppData\Local: a program installed beneath it is not protected by it.
-  CreateDirectoryA((root + "\\AppData").c_str(), nullptr);
-  CreateDirectoryA((root + "\\AppData\\Local").c_str(), nullptr);
-  CreateDirectoryA((root + "\\AppData\\Local\\BattlEye").c_str(), nullptr);
-  CreateDirectoryA((root + "\\AppData\\Local\\Small Game").c_str(), nullptr);
+  fs::make_dir(root + fs::kSep + "AppData");
+  fs::make_dir(root + "\\AppData\\Local");
+  fs::make_dir(root + "\\AppData\\Local\\BattlEye");
+  fs::make_dir(root + "\\AppData\\Local\\Small Game");
   check(bx::anticheat_near(root + "\\AppData\\Local\\Small Game\\game.exe").empty(), "a folder every program shares is never climbed into");
   check(bx::anticheat_near("C:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe") == "Riot Vanguard", "a Riot library is Vanguard's");
   remove_tree(root);
@@ -11719,7 +11663,7 @@ void test_hook_memory() {
   buffrx::hook_memory_record(memory, exe, stamp, 5000 + 8 * day);
   check(!buffrx::hook_memory_skips_hook(memory, exe, stamp, 5000 + 8 * day + 1, false),
         "a stale entry starts over from one failure");
-  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-hook-memory-test.json";
+  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-hook-memory-test.json";
   std::vector<buffrx::HookEntry> two;
   buffrx::hook_memory_record(two, exe, stamp, 100);
   buffrx::hook_memory_record(two, exe, stamp, 200);
@@ -11797,7 +11741,7 @@ void test_hook_memory_retry() {
   check(!hook_memory_skips_hook(boundary, exe, stamp, 7 * day, false), "exactly seven days later it does not");
 
   // Save and load keep both new fields.
-  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-hook-memory-retry-test.json";
+  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-hook-memory-retry-test.json";
   std::vector<HookEntry> saved = memory;
   saved[0].stamp = stamp;
   saved[0].skipped = 3;
@@ -12003,7 +11947,7 @@ void test_hook_crash_breaker() {
   check(misses.size() == 1 && misses[0].crashed && misses[0].failures >= kHookMemoryFailures,
         "a crash upgrades earlier misses of the same game");
   hook_memory_record(misses, "old.exe", stamp, 0);
-  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-hook-crash-test.json";
+  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-hook-crash-test.json";
   hook_memory_save(path, misses);
   const std::vector<HookEntry> loaded = hook_memory_load(path, 1000 + 1000 * day);
   check(loaded.size() == 1 && loaded[0].exe == exe && loaded[0].crashed && hook_memory_crashed(loaded, exe),
@@ -12373,6 +12317,7 @@ void test_hook_round1_findings() {
   check(!vulkan_registry_enabled(true, 4, {1, 0, 0, 0}), "REG_DWORD one disables it");
   check(!vulkan_registry_enabled(true, 3, {0, 0, 0, 0}), "a REG_SZ value is not an enabled layer");
   check(!vulkan_registry_enabled(false, 4, {0, 0, 0, 0}), "an absent value is not enabled");
+#ifdef _WIN32
   // Build the UTF-8 bytes instead of relying on the compiler's execution charset for a literal.
   const std::string unicode_path = std::string("C:\\Users\\") +
       std::string(1, static_cast<char>(0xC3)) + std::string(1, static_cast<char>(0x9C)) + "n" +
@@ -12388,6 +12333,7 @@ void test_hook_round1_findings() {
   if (back > 0) WideCharToMultiByte(CP_UTF8, 0, wide_path.c_str(), -1, &round_trip[0], back, nullptr, nullptr);
   if (!round_trip.empty() && round_trip.back() == '\0') round_trip.pop_back();
   check(wide > 0 && round_trip == unicode_path, "a Unicode path is widened with MultiByteToWideChar, not char casts");
+#endif
 
   // F6 / H12: redact every case and slash spelling, including JSON escapes, and keep the document valid JSON.
   const std::vector<std::pair<std::string, std::string>> redactions = {
@@ -13015,26 +12961,17 @@ void test_game_only() {
 // Layout A and its one-time tidy (library_layout.h). The planning is pure and the disk half is run on a throwaway tree shaped
 // like a real clips folder: whatever else it does, it must not lose a file, overwrite one or move what it cannot place.
 size_t layout_count_files(const std::string& root) {
-  size_t count = 0;
-  WIN32_FIND_DATAA data{};
-  HANDLE find = FindFirstFileA((root + "\\*").c_str(), &data);
-  if (find == INVALID_HANDLE_VALUE) return 0;
-  do {
-    const std::string name = data.cFileName;
-    if (name == "." || name == "..") continue;
-    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) count += layout_count_files(root + "\\" + name);
-    else ++count;
-  } while (FindNextFileA(find, &data));
-  FindClose(find);
-  return count;
+  std::vector<std::string> files;
+  files_below(root, files);
+  return files.size();
 }
 
-bool layout_has(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+bool layout_has(const std::string& path) { return fs::exists(path); }
 
 void layout_make(const std::string& path, const char* text = "x") {
   const size_t cut = path.find_last_of('\\');
   for (size_t at = path.find('\\', 3); at != std::string::npos && at <= cut; at = path.find('\\', at + 1)) {
-    CreateDirectoryA(path.substr(0, at).c_str(), nullptr);
+    fs::make_dir(path.substr(0, at));
   }
   if (FILE* made = std::fopen(path.c_str(), "wb")) {
     std::fputs(text, made);
@@ -13162,13 +13099,11 @@ void test_library_layout() {
         "when both folders exist the old one's files move over one by one");
 
   // The disk: a throwaway tree like a real clips folder.
-  char temp[MAX_PATH] = {};
-  GetTempPathA(MAX_PATH, temp);
-  const std::string root = std::string(temp) + "buffrx-layout-test";
+  const std::string root = temp_folder() + "buffrx-layout-test";
   remove_tree(root);
-  const std::string clips = root + "\\clips", data = root + "\\data";
-  CreateDirectoryA(root.c_str(), nullptr);
-  CreateDirectoryA(data.c_str(), nullptr);
+  const std::string clips = root + fs::kSep + "clips", data = root + fs::kSep + "data";
+  fs::make_dir(root);
+  fs::make_dir(data);
   const std::string session_id = "BuffrX 2026-10-21 01-43-35";
   const std::string old_chunk = clips + "\\sessions\\" + session_id + "\\media\\chunk.mp4";
   layout_make(clips + "\\Counter-Strike 2\\Replay A.mp4");
@@ -13178,7 +13113,7 @@ void test_library_layout() {
   layout_make(clips + "\\Edits\\Replay A-edit.mp4");
   layout_make(clips + "\\Edits\\lonely-edit.mp4");
   layout_make(clips + "\\Recordings\\Recording R.mp4");
-  layout_make(clips + "\\loose.mp4");
+  layout_make(clips + fs::kSep + "loose.mp4");
   layout_make(clips + "\\Screenshots\\Shot.png");
   layout_make(clips + "\\Edits\\Shot-edit.png");
   layout_make(old_chunk);
@@ -13191,37 +13126,37 @@ void test_library_layout() {
     chunk.file = old_chunk;
     chunk.bytes = 1;
     entry.chunks.push_back(chunk);
-    layout_make(clips + "\\sessions\\" + session_id + "\\index.json", session_entry_json(entry).dump().c_str());
+    layout_make(clips + "\\sessions\\" + session_id + fs::kSep + "index.json", session_entry_json(entry).dump().c_str());
   }
   // A share link names a clip: that clip must not move.
   layout_make(clips + "\\Edits\\linked-edit.mp4");
   layout_make(clips + "\\Counter-Strike 2\\linked.mp4");
-  layout_make(data + "\\links.json",
+  layout_make(data + fs::kSep + "links.json",
               ("{\"links\":[{\"file\":\"C:\\\\unrelated.mp4\"},{\"file\":\"" + layout_json_escape(clips + "\\Edits\\linked-edit.mp4") + "\"}]}").c_str());
   const size_t before = layout_count_files(root);
   LayoutRoots roots;
   roots.clips_dir = clips;
-  roots.shots_dir = clips + "\\Screenshots";
+  roots.shots_dir = clips + fs::kSep + "Screenshots";
   check(!layout_current(data, clips), "a folder never tidied is not current");
   const LayoutReport first = layout_tidy(roots, clips, data);
   check(layout_count_files(root) == before + 2, "nothing is deleted: every file is still there (only the marker and the moves log are new)");
   check(first.failed == 0, "a clean pass fails nothing");
-  check(layout_has(clips + "\\Desktop\\D1.mp4") && layout_has(clips + "\\Desktop\\D1.mp4" + kAudioLayoutSuffix) && !layout_has(clips + "\\Display Capture"),
+  check(layout_has(clips + "\\Desktop\\D1.mp4") && layout_has(clips + "\\Desktop\\D1.mp4" + kAudioLayoutSuffix) && !layout_has(clips + fs::kSep + "Display Capture"),
         "Display Capture became Desktop with its track labels");
-  check(layout_has(clips + "\\Received\\S1.mp4") && !layout_has(clips + "\\Shared with me"), "Shared with me became Received");
+  check(layout_has(clips + "\\Received\\S1.mp4") && !layout_has(clips + fs::kSep + "Shared with me"), "Shared with me became Received");
   check(layout_has(clips + "\\Counter-Strike 2\\Replay A-edit.mp4") && !layout_has(clips + "\\Edits\\Replay A-edit.mp4"), "the edit joined its clip");
   check(layout_has(clips + "\\Edits\\lonely-edit.mp4"), "an edit with no clip stays in Edits");
   check(layout_has(clips + "\\Edits\\linked-edit.mp4") && !layout_has(clips + "\\Counter-Strike 2\\linked-edit.mp4"),
         "a file a live share link names does not move");
   check(layout_has(clips + "\\Recordings\\Recording R.mp4") && !layout_has(clips + "\\Desktop\\Recording R.mp4"),
         "a recording stays in its Recordings folder and is not moved to Desktop");
-  check(layout_has(clips + "\\loose.mp4"), "a loose clip stays where it is");
+  check(layout_has(clips + fs::kSep + "loose.mp4"), "a loose clip stays where it is");
   check(layout_has(clips + "\\Screenshots\\Shot.png") && layout_has(clips + "\\Screenshots\\Shot-edit.png") && !layout_has(clips + "\\Edits\\Shot-edit.png"),
         "a screenshot's edit joined its screenshot");
   const std::string new_chunk = clips + "\\Timeline\\" + session_id + "\\media\\chunk.mp4";
-  check(layout_has(new_chunk) && !layout_has(clips + "\\sessions"), "sessions became Timeline");
+  check(layout_has(new_chunk) && !layout_has(clips + fs::kSep + "sessions"), "sessions became Timeline");
   {
-    FILE* file = std::fopen((clips + "\\Timeline\\" + session_id + "\\index.json").c_str(), "rb");
+    FILE* file = std::fopen((clips + "\\Timeline\\" + session_id + fs::kSep + "index.json").c_str(), "rb");
     std::string text;
     char buffer[4096];
     size_t read = 0;
@@ -13234,11 +13169,11 @@ void test_library_layout() {
           "the session index names its chunk under Timeline");
   }
   check(layout_current(data, clips), "the clean pass is recorded for that folder");
-  check(!layout_current(data, root + "\\another clips folder"), "another clips folder was never tidied, so it is tidied once too");
+  check(!layout_current(data, root + fs::kSep + "another clips folder"), "another clips folder was never tidied, so it is tidied once too");
   {
     // Every move is written down, so a tidy can be undone by hand.
     std::string moves;
-    if (FILE* file = std::fopen((data + "\\layout-moves.json").c_str(), "rb")) {
+    if (FILE* file = std::fopen((data + fs::kSep + "layout-moves.json").c_str(), "rb")) {
       char buffer[4096];
       size_t read = 0;
       while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) moves.append(buffer, read);
@@ -13253,39 +13188,40 @@ void test_library_layout() {
 
   // A recordings folder of the person's own is not the clips folder's to empty.
   remove_tree(root);
-  CreateDirectoryA(root.c_str(), nullptr);
-  CreateDirectoryA(data.c_str(), nullptr);
+  fs::make_dir(root);
+  fs::make_dir(data);
   layout_make(clips + "\\Recordings\\Recording own.mp4");
-  layout_tidy(roots, root + "\\my recordings", data);
-  check(layout_has(clips + "\\Recordings\\Recording own.mp4") && !layout_has(clips + "\\Desktop"), "with a recordings folder of their own, recordings stay");
+  layout_tidy(roots, root + fs::kSep + "my recordings", data);
+  check(layout_has(clips + "\\Recordings\\Recording own.mp4") && !layout_has(clips + fs::kSep + "Desktop"), "with a recordings folder of their own, recordings stay");
 
   // A name already taken is never written over.
   remove_tree(root);
-  CreateDirectoryA(root.c_str(), nullptr);
-  CreateDirectoryA(data.c_str(), nullptr);
+  fs::make_dir(root);
+  fs::make_dir(data);
   layout_make(clips + "\\Display Capture\\a.mp4", "old");
   layout_make(clips + "\\Desktop\\a.mp4", "new");
   const size_t clash_before = layout_count_files(root);
   layout_tidy(roots, clips, data);
   check(layout_count_files(root) == clash_before + 2 && layout_has(clips + "\\Desktop\\a.mp4") && layout_has(clips + "\\Desktop\\a (2).mp4") &&
-            !layout_has(clips + "\\Display Capture"),
+            !layout_has(clips + fs::kSep + "Display Capture"),
         "a clash keeps both files, the second under a free name");
 
+  if (!kOpenFileStays) return remove_tree(root);
   // A file held open at that moment stays, the rest still moves, and the pass is repeated at the next start.
   remove_tree(root);
-  CreateDirectoryA(root.c_str(), nullptr);
-  CreateDirectoryA(data.c_str(), nullptr);
+  fs::make_dir(root);
+  fs::make_dir(data);
   layout_make(clips + "\\Display Capture\\free.mp4");
   layout_make(clips + "\\Display Capture\\held.mp4");
-  HANDLE held = CreateFileA((clips + "\\Display Capture\\held.mp4").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HeldFile held(clips + here("\\Display Capture\\held.mp4"), HeldFile::As::alone);
   const size_t held_before = layout_count_files(root);
   const LayoutReport blocked = layout_tidy(roots, clips, data);
   check(layout_count_files(root) == held_before + 1 && layout_has(clips + "\\Display Capture\\held.mp4") && layout_has(clips + "\\Desktop\\free.mp4"),
         "a held file stays, the others move, nothing is lost");
   check(blocked.failed > 0 && !layout_current(data, clips), "and the pass is not recorded, so the next start tries again");
-  if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+  held.release();
   layout_tidy(roots, clips, data);
-  check(layout_has(clips + "\\Desktop\\held.mp4") && !layout_has(clips + "\\Display Capture") && layout_current(data, clips), "the next start finishes it");
+  check(layout_has(clips + "\\Desktop\\held.mp4") && !layout_has(clips + fs::kSep + "Display Capture") && layout_current(data, clips), "the next start finishes it");
   remove_tree(root);
 }
 
@@ -13709,7 +13645,9 @@ std::vector<SpillOut> spill_collect(SpillStore& store, bx::SaveReport* report = 
 #include "hdr_policy_tests.h"
 #include "hdr_fixture_tests.h"
 #include "hdr_config_tests.h"
+#ifdef _WIN32
 #include "hdr_source_tests.h"
+#endif
 #include "hdr_encoder_tests.h"
 #include "media_color_tests.h"
 // windows.h defines near as an empty macro; hdr_tonemap_tests.h uses it as a function name.
@@ -13727,7 +13665,9 @@ std::vector<SpillOut> spill_collect(SpillStore& store, bx::SaveReport* report = 
 #include "notification_card_tests.h"
 #include "discord_fit_tests.h"
 #include "game_resume_tests.h"
+#ifdef _WIN32
 #include "exit_trace_tests.h"
+#endif
 #include "sound_sets_tests.h"
 
 #include "mixer_ui_tests.h"
@@ -14248,26 +14188,30 @@ void test_ring_disk() {
         "and so is a folder named like one, even when the variable is unset");
   check(!bx::path_in_cloud_sync("C:\\Users\\someone\\Videos\\BuffrX", roots) && !bx::path_in_cloud_sync("D:\\work\\clips", roots), "an ordinary folder is not");
 
-  char temp[MAX_PATH] = {0};
-  GetTempPathA(MAX_PATH, temp);
-  const std::string root = std::string(temp) + "buffrx-ringdisk-" + std::to_string(GetCurrentProcessId());
+  const std::string root = temp_folder() + "buffrx-ringdisk-" + std::to_string(process_id());
   const std::string folder = root + "\\clips\\.buffrx";
-  CreateDirectoryA(root.c_str(), nullptr);
-  const bx::SpillPlacement placed = bx::place_spill_file(root + "\\clips", root + "\\data", 24 * kMiB, 4242);
-  check(!placed.path.empty() && placed.path == folder + "\\replay-4242.ring", "the file goes in a dot folder beside the clips");
+  fs::make_dir(root);
+  const bx::SpillPlacement placed = bx::place_spill_file(root + fs::kSep + "clips", root + fs::kSep + "data", 24 * kMiB, 4242);
+  check(!placed.path.empty() && placed.path == folder + fs::kSep + "replay-4242.ring", "the file goes in a dot folder beside the clips");
+#ifdef _WIN32
   check((GetFileAttributesA(folder.c_str()) & FILE_ATTRIBUTE_HIDDEN) != 0, "and the folder is hidden");
 
   IO_COUNTERS before{}, after{};
   GetProcessIoCounters(GetCurrentProcess(), &before);
+#endif
   bx::RingFile file;
   std::string error;
   const bool opened = file.open(placed.path, 3 * bx::kSpillBlockBytes, error);
+#ifdef _WIN32
   GetProcessIoCounters(GetCurrentProcess(), &after);
+#endif
   check(opened && file.is_open() && file.size() == 3 * bx::kSpillBlockBytes, "a 24 MB file is reserved");
+#ifdef _WIN32
   check(after.WriteTransferCount - before.WriteTransferCount < static_cast<ULONGLONG>(kMiB), "and reserving it wrote nothing");
-  check(GetFileAttributesA(placed.path.c_str()) != INVALID_FILE_ATTRIBUTES, "it exists while open");
+  check(fs::exists(placed.path), "it exists while open");
   bx::RingFile second;
   check(!second.open(placed.path, 3 * bx::kSpillBlockBytes, error), "a second open of the same file is refused: it is held exclusively");
+#endif
   uint8_t* probe_block = bx::alloc_aligned_block();
   check(probe_block != nullptr, "an aligned block can be had");
   bx::free_aligned_block(probe_block);
@@ -14289,7 +14233,7 @@ void test_ring_disk() {
   file.cancel();
   check(!file.write_block(0, out), "after a cancel no call goes through");
   file.close();
-  check(GetFileAttributesA(placed.path.c_str()) == INVALID_FILE_ATTRIBUTES, "closing the handle removes the file: nothing is left behind");
+  check(!fs::exists(placed.path), "closing the handle removes the file: nothing is left behind");
   bx::free_aligned_block(out);
   bx::free_aligned_block(in);
 
@@ -14304,18 +14248,20 @@ void test_ring_disk() {
     check(!cancelled.is_open(), "a failed or cancelled spill closes before its owner is destroyed");
   }
 
-  const std::string stale = folder + "\\replay-1.ring";
+#ifdef _WIN32  // on Linux the ring has no name in the folder at all, so nothing can be left behind
+  const std::string stale = folder + fs::kSep + "replay-1.ring";
   HANDLE leftover = CreateFileA(stale.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (leftover != INVALID_HANDLE_VALUE) CloseHandle(leftover);
-  HANDLE live = CreateFileA((folder + "\\replay-2.ring").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE live = CreateFileA((folder + fs::kSep + "replay-2.ring").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   bx::remove_stale_ring_files(folder);
-  check(GetFileAttributesA(stale.c_str()) == INVALID_FILE_ATTRIBUTES, "a ring file nobody holds open (a power cut left it) is deleted at start");
-  check(GetFileAttributesA((folder + "\\replay-2.ring").c_str()) != INVALID_FILE_ATTRIBUTES, "one a live engine holds open is left alone");
+  check(!fs::exists(stale), "a ring file nobody holds open (a power cut left it) is deleted at start");
+  check(fs::exists(folder + fs::kSep + "replay-2.ring"), "one a live engine holds open is left alone");
   if (live != INVALID_HANDLE_VALUE) CloseHandle(live);
-  DeleteFileA((folder + "\\replay-2.ring").c_str());
-  RemoveDirectoryA(folder.c_str());
-  RemoveDirectoryA((root + "\\clips").c_str());
-  RemoveDirectoryA(root.c_str());
+  fs::remove_file(folder + fs::kSep + "replay-2.ring");
+#endif
+  fs::remove_dir(folder);
+  fs::remove_dir(root + fs::kSep + "clips");
+  fs::remove_dir(root);
 }
 
 void test_replay_store_ram_only() {
@@ -14418,10 +14364,10 @@ void test_log_file() {
   std::printf("log file\n");
   bx::Log& log = bx::Log::instance();
   const std::string previous_path = log.path();
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string path = temp_directory() + "\\engine.log";
+  fs::make_dir(temp_directory());
+  const std::string path = temp_directory() + fs::kSep + "engine.log";
   const std::string rotated = path + ".1";
-  DeleteFileA(rotated.c_str());
+  fs::remove_file(rotated);
   {
     FILE* file = std::fopen(path.c_str(), "wb");
     check(file != nullptr, "a full log can be written for the rotation");
@@ -14434,7 +14380,7 @@ void test_log_file() {
   log.open(path);
   const FileStamp kept = file_stamp(rotated);
   check(kept.bytes.size() == 1024 * 1024 + 1024, "a log past 1 MiB is kept as .1 with every byte, not deleted");
-  check(GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES, "and the new run's file starts beside it");
+  check(fs::exists(path), "and the new run's file starts beside it");
 
   const std::string long_line(2100, 'y');
   log.write(bx::LogLevel::Note, "%s", long_line.c_str());
@@ -14473,10 +14419,10 @@ void test_log_core() {
 
   bx::Log& log = bx::Log::instance();
   const std::string previous_path = log.path();
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  const std::string path = temp_directory() + "\\core.log";
-  DeleteFileA(path.c_str());
-  for (int n = 1; n <= 6; ++n) DeleteFileA((path + "." + std::to_string(n)).c_str());
+  fs::make_dir(temp_directory());
+  const std::string path = temp_directory() + fs::kSep + "core.log";
+  fs::remove_file(path);
+  for (int n = 1; n <= 6; ++n) fs::remove_file(path + "." + std::to_string(n));
 
   log.open(path);
   log.begin_run("BuffrX test started, Windows build 1");
@@ -14497,7 +14443,7 @@ void test_log_core() {
   }
 
   // The same line over and over is written three times, then counted.
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
   log.open(path);
   for (int i = 0; i < 10; ++i) log.write(bx::LogLevel::Warn, "the same warning");
   log.flush_repeats();
@@ -14507,7 +14453,7 @@ void test_log_core() {
   check(text.find("7 more lines like the ones above were left out") != std::string::npos, "and the rest are counted");
 
   // An error brings the quiet lines before it, once a minute.
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
   log.open(path);
   log.write(bx::LogLevel::Info, "the capture said alpha");
   log.write(bx::LogLevel::Debug, "a debug line is not kept in the ring");
@@ -14523,7 +14469,7 @@ void test_log_core() {
   check(count_of(text, "[recent]") == 1 && text.find("the capture said beta") == std::string::npos, "the dump is made once a minute");
 
   // Detail mode puts info lines in the file and ends by itself.
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
   log.open(path);
   log.set_detail(5);
   log.write(bx::LogLevel::Info, "an info line in detail mode");
@@ -14536,7 +14482,7 @@ void test_log_core() {
         "detail mode writes info lines until it is turned off");
 
   // A private prefix never reaches the file.
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
   log.open(path);
   log.set_redactions({{"C:\\Users\\bob", "%USERPROFILE%"}, {"C:/Users/bob", "%USERPROFILE%"}});
   log.write(bx::LogLevel::Note, "clip C:\\Users\\bob\\Videos\\a.mp4 and C:/Users/bob/Videos/b.mp4");
@@ -14549,7 +14495,7 @@ void test_log_core() {
         "the profile folder is replaced in both spellings");
 
   // Rotation while the engine runs: the live file moves to .1, four old files are kept, and the new file says what it belongs to.
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
   log.open(path);
   log.begin_run("BuffrX rotation test");
   log.set_rotate_limit(8 * 1024);
@@ -14557,8 +14503,8 @@ void test_log_core() {
   log.set_rotate_limit(0);
   log.open(path);
   const FileStamp live = file_stamp(path);
-  check(GetFileAttributesA((path + ".1").c_str()) != INVALID_FILE_ATTRIBUTES, "a long run rotates its log while it runs");
-  check(GetFileAttributesA((path + ".4").c_str()) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA((path + ".5").c_str()) == INVALID_FILE_ATTRIBUTES,
+  check(fs::exists(path + ".1"), "a long run rotates its log while it runs");
+  check(fs::exists(path + ".4") && !fs::exists(path + ".5"),
         "four old files are kept and no more");
   check(live.bytes.size() < 9 * 1024 && live.bytes.find("[run] BuffrX rotation test") != std::string::npos,
         "the live file stays small and starts with the run header");
@@ -14572,13 +14518,13 @@ void test_log_core() {
             bx::log_channel_for("the clip x is 1 kbps", nullptr) == bx::LogChannel::engine &&
             bx::log_channel_for("anything", "media") == bx::LogChannel::media,
         "a line is routed to its area by its words or its tag");
-  const std::string dir = temp_directory() + "\\";
-  for (const char* name : {"timeline.log", "media.log", "share.log"}) DeleteFileA((dir + name).c_str());
-  DeleteFileA(path.c_str());
+  const std::string dir = temp_directory() + fs::kSep;
+  for (const char* name : {"timeline.log", "media.log", "share.log"}) fs::remove_file(dir + name);
+  fs::remove_file(path);
   log.open(path);
   log.begin_run("BuffrX area test");
   log.write(bx::LogLevel::Note, "a core line");
-  check(GetFileAttributesA((dir + "timeline.log").c_str()) == INVALID_FILE_ATTRIBUTES, "an area that says nothing has no file");
+  check(!fs::exists(dir + "timeline.log"), "an area that says nothing has no file");
   log.write(bx::LogLevel::Note, "timeline preview: opened on a clip");
   log.write(bx::LogLevel::Warn, "timeline preview: stuck on a clip");
   log.write(bx::LogLevel::Note, "ffmpeg: a note about a file");
@@ -14600,7 +14546,7 @@ void test_log_core() {
         "the engine file keeps the core story without the areas' chatter");
   check(core.find("stuck on a clip") != std::string::npos && core.find("the relay did not answer") != std::string::npos,
         "the timeline's and sharing's warnings are also in the engine file");
-  for (const char* name : {"timeline.log", "media.log", "share.log"}) DeleteFileA((dir + name).c_str());
+  for (const char* name : {"timeline.log", "media.log", "share.log"}) fs::remove_file(dir + name);
 
   // An explicit area wins over the words, and the timeline's own wording is caught.
   check(bx::log_channel_for("something unrelated", nullptr, "timeline") == bx::LogChannel::timeline &&
@@ -14608,19 +14554,19 @@ void test_log_core() {
             bx::log_channel_for("recording session closed: x", nullptr) == bx::LogChannel::timeline &&
             bx::log_channel_for("the clip x", nullptr, "media") == bx::LogChannel::media,
         "a source file's area and the timeline's own words route a line");
-  for (const char* name : {"timeline.log", "media.log", "share.log"}) DeleteFileA((dir + name).c_str());
-  DeleteFileA(path.c_str());
+  for (const char* name : {"timeline.log", "media.log", "share.log"}) fs::remove_file(dir + name);
+  fs::remove_file(path);
   log.open(path);
   log.write_area(bx::LogLevel::Note, "media", "a line with nothing of its area in it");
   log.open(path);
   check(file_stamp(dir + "media.log").bytes.find("nothing of its area") != std::string::npos &&
             file_stamp(path).bytes.find("nothing of its area") == std::string::npos,
         "a line written for an area goes to that area's file");
-  for (const char* name : {"timeline.log", "media.log", "share.log"}) DeleteFileA((dir + name).c_str());
+  for (const char* name : {"timeline.log", "media.log", "share.log"}) fs::remove_file(dir + name);
 
   // Many threads at once: every line is written whole, none lost, the lock is the only thing they share.
-  DeleteFileA(path.c_str());
-  for (int n = 1; n <= 6; ++n) DeleteFileA((path + "." + std::to_string(n)).c_str());
+  fs::remove_file(path);
+  for (int n = 1; n <= 6; ++n) fs::remove_file(path + "." + std::to_string(n));
   log.open(path);
   log.set_rotate_limit(256 * 1024 * 1024);
   {
@@ -14657,7 +14603,7 @@ void test_log_core() {
       log.write(bx::LogLevel::Warn, "timeline preview: a warning nobody can keep %d", i);
       log.write(bx::LogLevel::Error, "an error nobody can keep %d", i);
     }
-    check(GetFileAttributesA(nowhere.c_str()) == INVALID_FILE_ATTRIBUTES, "a log that cannot be opened writes nothing and does not fail");
+    check(!fs::exists(nowhere), "a log that cannot be opened writes nothing and does not fail");
   }
 
   // Rotation tells the crash handler's handle to let go and to come back, once each way.
@@ -14666,7 +14612,7 @@ void test_log_core() {
     static std::atomic<int> reopened{0};
     closed = 0;
     reopened = 0;
-    DeleteFileA(path.c_str());
+    fs::remove_file(path);
     log.open(path);
     log.set_rotate_hook([](bool again) { (again ? reopened : closed)++; });
     log.set_rotate_limit(4 * 1024);
@@ -14676,8 +14622,8 @@ void test_log_core() {
     log.set_rotate_hook(nullptr);
   }
   log.open(path);
-  for (int n = 1; n <= 6; ++n) DeleteFileA((path + "." + std::to_string(n)).c_str());
-  DeleteFileA(path.c_str());
+  for (int n = 1; n <= 6; ++n) fs::remove_file(path + "." + std::to_string(n));
+  fs::remove_file(path);
 
   log.begin_run("");
   if (!previous_path.empty()) log.open(previous_path);
@@ -14723,9 +14669,9 @@ void test_crash_ring() {
   const std::string worded = bx::crash_ring_line_text(stored);
   check(worded.find("[warn] [save] the clip failed") != std::string::npos && worded[4] == '-', "and is worded like a log line when it is read");
 
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
+  fs::make_dir(temp_directory());
   const std::string path = temp_directory() + "\last-run.ring";
-  DeleteFileA(path.c_str());
+  fs::remove_file(path);
   check(bx::CrashRing::load(path).empty(), "no file reads as nothing");
   {
     bx::CrashRing& mapped = bx::CrashRing::instance();
@@ -14737,7 +14683,7 @@ void test_crash_ring() {
     check(last_run == "rtest" && left.find("[info] the capture started") != std::string::npos && left.find("[error] [ring] the encoder stopped") != std::string::npos,
           "what a run said is in the file while the run is still going, as it would be after a kill");
     mapped.finish(path);
-    check(GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES, "a clean exit removes the file");
+    check(!fs::exists(path), "a clean exit removes the file");
   }
 }
 
@@ -14835,8 +14781,7 @@ void test_ui_format() {
 
   // Local noon today, an hour before, yesterday and ten days back.
   std::time_t raw = std::time(nullptr);
-  std::tm today{};
-  localtime_s(&today, &raw);
+  std::tm today = bx::local_tm(raw);
   today.tm_hour = 12;
   today.tm_min = 0;
   today.tm_sec = 0;
@@ -14931,9 +14876,11 @@ void test_ui_format() {
   tracks.separate_tracks = false;
   tracks.audio_tracks = 9;
   check(bx::audio_track_count(tracks) == 1, "a count outside 1..6 falls back to one");
+#ifdef _WIN32
   const std::wstring wide = bx::wide_path("C:/clips/\xC3\xA9.mp4");
   check(wide.size() == 14 && wide[9] == L'\u00e9', "a UTF-8 path becomes Windows' own text");
-  const ChordCapture modifier_only = capture_chord(true, false, false, false, VK_CONTROL);
+#endif
+  const ChordCapture modifier_only = capture_chord(true, false, false, false, bx::key::any_control);
   check(modifier_only.waiting, "a modifier alone keeps waiting");
   const ChordCapture alt_one = capture_chord(false, true, false, false, '1');
   check(!alt_one.waiting && alt_one.chord == "Alt+1" && alt_one.problem.empty() && !alt_one.lone_key, "Alt+1 is captured");
@@ -14943,51 +14890,51 @@ void test_ui_format() {
   const ChordCapture too_many = capture_chord(true, true, true, false, '1');
   check(too_many.chord == "Ctrl+Alt+Shift+1" && !too_many.problem.empty(),
         "a fourth part is refused with a reason");
-  check(capture_chord(false, false, false, false, VK_F13).problem.empty(), "F13 alone is allowed");
+  check(capture_chord(false, false, false, false, bx::key::f13).problem.empty(), "F13 alone is allowed");
   // Issue 3: the recorder accepts every key the engine's own parser accepts alone, and marks it for the warning.
-  const ChordCapture f8 = capture_chord(false, false, false, false, VK_F8);
+  const ChordCapture f8 = capture_chord(false, false, false, false, bx::key::f8);
   check(f8.problem.empty() && f8.lone_key && f8.chord == "F8", "F8 alone is captured and marked as a lone key");
-  const ChordCapture f12 = capture_chord(false, false, false, false, VK_F12);
+  const ChordCapture f12 = capture_chord(false, false, false, false, bx::key::f12);
   check(f12.problem.empty() && f12.lone_key, "F12 alone is captured; Windows may still refuse to register it");
-  check(capture_chord(false, false, false, false, VK_PAUSE).problem.empty(), "Pause alone is allowed");
-  check(capture_chord(false, false, false, false, VK_SCROLL).problem.empty(), "Scroll Lock alone is allowed");
-  check(capture_chord(false, false, false, false, VK_NUMPAD3).problem.empty(), "a lone numpad digit is allowed");
-  check(lone_key_warning(VK_NUMPAD3).find("keypad") != std::string::npos &&
-            lone_key_warning(VK_INSERT).find("Insert") != std::string::npos &&
-            lone_key_warning(VK_F8).find("F-keys") != std::string::npos &&
-            lone_key_warning(VK_DELETE).find("editing") != std::string::npos &&
-            lone_key_warning(VK_OEM_COMMA).find("character") != std::string::npos &&
-            lone_key_warning(VK_PAUSE) != lone_key_warning(VK_F8),
+  check(capture_chord(false, false, false, false, bx::key::pause).problem.empty(), "Pause alone is allowed");
+  check(capture_chord(false, false, false, false, bx::key::scroll_lock).problem.empty(), "Scroll Lock alone is allowed");
+  check(capture_chord(false, false, false, false, bx::key::numpad3).problem.empty(), "a lone numpad digit is allowed");
+  check(lone_key_warning(bx::key::numpad3).find("keypad") != std::string::npos &&
+            lone_key_warning(bx::key::insert).find("Insert") != std::string::npos &&
+            lone_key_warning(bx::key::f8).find("F-keys") != std::string::npos &&
+            lone_key_warning(bx::key::del).find("editing") != std::string::npos &&
+            lone_key_warning(bx::key::comma).find("character") != std::string::npos &&
+            lone_key_warning(bx::key::pause) != lone_key_warning(bx::key::f8),
         "each kind of lone key says what it costs");
   bool warnings_short = true;
-  for (unsigned key_code : {static_cast<unsigned>(VK_F8), static_cast<unsigned>(VK_PAUSE), static_cast<unsigned>(VK_INSERT),
-                            static_cast<unsigned>(VK_HOME), static_cast<unsigned>(VK_NUMPAD1), static_cast<unsigned>(VK_OEM_4)}) {
+  for (unsigned key_code : {static_cast<unsigned>(bx::key::f8), static_cast<unsigned>(bx::key::pause), static_cast<unsigned>(bx::key::insert),
+                            static_cast<unsigned>(bx::key::home), static_cast<unsigned>(bx::key::numpad1), static_cast<unsigned>(bx::key::left_bracket)}) {
     if (lone_key_warning(key_code).empty() || lone_key_warning(key_code).size() > 64) warnings_short = false;
   }
   check(warnings_short, "a lone-key warning is one short line");
   check(!capture_chord(false, false, false, false, '1').problem.empty(), "a lone digit is refused");
-  check(!capture_chord(false, false, false, false, VK_LEFT).problem.empty(), "a lone arrow is refused");
-  check(!capture_chord(false, false, false, false, VK_TAB).problem.empty(), "a lone tab is refused");
+  check(!capture_chord(false, false, false, false, bx::key::left).problem.empty(), "a lone arrow is refused");
+  check(!capture_chord(false, false, false, false, bx::key::tab).problem.empty(), "a lone tab is refused");
   // One policy: every key the recorder lets stand alone is one the engine's parser accepts alone, and back.
   bool lone_parity = true;
-  for (UINT key = VK_F1; key <= VK_F24; ++key) {
+  for (uint32_t key = bx::key::f1; key <= bx::key::f24; ++key) {
     const ChordCapture captured = capture_chord(false, false, false, false, key);
-    UINT mods = 0, parsed = 0;
+    uint32_t mods = 0, parsed = 0;
     std::string why;
     if (!captured.problem.empty() || !bx::parse_chord(captured.chord, mods, parsed, why) || parsed != key) lone_parity = false;
   }
-  for (UINT key : {static_cast<UINT>(VK_PAUSE), static_cast<UINT>(VK_SCROLL)}) {
+  for (uint32_t key : {static_cast<uint32_t>(bx::key::pause), static_cast<uint32_t>(bx::key::scroll_lock)}) {
     const ChordCapture captured = capture_chord(false, false, false, false, key);
-    UINT mods = 0, parsed = 0;
+    uint32_t mods = 0, parsed = 0;
     std::string why;
     if (!captured.problem.empty() || !bx::parse_chord(captured.chord, mods, parsed, why) || parsed != key) lone_parity = false;
   }
   check(lone_parity, "the recorder and the engine agree on every lone key, F1-F24, Pause and Scroll Lock");
-  const ChordCapture numpad = capture_chord(true, false, true, false, VK_NUMPAD3);
-  UINT modifiers = 0, key = 0;
+  const ChordCapture numpad = capture_chord(true, false, true, false, bx::key::numpad3);
+  uint32_t modifiers = 0, key = 0;
   std::string parse_problem;
   check(numpad.chord == "Ctrl+Shift+Num3" && bx::parse_chord(numpad.chord, modifiers, key, parse_problem) &&
-            key == VK_NUMPAD3,
+            key == bx::key::numpad3,
         "a numpad chord round-trips through the engine's parser");
 
   check(limit_chips(60) == std::vector<int>({30, 60, 120, 300}) && limit_chips(90) == std::vector<int>({30, 60, 90, 120, 300}),
@@ -15412,7 +15359,7 @@ void test_live_math() {
     UiMedia item;
     item.name = name;
     item.folder = folder;
-    item.file = std::string(folder) + "\\" + name;
+    item.file = std::string(folder) + fs::kSep + name;
     item.mtime = mtime;
     item.duration = duration;
     item.clip = clip;
@@ -15868,6 +15815,7 @@ void test_native_path() {
   check(bx::native_path("") == "", "an empty path stays empty");
 }
 
+#ifdef _WIN32
 // The UTF-8 <-> UTF-16 boundary (shared/files.h): one rule for every Win32 call that takes or returns a
 // wide string, so a name outside ASCII survives whichever file makes the call.
 void test_wide_text() {
@@ -15878,6 +15826,7 @@ void test_wide_text() {
   check(bx::utf8_to_wide("").empty() && bx::wide_to_utf8(L"").empty(), "an empty string stays empty");
   check(bx::wide_path("C:/clips/a.mp4") == L"C:/clips/a.mp4", "an ASCII path widens unchanged");
 }
+#endif
 
 void test_ui_icons() {
   using namespace bx::ui;
@@ -16069,6 +16018,7 @@ void test_display_recovery() {
   check(bx::advance_display_recovery(chain, "fedcba9876543210") && chain.attempts == 1, "new episode resets count");
 }
 
+#ifdef _WIN32
 void test_clean_restart_process() {
   std::string error;
   bx::PendingSuccessor child;
@@ -16083,7 +16033,7 @@ void test_clean_restart_process() {
     check(DuplicateHandle(GetCurrentProcess(), child.handle(), GetCurrentProcess(), &proof, SYNCHRONIZE, FALSE, 0) != 0,
           "duplicate successor handle");
     check(WaitForSingleObject(child.handle(), 0) == WAIT_TIMEOUT, "successor waits for parent");
-    std::string event_name = "Local\\BuffrX-test-timeout-" + std::to_string(GetCurrentProcessId());
+    std::string event_name = "Local\\BuffrX-test-timeout-" + std::to_string(process_id());
     HANDLE event = CreateEventA(nullptr, TRUE, FALSE, event_name.c_str());
     bx::CleanRestartArgs waiting{child.pid(), event_name, false, false};
     check(event && !bx::wait_clean_predecessor(waiting, error, 0), "live predecessor times out");
@@ -16091,10 +16041,11 @@ void test_clean_restart_process() {
     child.abort();
     if (proof) { check(WaitForSingleObject(proof, 5000) == WAIT_OBJECT_0, "aborted successor exits"); CloseHandle(proof); }
   }
-  bx::CleanRestartArgs self{GetCurrentProcessId(), "unused", false, false};
+  bx::CleanRestartArgs self{process_id(), "unused", false, false};
   check(!bx::wait_clean_predecessor(self, error, 0), "successor rejects itself");
   check(!bx::launch_clean_successor(false, false, child, error, L"Z:\\buffrx-nonexistent.exe"), "missing executable fails launch");
 }
+#endif
 
 void test_restart_gate() {
   bx::RestartGate gate;
@@ -16161,7 +16112,7 @@ void test_engine_restart() {
     std::atomic<bool> buffering_seen{false};
     actions.start([&](const bx::QueuedAction& action) {
       if (action.name == "save_replay") {
-        while (!release.load()) Sleep(1);  // the save ahead of the restart
+        while (!release.load()) sleep_ms(1);  // the save ahead of the restart
         return;
       }
       std::lock_guard<std::mutex> lock(order_mutex);
@@ -16186,9 +16137,9 @@ void test_engine_restart() {
     // A queue that cannot take the job says so: the client is answered with a reason, not a silent no-op.
     bx::WorkQueue<bx::QueuedAction> full(1);
     std::atomic<bool> release{false};
-    full.start([&](const bx::QueuedAction&) { while (!release.load()) Sleep(1); });
+    full.start([&](const bx::QueuedAction&) { while (!release.load()) sleep_ms(1); });
     check(full.push(bx::QueuedAction{"save_replay", false}), "the worker holds a job");
-    Sleep(60);  // it has taken it; the queue now holds its one waiting slot
+    sleep_ms(60);  // it has taken it; the queue now holds its one waiting slot
     check(full.push(bx::QueuedAction{"quick_clip", false}), "the queue is full");
     std::string error;
     check(!bx::request_restart(false, false, false, [&](bx::QueuedAction action) { return full.push(action); }, error),
@@ -16879,19 +16830,18 @@ void test_update_math() {
 
 // A scanner that holds a new file for a moment is waited for; any other error is answered at once.
 void test_retry_while_shared() {
-  char dir[MAX_PATH] = {};
-  GetTempPathA(sizeof(dir), dir);
-  const std::string from = std::string(dir) + "buffrx-shared-" + std::to_string(GetCurrentProcessId()) + ".part", to = from + ".exe";
+  const std::string from = temp_folder() + "buffrx-shared-" + std::to_string(process_id()) + ".part", to = from + ".exe";
   check(bx::write_file_atomic(from, "x"), "the held file is written");
-  HANDLE scanner = CreateFileA(from.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-  const auto move = [&] { return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; };
-  check(scanner != INVALID_HANDLE_VALUE && !bx::retry_while_shared(move, 0), "a held file refuses the move");
-  std::thread release([&] { Sleep(250); CloseHandle(scanner); });
+  HeldFile scanner(from, HeldFile::As::reader);
+  const auto move = [&] { return fs::move_file(from, to, fs::Move::replace); };
+  check(scanner.held(), "a reader holds the file");
+  if (kOpenFileStays) check(!bx::retry_while_shared(move, 0), "a held file refuses the move");
+  std::thread release([&] { sleep_ms(250); scanner.release(); });
   check(bx::retry_while_shared(move), "the move lands once the reader lets go");
   release.join();
-  const ULONGLONG began = GetTickCount64();
-  check(!bx::retry_while_shared(move) && GetTickCount64() - began < 90, "a missing file is not waited for");
-  DeleteFileA(to.c_str());
+  const uint64_t began = uptime_ms();
+  check(!bx::retry_while_shared(move) && uptime_ms() - began < 90, "a missing file is not waited for");
+  fs::remove_file(to);
 }
 
 // ---------------------------------------------------------------- release notes to rows (update_notes.h)
@@ -17004,10 +16954,10 @@ void test_update_download() {
 // ---------------------------------------------------------------- the downloaded update on disk (update_pending.h)
 void test_update_pending() {
   std::printf("update pending\n");
-  const std::string root = temp_directory() + "\\update-pending";
-  CreateDirectoryA(temp_directory().c_str(), nullptr);
-  CreateDirectoryA(root.c_str(), nullptr);
-  CreateDirectoryA(bx::update_dir(root).c_str(), nullptr);
+  const std::string root = temp_directory() + fs::kSep + "update-pending";
+  fs::make_dir(temp_directory());
+  fs::make_dir(root);
+  fs::make_dir(bx::update_dir(root));
 
   bx::PendingUpdate pending;
   pending.version = "0.6.0";
@@ -17024,7 +16974,7 @@ void test_update_pending() {
   check(!bx::update_path_is_inside(root, root + "\\..\\elsewhere.exe"), "a path that escapes the folder is refused");
   check(!bx::update_path_is_inside(root, root + "\\update-evil\\x.exe"), "a sibling with the prefix is refused");
 
-  DeleteFileA(pending.setup.c_str());
+  fs::remove_file(pending.setup);
   check(!bx::update_pending_verify(read, error), "a missing installer is not ready to install");
   {
     FILE* file = std::fopen(pending.setup.c_str(), "wb");
@@ -17317,14 +17267,14 @@ void test_gpu_plan() {
   check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "VBR", "amd never gets CBR");
   check(text(bx::configured_encoder_settings(EncoderFamily::Qsv, custom, 0), "rate_control") == "VBR", "intel never gets CBR");
   custom.encoder_options.set("rate_control", bx::Json("HQVBR"));
-  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "");
+  set_env("BUFFRX_TEST_ALLOW_HQVBR", "");
   check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "VBR",
         "amd runs plain VBR by default, not a stored HQVBR");
   check(custom.encoder_options["rate_control"].as_string() == "HQVBR", "the stored HQVBR is not rewritten");
-  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "1");
+  set_env("BUFFRX_TEST_ALLOW_HQVBR", "1");
   check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "HQVBR",
         "BUFFRX_TEST_ALLOW_HQVBR=1 allows the chosen HQVBR");
-  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "");
+  set_env("BUFFRX_TEST_ALLOW_HQVBR", "");
   check(text(bx::configured_encoder_settings(EncoderFamily::Amf, custom, 0), "rate_control") == "VBR",
         "clearing the switch runs plain VBR again");
   bx::Config hq_quality;
@@ -17332,10 +17282,10 @@ void test_gpu_plan() {
   hq_quality.quality = "high";
   check(text(bx::configured_encoder_settings(EncoderFamily::Amf, hq_quality, 0, amd_on), "rate_control") == "VBR",
         "amd extras do not run HQVBR unless the test switch is set");
-  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "1");
+  set_env("BUFFRX_TEST_ALLOW_HQVBR", "1");
   check(text(bx::configured_encoder_settings(EncoderFamily::Amf, hq_quality, 0, amd_on), "rate_control") == "HQVBR",
         "the test switch lets amd extras run HQVBR as before");
-  _putenv_s("BUFFRX_TEST_ALLOW_HQVBR", "");
+  set_env("BUFFRX_TEST_ALLOW_HQVBR", "");
   check(text(bx::configured_encoder_settings(EncoderFamily::Qsv, custom, 0), "rate_control") == "VBR", "intel has no HQVBR");
   bx::Json amf_stored_hq = bx::Json::object();
   amf_stored_hq.set("rate_control", bx::Json("HQVBR"));
@@ -17687,7 +17637,7 @@ void test_audit_fixes() {
         "a hook miss is recorded only when the game stayed in front for the whole wait");
 
   // Misses recorded by another BuffrX build do not apply to this one; crash blocks do.
-  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-hook-build.json";
+  const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-hook-build.json";
   std::vector<buffrx::HookEntry> saved;
   buffrx::hook_memory_record(saved, "a.exe", "s", 100);
   buffrx::hook_memory_record_crash(saved, "b.exe", "s", 100);
@@ -17815,16 +17765,19 @@ int main(int argc, char** argv) {
   test_capture_recovery();
   test_hdr_policy();
   test_hdr_fixture();
+#ifdef _WIN32
   test_hdr_source();
+#endif
   test_hdr_encoder();
   bx::CleanRestartArgs restart;
+#ifdef _WIN32
   if (argc > 1 && std::string(argv[1]) == "--clean-restart") {
     std::string error;
     return bx::parse_clean_restart_args(argc, argv, restart) && bx::wait_clean_predecessor(restart, error) ? 0 : 1;
   }
-  char helper_mode[32] = {};
-  const DWORD helper_length = GetEnvironmentVariableA("BUFFRX_LINK_TEST_HELPER", helper_mode, sizeof(helper_mode));
-  if (helper_length > 0 && helper_length < sizeof(helper_mode)) return link_test_helper(helper_mode);
+#endif
+  const std::string helper_mode = env_text("BUFFRX_LINK_TEST_HELPER");
+  if (!helper_mode.empty()) return link_test_helper(helper_mode);
   std::printf("BuffrX engine tests\n");
   remove_tree(temp_directory());
   test_json();
@@ -17930,7 +17883,9 @@ test_card_title();
   test_restart_gate();
   test_clean_restart_args();
   test_display_recovery();
+#ifdef _WIN32
   test_clean_restart_process();
+#endif
   test_engine_restart();
   test_encoder_geometry();
   test_command_policy();
@@ -18040,16 +17995,20 @@ test_card_title();
   g_failures += test_ring_save_result();
   g_failures += test_ring_save_parts();
   g_failures += test_save_publish();
+#ifdef _WIN32
   test_pipe_server();
   test_pipe_queue_bounded();
   test_pipe_long_lane();
   test_pipe_client_leaves();
+#endif
   test_capture_enum();
   test_validate_capture_target();
   test_log_policy();
   test_log_file();
   test_log_core();
+#ifdef _WIN32
   test_exit_trace();
+#endif
   test_sound_sets();
   test_crash_ring();
   test_log_policy_tools();
@@ -18090,7 +18049,9 @@ test_card_title();
   test_update_pending();
   test_config_defaults();
   test_native_path();
+#ifdef _WIN32
   test_wide_text();
+#endif
   test_gpu_plan();
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

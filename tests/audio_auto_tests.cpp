@@ -1,7 +1,9 @@
 // Automatic app-audio routing (audio_auto.h): grouping, own-process exclusion, the sticky lane memory,
 // the Other audio overflow, preference merging and the recorded lane journal.
 // Built into buffrx-tests: one line in tests/engine_tests.cpp's main() and this file in BUFFRX_TEST_SOURCES.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -9,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "test_support.h"
 #include "../src/engine/audio_auto.h"
 #include "../src/engine/audio_layout.h"
 #include "../src/engine/audio_leak.h"
@@ -613,9 +616,9 @@ int test_audio_auto() {
 
   // First run defaults and a full config save/load round trip keep the mixer state coherent.
   {
-    const std::string root = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-audio-auto";
-    CreateDirectoryA(root.c_str(), nullptr);
-    const std::string missing = root + "\\missing-config.json";
+    const std::string root = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-audio-auto";
+    fs::make_dir(root);
+    const std::string missing = root + fs::kSep + "missing-config.json";
     std::remove(missing.c_str());
     bx::Config fresh;
     std::string error;
@@ -649,7 +652,7 @@ int test_audio_auto() {
     app.muted = true;
     migrated.audio_apps = {app};
     bx::migrate_config(migrated, true);
-    const std::string saved_path = root + "\\migrated-config.json";
+    const std::string saved_path = root + fs::kSep + "migrated-config.json";
     expect(failures, bx::save_config(saved_path, migrated, error), "a migrated config saves");
     bx::Config reloaded;
     expect(failures, bx::load_config(saved_path, reloaded, error), "the migrated config reloads");
@@ -759,9 +762,9 @@ int test_audio_auto() {
 
     // A final file with these labels reads back complete: the editor may level any lane and the export
     // rebuilds the mix from the same buses.
-    const std::string root = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-audio-auto";
-    CreateDirectoryA(root.c_str(), nullptr);
-    const std::string clip = root + "\\auto.mp4";
+    const std::string root = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-audio-auto";
+    fs::make_dir(root);
+    const std::string clip = root + fs::kSep + "auto.mp4";
     bx::write_file_atomic(clip, "automatic six-track bytes");
     expect(failures, bx::write_audio_sidecar(clip, routing), "an automatic clip writes its sidecar");
     const bx::AudioLayout layout = bx::read_audio_layout(clip, 6);
@@ -1311,8 +1314,8 @@ int test_audio_auto() {
   // Sidecar layout: isolated stems sit beside the mix (never in it), a mix-only source leaves the
   // metadata honestly incomplete, and titles/ids carry no path or window title.
   {
-    const std::string root = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-mixer-sidecar";
-    CreateDirectoryA(root.c_str(), nullptr);
+    const std::string root = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-mixer-sidecar";
+    fs::make_dir(root);
     bx::Config isolated;
     isolated.mixer_enabled = true;
     bx::MixerSource output;
@@ -1329,7 +1332,7 @@ int test_audio_auto() {
     isolated.audio_sources = {output, app};
     bx::config_apply_audio(bx::Json::object(), isolated);
     const bx::AudioRoutingPlan isolated_plan = bx::plan_mixer_audio(isolated);
-    const std::string isolated_clip = root + "\\isolated.mp4";
+    const std::string isolated_clip = root + fs::kSep + "isolated.mp4";
     bx::write_file_atomic(isolated_clip, "isolated bytes");
     expect(failures, bx::write_audio_sidecar(isolated_clip, isolated_plan),
            "an isolated mixer recording writes its sidecar");
@@ -1361,7 +1364,7 @@ int test_audio_auto() {
     mix_only.audio_sources = {only_app, input};
     bx::config_apply_audio(bx::Json::object(), mix_only);
     const bx::AudioRoutingPlan mix_only_plan = bx::plan_mixer_audio(mix_only);
-    const std::string mix_only_clip = root + "\\mix-only.mp4";
+    const std::string mix_only_clip = root + fs::kSep + "mix-only.mp4";
     bx::write_file_atomic(mix_only_clip, "mix-only bytes");
     expect(failures, bx::write_audio_sidecar(mix_only_clip, mix_only_plan),
            "a mix-only universal source writes a sidecar");
@@ -1776,10 +1779,10 @@ int test_audio_auto() {
                          once.audio_app_prefs == twice.audio_app_prefs,
            "running normalize_group_sources twice gives the same config");
 
-    const std::string root = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\buffrx-audio-auto";
-    CreateDirectoryA(root.c_str(), nullptr);
+    const std::string root = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + fs::kSep + "buffrx-audio-auto";
+    fs::make_dir(root);
     std::string error;
-    const std::string v13_path = root + "\\v13-config.json";
+    const std::string v13_path = root + fs::kSep + "v13-config.json";
     std::remove(v13_path.c_str());
     bx::Config v13;
     v13.config_version = 13;
@@ -1797,7 +1800,7 @@ int test_audio_auto() {
                          loaded13.audio_capture_mode == "auto",
            "a version 13 file loads through the migration to a Desktop source");
 
-    const std::string v15_path = root + "\\v15-auto.json";
+    const std::string v15_path = root + fs::kSep + "v15-auto.json";
     std::remove(v15_path.c_str());
     bx::Config raw15;
     raw15.config_version = 15;

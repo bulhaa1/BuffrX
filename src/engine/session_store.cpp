@@ -7,9 +7,6 @@
 // index; it only needs to notice that the last session never set closed.
 #include "session_store.h"
 
-#include <windows.h>
-#include <bcrypt.h>
-
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -51,14 +48,11 @@ std::function<bool(const std::string&)> g_recovered_filter;
 std::string join(const std::string& directory, const std::string& name) {
   if (directory.empty()) return name;
   const char last = directory.back();
-  if (last == '\\' || last == '/') return directory + name;
-  return directory + "\\" + name;
+  if (last == fs::kSep || last == '/') return directory + name;
+  return directory + fs::kSep + name;
 }
 
-bool directory_exists(const std::string& path) {
-  const DWORD attributes = GetFileAttributesA(path.c_str());
-  return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-}
+bool directory_exists(const std::string& path) { return fs::is_dir(path); }
 
 // Creates exactly one directory level: the parent must already exist, so an unusable root can never
 // grow a tree of directories somewhere nobody asked for.
@@ -67,18 +61,22 @@ bool ensure_directory(const std::string& path) {
   if (directory_exists(path)) return true;
   const size_t slash = path.find_last_of("\\/");
   if (slash == std::string::npos || !directory_exists(path.substr(0, slash))) return false;
-  return CreateDirectoryA(path.c_str(), nullptr) != 0 || directory_exists(path);
+  return fs::make_dir(path) || directory_exists(path);
 }
 
 // A usable root is absolute, at least one level below a drive or share root, and its parent already
 // exists. Anything else is how a session ends up written outside the library.
 bool root_is_usable(const std::string& root) {
+#ifdef _WIN32
   if (root.size() < 4) return false;
   const bool drive_path = root[1] == ':' && (root[2] == '\\' || root[2] == '/');
   const bool unc_path = root.rfind("\\\\", 0) == 0;
   if (!drive_path && !unc_path) return false;
+#else
+  if (root.empty() || root.front() != '/') return false;
+#endif
   const size_t slash = root.find_last_of("\\/");
-  if (slash == std::string::npos || slash < 2) return false;
+  if (slash == std::string::npos || slash < (fs::kSep == '/' ? 1u : 2u)) return false;
   return directory_exists(root.substr(0, slash));
 }
 
@@ -86,7 +84,7 @@ bool root_is_usable(const std::string& root) {
 // parent, and a begin against a root that could not be created must fail rather than write elsewhere.
 bool root_ready(const std::string& root) { return root_is_usable(root) && directory_exists(root); }
 
-// True when `path` sits inside `root`. Both are compared case-insensitively and `root` must end at a
+// True when `path` sits inside `root`. Both are compared as the system compares paths and `root` must end at a
 // separator, so "…\sessions-old" is never mistaken for a child of "…\sessions". A `/` and a `\` are the same
 // separator: the splitter reports the footage file with backslashes while the sessions root is spelled with
 // whatever the configured clips folder used, and a plain compare read one directory as two - a retention
@@ -94,62 +92,36 @@ bool root_ready(const std::string& root) { return root_is_usable(root) && direct
 // on disk for ever.
 bool path_inside(const std::string& path, const std::string& root) {
   if (path.empty() || root.empty() || path.size() <= root.size()) return false;
-  const auto normalise = [](std::string& text) {
-    for (char& character : text) {
-      if (character == '/') character = '\\';
-      character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-    }
-  };
-  std::string lhs = path;
-  std::string rhs = root;
-  normalise(lhs);
-  normalise(rhs);
+  const std::string lhs = fs::path_key(path);
+  std::string rhs = fs::path_key(root);
   // A text prefix is not containment: "<root>\media\..\..\victim" passes it, and DeleteFileA follows
   // the `..` out of the sessions root. An index is user-editable, so a parent component is refused
   // outright rather than resolved.
   for (size_t start = 0; start <= lhs.size();) {
-    size_t end = lhs.find('\\', start);
+    size_t end = lhs.find(fs::kSep, start);
     if (end == std::string::npos) end = lhs.size();
     if (end - start == 2 && lhs[start] == '.' && lhs[start + 1] == '.') return false;
     if (end == lhs.size()) break;
     start = end + 1;
   }
-  if (rhs.back() != '\\') rhs.push_back('\\');
+  if (rhs.back() != fs::kSep) rhs.push_back(fs::kSep);
   return lhs.compare(0, rhs.size(), rhs) == 0;
 }
 
 // The same file spelled two ways. The splitter reports a file with backslashes, a directory walk joins its names onto whatever the sessions
 // root was configured with (which can mix `/` and `\`), and Windows ignores case; a plain string compare called one file two.
-bool same_file(const std::string& a, const std::string& b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    const char x = a[i] == '/' ? '\\' : a[i];
-    const char y = b[i] == '/' ? '\\' : b[i];
-    if (std::tolower(static_cast<unsigned char>(x)) != std::tolower(static_cast<unsigned char>(y))) return false;
-  }
-  return true;
-}
+bool same_file(const std::string& a, const std::string& b) { return a.size() == b.size() && fs::path_key(a) == fs::path_key(b); }
 
 // When the file was last written, in milliseconds since the epoch, or 0 when it cannot be read. A crashed
 // writer's last byte is the moment its footage ended, and only the file remembers it.
 int64_t last_write_ms(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
-  ULARGE_INTEGER stamp{};
-  stamp.HighPart = data.ftLastWriteTime.dwHighDateTime;
-  stamp.LowPart = data.ftLastWriteTime.dwLowDateTime;
-  if (stamp.QuadPart == 0) return 0;
-  // FILETIME counts 100 ns steps from 1601; the wall clock the sessions store counts from 1970.
-  return static_cast<int64_t>(stamp.QuadPart / 10000) - 11644473600000LL;
+  fs::Info info;
+  return fs::info(path, info) ? info.modified_ms : 0;
 }
 
 int64_t file_size(const std::string& path) {
-  WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
-  LARGE_INTEGER size{};
-  size.HighPart = static_cast<LONG>(data.nFileSizeHigh);
-  size.LowPart = data.nFileSizeLow;
-  return size.QuadPart;
+  fs::Info info;
+  return fs::info(path, info) ? info.size : 0;
 }
 
 bool read_text(const std::string& path, std::string& out) {
@@ -158,7 +130,7 @@ bool read_text(const std::string& path, std::string& out) {
   // tries over a few milliseconds turn that into a read; a session that is really gone still answers
   // false, after the same few milliseconds.
   for (int attempt = 0; attempt < 3 && !file; ++attempt) {
-    if (attempt > 0) Sleep(5);
+    if (attempt > 0) sleep_ms(5);
     file = std::fopen(path.c_str(), "rb");
   }
   if (!file) return false;
@@ -193,8 +165,8 @@ std::string writer_state_path(const std::string& id) { return join(session_direc
 // cannot make an old state file look like a live writer.
 const std::string& writer_token() {
   static const std::string token = [] {
-    return std::to_string(GetCurrentProcessId()) + " " +
-           std::to_string(static_cast<unsigned long>(GetTickCount()));
+    return std::to_string(process_id()) + " " +
+           std::to_string(static_cast<uint32_t>(uptime_ms()));
   }();
   return token;
 }
@@ -215,11 +187,10 @@ bool writer_is_live(const std::string& id) {
 // "BuffrX 2026-10-18 14-03-22" — the same shape as the configured filename format. Two sessions that
 // begin inside the same second get distinct directories rather than sharing one.
 std::string make_session_id() {
-  SYSTEMTIME now{};
-  GetLocalTime(&now);
+  const std::tm now = local_now();
   char stamp[64];
-  std::snprintf(stamp, sizeof(stamp), "BuffrX %04d-%02d-%02d %02d-%02d-%02d", now.wYear, now.wMonth,
-                now.wDay, now.wHour, now.wMinute, now.wSecond);
+  std::snprintf(stamp, sizeof(stamp), "BuffrX %04d-%02d-%02d %02d-%02d-%02d", now.tm_year + 1900, now.tm_mon + 1,
+                now.tm_mday, now.tm_hour, now.tm_min, now.tm_sec);
   std::string id = stamp;
   for (int suffix = 2; directory_exists(session_directory(id)) && suffix < 1000; ++suffix) {
     id = std::string(stamp) + " (" + std::to_string(suffix) + ")";
@@ -232,7 +203,7 @@ std::string make_session_id() {
 // same moment, kind and label apart - holds on both sides of a removal.
 std::string new_marker_id() {
   uint8_t bytes[8] = {};
-  BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  random_bytes(bytes, sizeof(bytes));
   std::string id;
   for (const uint8_t byte : bytes) {
     char pair[3];
@@ -466,19 +437,16 @@ std::string session_writer_state_path(const std::string& id) { return writer_sta
 void session_thumbs_remove(const std::string& id, const std::string& prefix) {
   if (!session_id_is_safe(id)) return;
   const std::string directory = session_thumbs_dir(id);
-  WIN32_FIND_DATAA found{};
-  HANDLE search = FindFirstFileA((directory + "\\*").c_str(), &found);
-  if (search == INVALID_HANDLE_VALUE) return;
-  do {
-    if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-    const std::string name = found.cFileName;
-    if (!prefix.empty() && name.rfind(prefix, 0) != 0) continue;
-    DeleteFileA(join(directory, name).c_str());
-  } while (FindNextFileA(search, &found) != 0);
-  FindClose(search);
+  std::vector<fs::Entry> found;
+  fs::list(directory, found);
+  for (const fs::Entry& entry : found) {
+    if (entry.dir) continue;
+    if (!prefix.empty() && entry.name.rfind(prefix, 0) != 0) continue;
+    fs::remove_file(join(directory, entry.name));
+  }
   // Only the folder of a session that is going away, or one a sweep emptied, is removed: the strip of a
   // session that still has footage keeps its folder for the next call.
-  RemoveDirectoryA(directory.c_str());
+  fs::remove_dir(directory);
 }
 
 void session_store_set_recovered_filter(std::function<bool(const std::string&)> filter) {
@@ -507,7 +475,7 @@ bool session_store_begin(const std::string& kind, SessionEntry& out, std::string
     BX_LOG_INFO("the session root was missing and has been created again: '%s'", root.c_str());
   }
   out.kind = kind;
-  out.started_ms = GetTickCount();
+  out.started_ms = static_cast<uint32_t>(uptime_ms());
   out.started_at = static_cast<int64_t>(std::time(nullptr));
   out.id = make_session_id();
   if (!ensure_directory(session_directory(out.id)) || !ensure_directory(session_media_dir(out.id))) {
@@ -617,9 +585,9 @@ bool session_store_close(SessionEntry& entry, uint32_t now_ms, std::string& erro
   refresh_chunk_sizes(entry, DirListing());
   // The index now carries every marker, so the sidecar is not needed beside it any more.
   if (!write_index(entry, error)) return false;
-  DeleteFileA(session_markers_path(entry.id).c_str());
+  fs::remove_file(session_markers_path(entry.id));
   // The writer has let go: the next read may recover whatever it had to leave out of the index.
-  DeleteFileA(writer_state_path(entry.id).c_str());
+  fs::remove_file(writer_state_path(entry.id));
   return true;
 }
 
@@ -628,18 +596,14 @@ std::vector<SessionEntry> session_store_load(std::string& error) {
   error.clear();
   if (root_now().empty()) return entries;
 
-  WIN32_FIND_DATAA found{};
-  HANDLE search = FindFirstFileA(join(root_now(), "*").c_str(), &found);
-  if (search == INVALID_HANDLE_VALUE) return entries;
-  do {
-    if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
-    const std::string name = found.cFileName;
-    if (name == "." || name == "..") continue;
+  std::vector<fs::Entry> found;
+  fs::list(root_now(), found);
+  for (const fs::Entry& folder : found) {
+    if (!folder.dir) continue;
     SessionEntry entry;
     std::string ignored;
-    if (session_store_load_one(name, entry, ignored)) entries.push_back(std::move(entry));
-  } while (FindNextFileA(search, &found) != 0);
-  FindClose(search);
+    if (session_store_load_one(folder.name, entry, ignored)) entries.push_back(std::move(entry));
+  }
 
   std::sort(entries.begin(), entries.end(), [](const SessionEntry& a, const SessionEntry& b) {
     return session_older(b, a);
@@ -652,14 +616,12 @@ std::vector<SessionEntry> session_store_load(std::string& error) {
 // than lost with the engine that was writing them.
 void recover_chunks(SessionEntry& entry) {
   const std::string media = session_media_dir(entry.id);
-  WIN32_FIND_DATAA found{};
-  HANDLE search = FindFirstFileA((media + "\\*").c_str(), &found);
-  if (search == INVALID_HANDLE_VALUE) return;
+  std::vector<fs::Entry> found;
+  fs::list(media, found);
   std::vector<std::string> files;
-  do {
-    const std::string name = found.cFileName;
-    if (name == "." || name == "..") continue;
-    if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+  for (const fs::Entry& item : found) {
+    const std::string& name = item.name;
+    if (item.dir) continue;
     const std::string lower = [&] {
       std::string out = name;
       for (char& character : out) character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
@@ -667,8 +629,7 @@ void recover_chunks(SessionEntry& entry) {
     }();
     if (lower.size() < 4 || lower.rfind(".mp4") != lower.size() - 4) continue;
     files.push_back(join(media, name));
-  } while (FindNextFileA(search, &found) != 0);
-  FindClose(search);
+  }
   if (files.empty()) return;
   std::sort(files.begin(), files.end());
   // Two files left open by an overlap have no durable boundary. Keep both on disk rather than
@@ -717,7 +678,7 @@ void recover_chunks(SessionEntry& entry) {
     // leaves it one millisecond of footage, never zero.
     int64_t wall_end_ms = last_write_ms(file);
     if (wall_end_ms <= 0) wall_end_ms = entry.ended_ms ? (session_wall_ms + (entry.ended_ms - entry.started_ms))
-                                                       : (session_wall_ms + (GetTickCount() - entry.started_ms));
+                                                       : (session_wall_ms + (static_cast<uint32_t>(uptime_ms()) - entry.started_ms));
     chunk.wall_end_ms = wall_end_ms;
     const int64_t duration = chunk.wall_end_ms - chunk.wall_start_ms;
     if (duration <= 0 || duration > UINT32_MAX - chunk.start_ms) {
@@ -796,13 +757,14 @@ void remove_chunk_sidecar(const std::string& file) { remove_audio_layout(file); 
 // Footage an interrupted retention sweep renamed to "<chunk>.expired" and never deleted: the index no
 // longer names it, so sweeping the media folder is the only thing that finds it.
 void remove_expired_leftovers(const std::string& media) {
-  WIN32_FIND_DATAA leftover{};
-  HANDLE search = FindFirstFileA((media + "\\*.expired").c_str(), &leftover);
-  if (search == INVALID_HANDLE_VALUE) return;
-  do {
-    DeleteFileA(join(media, leftover.cFileName).c_str());
-  } while (FindNextFileA(search, &leftover) != 0);
-  FindClose(search);
+  const std::string suffix = ".expired";
+  std::vector<fs::Entry> found;
+  fs::list(media, found);
+  for (const fs::Entry& entry : found) {
+    if (entry.name.size() > suffix.size() && entry.name.compare(entry.name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      fs::remove_file(join(media, entry.name));
+    }
+  }
 }
 }  // namespace
 
@@ -819,23 +781,23 @@ bool session_store_delete(const SessionEntry& entry, std::string& error) {
   // a delete into a file shredder.
   for (const SessionChunk& chunk : entry.chunks) {
     if (path_inside(chunk.file, directory)) {
-      DeleteFileA(chunk.file.c_str());
+      fs::remove_file(chunk.file);
       remove_chunk_sidecar(chunk.file);
     }
   }
   // Footage the open session dropped and a crash kept from deleting is still on disk as "<chunk>.expired": it goes with the session.
   remove_expired_leftovers(media);
-  DeleteFileA(session_index_path(entry.id).c_str());
+  fs::remove_file(session_index_path(entry.id));
   // The markers live beside the index and would keep the session's own directory from ever being removed.
-  DeleteFileA(session_markers_path(entry.id).c_str());
+  fs::remove_file(session_markers_path(entry.id));
   // The writer's state file lives in the session's own directory: left behind, it would keep that
   // directory from ever being removed.
-  DeleteFileA(writer_state_path(entry.id).c_str());
+  fs::remove_file(writer_state_path(entry.id));
   // The preview's pictures go with the footage; a thumbs folder left behind keeps the session's own
   // directory from ever being removed, and a session deleted for space would leak it for good.
   session_thumbs_remove(entry.id, std::string());
-  RemoveDirectoryA(media.c_str());
-  RemoveDirectoryA(directory.c_str());
+  fs::remove_dir(media);
+  fs::remove_dir(directory);
   error.clear();
   return true;
 }
@@ -855,8 +817,8 @@ bool session_store_drop_chunks(SessionEntry& entry, const std::vector<size_t>& e
       // holds cannot be renamed: it stays in the list and is tried again at the next sweep.
       const std::string& file = entry.chunks[index].file;
       const bool inside = path_inside(file, directory);
-      const bool gone = GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES;
-      const bool renamed = inside && !gone && MoveFileExA(file.c_str(), (file + ".expired").c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+      const bool gone = !fs::exists(file);
+      const bool renamed = inside && !gone && fs::move_file(file, file + ".expired", fs::Move::replace);
       if (inside && !gone && !renamed) {
         next.chunks.push_back(entry.chunks[index]);
         continue;
@@ -899,9 +861,9 @@ void session_store_delete_chunk_files(const std::vector<DroppedChunk>& dropped, 
     }
     // The file was renamed when its chunk was dropped (session_store_drop_chunks); a chunk dropped by another route still has its own name.
     const std::string renamed = item.chunk.file + ".expired";
-    const bool had_renamed = GetFileAttributesA(renamed.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool had_renamed = fs::exists(renamed);
     const std::string& target = had_renamed ? renamed : item.chunk.file;
-    if (DeleteFileA(target.c_str()) != 0 || GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (fs::remove_file(target) || !fs::exists(target)) {
       remove_chunk_sidecar(item.chunk.file);
       session_thumbs_remove(item.session_id, timeline_thumb_key(item.chunk.file));
     } else {
@@ -963,23 +925,9 @@ bool session_store_prune_timeline(int minutes, int64_t now_wall_ms, std::string&
   std::vector<SessionEntry> entries = session_store_load(load_error);
   if (!load_error.empty()) error = load_error;
   const auto media_empty = [](const SessionEntry& entry) {
-    WIN32_FIND_DATAA found{};
-    HANDLE search = FindFirstFileA((session_media_dir(entry.id) + "\\*").c_str(), &found);
-    if (search == INVALID_HANDLE_VALUE) {
-      const DWORD reason = GetLastError();
-      return reason == ERROR_FILE_NOT_FOUND || reason == ERROR_PATH_NOT_FOUND;
-    }
-    bool empty = true;
-    for (;;) {
-      const std::string name = found.cFileName;
-      if (name != "." && name != "..") { empty = false; break; }
-      if (!FindNextFileA(search, &found)) {
-        if (GetLastError() != ERROR_NO_MORE_FILES) empty = false;
-        break;
-      }
-    }
-    FindClose(search);
-    return empty;
+    std::vector<fs::Entry> found;
+    if (fs::list(session_media_dir(entry.id), found)) return found.empty();
+    return found.empty() && fs::error_is_missing(fs::last_error());
   };
   for (SessionEntry& entry : entries) {
     // A normal recording is the person's footage; only the Timeline's temporary store is pruned here.
@@ -1028,8 +976,8 @@ bool session_store_prune_timeline(int minutes, int64_t now_wall_ms, std::string&
       const SessionChunk& chunk = entry.chunks[index];
       retention_pause("delete", chunk.file);
       // A file that is already gone leaves the index too: the index is the truth about what exists.
-      gone[index] = DeleteFileA(chunk.file.c_str()) != 0 ||
-                    GetFileAttributesA(chunk.file.c_str()) == INVALID_FILE_ATTRIBUTES;
+      gone[index] = fs::remove_file(chunk.file) ||
+                    !fs::exists(chunk.file);
       if (gone[index]) {
         // Its pictures go with it. They are named after the chunk, so a later chunk can never be served one of them -
         // but they would sit in the session's folder until the session itself expired.
@@ -1116,17 +1064,14 @@ bool session_store_erase_timeline(const std::string& id, std::vector<std::string
   // Every file in the media directory is this session's temporary footage: an indexed chunk and one whose
   // writer has not published it yet. Deleting by directory means a tampered index can never reach outside
   // the session, and a saved library clip, which lives elsewhere, is never touched.
-  WIN32_FIND_DATAA found{};
-  HANDLE search = FindFirstFileA((media + "\\*").c_str(), &found);
-  if (search != INVALID_HANDLE_VALUE) {
-    do {
-      if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-      const std::string file = join(media, found.cFileName);
-      if (DeleteFileA(file.c_str()) != 0) continue;
-      if (GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES) continue;  // already gone
-      locked.push_back(file);
-    } while (FindNextFileA(search, &found) != 0);
-    FindClose(search);
+  std::vector<fs::Entry> found;
+  fs::list(media, found);
+  for (const fs::Entry& item : found) {
+    if (item.dir) continue;
+    const std::string file = join(media, item.name);
+    if (fs::remove_file(file)) continue;
+    if (!fs::exists(file)) continue;  // already gone
+    locked.push_back(file);
   }
   // The preview's pictures are derived and never locked by anything that matters: they go even while a chunk
   // is still held, so the retry that finishes the erase finds only what it must wait for.
@@ -1150,14 +1095,14 @@ bool session_store_erase_timeline(const std::string& id, std::vector<std::string
   }
   // The media folder first, then the index (a directory holding it is not empty), then the session's own
   // directory. Anything left behind after that is reported, never claimed.
-  const bool media_gone = RemoveDirectoryA(media.c_str()) != 0 || !directory_exists(media);
-  DeleteFileA(session_index_path(entry.id).c_str());
+  const bool media_gone = fs::remove_dir(media) || !directory_exists(media);
+  fs::remove_file(session_index_path(entry.id));
   // A marker file left behind is what keeps the session's own directory from being removed.
-  DeleteFileA(session_markers_path(entry.id).c_str());
+  fs::remove_file(session_markers_path(entry.id));
   // The writer's state file sits beside the index, so the session's own directory cannot go without it.
   // It goes only once the footage has: a session Windows still holds must not read back as dead.
-  if (media_gone) DeleteFileA(writer_state_path(entry.id).c_str());
-  const bool directory_gone = RemoveDirectoryA(directory.c_str()) != 0 || !directory_exists(directory);
+  if (media_gone) fs::remove_file(writer_state_path(entry.id));
+  const bool directory_gone = fs::remove_dir(directory) || !directory_exists(directory);
   if (media_gone && directory_gone) {
     BX_LOG_INFO("timeline session erased: %s", id.c_str());
     return true;

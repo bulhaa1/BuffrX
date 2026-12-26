@@ -7,10 +7,11 @@
 // listing spells differently, never reads as gone.
 #pragma once
 
-#include <windows.h>
-
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+#include "../shared/fs.h"
 
 namespace bx {
 
@@ -20,7 +21,7 @@ class DirListing {
     const size_t cut = path.find_last_of("/\\");
     if (cut == std::string::npos) return present(path);
     const Folder& folder = list(path.substr(0, cut));
-    if (folder.files.count(lower(path.substr(cut + 1))) != 0) return true;
+    if (folder.files.count(fs::path_key(path.substr(cut + 1))) != 0) return true;
     return present(path);
   }
 
@@ -30,7 +31,7 @@ class DirListing {
     const size_t cut = path.find_last_of("/\\");
     if (cut == std::string::npos) return -1;
     const Folder& folder = list(path.substr(0, cut));
-    const auto found = folder.files.find(lower(path.substr(cut + 1)));
+    const auto found = folder.files.find(fs::path_key(path.substr(cut + 1)));
     return found == folder.files.end() ? -1 : found->second;
   }
 
@@ -42,34 +43,21 @@ class DirListing {
 
  private:
   struct Folder {
-    std::unordered_map<std::string, int64_t> files;  // lower-case name -> size
+    std::unordered_map<std::string, int64_t> files;  // fs::path_key of the name -> size
   };
 
-  static bool present(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+  static bool present(const std::string& path) { return fs::exists(path); }
 
-  static std::string lower(std::string text) {
-    for (char& character : text) {
-      if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
-    }
-    return text;
-  }
 
   const Folder& list(const std::string& directory) const {
-    std::string key = lower(directory);
-    for (char& character : key) {
-      if (character == '/') character = '\\';
-    }
+    std::string key = fs::path_key(directory);
     const auto found = folders_.find(key);
     if (found != folders_.end()) return found->second;
     Folder folder;
-    WIN32_FIND_DATAA entry{};
-    HANDLE handle = FindFirstFileExA((directory + "\\*").c_str(), FindExInfoBasic, &entry, FindExSearchNameMatch, nullptr,
-                                     FIND_FIRST_EX_LARGE_FETCH);
-    if (handle != INVALID_HANDLE_VALUE) {
-      do {
-        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) folder.files.emplace(lower(entry.cFileName), (static_cast<int64_t>(entry.nFileSizeHigh) << 32) | entry.nFileSizeLow);
-      } while (FindNextFileA(handle, &entry));
-      FindClose(handle);
+    std::vector<fs::Entry> entries;
+    fs::list(directory, entries);
+    for (const fs::Entry& entry : entries) {
+      if (!entry.dir) folder.files.emplace(fs::path_key(entry.name), entry.size);
     }
     return folders_.emplace(std::move(key), std::move(folder)).first->second;
   }
