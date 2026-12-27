@@ -53,7 +53,8 @@ void begin_picked_screens(const std::string& data_root);
 void pick_screens_again(bool only_failed);
 // Asked with every tick, and said once each. `lost`: the picture ended because the desktop or its sound and picture server restarted,
 // and both are back, so the capture is to be made again with the answer that was kept. `ended`: the person stopped it from the desktop.
-enum class PickedScreens { fine, lost, ended };
+// `refused`: the desktop's question was closed without a choice.
+enum class PickedScreens { fine, lost, ended, refused };
 PickedScreens picked_screens_now();
 void end_picked_screens();  // before obs_shutdown
 

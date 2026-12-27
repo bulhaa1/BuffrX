@@ -1405,11 +1405,13 @@ int main(int argc, char** argv) {
         BX_LOG_WARN("the capture did not come back: %s", action_error.c_str());
         action_error.clear();
       }
-    } else if (action == "sharing_ended") {
+    } else if (action == "sharing_ended" || action == "sharing_refused") {
+      if (host.recording_busy()) host.stop_recording();  // the rest of it would be black
       if (host.buffer_wanted()) protocol.toggle_buffer(action_error);
       action_error.clear();
       host.drop_idle_capture();
-      notify(ToastKind::warning, "Screen sharing ended", "Turn the buffer on to record again", ToastChime::alert);
+      if (action == "sharing_ended") notify(ToastKind::warning, "Screen sharing ended", "Turn the buffer on to record again", ToastChime::alert);
+      else notify(ToastKind::warning, "Nothing was chosen to record", "Turn the buffer on to choose again", ToastChime::alert);
     } else if (action == "resume") {
       // The machine slept and woke. A sleep takes the graphics device and the encoder sessions with it, and nothing
       // reports that as a fault: the ring would sit there looking alive with a frozen picture. Nothing capturing means
@@ -2029,7 +2031,7 @@ int main(int argc, char** argv) {
         host.tick();
         // Both stay due until the worker has run them: a few slots at most, so a save key is never crowded out.
         if (const PickedScreens screens = picked_screens_now(); screens != PickedScreens::fine)
-          queue_action(screens == PickedScreens::lost ? "capture_again" : "sharing_ended");
+          queue_action(screens == PickedScreens::lost ? "capture_again" : screens == PickedScreens::ended ? "sharing_ended" : "sharing_refused");
         if (host.mic_recovery_due()) actions.push_if_below(QueuedAction{"recover_mic"}, 4);
         if (host.device_reset_recovery_due()) actions.push_if_below(QueuedAction{"recover_capture_device"}, 5);
         if (host.take_device_probe_due() && !actions.push(QueuedAction{"probe_capture_device"}))

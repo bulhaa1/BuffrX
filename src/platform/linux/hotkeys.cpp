@@ -289,7 +289,10 @@ class PortalKeys final : public GlobalKeys {
 
   static gboolean on_answer(gpointer data) {
     const std::unique_ptr<Answer> answer(static_cast<Answer*>(data));
-    if (!*answer->alive) return G_SOURCE_REMOVE;
+    if (!*answer->alive) {
+      close_session(answer->session);
+      return G_SOURCE_REMOVE;
+    }
     PortalKeys& self = *answer->keys;
     self.asking_ = false;
     self.session_ = answer->session;
@@ -370,12 +373,12 @@ class PortalKeys final : public GlobalKeys {
     if (!error.empty()) BX_LOG_WARN("global shortcuts: %s", error.c_str());
   }
 
-  void end_session() {
-    if (session_.empty()) return;
-    g_dbus_connection_call(bus_, kPortal, session_.c_str(), "org.freedesktop.portal.Session", "Close", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 5000,
-                           nullptr, nullptr, nullptr);
-    session_.clear();
+  static void close_session(const std::string& session) {
+    if (session.empty()) return;
+    g_dbus_connection_call(session_bus(), kPortal, session.c_str(), "org.freedesktop.portal.Session", "Close", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE,
+                           5000, nullptr, nullptr, nullptr);
   }
+  void end_session() { close_session(std::exchange(session_, {})); }
 
   GDBusConnection* bus_;
   Pressed pressed_;

@@ -2034,7 +2034,7 @@ void ObsHost::release_idle_sources() {
 bool ObsHost::ensure_capture_sources(std::string& error) {
   if (!wake_from_deep_idle(error)) return false;
   // The scene item holds the source: that is what tells us whether it is there.
-  if (!capture_item_) {
+  if (std::exchange(make_capture_again_, false) || !capture_item_) {
     std::string capture_error;
     // A fallback already taken for this game is taken again: the hook that delivered nothing does not
     // start delivering because the buffer was switched off and on. A new game target does not inherit it.

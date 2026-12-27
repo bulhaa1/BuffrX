@@ -46,6 +46,7 @@ VADisplay display_of(const AVBufferRef* card) {
 }
 
 // Intel's fixed-function encoder keeps to a bit rate with the help of firmware (HuC), which the kernel does not load on every card.
+// Only i915 says so; the cards made for the newer driver (xe) have no other encoder.
 bool rate_firmware_runs(const std::string& card) {
   const int node = ::open(card.c_str(), O_RDWR | O_CLOEXEC);
   if (node < 0) return false;
@@ -55,14 +56,13 @@ bool rate_firmware_runs(const std::string& card) {
   version.name_len = sizeof(name) - 1;
   int running = 0;
   if (::ioctl(node, DRM_IOCTL_VERSION, &version) == 0) {
-    if (std::strcmp(name, "xe") == 0) running = 1;  // always loads it
     drm_i915_getparam_t ask{};
     ask.param = I915_PARAM_HUC_STATUS;
     ask.value = &running;
     if (std::strcmp(name, "i915") == 0 && ::ioctl(node, DRM_IOCTL_I915_GETPARAM, &ask) != 0) running = 0;
   }
   ::close(node);
-  return running == 1;
+  return running >= 1;  // 2: for pictures without copy protection, which these are
 }
 
 bool has_entry(const AVBufferRef* card, VAProfile profile, std::initializer_list<VAEntrypoint> wanted) {

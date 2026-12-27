@@ -555,7 +555,10 @@ public:
     return apply(config_, false, error);
   }
   // The capture has nothing left to show: once the buffer has stopped (2 s) it is let go, and the next start makes it anew.
-  void drop_idle_capture() { idle_since_ms_ = (tick_ms() - kIdleReleaseGraceMs + 2000) | 1; }
+  void drop_idle_capture() {
+    idle_since_ms_ = (tick_ms() - kIdleReleaseGraceMs + 2000) | 1;
+    make_capture_again_ = true;  // a start that comes sooner
+  }
   void note_display_restart_failure(const std::string& error);
   // Builds the video again so the selected display's card owns the device, keeping every other setting. Refuses
   // nothing and changes nothing while the engine sleeps: its next wake plans the canvas and the card from config_.

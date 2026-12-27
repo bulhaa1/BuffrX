@@ -73,8 +73,14 @@ void tell_our_name(GDBusConnection* bus) {
 }
 
 void tell_again(GDBusConnection* bus) { std::thread([bus] { tell_our_name(bus); }).detach(); }
-void on_portal(GDBusConnection* bus, const gchar*, const gchar*, gpointer) { tell_again(bus); }
+std::atomic<bool> g_portal_there{false};
+std::atomic<unsigned> g_portals_gone{0};  // each took the questions it was asked along
+void on_portal(GDBusConnection* bus, const gchar*, const gchar*, gpointer) {
+  g_portal_there = true;
+  tell_again(bus);
+}
 void on_portal_gone(GDBusConnection* bus, const gchar*, gpointer) {
+  if (g_portal_there.exchange(false)) ++g_portals_gone;
   if (bus) tell_again(bus);  // the question starts it again
 }
 
@@ -118,6 +124,7 @@ GVariant* portal_ask(const char* interface, const char* method, const std::funct
   Answer answer;
   const guint heard = g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request", "Response",
                                                          request.c_str(), nullptr, G_DBUS_SIGNAL_FLAGS_NONE, on_response, &answer, nullptr);
+  const unsigned gone = g_portals_gone;
   GError* failed = nullptr;
   GVariant* handle = g_dbus_connection_call_sync(bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", interface, method,
                                                  arguments(token.c_str()), G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 10000, nullptr, &failed);
@@ -127,7 +134,7 @@ GVariant* portal_ask(const char* interface, const char* method, const std::funct
   } else {
     g_variant_unref(handle);
     const uint64_t until = uptime_ms() + timeout_ms;
-    while (!answer.arrived && uptime_ms() < until) {
+    while (!answer.arrived && g_portals_gone == gone && uptime_ms() < until) {
       if (!g_main_context_iteration(own, FALSE)) sleep_ms(10);
     }
     if (!answer.arrived) error = "nobody answered";

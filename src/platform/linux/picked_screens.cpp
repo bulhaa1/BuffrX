@@ -30,6 +30,7 @@ struct Picked {
   std::string signature;
   bool seen = false;  // it has given a picture
   bool lost = false;  // which ended without anybody ending it
+  bool refused = false;  // the desktop's question was closed without a choice
   uint64_t ended_at = 0;
 };
 std::mutex g_picked_mutex;
@@ -183,6 +184,7 @@ PickedScreens picked_screens_now() {
   const uint64_t now = uptime_ms();
   std::vector<Picked> dropped;
   bool over = false;  // ended by the person
+  bool refused = false, showing = false;
   {
     std::lock_guard<std::mutex> lock(g_picked_mutex);
     if (g_picked.empty()) return PickedScreens::fine;
@@ -196,11 +198,16 @@ PickedScreens picked_screens_now() {
     bool lost = false;
     for (auto& [name, picked] : g_picked) {
       if (obs_source_get_width(picked.source) > 0) {
-        picked.seen = true;
-      } else if (picked.seen && !picked.lost && !again_at) {
+        picked.seen = showing = true;
+      } else if (!picked.lost && !again_at) {
         obs_data_t* facts = obs_source_get_private_settings(picked.source);
         const bool ended = obs_data_get_bool(facts, "SessionClosed");
         obs_data_release(facts);
+        if (!picked.seen) {
+          picked.refused = picked.refused || ended;
+          refused = refused || picked.refused;
+          continue;
+        }
         // A desktop that goes away closes its sessions a moment before its connection: that is known at the next look.
         if (!ended) picked.lost = true;
         if (picked.lost) again_at = now + 3000;
@@ -209,13 +216,14 @@ PickedScreens picked_screens_now() {
       }
       lost = lost || picked.lost;
     }
-    if (!over) {
+    refused = refused && !showing;  // of all the displays, those that were chosen go on
+    if (!over && !refused) {
       if (!again_at || now < again_at) return PickedScreens::fine;
       again_at = 0;
       if (!lost) return PickedScreens::fine;
     }
     for (auto entry = g_picked.begin(); entry != g_picked.end();) {
-      if (over ? !entry->second.ended_at || entry->second.lost : !entry->second.lost) {
+      if (over ? !entry->second.ended_at || entry->second.lost : refused ? !entry->second.refused : !entry->second.lost) {
         ++entry;
         continue;
       }
@@ -226,7 +234,7 @@ PickedScreens picked_screens_now() {
   // One that is kept for another mode is nobody's loss.
   const bool in_use = std::any_of(dropped.begin(), dropped.end(), [](const Picked& picked) { return obs_source_active(picked.source); });
   for (Picked& picked : dropped) let_go(picked);
-  return !in_use ? PickedScreens::fine : over ? PickedScreens::ended : PickedScreens::lost;
+  return !in_use ? PickedScreens::fine : over ? PickedScreens::ended : refused ? PickedScreens::refused : PickedScreens::lost;
 }
 
 void end_picked_screens() {
