@@ -2,6 +2,7 @@
 #pragma once
 
 #include <SDL3/SDL_keycode.h>
+#include <SDL3/SDL_scancode.h>
 
 #include <cstdint>
 
@@ -9,7 +10,20 @@
 
 namespace bx {
 
-inline unsigned key_of_sdl(SDL_Keycode code) {
+inline unsigned key_of_sdl_scancode(SDL_Scancode code) {
+  if (code >= SDL_SCANCODE_A && code <= SDL_SCANCODE_Z) return static_cast<unsigned>('A' + (code - SDL_SCANCODE_A));
+  if (code >= SDL_SCANCODE_1 && code <= SDL_SCANCODE_9) return static_cast<unsigned>('1' + (code - SDL_SCANCODE_1));
+  switch (code) {
+    case SDL_SCANCODE_0: return '0';
+    case SDL_SCANCODE_COMMA: return key::comma;
+    case SDL_SCANCODE_PERIOD: return key::period;
+    case SDL_SCANCODE_LEFTBRACKET: return key::left_bracket;
+    case SDL_SCANCODE_RIGHTBRACKET: return key::right_bracket;
+    default: return 0;
+  }
+}
+
+inline unsigned key_of_sdl(SDL_Keycode code, SDL_Scancode scancode = SDL_SCANCODE_UNKNOWN) {
   if (code >= SDLK_A && code <= SDLK_Z) return code - SDLK_A + 'A';
   if (code >= SDLK_0 && code <= SDLK_9) return code;
   if (code >= SDLK_F1 && code <= SDLK_F12) return key::f1 + (code - SDLK_F1);
@@ -49,7 +63,7 @@ inline unsigned key_of_sdl(SDL_Keycode code) {
     case SDLK_LCTRL: case SDLK_RCTRL: return 0x11;
     case SDLK_LALT: case SDLK_RALT: return 0x12;
     case SDLK_LGUI: case SDLK_RGUI: return 0x5B;
-    default: return 0;
+    default: return key_of_sdl_scancode(scancode);
   }
 }
 

@@ -88,6 +88,68 @@ std::string file_uri(const std::string& path) {
   return text;
 }
 
+std::string find_on_path(const char* program) {
+  const char* path_env = std::getenv("PATH");
+  if (!path_env || !*path_env) return std::string();
+  std::string paths(path_env);
+  size_t pos = 0;
+  while (pos <= paths.size()) {
+    const size_t colon = paths.find(':', pos);
+    const std::string dir = paths.substr(pos, colon == std::string::npos ? std::string::npos : colon - pos);
+    if (!dir.empty()) {
+      const std::string candidate = dir + "/" + program;
+      if (::access(candidate.c_str(), X_OK) == 0) return candidate;
+    }
+    if (colon == std::string::npos) break;
+    pos = colon + 1;
+  }
+  return std::string();
+}
+
+// Fallback file/folder chooser for minimal WMs (i3, Openbox, XFCE/Sway without a portal backend).
+std::string pick_fallback(const std::string& title, const std::string& start, bool folder, const char* filter_name,
+                          const std::vector<const char*>& patterns) {
+  char quiet[2] = {0};
+  if (read_env("BUFFRX_TEST_NO_DIALOGS", quiet, sizeof(quiet)) > 0) return std::string();
+  std::vector<std::string> cmd = {"/usr/bin/env", "-u", "APPDIR", "-u", "APPIMAGE", "-u", "ARGV0", "-u", "OWD", "-u", "GST_PLUGIN_PATH",
+                                  "-u", "GST_PLUGIN_SYSTEM_PATH", "-u", "LD_LIBRARY_PATH"};
+  const std::string zenity = find_on_path("zenity");
+  const std::string kdialog = zenity.empty() ? find_on_path("kdialog") : std::string();
+  if (!zenity.empty()) {
+    cmd.push_back(zenity);
+    cmd.push_back("--file-selection");
+    if (folder) cmd.push_back("--directory");
+    cmd.push_back("--title=" + title);
+    if (!start.empty()) cmd.push_back("--filename=" + start + (start.back() == '/' ? "" : "/"));
+    if (!patterns.empty()) {
+      std::string filter = std::string(filter_name && *filter_name ? filter_name : "Files") + " |";
+      for (const char* p : patterns) filter += std::string(" ") + p;
+      cmd.push_back("--file-filter=" + filter);
+    }
+  } else if (!kdialog.empty()) {
+    cmd.push_back(kdialog);
+    cmd.push_back(folder ? "--getexistingdirectory" : "--getopenfilename");
+    const char* home = std::getenv("HOME");
+    cmd.push_back(!start.empty() ? start : (home && *home ? std::string(home) : std::string("/")));
+    if (!folder && !patterns.empty()) {
+      std::string filter;
+      for (const char* p : patterns) filter += (filter.empty() ? "" : " ") + std::string(p);
+      cmd.push_back(filter);
+    }
+    cmd.push_back("--title");
+    cmd.push_back(title);
+  } else {
+    return std::string();
+  }
+  const auto child = PipedChild::start(cmd, false);
+  if (!child) return std::string();
+  std::string out;
+  char part[1024];
+  while (const size_t got = child->read(part, sizeof(part))) out.append(part, got);
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+  return out;
+}
+
 // One open dialog of the desktop's own. Empty when the person closed it.
 std::string pick(const std::string& title, const std::string& start, bool folder, const char* filter_name,
                  const std::vector<const char*>& patterns) {
@@ -113,7 +175,10 @@ std::string pick(const std::string& title, const std::string& start, bool folder
       },
       10 * 60 * 1000, error);
   if (!results) {
-    if (error != "cancelled") BX_LOG_WARN("the desktop's file picker did not open: %s", error.c_str());
+    if (error != "cancelled") {
+      BX_LOG_WARN("the desktop's file picker did not open (%s); trying fallback picker", error.c_str());
+      return pick_fallback(title, start, folder, filter_name, patterns);
+    }
     return std::string();
   }
   std::string chosen;

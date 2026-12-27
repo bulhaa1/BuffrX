@@ -124,10 +124,18 @@ bool RingFile::open(const std::string& path, int64_t bytes, std::string& error) 
   }
   const size_t slash = path.find_last_of('/');
   const std::string folder = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+  // Prefer O_TMPFILE + O_DIRECT (nameless, bypasses page cache). Filesystems like ZFS, tmpfs, FUSE, ntfs-3g,
+  // exFAT and overlayfs may reject O_DIRECT with EINVAL or O_TMPFILE with EOPNOTSUPP/EISDIR: fall back cleanly.
   int file = ::open(folder.c_str(), O_TMPFILE | O_RDWR | O_DIRECT | O_CLOEXEC, 0600);
-  if (file < 0 && (errno == EOPNOTSUPP || errno == EISDIR)) {
+  if (file < 0 && errno == EINVAL) {
+    file = ::open(folder.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+  }
+  if (file < 0 && (errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL)) {
     // A filesystem without nameless files: take the name and drop it at once.
-    file = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_DIRECT | O_CLOEXEC, 0600);
+    file = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_DIRECT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (file < 0 && errno == EINVAL) {
+      file = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    }
     if (file >= 0) ::unlink(path.c_str());
   }
   if (file < 0) {
@@ -140,12 +148,17 @@ bool RingFile::open(const std::string& path, int64_t bytes, std::string& error) 
     flags |= FS_NOCOW_FL;
     ::ioctl(file, FS_IOC_SETFLAGS, &flags);
   }
-  // The space is taken now and nothing is written.
+  // The space is taken now and nothing is written; filesystems without fallocate (ZFS, exFAT, ntfs-3g, FUSE) size with ftruncate.
   if (::fallocate(file, 0, 0, static_cast<off_t>(bytes)) != 0) {
     const int code = errno;
-    ::close(file);
-    error = code == ENOSPC || code == EDQUOT ? "the disk is full" : std::string("the ring file could not be reserved (") + ::strerror(code) + ")";
-    return false;
+    if ((code != EOPNOTSUPP && code != ENOSYS) || ::ftruncate(file, static_cast<off_t>(bytes)) != 0) {
+      const int final_code = (code == EOPNOTSUPP || code == ENOSYS) ? errno : code;
+      ::close(file);
+      error = final_code == ENOSPC || final_code == EDQUOT
+                  ? "the disk is full"
+                  : std::string("the ring file could not be reserved (") + ::strerror(final_code) + ")";
+      return false;
+    }
   }
   file_ = file;
   size_ = bytes;
@@ -165,6 +178,12 @@ bool RingFile::transfer(bool write, int64_t logical_offset, uint8_t* buffer) {
     if (moved <= 0) return false;
     done += moved;
     if (write) written_ += moved;
+  }
+  if (write) {
+    const int open_flags = ::fcntl(file_, F_GETFL);
+    if (open_flags >= 0 && (open_flags & O_DIRECT) == 0) {
+      ::posix_fadvise(file_, static_cast<off_t>(physical), static_cast<off_t>(kSpillBlockBytes), POSIX_FADV_DONTNEED);
+    }
   }
   return true;
 }

@@ -22,6 +22,7 @@ extern "C" {
 }
 
 #include "../../shared/fs.h"
+#include "platform_math.h"
 
 namespace bx {
 namespace {
@@ -46,7 +47,7 @@ VADisplay display_of(const AVBufferRef* card) {
 }
 
 // Intel's fixed-function encoder keeps to a bit rate with the help of firmware (HuC), which the kernel does not load on every card.
-// Only i915 says so; the cards made for the newer driver (xe) have no other encoder.
+// Only i915 reports this via I915_PARAM_HUC_STATUS; newer Intel drivers (xe) and AMD (amdgpu) do not require that ioctl.
 bool rate_firmware_runs(const std::string& card) {
   const int node = ::open(card.c_str(), O_RDWR | O_CLOEXEC);
   if (node < 0) return false;
@@ -54,15 +55,19 @@ bool rate_firmware_runs(const std::string& card) {
   drm_version version{};
   version.name = name;
   version.name_len = sizeof(name) - 1;
-  int running = 0;
+  int huc_status = 0;
+  bool ok = false;
   if (::ioctl(node, DRM_IOCTL_VERSION, &version) == 0) {
-    drm_i915_getparam_t ask{};
-    ask.param = I915_PARAM_HUC_STATUS;
-    ask.value = &running;
-    if (std::strcmp(name, "i915") == 0 && ::ioctl(node, DRM_IOCTL_I915_GETPARAM, &ask) != 0) running = 0;
+    if (std::strcmp(name, "i915") == 0) {
+      drm_i915_getparam_t ask{};
+      ask.param = I915_PARAM_HUC_STATUS;
+      ask.value = &huc_status;
+      if (::ioctl(node, DRM_IOCTL_I915_GETPARAM, &ask) != 0) huc_status = 0;
+    }
+    ok = vaapi_rate_firmware_ok(name, huc_status);
   }
   ::close(node);
-  return running >= 1;  // 2: for pictures without copy protection, which these are
+  return ok;  // i915: >= 1 (2: for pictures without copy protection, which these are)
 }
 
 bool has_entry(const AVBufferRef* card, VAProfile profile, std::initializer_list<VAEntrypoint> wanted) {
@@ -131,8 +136,9 @@ bool card_low_power_encoder(const std::string& card, const std::string& codec, b
 void card_encoder_options(AVCodecContext* encoder) {
   AVBufferRef* device = card_encode_device();
   if (!device || !encoder->codec) return;
+  const bool deep_hevc = encoder->profile == AV_PROFILE_HEVC_MAIN_10 || encoder->sw_pix_fmt == AV_PIX_FMT_P010;
   const VAProfile profile = encoder->codec->id == AV_CODEC_ID_AV1    ? VAProfileAV1Profile0
-                            : encoder->codec->id == AV_CODEC_ID_HEVC ? VAProfileHEVCMain
+                            : encoder->codec->id == AV_CODEC_ID_HEVC ? (deep_hevc ? VAProfileHEVCMain10 : VAProfileHEVCMain)
                                                                      : VAProfileH264High;
   if (!has_entry(device, profile, {VAEntrypointEncSlice}) && has_entry(device, profile, {VAEntrypointEncSliceLP})) {
     av_opt_set_int(encoder->priv_data, "low_power", 1, 0);

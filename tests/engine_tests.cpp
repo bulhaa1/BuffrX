@@ -94,6 +94,7 @@ static std::string source_root() {
 #include "../src/platform/linux/wayland_windows.h"
 #include "../src/platform/linux/game_layer.h"
 #include "../src/platform/linux/displays_math.h"
+#include "../src/platform/linux/platform_math.h"
 #include "../src/platform/linux/processes_math.h"
 #include "../src/platform/linux/gamescope.h"
 #include "../src/platform/linux/pad_events.h"
@@ -5226,6 +5227,68 @@ static void test_linux_displays_math() {
         "quoted Windows path in Wine argv[0] strips quotes cleanly");
   check(bx::wine_exe_from_cmdline(raw_cmdline("/usr/bin/firefox\0--new-tab\0https://example.com/setup.exe\0")).empty(),
         "native Linux program with .exe URL argument is not misidentified as Wine");
+}
+
+static void test_linux_platform_hardening() {
+  std::printf("linux platform hardening\n");
+  check(bx::is_ac_power_supply_type("Mains") && bx::is_ac_power_supply_type("USB") &&
+            bx::is_ac_power_supply_type("USB_PD") && bx::is_ac_power_supply_type("USB_PD_DRP") &&
+            bx::is_ac_power_supply_type("USB_DCP") && bx::is_ac_power_supply_type("USB_C"),
+        "mains and USB/USB-C PD chargers count as AC power");
+  check(!bx::is_ac_power_supply_type("Battery") && !bx::is_ac_power_supply_type("UPS") && !bx::is_ac_power_supply_type(""),
+        "batteries and empty supply types do not count as AC power");
+
+  check(bx::parse_kv_line_value("PRETTY_NAME=\"Arch Linux\"", "PRETTY_NAME=") == "Arch Linux",
+        "os-release quoted value strips surrounding quotes");
+  check(bx::parse_kv_line_value("ID_LIKE=\"\"", "ID_LIKE=").empty(),
+        "empty quoted os-release value returns empty without underflow");
+  check(bx::parse_kv_line_value("ID_LIKE=\"   \"\r", "ID_LIKE=").empty(),
+        "whitespace-only quoted os-release value with CRLF returns empty without underflow");
+  check(bx::parse_kv_line_value("model name\t: Intel Core i7\r", "model name") == "Intel Core i7",
+        "cpuinfo model name trims separator, tabs and CR");
+  check(bx::parse_kv_line_value("OTHER=fedora", "ID=").empty(),
+        "mismatched key returns empty");
+
+  check(!bx::vaapi_rate_firmware_ok("i915", 0) && bx::vaapi_rate_firmware_ok("i915", 1) && bx::vaapi_rate_firmware_ok("i915", 2),
+        "i915 requires HuC status >= 1");
+  check(bx::vaapi_rate_firmware_ok("xe", 0) && bx::vaapi_rate_firmware_ok("amdgpu", 0),
+        "Intel xe and AMD amdgpu do not fail i915 HuC checks");
+  check(!bx::vaapi_rate_firmware_ok("", 1) && !bx::vaapi_rate_firmware_ok(nullptr, 1),
+        "empty or null DRM driver fails firmware check");
+
+  check(bx::upload_progress_share(100, 100, 0) == 1.0, "0-byte upload reports 1.0 without dividing by zero");
+  check(bx::upload_progress_share(50, 100, 200) == 0.0, "header-only progress clamps to 0.0");
+  check(std::fabs(bx::upload_progress_share(150, 100, 200) - 0.25) < 1e-9, "mid-upload progress reports exact fraction");
+  check(bx::upload_progress_share(500, 100, 200) == 1.0, "tail progress clamps to 1.0");
+
+#ifndef _WIN32
+  // Exercise RingFile fallback on /tmp (tmpfs rejects O_DIRECT with EINVAL on Linux).
+  {
+    const std::string dir = "/tmp/buffrx-ring-tmpfs-test-" + std::to_string(bx::process_id());
+    bx::fs::make_dirs(dir);
+    bx::RingFile ring;
+    std::string err;
+    const bool opened = ring.open(dir + "/replay.ring", bx::kSpillBlockBytes, err);
+    check(opened, "RingFile opens on /tmp even when O_DIRECT is rejected");
+    if (opened) {
+      uint8_t* src = bx::alloc_aligned_block();
+      uint8_t* dst = bx::alloc_aligned_block();
+      check(src != nullptr && dst != nullptr, "aligned spill blocks allocate");
+      if (src && dst) {
+        std::memset(src, 0x5A, static_cast<size_t>(bx::kSpillBlockBytes));
+        std::memset(dst, 0x00, static_cast<size_t>(bx::kSpillBlockBytes));
+        check(ring.write_block(0, src), "RingFile writes a full block on tmpfs");
+        check(ring.read_block(0, dst), "RingFile reads the block back on tmpfs");
+        check(std::memcmp(src, dst, static_cast<size_t>(bx::kSpillBlockBytes)) == 0,
+              "RingFile tmpfs round-trip bytes match");
+      }
+      bx::free_aligned_block(src);
+      bx::free_aligned_block(dst);
+      ring.close();
+    }
+    bx::fs::remove_dir(dir);
+  }
+#endif
 }
 
 void test_wayland_windows() {
@@ -18856,6 +18919,7 @@ test_card_title();
 #endif
   test_gpu_plan();
   test_linux_displays_math();
+  test_linux_platform_hardening();
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -20,6 +20,7 @@
 #include "../../engine/link_math.h"
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
+#include "platform_math.h"
 
 namespace bx {
 namespace {
@@ -122,6 +123,7 @@ bool acquire_single_instance() {
   if (g_instance_lock >= 0) return true;
   const char* runtime = std::getenv("XDG_RUNTIME_DIR");
   const std::string folder = runtime && *runtime ? runtime : account_folder();
+  if (folder.empty()) return true;  // no home or runtime folder: never touch /buffrx.lock
   if (!runtime || !*runtime) fs::make_dirs(folder);
   const int file = ::open((folder + "/buffrx.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (file < 0) return true;  // no place for a lock: starting is better than refusing forever
@@ -165,7 +167,7 @@ bool on_battery_power() {
     const std::string type = first_line(supply + "type");
     // A mouse or a headset reports a battery too: only the machine's own counts.
     if (type == "Battery" && first_line(supply + "scope") != "Device" && first_line(supply + "status") == "Discharging") battery = true;
-    if ((type == "Mains" || type == "USB") && first_line(supply + "online") == "1") mains = true;
+    if (is_ac_power_supply_type(type) && first_line(supply + "online") == "1") mains = true;
   }
   return battery && !mains;
 }

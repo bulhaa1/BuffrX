@@ -103,18 +103,18 @@ fn answer(root: &Path, secret: &str, head: &str, out: &mut impl Write) -> std::i
         Err(status) => return refuse(out, status),
     };
     let size = file.metadata()?.len();
-    let (start, end) = match range.as_deref().and_then(|value| media::wanted_range(value, size)) {
+    let (start, end, partial) = match range.as_deref().and_then(|value| media::wanted_range(value, size)) {
         Some((start, _)) if start >= size => {
             return write!(out, "HTTP/1.1 416 \r\nContent-Range: bytes */{size}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n");
         }
-        Some((start, end)) => (start, end.max(start).min(size - 1)),
-        None => (0, size.saturating_sub(1)),
+        Some((start, end)) => (start, end.max(start).min(size - 1), true),
+        None => (0, size.saturating_sub(1), false),
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
     write!(out, "HTTP/1.1 {} \r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n\
                  Access-Control-Expose-Headers: Content-Range, Content-Length\r\nContent-Length: {length}\r\n",
-           if range.is_some() { 206 } else { 200 }, media::content_type(&path))?;
-    if range.is_some() {
+           if partial { 206 } else { 200 }, media::content_type(&path))?;
+    if partial {
         write!(out, "Content-Range: bytes {start}-{end}/{size}\r\n")?;
     }
     out.write_all(b"\r\n")?;
@@ -165,6 +165,8 @@ mod tests {
         assert_eq!(body, (10..20u8).collect::<Vec<_>>());
         assert_eq!(ask(&base, &named, "range: bytes=250-\r\n").1.len(), 6);
         assert!(ask(&base, &named, "Range: bytes=256-\r\n").0.starts_with("HTTP/1.1 416"));
+        let (head, body) = ask(&base, &named, "Range: bytes=bogus\r\n");
+        assert!(head.starts_with("HTTP/1.1 200") && !head.contains("Content-Range:") && body.len() == 256, "{head}");
         assert_eq!(ask(&base, &format!("{named}?piece=200"), "").1.len(), 56);
         assert!(ask(&base, &format!("{secret}%2Fetc%2Fpasswd"), "").0.starts_with("HTTP/1.1 403"));
         assert!(ask(&base, &named.replacen(&secret, "/0123456789abcdef0123456789abcdef/", 1), "").0.starts_with("HTTP/1.1 404"));

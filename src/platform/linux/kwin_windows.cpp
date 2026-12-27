@@ -27,6 +27,7 @@ function say() {
   for (const w of list()) {
     if (!w.normalWindow) continue;
     const g = w.frameGeometry;
+    if (!g) continue;
     windows.push({
       id: String(w.internalId), pid: w.pid, title: w.caption, app: String(w.resourceClass), x11: String(w).indexOf("X11") >= 0,
       fullscreen: w.fullScreen, minimized: w.minimized, front: w === active, output: w.output ? w.output.name : "",
@@ -36,18 +37,20 @@ function say() {
   callDBus("%1", "/app/buffrx/Windows", "app.buffrx.Windows", "Say", JSON.stringify(windows));
 }
 function watch(w) {
-  if (!w.normalWindow) return;
+  if (!w.normalWindow || !w.frameGeometry) return;
   let width = w.frameGeometry.width, height = w.frameGeometry.height;
-  w.fullScreenChanged.connect(say);
-  w.minimizedChanged.connect(say);
-  w.captionChanged.connect(function () { if (w === front()) say(); });
-  w.frameGeometryChanged.connect(function () {
-    const g = w.frameGeometry;
-    if (w.move || w.resize || (g.width === width && g.height === height)) return;
-    width = g.width;
-    height = g.height;
-    say();
-  });
+  if (w.fullScreenChanged) w.fullScreenChanged.connect(say);
+  if (w.minimizedChanged) w.minimizedChanged.connect(say);
+  if (w.captionChanged) w.captionChanged.connect(function () { if (w === front()) say(); });
+  if (w.frameGeometryChanged) {
+    w.frameGeometryChanged.connect(function () {
+      const g = w.frameGeometry;
+      if (!g || w.move || w.resize || (g.width === width && g.height === height)) return;
+      width = g.width;
+      height = g.height;
+      say();
+    });
+  }
 }
 list().forEach(watch);
 if (workspace.windowList) {
@@ -117,9 +120,10 @@ std::string script_file() {
 
 void on_kwin(GDBusConnection* bus, const gchar*, const gchar*, gpointer) {
   const std::string file = script_file();
-  if (file.empty()) return;
+  const char* unique = bus ? g_dbus_connection_get_unique_name(bus) : nullptr;
+  if (file.empty() || !unique || !*unique) return;
   std::string script = kScript;
-  script.replace(script.find("%1"), 2, g_dbus_connection_get_unique_name(bus));
+  script.replace(script.find("%1"), 2, unique);
   if (!write_file_atomic(file, script)) return;
   unload(bus);  // one that a crash left behind tells a name that is gone
   g_dbus_connection_call(bus, kKwin, "/Scripting", "org.kde.kwin.Scripting", "loadScript", g_variant_new("(ss)", file.c_str(), kScriptName),

@@ -603,8 +603,22 @@ fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        std::fs::hard_link(from, to)?;
-        std::fs::remove_file(from)
+        match std::fs::hard_link(from, to) {
+            Ok(()) => std::fs::remove_file(from),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EPERM) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EXDEV)
+                ) =>
+            {
+                // exFAT, FAT32, SMB/CIFS and some FUSE mounts reject hard links: fall back to rename when target is free.
+                if to.exists() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "target already exists"));
+                }
+                std::fs::rename(from, to)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

@@ -53,10 +53,10 @@ Requires: libwebkit2gtk-4.1.so.0()(64bit)
 Requires: (gstreamer1-plugins-base or gstreamer-plugins-base)
 Requires: (gstreamer1-plugins-good or gstreamer-plugins-good)
 Requires: (gstreamer1-plugins-bad-free or gstreamer-plugins-bad)
-Requires: (gstreamer1-plugin-libav or gstreamer-plugins-libav)
 Requires: (mesa-dri-drivers or Mesa-dri)
 Recommends: pipewire
 Recommends: xdg-desktop-portal
+Recommends: (gstreamer1-plugin-libav or gstreamer-plugins-libav)
 Recommends: (gstreamer1-plugin-openh264 or gstreamer-plugin-openh264)
 
 %description

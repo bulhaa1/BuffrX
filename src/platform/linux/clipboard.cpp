@@ -147,7 +147,9 @@ class WaylandClipboard {
     auto* source = static_cast<wl_proxy*>(target);
     auto& self = *static_cast<WaylandClipboard*>(wl_proxy_get_user_data(source));
     if (event == 0) {
-      write_to(arguments[1].h, self.offers_[source], arguments[0].s);
+      const auto found = self.offers_.find(source);
+      if (found != self.offers_.end() && found->second) write_to(arguments[1].h, found->second, arguments[0].s);
+      else close(arguments[1].h);
     } else {  // somebody else copied
       self.offers_.erase(source);
       wl_proxy_marshal_flags(source, 1, nullptr, 1, WL_MARSHAL_FLAG_DESTROY);
@@ -215,8 +217,18 @@ class X11Clipboard {
     Offer offer;
     const std::string* bytes;
     size_t at = 0;
+    uint64_t touched_ms = 0;
   };
   static constexpr size_t kPiece = 192 * 1024;
+  static constexpr uint64_t kTransferTimeoutMs = 60000;
+  static constexpr size_t kMaxTransfers = 8;
+
+  void prune_transfers(uint64_t now) {
+    transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(),
+                                    [now](const Transfer& transfer) { return now >= transfer.touched_ms && now - transfer.touched_ms > kTransferTimeoutMs; }),
+                     transfers_.end());
+    while (transfers_.size() >= kMaxTransfers) transfers_.erase(transfers_.begin());
+  }
 
   xcb_atom_t atom(const char* name) {
     xcb_intern_atom_reply_t* reply = xcb_intern_atom_reply(connection_, xcb_intern_atom(connection_, 0, static_cast<uint16_t>(std::strlen(name)), name), nullptr);
@@ -240,13 +252,17 @@ class X11Clipboard {
       xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, asked.requestor, done.property, XCB_ATOM_ATOM, 32, static_cast<uint32_t>(all.size()), all.data());
     } else if (offer_ && type != types_.end()) {
       const std::string* bytes = offer_->find(type->second);
-      if (bytes->size() <= kPiece) {
+      if (!bytes) {
+        done.property = XCB_ATOM_NONE;
+      } else if (bytes->size() <= kPiece) {
         xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, asked.requestor, done.property, asked.target, 8, static_cast<uint32_t>(bytes->size()), bytes->data());
       } else {
+        const uint64_t now = uptime_ms();
+        prune_transfers(now);
         const uint32_t watch = XCB_EVENT_MASK_PROPERTY_CHANGE, size = static_cast<uint32_t>(bytes->size());
         xcb_change_window_attributes(connection_, asked.requestor, XCB_CW_EVENT_MASK, &watch);
         xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, asked.requestor, done.property, incr_, 32, 1, &size);
-        transfers_.push_back(Transfer{asked.requestor, done.property, asked.target, offer_, bytes});
+        transfers_.push_back(Transfer{asked.requestor, done.property, asked.target, offer_, bytes, 0, now});
       }
     } else {
       done.property = XCB_ATOM_NONE;  // not in that form
@@ -265,6 +281,7 @@ class X11Clipboard {
       xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, transfer.to, transfer.property, transfer.type, 8, static_cast<uint32_t>(length),
                           transfer.bytes->data() + transfer.at);
       transfer.at += length;
+      transfer.touched_ms = uptime_ms();
       if (length == 0) transfers_.erase(transfers_.begin() + static_cast<ptrdiff_t>(i));
       return;
     }

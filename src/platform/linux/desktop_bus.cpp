@@ -114,7 +114,12 @@ GVariant* portal_ask(const char* interface, const char* method, const std::funct
   static std::atomic<unsigned> asked{0};
   const std::string token = "buffrx" + std::to_string(process_id()) + "_" + std::to_string(++asked);
   // The answer comes to an object whose name is known before the question is asked, so it cannot arrive unheard.
-  std::string sender = g_dbus_connection_get_unique_name(bus) + 1;
+  const char* unique = g_dbus_connection_get_unique_name(bus);
+  if (!unique || !*unique) {
+    error = "this session's D-Bus connection closed";
+    return nullptr;
+  }
+  std::string sender = unique[0] == ':' ? unique + 1 : unique;
   std::replace(sender.begin(), sender.end(), '.', '_');
   const std::string request = "/org/freedesktop/portal/desktop/request/" + sender + "/" + token;
 

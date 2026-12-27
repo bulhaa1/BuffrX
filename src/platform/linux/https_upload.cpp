@@ -1,4 +1,5 @@
 #include "../../engine/https_upload.h"
+#include "platform_math.h"
 
 #include <curl/curl.h>
 
@@ -42,7 +43,7 @@ struct Upload {
       std::memcpy(out, tail->data() + at, part);
     }
     sent += static_cast<int64_t>(part);
-    const double share = static_cast<double>(std::clamp<int64_t>(sent - head_size, 0, size)) / static_cast<double>(size);
+    const double share = upload_progress_share(sent, head_size, size);
     if (*progress && share > reported && (share >= 1.0 || share - reported >= 0.01)) {
       reported = share;
       (*progress)(share);

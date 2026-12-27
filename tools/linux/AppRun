@@ -11,7 +11,8 @@ if [ -n "$APPIMAGE" ] && [ -f "$APPIMAGE" ]; then
   fi
   if [ -x "$own/bin/buffrx-engine" ]; then
     for old in "$all"/*; do
-      [ "$old" = "$own" ] || ls -l /proc/[0-9]*/exe 2>/dev/null | grep -qF "$old/" || rm -rf "$old"
+      case "$old" in "$own"|"$all"/new.*) continue ;; esac
+      ls -l /proc/[0-9]*/exe 2>/dev/null | grep -qF "$old/" || rm -rf "$old"
     done
     export APPDIR="$own"
     exec "$own/bin/buffrx-engine" "$@"

@@ -1030,7 +1030,7 @@ void UiHost::handle(SDL_Event& event) {
         // The state the event carries includes a modifier that is this key itself, going down or already up.
         const SDL_Keymod held = event.key.mod;
         keys_.push_back(Key{(held & SDL_KMOD_CTRL) != 0, (held & SDL_KMOD_ALT) != 0, (held & SDL_KMOD_SHIFT) != 0, (held & SDL_KMOD_GUI) != 0,
-                            key_of_sdl(event.key.key), event.key.down});
+                            key_of_sdl(event.key.key, event.key.scancode), event.key.down});
       }
       break;
     case SDL_EVENT_TEXT_INPUT:

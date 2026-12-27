@@ -187,6 +187,8 @@ depend = jansson
 depend = libxkbcommon
 optdepend = xdg-desktop-portal: screen capture on Wayland
 optdepend = pipewire-pulse: audio from PipeWire
+optdepend = lib32-vulkan-icd-loader: 32-bit Vulkan game capture
+optdepend = lib32-libglvnd: 32-bit OpenGL game capture
 provides = buffrx
 conflict = buffrx
 EOF
@@ -225,6 +227,8 @@ pkgbase = buffrx-bin
 	depends = libxkbcommon
 	optdepends = xdg-desktop-portal: screen capture on Wayland
 	optdepends = pipewire-pulse: audio from PipeWire
+	optdepends = lib32-vulkan-icd-loader: 32-bit Vulkan game capture
+	optdepends = lib32-libglvnd: 32-bit OpenGL game capture
 	provides = buffrx
 	conflicts = buffrx
 	options = !strip

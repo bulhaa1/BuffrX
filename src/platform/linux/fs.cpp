@@ -349,24 +349,47 @@ std::string volume_top(const std::string& path, dev_t device) {
 
 }  // namespace
 
-// The freedesktop.org Trash specification: a file goes to the trash of its own volume, so this is always a rename.
+// The freedesktop.org Trash specification: prefer the volume's own trash (a rename), checking a sticky shared $top/.Trash/$uid
+// and $top/.Trash-$uid, and fall back to $XDG_DATA_HOME/Trash across mounts/Btrfs subvolumes when the mount root is not writable.
 bool trash_file(const std::string& path) {
   const std::string full = full_path(path);
   struct stat file;
   if (full.empty() || ::lstat(full.c_str(), &file) != 0) return false;
   const std::string base = xdg_dir("XDG_DATA_HOME", "/.local/share");
+  const std::string home_trash = base.empty() ? std::string() : base + "/Trash";
+  const auto ready_trash = [](const std::string& dir) {
+    return !dir.empty() && own_dir(dir) && own_dir(dir + "/files") && own_dir(dir + "/info");
+  };
   std::string trash;
   std::string noted = full;
+  Move move_mode = Move::keep;
   struct stat home;
-  if (!base.empty() && make_dirs(base) && ::stat(base.c_str(), &home) == 0 && home.st_dev == file.st_dev) {
-    trash = base + "/Trash";
+  const bool home_ready = !base.empty() && make_dirs(base) && ::stat(base.c_str(), &home) == 0;
+  if (home_ready && home.st_dev == file.st_dev) {
+    if (ready_trash(home_trash)) trash = home_trash;
   } else {
     const std::string top = volume_top(full, file.st_dev);
-    trash = (top == "/" ? "" : top) + "/.Trash-" + std::to_string(::getuid());
-    noted = full.substr(top == "/" ? 1 : top.size() + 1);  // relative to the volume, which may be mounted elsewhere next time
+    const std::string prefix = top == "/" ? std::string() : top;
+    const std::string uid = std::to_string(::getuid());
+    const std::string relative = full.substr(top == "/" ? 1 : top.size() + 1);  // relative to the volume, which may be mounted elsewhere
+    struct stat shared{};
+    const std::string shared_root = prefix + "/.Trash";
+    if (::lstat(shared_root.c_str(), &shared) == 0 && S_ISDIR(shared.st_mode) && (shared.st_mode & S_ISVTX) != 0 &&
+        ready_trash(shared_root + "/" + uid)) {
+      trash = shared_root + "/" + uid;
+      noted = relative;
+    } else if (ready_trash(prefix + "/.Trash-" + uid)) {
+      trash = prefix + "/.Trash-" + uid;
+      noted = relative;
+    } else if (home_ready && ready_trash(home_trash)) {
+      // Root-owned mounts (/mnt/games) and separate Btrfs subvolumes often deny mkdir at $top: copy into the home trash.
+      trash = home_trash;
+      noted = full;
+      move_mode = Move::anywhere;
+    }
   }
-  if (!own_dir(trash) || !own_dir(trash + "/files") || !own_dir(trash + "/info")) {
-    BX_LOG_WARN("could not move a file to the Trash: %s (no trash folder at %s, error %lu)", path.c_str(), trash.c_str(), last_error());
+  if (trash.empty()) {
+    BX_LOG_WARN("could not move a file to the Trash: %s (no writable trash folder, error %lu)", path.c_str(), last_error());
     return false;
   }
   const std::string name = full.substr(full.find_last_of('/') + 1);
@@ -386,7 +409,7 @@ bool trash_file(const std::string& path) {
     if (info_file < 0) break;
     const bool written = ::write(info_file, note.data(), note.size()) == static_cast<ssize_t>(note.size());
     ::close(info_file);
-    if (written && move_file(full, trash + "/files/" + kept, Move::keep)) return true;
+    if (written && move_file(full, trash + "/files/" + kept, move_mode)) return true;
     const unsigned long error = last_error();
     ::unlink(info_path.c_str());
     if (written && error_is_exists(error)) continue;

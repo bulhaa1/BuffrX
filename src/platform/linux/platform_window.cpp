@@ -74,6 +74,23 @@ std::string session_path(GDBusConnection* bus) {
     path = found ? found : "";
     g_variant_unref(answer);
   }
+  if (path.empty()) {
+    // Under systemd user services, greetd, or Game Mode the process has no session of its own: ask logind for the user's graphical Display.
+    GVariant* display = g_dbus_connection_call_sync(bus, kLogin, "/org/freedesktop/login1/user/self", "org.freedesktop.DBus.Properties", "Get",
+                                                    g_variant_new("(ss)", "org.freedesktop.login1.User", "Display"), G_VARIANT_TYPE("(v)"),
+                                                    G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
+    if (display) {
+      GVariant* inner = nullptr;
+      g_variant_get(display, "(v)", &inner);
+      if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE("(so)"))) {
+        const gchar *sid = nullptr, *found = nullptr;
+        g_variant_get(inner, "(&s&o)", &sid, &found);
+        if (found && *found && std::strcmp(found, "/") != 0) path = found;
+      }
+      if (inner) g_variant_unref(inner);
+      g_variant_unref(display);
+    }
+  }
   return path;
 }
 

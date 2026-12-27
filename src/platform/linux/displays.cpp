@@ -61,7 +61,7 @@ struct Outputs {
   std::vector<wl_output*> bound;
 };
 void global_added(void* data, wl_registry* registry, uint32_t id, const char* interface, uint32_t version) {
-  if (std::strcmp(interface, wl_output_interface.name) != 0 || version < WL_OUTPUT_SCALE_SINCE_VERSION) return;
+  if (std::strcmp(interface, wl_output_interface.name) != 0 || version < 1) return;
   auto& outputs = *static_cast<Outputs*>(data);
   auto* output = static_cast<wl_output*>(wl_registry_bind(registry, id, &wl_output_interface, std::min(version, 4u)));
   outputs.list.push_back(std::make_unique<Output>());

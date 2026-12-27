@@ -76,9 +76,9 @@ tar -xf BuffrX-*-linux-x86_64.tar.zst
 
 - **Wayland screen picker:** Wayland desktops ask you once what to record and remember your choice.
 - **Hotkeys on Sway, wlroots desktops, and COSMIC:** Their portals do not expose global shortcuts.
-  Bind keys in your desktop's settings to `buffrx --save`, `buffrx --quick-clip`,
+  Bind keys in your desktop's settings to `buffrx --save`, `buffrx --quick`,
   `buffrx --screenshot`, `buffrx --record`, `buffrx --timeline`, `buffrx --marker`, or
-  `buffrx --show`. Hyprland, KDE Plasma, GNOME, and X11 desktops bind hotkeys automatically.
+  `buffrx --panel` (and `buffrx --quit` to exit). Hyprland, KDE Plasma, GNOME, and X11 desktops bind hotkeys automatically.
 - **GNOME tray icon:** Stock GNOME requires the AppIndicator extension to show tray icons. You can
   always open BuffrX with its panel hotkey (`Alt+X`) or from your app launcher.
 - **Game capture layer (opt-in):** Enable **Game layer** in Settings to record a Vulkan or OpenGL

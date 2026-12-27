@@ -1,0 +1,40 @@
+// Pure Linux platform helpers, shared with unit tests so edge cases are verified on every build.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+namespace bx {
+
+// Mains and USB/USB-C PD chargers (Steam Deck, modern laptops) count as AC power; batteries and UPS do not.
+inline bool is_ac_power_supply_type(const std::string& type) {
+  return type == "Mains" || type == "USB" || type.rfind("USB_", 0) == 0;
+}
+
+// Extracts the trimmed, unquoted value from a line matching `key` (such as /etc/os-release or /proc/cpuinfo).
+inline std::string parse_kv_line_value(const std::string& line, const std::string& key) {
+  if (line.compare(0, key.size(), key) != 0) return std::string();
+  const size_t from = line.find_first_not_of("\"\t :\r", key.size());
+  if (from == std::string::npos) return std::string();
+  const size_t to = line.find_last_not_of("\"\t \r");
+  if (to == std::string::npos || to < from) return std::string();
+  return line.substr(from, to - from + 1);
+}
+
+// Intel's i915 driver exposes HuC firmware status through I915_PARAM_HUC_STATUS (>= 1 means loaded); newer drivers
+// (xe, amdgpu, etc.) do not use that ioctl and do not fail rate-control firmware checks for lacking i915.
+inline bool vaapi_rate_firmware_ok(const char* drm_driver, int huc_status) {
+  if (!drm_driver || !*drm_driver) return false;
+  if (std::strcmp(drm_driver, "i915") == 0) return huc_status >= 1;
+  return true;
+}
+
+// Progress fraction [0, 1] of an HTTP multipart upload; 0-byte files report 1.0 instead of dividing by zero.
+inline double upload_progress_share(int64_t sent, int64_t head_size, int64_t file_size) {
+  if (file_size <= 0) return 1.0;
+  return static_cast<double>(std::clamp<int64_t>(sent - head_size, 0, file_size)) / static_cast<double>(file_size);
+}
+
+}  // namespace bx

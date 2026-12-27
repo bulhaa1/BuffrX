@@ -20,10 +20,13 @@ guint g_closing = 0;  // the window thread's timer that takes it away
 // A desktop leaves a "critical" card up until someone clicks it away, so BuffrX takes its own card back.
 gboolean on_time_up(gpointer) {
   g_closing = 0;
-  if (GDBusConnection* bus = session_bus())
-    g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
-                           "CloseNotification", g_variant_new("(u)", g_shown.exchange(0)), nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
-                           nullptr, nullptr);
+  const uint32_t id = g_shown.exchange(0);
+  if (id != 0) {
+    if (GDBusConnection* bus = session_bus()) {
+      g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                             "CloseNotification", g_variant_new("(u)", id), nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr, nullptr);
+    }
+  }
   return G_SOURCE_REMOVE;
 }
 
@@ -61,7 +64,13 @@ bool Toast::create(std::function<void()> on_click, const std::string&) {
 }
 
 void Toast::destroy() {
-  if (subscription_) g_dbus_connection_signal_unsubscribe(session_bus(), subscription_);
+  if (g_closing) {
+    g_source_remove(g_closing);
+    g_closing = 0;
+  }
+  if (subscription_) {
+    if (GDBusConnection* bus = session_bus()) g_dbus_connection_signal_unsubscribe(bus, subscription_);
+  }
   subscription_ = 0;
 }
 

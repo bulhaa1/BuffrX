@@ -8,6 +8,7 @@
 #include <fstream>
 
 #include "../../shared/fs.h"
+#include "platform_math.h"
 #include "pulse.h"
 
 namespace bx {
@@ -19,10 +20,7 @@ std::string first_value(const char* path, const std::string& key) {
   std::string line;
   while (std::getline(in, line)) {
     if (line.compare(0, key.size(), key) != 0) continue;
-    size_t from = line.find_first_not_of("\"\t :", key.size());
-    if (from == std::string::npos) return std::string();
-    size_t to = line.find_last_not_of("\" ");
-    return line.substr(from, to - from + 1);
+    return parse_kv_line_value(line, key);
   }
   return std::string();
 }
