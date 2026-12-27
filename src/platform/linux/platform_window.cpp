@@ -166,6 +166,18 @@ void ask_hyprland_for_lock() {
 
 void PlatformWindow::retry_pending() {
   ask_hyprland_for_lock();
+  // The keys the desktop kept for BuffrX went with it.
+  static int returns = 0;
+  static uint32_t returned_at = 0;
+  if (const int now = desktop_returns(); now > returns) {
+    returns = now;
+    returned_at = tick_ms() | 1;
+  }
+  if (returned_at && tick_ms() - returned_at > 4000) {
+    returned_at = 0;
+    on_window_thread([this] { g_keys.reset(); });
+    apply_hotkeys(hotkeys());
+  }
   if (!suspended_ && std::strcmp(g_keys ? g_keys->name() : "", "X11") == 0) {
     const std::vector<HotkeyBinding> bindings = hotkeys();
     if (std::any_of(bindings.begin(), bindings.end(), [](const HotkeyBinding& b) { return b.valid && !b.registered; })) g_keys->take(bindings);

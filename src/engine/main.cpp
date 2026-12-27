@@ -50,6 +50,7 @@
 #include "hook_files.h"
 #include "commands.h"
 #include "compat_selftest.h"
+#include "displays.h"
 #include "clean_restart.h"
 #include "library.h"
 #include "lock_watch.h"
@@ -1398,6 +1399,17 @@ int main(int argc, char** argv) {
         BX_LOG_WARN("the auto dynamic range rebuild did not happen: %s", action_error.c_str());
         action_error.clear();
       }
+    } else if (action == "capture_again") {
+      BX_LOG_NOTE("the desktop came back: the screen is captured again");
+      if (!host.capture_again(action_error)) {
+        BX_LOG_WARN("the capture did not come back: %s", action_error.c_str());
+        action_error.clear();
+      }
+    } else if (action == "sharing_ended") {
+      if (host.buffer_wanted()) protocol.toggle_buffer(action_error);
+      action_error.clear();
+      host.drop_idle_capture();
+      notify(ToastKind::warning, "Screen sharing ended", "Turn the buffer on to record again", ToastChime::alert);
     } else if (action == "resume") {
       // The machine slept and woke. A sleep takes the graphics device and the encoder sessions with it, and nothing
       // reports that as a fault: the ring would sit there looking alive with a frozen picture. Nothing capturing means
@@ -2016,6 +2028,8 @@ int main(int argc, char** argv) {
       guarded("the engine tick", [&] {
         host.tick();
         // Both stay due until the worker has run them: a few slots at most, so a save key is never crowded out.
+        if (const PickedScreens screens = picked_screens_now(); screens != PickedScreens::fine)
+          queue_action(screens == PickedScreens::lost ? "capture_again" : "sharing_ended");
         if (host.mic_recovery_due()) actions.push_if_below(QueuedAction{"recover_mic"}, 4);
         if (host.device_reset_recovery_due()) actions.push_if_below(QueuedAction{"recover_capture_device"}, 5);
         if (host.take_device_probe_due() && !actions.push(QueuedAction{"probe_capture_device"}))

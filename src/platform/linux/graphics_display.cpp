@@ -4,18 +4,23 @@
 #include <obs-nix-platform.h>
 #include <wayland-client-core.h>
 
+#include <poll.h>
 #include <signal.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 
+#include "../../shared/log.h"
 #include "gamescope.h"
 
 namespace bx {
 
 namespace {
 const char* g_kind = "";
+wl_display* g_first = nullptr;    // libobs's
+wl_display* g_watched = nullptr;  // the one that tells whether the desktop is there
 }
 
 void end_with_x11(void* display) {
@@ -49,6 +54,7 @@ bool open_graphics_display(std::string& error) {
   if (wl_display* wayland = wl_display_connect(nullptr)) {
     obs_set_nix_platform(OBS_NIX_PLATFORM_WAYLAND);
     obs_set_nix_platform_display(wayland);
+    g_first = g_watched = wayland;
     g_kind = "wayland";
     return true;
   }
@@ -65,5 +71,22 @@ bool open_graphics_display(std::string& error) {
 }
 
 const char* graphics_display_kind() { return g_kind; }
+
+int desktop_returns() {
+  static std::mutex mutex;
+  static int returns = 0;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (g_watched) {
+    pollfd line{wl_display_get_fd(g_watched), 0, 0};
+    if (poll(&line, 1, 0) <= 0 || !(line.revents & (POLLHUP | POLLERR))) return returns;
+    BX_LOG_WARN("the desktop went away");
+    // libobs keeps using the first connection; it draws without the desktop's help.
+    if (g_watched != g_first) wl_display_disconnect(g_watched);
+    g_watched = nullptr;
+  }
+  if (!g_first) return returns;
+  g_watched = wl_display_connect(nullptr);
+  return g_watched ? ++returns : -1;
+}
 
 }  // namespace bx

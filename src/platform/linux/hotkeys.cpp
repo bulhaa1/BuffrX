@@ -204,10 +204,13 @@ class PortalKeys final : public GlobalKeys {
   PortalKeys(GDBusConnection* bus, Pressed pressed, Settled settled) : bus_(bus), pressed_(std::move(pressed)), settled_(std::move(settled)) {
     heard_ = g_dbus_connection_signal_subscribe(bus_, kPortal, kShortcuts, "Activated", kPortalPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, on_activated,
                                                 this, nullptr);
+    watch_ = g_bus_watch_name_on_connection(bus_, kPortal, G_BUS_NAME_WATCHER_FLAGS_NONE, on_portal, on_portal_gone, this, nullptr);
     if (HyprlandKeys::here()) hyprland_ = std::make_unique<HyprlandKeys>();
   }
   ~PortalKeys() override {
     g_dbus_connection_signal_unsubscribe(bus_, heard_);
+    g_bus_unwatch_name(watch_);
+    if (again_) g_source_remove(again_);
     end_session();
     *alive_ = false;
   }
@@ -260,6 +263,26 @@ class PortalKeys final : public GlobalKeys {
     g_variant_get_child(parameters, 0, "&o", &session);
     g_variant_get_child(parameters, 1, "&s", &id);
     if (self.held_ && session && id && self.session_ == session) self.pressed_(id);
+  }
+
+  // A portal that ended took the hotkeys along. They are asked for once it knows BuffrX again (desktop_bus.cpp).
+  static void on_portal_gone(GDBusConnection*, const gchar*, gpointer data) {
+    auto& self = *static_cast<PortalKeys*>(data);
+    self.lost_ = !self.session_.empty();
+    self.session_.clear();
+  }
+  static void on_portal(GDBusConnection*, const gchar*, const gchar*, gpointer data) {
+    auto& self = *static_cast<PortalKeys*>(data);
+    if (!std::exchange(self.lost_, false)) return;
+    self.again_ = g_timeout_add(2000, [](gpointer keys) -> gboolean {
+      auto& gone = *static_cast<PortalKeys*>(keys);
+      gone.again_ = 0;
+      const bool held = gone.held_;
+      if (gone.asking_) return G_SOURCE_REMOVE;
+      gone.take(std::exchange(gone.asked_, {}));
+      gone.held_ = held;
+      return G_SOURCE_REMOVE;
+    }, &self);
   }
 
   static gboolean on_answer(gpointer data) {
@@ -355,11 +378,11 @@ class PortalKeys final : public GlobalKeys {
   GDBusConnection* bus_;
   Pressed pressed_;
   Settled settled_;
-  guint heard_ = 0;
+  guint heard_ = 0, watch_ = 0, again_ = 0;
   std::string session_;
   std::vector<HotkeyBinding> asked_, next_;
   std::unique_ptr<HyprlandKeys> hyprland_;
-  bool held_ = true, asking_ = false;
+  bool held_ = true, asking_ = false, lost_ = false;
   const std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 

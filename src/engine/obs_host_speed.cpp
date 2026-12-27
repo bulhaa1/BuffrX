@@ -32,8 +32,6 @@ bool ObsHost::run_speed_check(bx::SpeedCheckOutcome& outcome, std::string& error
     error = "no video encoder or controller levels for the speed check";
     return false;
   }
-  const std::string marker_path = data_root_ + fs::kSep + "speed_check.json";
-  const std::string marker_key = bx::speed_check_key(config_, gpu_identity_);
   std::vector<bx::SpeedCheckSample> samples;
   for (size_t i = 0; i < controller_levels_.size(); ++i) {
     const int index = static_cast<int>(i);
@@ -106,10 +104,9 @@ bool ObsHost::run_speed_check(bx::SpeedCheckOutcome& outcome, std::string& error
   const int chosen = bx::speed_check_choose_level(samples);
   if (chosen > 0) capacity_write_step(capacity_path_, controller_key_, chosen);
   else capacity_forget_key(capacity_path_, controller_key_);
-  bx::speed_check_mark_done(marker_path, marker_key);
   outcome.chosen_level = chosen;
   BX_LOG_NOTE("startup speed check: level %d of %d chosen for %s", chosen, outcome.levels_tested,
-              marker_key.c_str());
+              bx::speed_check_key(config_, gpu_identity_).c_str());
   return true;
 }
 
@@ -141,6 +138,8 @@ int run_speed_check_child(const std::string& runtime_root, const std::string& da
     std::printf("BUFFRX_SPEED_CHECK_FAIL %s\n", error.c_str());
     return 4;
   }
+  // Under the name the next start looks for: once libobs draws, Linux knows the driver by another one.
+  speed_check_mark_done(marker_path, marker_key);
   std::printf("BUFFRX_SPEED_CHECK_OK level=%d levels=%d\n", outcome.chosen_level, outcome.levels_tested);
   return 0;
 }

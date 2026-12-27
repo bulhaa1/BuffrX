@@ -550,6 +550,12 @@ public:
   void retry_display_device();
   // The desktop's dialog is wanted again: the next apply makes the capture anew though no setting changed.
   void make_capture_again() { make_capture_again_ = true; }
+  bool capture_again(std::string& error) {
+    make_capture_again_ = true;
+    return apply(config_, false, error);
+  }
+  // The capture has nothing left to show: once the buffer has stopped (2 s) it is let go, and the next start makes it anew.
+  void drop_idle_capture() { idle_since_ms_ = (tick_ms() - kIdleReleaseGraceMs + 2000) | 1; }
   void note_display_restart_failure(const std::string& error);
   // Builds the video again so the selected display's card owns the device, keeping every other setting. Refuses
   // nothing and changes nothing while the engine sleeps: its next wake plans the canvas and the card from config_.

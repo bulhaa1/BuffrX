@@ -3,6 +3,7 @@
 
 #include <obs.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <fstream>
@@ -16,7 +17,9 @@
 #include "../../shared/files.h"
 #include "../../shared/json.h"
 #include "../../shared/log.h"
+#include "../../shared/fs.h"
 #include "gamescope.h"
+#include "graphics_display.h"
 
 namespace bx {
 namespace {
@@ -25,6 +28,9 @@ struct Picked {
   obs_source_t* source = nullptr;
   std::string type;
   std::string signature;
+  bool seen = false;  // it has given a picture
+  bool lost = false;  // which ended without anybody ending it
+  uint64_t ended_at = 0;
 };
 std::mutex g_picked_mutex;
 std::map<std::string, Picked> g_picked;  // by the source's name: the capture, and one for each tile of "all displays"
@@ -169,6 +175,58 @@ void pick_screens_again(bool only_failed) {
   }
   // Outside the lock: letting go may wait for a callback that takes it.
   for (Picked& picked : dropped) let_go(picked);
+}
+
+PickedScreens picked_screens_now() {
+  static int known = 0;               // desktop_returns() as last seen
+  static uint64_t again_at = 0;       // the desktop's portal needs a moment after its compositor
+  const uint64_t now = uptime_ms();
+  std::vector<Picked> dropped;
+  bool over = false;  // ended by the person
+  {
+    std::lock_guard<std::mutex> lock(g_picked_mutex);
+    if (g_picked.empty()) return PickedScreens::fine;
+    const int returns = desktop_returns();
+    if (returns < 0) return PickedScreens::fine;
+    if (returns != known) {
+      known = returns;
+      again_at = now + 3000;
+      for (auto& [name, picked] : g_picked) picked.lost = picked.seen;
+    }
+    bool lost = false;
+    for (auto& [name, picked] : g_picked) {
+      if (obs_source_get_width(picked.source) > 0) {
+        picked.seen = true;
+      } else if (picked.seen && !picked.lost && !again_at) {
+        obs_data_t* facts = obs_source_get_private_settings(picked.source);
+        const bool ended = obs_data_get_bool(facts, "SessionClosed");
+        obs_data_release(facts);
+        // A desktop that goes away closes its sessions a moment before its connection: that is known at the next look.
+        if (!ended) picked.lost = true;
+        if (picked.lost) again_at = now + 3000;
+        else if (!picked.ended_at) picked.ended_at = now;
+        else if (now - picked.ended_at > 2000) over = true;
+      }
+      lost = lost || picked.lost;
+    }
+    if (!over) {
+      if (!again_at || now < again_at) return PickedScreens::fine;
+      again_at = 0;
+      if (!lost) return PickedScreens::fine;
+    }
+    for (auto entry = g_picked.begin(); entry != g_picked.end();) {
+      if (over ? !entry->second.ended_at || entry->second.lost : !entry->second.lost) {
+        ++entry;
+        continue;
+      }
+      dropped.push_back(entry->second);
+      entry = g_picked.erase(entry);
+    }
+  }
+  // One that is kept for another mode is nobody's loss.
+  const bool in_use = std::any_of(dropped.begin(), dropped.end(), [](const Picked& picked) { return obs_source_active(picked.source); });
+  for (Picked& picked : dropped) let_go(picked);
+  return !over ? PickedScreens::lost : in_use ? PickedScreens::ended : PickedScreens::fine;
 }
 
 void end_picked_screens() {

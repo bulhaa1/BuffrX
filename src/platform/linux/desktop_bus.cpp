@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
@@ -31,27 +33,60 @@ void on_response(GDBusConnection*, const gchar*, const gchar*, const gchar*, con
   answer.arrived = true;
 }
 
+// Who is asking, said before the first portal question: the dialogs name BuffrX, and the desktop remembers the answers under it.
+// Refused by an older portal, inside a Flatpak (which is known already) and without the package's desktop file; all three work on.
+// Each portal is told once: one that ended forgot the name with everything else.
+void tell_our_name(GDBusConnection* bus) {
+  static std::mutex one_at_a_time;
+  static std::string knows;  // the portal that was told, by its name on the bus
+  std::lock_guard<std::mutex> lock(one_at_a_time);
+  const auto portal = [bus] {
+    std::string owner;
+    GVariant* found = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+                                                  g_variant_new("(s)", "org.freedesktop.portal.Desktop"), G_VARIANT_TYPE("(s)"),
+                                                  G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr);
+    if (!found) return owner;
+    const gchar* name = "";
+    g_variant_get(found, "(&s)", &name);
+    owner = name;
+    g_variant_unref(found);
+    return owner;
+  };
+  if (!knows.empty() && portal() == knows) return;
+  GError* refused = nullptr;
+  GVariant* told = nullptr;
+  // A desktop entry written a moment ago is not always seen at once.
+  for (int look = 0; !told && look < 5; ++look) {
+    if (look) sleep_ms(200);
+    g_clear_error(&refused);
+    told = g_dbus_connection_call_sync(bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                       "org.freedesktop.host.portal.Registry", "Register", g_variant_new("(sa{sv})", kDesktopId, nullptr),
+                                       nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, &refused);
+    if (refused && !strstr(refused->message, "App info not found")) break;
+  }
+  if (refused) BX_LOG_NOTE("the desktop was not told BuffrX's name: %s", refused->message);
+  g_clear_error(&refused);
+  if (!told) return;
+  g_variant_unref(told);
+  knows = portal();
+}
+
+void tell_again(GDBusConnection* bus) { std::thread([bus] { tell_our_name(bus); }).detach(); }
+void on_portal(GDBusConnection* bus, const gchar*, const gchar*, gpointer) { tell_again(bus); }
+void on_portal_gone(GDBusConnection* bus, const gchar*, gpointer) {
+  if (bus) tell_again(bus);  // the question starts it again
+}
+
 }  // namespace
 
 GDBusConnection* session_bus() {
   static GDBusConnection* const bus = [] {
     GDBusConnection* made = connect(G_BUS_TYPE_SESSION);
-    // Who is asking, said before the first portal question: the dialogs name BuffrX, and the desktop remembers the answers under it.
-    // Refused by an older portal, inside a Flatpak (which is known already) and without the package's desktop file; all three work on.
-    GError* refused = nullptr;
-    GVariant* told = nullptr;
-    // A desktop entry written a moment ago is not always seen at once.
-    for (int look = 0; made && !told && look < 5; ++look) {
-      if (look) sleep_ms(200);
-      g_clear_error(&refused);
-      told = g_dbus_connection_call_sync(made, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-                                         "org.freedesktop.host.portal.Registry", "Register", g_variant_new("(sa{sv})", kDesktopId, nullptr),
-                                         nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, &refused);
-      if (refused && !strstr(refused->message, "App info not found")) break;
+    if (made) {
+      tell_our_name(made);
+      g_bus_watch_name_on_connection(made, "org.freedesktop.portal.Desktop", G_BUS_NAME_WATCHER_FLAGS_NONE, on_portal, on_portal_gone, nullptr,
+                                     nullptr);
     }
-    if (refused) BX_LOG_NOTE("the desktop was not told BuffrX's name: %s", refused->message);
-    g_clear_error(&refused);
-    if (told) g_variant_unref(told);
     return made;
   }();
   return bus;

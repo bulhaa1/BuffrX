@@ -209,12 +209,15 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  
  	obs_source_t *source;
  	obs_data_t *settings;
-@@ -55,10 +141,190 @@
+@@ -55,10 +141,193 @@
  	uint32_t pipewire_node;
  	bool cursor_visible;
  
 +	GMutex node_mutex;
 +	bool node_stopping;
++
++	guint closed_signal;
++	gint session_closed;
 +
  	obs_pipewire *obs_pw;
  	obs_pipewire_stream *obs_pw_stream;
@@ -226,8 +229,8 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +	bool layout_ready;
 +	uint32_t layout_width;
 +	uint32_t layout_height;
-+};
-+
+ };
+ 
 +static void clear_all_screens(struct screencast_portal_capture *capture)
 +{
 +	if (capture->screen_streams) {
@@ -338,8 +341,8 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +	PW_VERSION_REGISTRY_EVENTS,
 +	.global = on_node_global,
 +	.global_remove = on_node_global_remove,
- };
- 
++};
++
 +static void init_node_capture(struct screencast_portal_capture *capture)
 +{
 +	/* The first node can be announced before the connection is stored: its callback waits for this lock. */
@@ -400,7 +403,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  /* ------------------------------------------------- */
  
  static GDBusProxy *screencast_proxy = NULL;
-@@ -183,18 +449,36 @@
+@@ -183,18 +452,36 @@
  	if (!capture->obs_pw)
  		return;
  
@@ -448,7 +451,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  }
  
  static void open_pipewire_remote(struct screencast_portal_capture *capture)
-@@ -229,28 +513,70 @@
+@@ -229,28 +516,70 @@
  	}
  
  	streams = g_variant_lookup_value(result, "streams", G_VARIANT_TYPE_ARRAY);
@@ -534,7 +537,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  
  	if (get_screencast_version() >= 4) {
  		g_autoptr(GVariant) restore_token = NULL;
-@@ -354,8 +680,9 @@
+@@ -354,8 +683,9 @@
  	portal_signal_subscribe(request_path, capture->cancellable, on_select_source_response_received_cb, capture);
  
  	g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
@@ -546,7 +549,86 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	g_variant_builder_add(&builder, "{sv}", "handle_token", g_variant_new_string(request_token));
  
  	available_cursor_modes = get_available_cursor_modes();
-@@ -477,8 +804,17 @@
+@@ -387,6 +717,70 @@
+ 
+ /* ------------------------------------------------- */
+ 
++/* The desktop ended the session: its owner pressed "stop sharing", or the desktop itself went away. */
++
++static void on_session_closed_cb(GDBusConnection *connection, const char *sender, const char *path,
++				 const char *interface, const char *signal, GVariant *parameters, void *user_data)
++{
++	UNUSED_PARAMETER(connection);
++	UNUSED_PARAMETER(sender);
++	UNUSED_PARAMETER(path);
++	UNUSED_PARAMETER(interface);
++	UNUSED_PARAMETER(signal);
++	UNUSED_PARAMETER(parameters);
++
++	/* A weak reference: the signal may still be on its way when the source is destroyed on another thread. */
++	obs_source_t *source = obs_weak_source_get_source(user_data);
++	if (!source)
++		return;
++
++	struct screencast_portal_capture *capture = obs_obj_get_data(source);
++	if (capture) {
++		obs_data_t *facts = obs_source_get_private_settings(source);
++		obs_data_set_bool(facts, "SessionClosed", true);
++		obs_data_release(facts);
++		g_atomic_int_set(&capture->session_closed, 1);
++		blog(LOG_WARNING, "[pipewire] The desktop closed the screencast session");
++	}
++	obs_source_release(source);
++}
++
++static void release_weak_source(void *weak)
++{
++	obs_weak_source_release(weak);
++}
++
++static void watch_session(struct screencast_portal_capture *capture)
++{
++	obs_data_t *facts = obs_source_get_private_settings(capture->source);
++	obs_data_set_bool(facts, "SessionClosed", false);
++	obs_data_release(facts);
++	g_atomic_int_set(&capture->session_closed, 0);
++	capture->closed_signal = g_dbus_connection_signal_subscribe(
++		portal_get_dbus_connection(), "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Session",
++		"Closed", capture->session_handle, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_session_closed_cb,
++		obs_source_get_weak_source(capture->source), release_weak_source);
++}
++
++static void unwatch_session(struct screencast_portal_capture *capture)
++{
++	if (capture->closed_signal)
++		g_dbus_connection_signal_unsubscribe(portal_get_dbus_connection(), capture->closed_signal);
++	capture->closed_signal = 0;
++}
++
++static bool picture_over(struct screencast_portal_capture *capture)
++{
++	if (g_atomic_int_get(&capture->session_closed))
++		return true;
++	if (!capture->all_screens)
++		return obs_pipewire_stream_ended(capture->obs_pw_stream);
++	for (size_t i = 0; i < capture->screen_count; i++)
++		if (capture->screen_streams && !obs_pipewire_stream_ended(capture->screen_streams[i]))
++			return false;
++	return capture->screen_count > 0;
++}
++
+ static void on_create_session_response_received_cb(GVariant *parameters, void *user_data)
+ {
+ 	struct screencast_portal_capture *capture = user_data;
+@@ -405,6 +799,7 @@
+ 
+ 	session_handle_variant = g_variant_lookup_value(result, "session_handle", NULL);
+ 	capture->session_handle = g_variant_dup_string(session_handle_variant, NULL);
++	watch_session(capture);
+ 
+ 	select_source(capture);
+ }
+@@ -477,8 +872,17 @@
  
  	struct screencast_portal_capture *capture = data;
  
@@ -565,7 +647,15 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	g_clear_pointer(&capture->obs_pw, obs_pipewire_destroy);
  
  	if (capture->session_handle) {
-@@ -509,48 +845,41 @@
+@@ -487,6 +891,7 @@
+ 				       capture->session_handle, "org.freedesktop.portal.Session", "Close", NULL, NULL,
+ 				       G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+ 
++		unwatch_session(capture);
+ 		g_clear_pointer(&capture->session_handle, g_free);
+ 	}
+ 
+@@ -509,48 +914,41 @@
  	return obs_module_text("PipeWireWindowCapture");
  }
  
@@ -632,7 +722,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  }
  
  static void screencast_portal_capture_destroy(void *data)
-@@ -560,20 +889,27 @@
+@@ -560,20 +958,28 @@
  	if (!capture)
  		return;
  
@@ -650,6 +740,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  
 -		g_clear_pointer(&capture->session_handle, g_free);
 -	}
++			unwatch_session(capture);
 +			g_clear_pointer(&capture->session_handle, g_free);
 +		}
  
@@ -671,7 +762,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	bfree(capture);
  }
  
-@@ -587,7 +923,9 @@
+@@ -587,7 +993,9 @@
  static void screencast_portal_capture_get_defaults(obs_data_t *settings)
  {
  	obs_data_set_default_bool(settings, "ShowCursor", true);
@@ -681,7 +772,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  }
  
  static obs_properties_t *screencast_portal_capture_get_properties(void *data)
-@@ -596,6 +934,12 @@
+@@ -596,6 +1004,12 @@
  	const char *reload_string_id;
  	obs_properties_t *properties;
  
@@ -694,7 +785,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	switch (capture->capture_type) {
  	case OBS_PORTAL_CAPTURE_TYPE_MONITOR:
  		reload_string_id = "PipeWireSelectMonitor";
-@@ -620,33 +964,93 @@
+@@ -620,33 +1034,97 @@
  static void screencast_portal_capture_update(void *data, obs_data_t *settings)
  {
  	struct screencast_portal_capture *capture = data;
@@ -719,6 +810,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +			g_dbus_connection_call(portal_get_dbus_connection(), "org.freedesktop.portal.Desktop",
 +					       capture->session_handle, "org.freedesktop.portal.Session", "Close", NULL,
 +					       NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++			unwatch_session(capture);
 +			g_clear_pointer(&capture->session_handle, g_free);
 +		}
 +		init_screencast_capture(capture);
@@ -785,13 +877,16 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +		return stream ? obs_pipewire_stream_get_width(stream) : 0;
 +	}
 +
++	if (picture_over(capture))
++		return 0;
++
 +	if (capture->all_screens)
 +		return update_all_screens_layout(capture) ? capture->layout_width : 0;
 +
  	if (capture->obs_pw_stream)
  		return obs_pipewire_stream_get_width(capture->obs_pw_stream);
  	else
-@@ -657,6 +1061,14 @@
+@@ -657,6 +1135,17 @@
  {
  	struct screencast_portal_capture *capture = data;
  
@@ -800,13 +895,16 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +		return stream ? obs_pipewire_stream_get_height(stream) : 0;
 +	}
 +
++	if (picture_over(capture))
++		return 0;
++
 +	if (capture->all_screens)
 +		return update_all_screens_layout(capture) ? capture->layout_height : 0;
 +
  	if (capture->obs_pw_stream)
  		return obs_pipewire_stream_get_height(capture->obs_pw_stream);
  	else
-@@ -667,6 +1079,41 @@
+@@ -667,6 +1156,44 @@
  {
  	struct screencast_portal_capture *capture = data;
  
@@ -816,6 +914,9 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +			obs_pipewire_stream_video_render(stream, effect);
 +		return;
 +	}
++
++	if (picture_over(capture))
++		return;
 +
 +	if (capture->all_screens) {
 +		if (!update_all_screens_layout(capture))
@@ -848,7 +949,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	if (capture->obs_pw_stream)
  		obs_pipewire_stream_video_render(capture->obs_pw_stream, effect);
  }
-@@ -678,16 +1125,15 @@
+@@ -678,16 +1205,15 @@
  	bool window_capture_available = (available_capture_types & PORTAL_CAPTURE_TYPE_WINDOW) != 0;
  
  	if (available_capture_types == 0) {
