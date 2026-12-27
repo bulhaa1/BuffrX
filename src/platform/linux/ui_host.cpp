@@ -3,6 +3,8 @@
 #include <SDL3/SDL.h>
 #include <X11/Xlib.h>
 #include <glib-unix.h>
+#include <signal.h>
+#include <unistd.h>
 #include <wayland-client-core.h>
 
 #include <algorithm>
@@ -24,6 +26,7 @@
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
 #include "app_wait.h"
+#include "graphics_display.h"
 #include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_sdlrenderer3.h"
 #include "clip_player.h"
@@ -670,8 +673,10 @@ bool UiHost::open_window(bool tray) {
     int descriptor = -1;
     if (void* wayland = SDL_GetPointerProperty(facts, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr))
       descriptor = wl_display_get_fd(static_cast<wl_display*>(wayland));
-    else if (void* x11 = SDL_GetPointerProperty(facts, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr))
+    else if (void* x11 = SDL_GetPointerProperty(facts, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr)) {
       descriptor = ConnectionNumber(static_cast<Display*>(x11));
+      end_with_x11(x11);
+    }
     if (descriptor >= 0) {
       display_watch_ = g_unix_fd_add(
           descriptor, static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
@@ -1070,6 +1075,14 @@ void UiHost::frame() {
   if (!started_) return;
   if (display_ended_) {  // the desktop went away under the window (its compositor restarted)
     display_ended_ = false;
+    if (std::strcmp(graphics_display_kind(), "x11") == 0) {
+      // The X server does not come back. Taking SDL's window apart would ask it, and Xlib ends the program for that: left as it is.
+      BX_LOG_NOTE("the X server ended");
+      (void)window_.release();
+      started_sdl_ = started_ = false;
+      kill(getpid(), SIGTERM);
+      return;
+    }
     BX_LOG_WARN("the desktop closed the interface's window");
     close_down();
   }

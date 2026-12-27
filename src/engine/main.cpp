@@ -1211,6 +1211,7 @@ int main(int argc, char** argv) {
   };
   std::optional<uint32_t> recording_lost_ms;  // when a recording was closed because its graphics device was lost
   bool close_editor_told = false;
+  bool lock_paused_buffer = false;
   auto run_action = [&](const QueuedAction& job) {
     const std::string& action = job.name;
     if (action == "quit") {
@@ -1413,7 +1414,10 @@ int main(int argc, char** argv) {
     } else if (action == "pause_for_lock") {
       // The session locked. Stopping the buffer takes the engine lock and libobs, so the window thread that
       // heard the notification only queued this.
-      if (config.pause_on_lock) host.stop_buffer();
+      if (config.pause_on_lock) {
+        if (host.buffer_wanted()) lock_paused_buffer = true;
+        host.stop_buffer();
+      }
     } else if (action == "remember_captured_game") {
       protocol.remember_captured_game(job.exe, job.title);
     } else if (action == "game_only_pause") {
@@ -1425,7 +1429,8 @@ int main(int argc, char** argv) {
         notify(ToastKind::warning, "The buffer did not start", resume_error, ToastChime::alert);
       }
     } else if (action == "resume_after_lock") {
-      if (config.pause_on_lock) {
+      // Only a buffer the lock stopped: one the person had turned off stays off.
+      if (std::exchange(lock_paused_buffer, false)) {
         std::string buffer_error;
         if (!host.start_buffer(buffer_error)) BX_LOG_WARN("buffer did not come back after the session unlocked: %s", buffer_error.c_str());
       }

@@ -9,6 +9,9 @@ namespace bx {
 // process, because libobs keeps using it. False with `error` when there is no desktop to connect to.
 bool open_graphics_display(std::string& error);
 
+// An X11 connection (a Display*) that ends BuffrX the usual way when the X server goes.
+void end_with_x11(void* display);
+
 // "wayland" or "x11", once connected.
 const char* graphics_display_kind();
 

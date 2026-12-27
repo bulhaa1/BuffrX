@@ -1,0 +1,14 @@
+diff --git a/libobs/obs-hotkey.c b/libobs/obs-hotkey.c
+--- a/libobs/obs-hotkey.c
++++ b/libobs/obs-hotkey.c
+@@ -1167,6 +1167,10 @@
+ 	while (os_event_timedwait(obs->hotkeys.stop_event, 25) == ETIMEDOUT) {
+ 		if (!lock())
+ 			continue;
++		if (!obs->hotkeys.bindings.num) {
++			unlock();
++			continue;
++		}
+ 
+ 		profile_start(hotkey_thread_name);
+ 		query_hotkeys();

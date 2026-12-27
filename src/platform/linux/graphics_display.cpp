@@ -4,6 +4,10 @@
 #include <obs-nix-platform.h>
 #include <wayland-client-core.h>
 
+#include <signal.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <cstdlib>
 
 #include "gamescope.h"
@@ -12,6 +16,19 @@ namespace bx {
 
 namespace {
 const char* g_kind = "";
+}
+
+void end_with_x11(void* display) {
+  // Logging out of an X11 desktop often just ends the X server. Xlib then prints a line and ends the program where it stands,
+  // which would leave a recording without its end. The usual way out is taken instead, and Xlib's calls fail until then.
+  // SDL keeps a second connection it shows nobody, so its windows are left alone once the server is gone (UiHost::frame).
+  XSetIOErrorExitHandler(
+      static_cast<Display*>(display),
+      [](Display*, void*) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) kill(getpid(), SIGTERM);
+      },
+      nullptr);
 }
 
 bool gamescope_session() {
@@ -39,6 +56,7 @@ bool open_graphics_display(std::string& error) {
   if (Display* x11 = XOpenDisplay(nullptr)) {
     obs_set_nix_platform(OBS_NIX_PLATFORM_X11_EGL);
     obs_set_nix_platform_display(x11);
+    end_with_x11(x11);
     g_kind = "x11";
     return true;
   }

@@ -16,6 +16,7 @@
 #include "gamescope.h"
 #include "graphics_display.h"
 #include "hotkeys.h"
+#include "hyprland_keys.h"
 #include "idle_watch.h"
 #include "kwin_windows.h"
 #include "tray.h"
@@ -147,7 +148,24 @@ void PlatformWindow::apply_hotkeys(const std::vector<HotkeyBinding>& bindings) {
   });
 }
 
+namespace {
+
+// Hyprland's lock screens tell nobody but Hyprland, so it is asked, once with every tick (a second or so).
+void ask_hyprland_for_lock() {
+  static const std::string folder = hyprland_folder();
+  static bool locked = false;
+  std::string answer;
+  if (folder.empty() || !hyprland_request(folder, "locked", 200, answer)) return;
+  const bool now = answer == "true";
+  if ((!now && answer != "false") || now == locked) return;
+  locked = now;
+  if (g_listener.on_command) g_listener.on_command(session_lock_command(locked ? kWtsSessionLock : kWtsSessionUnlock));
+}
+
+}  // namespace
+
 void PlatformWindow::retry_pending() {
+  ask_hyprland_for_lock();
   if (!suspended_ && std::strcmp(g_keys ? g_keys->name() : "", "X11") == 0) {
     const std::vector<HotkeyBinding> bindings = hotkeys();
     if (std::any_of(bindings.begin(), bindings.end(), [](const HotkeyBinding& b) { return b.valid && !b.registered; })) g_keys->take(bindings);
