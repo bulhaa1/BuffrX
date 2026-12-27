@@ -6662,6 +6662,10 @@ bool ObsHost::start_pending_recording(std::string& error) {
     error.clear();
     return true;  // still waiting; the next tick asks again if a frame has arrived
   }
+  if (encoder_spent_ && replay_ && obs_output_active(replay_)) {
+    error.clear();
+    return true;  // the encoder died and its buffer is still coming down: only then can it be replaced (renew_video_encoder)
+  }
   if (!shared_encoders_ok_ && (timeline_writer_active() || recording_)) {
     if (timeline_writer_active()) close_timeline(tick_ms());
     error.clear();
