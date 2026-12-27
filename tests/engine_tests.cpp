@@ -5215,15 +5215,16 @@ static void test_linux_displays_math() {
   check(bx::ends_with_exe("Game.exe") && bx::ends_with_exe("GAME.EXE") && !bx::ends_with_exe(".exe") &&
             !bx::ends_with_exe("firefox"),
         "ends_with_exe matches case-insensitively and rejects bare .exe");
-  check(bx::wine_exe_from_cmdline(std::string("Z:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe -launcher-skip\0", 67)) ==
+  const auto raw_cmdline = [](const auto& lit) { return std::string(lit, sizeof(lit) - 1); };
+  check(bx::wine_exe_from_cmdline(raw_cmdline("Z:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe -launcher-skip\0")) ==
             "Cyberpunk2077.exe",
         "Proton argv[0] with inline arguments still yields the game executable");
-  check(bx::wine_exe_from_cmdline(std::string("/usr/bin/wine64-preloader\0C:\\Program Files\\My Game\\Game.EXE\0-dx12\0", 69)) ==
+  check(bx::wine_exe_from_cmdline(raw_cmdline("/usr/bin/wine64-preloader\0C:\\Program Files\\My Game\\Game.EXE\0-dx12\0")) ==
             "Game.EXE",
         "Wine loader followed by executable in argv[1] yields the game executable");
-  check(bx::wine_exe_from_cmdline(std::string("\"C:\\Games\\Test.exe\" --flag\0", 27)) == "Test.exe",
+  check(bx::wine_exe_from_cmdline(raw_cmdline("\"C:\\Games\\Test.exe\" --flag\0")) == "Test.exe",
         "quoted Windows path in Wine argv[0] strips quotes cleanly");
-  check(bx::wine_exe_from_cmdline(std::string("/usr/bin/firefox\0--new-tab\0https://example.com/setup.exe\0", 57)).empty(),
+  check(bx::wine_exe_from_cmdline(raw_cmdline("/usr/bin/firefox\0--new-tab\0https://example.com/setup.exe\0")).empty(),
         "native Linux program with .exe URL argument is not misidentified as Wine");
 }
 
