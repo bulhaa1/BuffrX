@@ -47,6 +47,7 @@ meson
 nasm
 ninja-build
 openbox
+patch
 patchelf
 pipewire
 pipewire-pulse

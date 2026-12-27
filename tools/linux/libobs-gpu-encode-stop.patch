@@ -1,0 +1,85 @@
+diff --git a/libobs/obs-encoder.c b/libobs/obs-encoder.c
+--- a/libobs/obs-encoder.c
++++ b/libobs/obs-encoder.c
+@@ -1372,6 +1372,12 @@ static inline void send_packet(struct obs_encoder *encoder, struct encoder_callb
+ void full_stop(struct obs_encoder *encoder)
+ {
+ 	if (encoder) {
++		/* Clear callbacks before stopping outputs so an output's end_data_capture_thread
++		 * cannot race into obs_encoder_stop() and call remove_connection() a second time. */
++		pthread_mutex_lock(&encoder->callbacks_mutex);
++		da_free(encoder->callbacks);
++		pthread_mutex_unlock(&encoder->callbacks_mutex);
++
+ 		pthread_mutex_lock(&encoder->outputs_mutex);
+ 		for (size_t i = 0; i < encoder->outputs.num; i++) {
+ 			struct obs_output *output = encoder->outputs.array[i];
+@@ -1383,10 +1389,6 @@ void full_stop(struct obs_encoder *encoder)
+ 		}
+ 		pthread_mutex_unlock(&encoder->outputs_mutex);
+ 
+-		pthread_mutex_lock(&encoder->callbacks_mutex);
+-		da_free(encoder->callbacks);
+-		pthread_mutex_unlock(&encoder->callbacks_mutex);
+-
+ 		remove_connection(encoder, false);
+ 	}
+ }
+diff --git a/libobs/obs.c b/libobs/obs.c
+--- a/libobs/obs.c
++++ b/libobs/obs.c
+@@ -798,11 +798,24 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
+ 	gs_leave_context();
+ }
+ 
++extern void stop_gpu_encoding_thread(struct obs_core_video_mix *video);
++extern void free_gpu_encoding(struct obs_core_video_mix *video);
++
+ void obs_free_video_mix(struct obs_core_video_mix *video)
+ {
+ 	if (video->video) {
+ 		video_output_close(video->video);
+ 		video->video = NULL;
++
++		if (video->gpu_encode_thread_initialized) {
++			stop_gpu_encoding_thread(video);
++
++			obs_enter_graphics();
++			pthread_mutex_lock(&video->gpu_encoder_mutex);
++			free_gpu_encoding(video);
++			pthread_mutex_unlock(&video->gpu_encoder_mutex);
++			obs_leave_graphics();
++		}
+ 
+ 		obs_free_render_textures(video);
+ 
+@@ -3197,7 +3210,7 @@ bool start_gpu_encode(obs_encoder_t *encoder)
+ 	obs_enter_graphics();
+ 	pthread_mutex_lock(&video->gpu_encoder_mutex);
+ 
+-	if (!video->gpu_encoders.num)
++	if (!video->gpu_encoders.num && !video->gpu_encode_thread_initialized)
+ 		success = init_gpu_encoding(video);
+ 	if (success)
+ 		da_push_back(video->gpu_encoders, &encoder);
+@@ -3219,6 +3232,8 @@ void stop_gpu_encode(obs_encoder_t *encoder)
+ {
+ 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
+ 	bool call_free = false;
++	bool on_encode_thread = video->gpu_encode_thread_initialized &&
++				pthread_equal(pthread_self(), video->gpu_encode_thread);
+ 
+ 	os_atomic_dec_long(&video->gpu_encoder_active);
+ 	video_output_dec_texture_encoders(video->video);
+@@ -3229,6 +3244,11 @@ void stop_gpu_encode(obs_encoder_t *encoder)
+ 		call_free = true;
+ 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+ 
++	/* full_stop() runs on gpu_encode_thread itself while gpu_encode_inactive is reset;
++	 * waiting here would self-deadlock and block pthread_join(self). */
++	if (on_encode_thread)
++		return;
++
+ 	os_event_wait(video->gpu_encode_inactive);
+ 
+ 	if (call_free) {

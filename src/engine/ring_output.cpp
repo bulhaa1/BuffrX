@@ -1295,12 +1295,10 @@ void deactivate(Ring& ring, int code) {
     ring.active = false;
   }
   const bool stopping = ring.stopping.exchange(false);
+  if (fault) begin_asked_save(ring);  // an accepted save waits for a packet that will not come; start it before signalling stop so full_stop() returns immediately
   if (code) obs_output_signal_stop(ring.output, code);
   else if (stopping) obs_output_end_data_capture(ring.output);
-  if (fault) {
-    begin_asked_save(ring);  // an accepted save waits for a packet that will not come
-    return;
-  }
+  if (fault) return;
   // An encoder swap (plan 008) stops the output to give it another encoder and starts it again, and the footage must stay for that, also
   // when the old encoder dies on its way down.
   if (keeping(ring)) return;
@@ -1625,8 +1623,14 @@ void ring_stop(void* data, uint64_t ts) {
     ring->stopping = true;
     ring->stop_ts = 0;
     ring->capturing = false;
-    if (ring->active) deactivate(*ring, 0);
-    else if (!obs_output_active(ring->output)) obs_output_end_data_capture(ring->output);
+    // When libobs forces a stop from full_stop() on an encoder death (stop_asked is false), it calls
+    // ring_packet(nullptr) next. Let that call deactivate the ring (matching OBS's ffmpeg_mux_stop) so
+    // end_data_capture_thread does not race ahead of full_stop() clearing encoder->callbacks.
+    if (ring->active) {
+      if (ring->stop_asked) deactivate(*ring, 0);
+    } else if (!obs_output_active(ring->output)) {
+      obs_output_end_data_capture(ring->output);
+    }
     return;
   }
   if (ring->capturing) {

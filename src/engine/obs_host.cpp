@@ -5673,6 +5673,7 @@ void ObsHost::poll_ring_fault(uint32_t now) {
   if ((save_in_flight_ || !save_queue_.empty()) && now - ring_fault_since_ < kSaveTimeoutMs) return;
   ring_kept_for_salvage_ = false;
   buffer_stopping_ = obs_output_active(replay_) != 0;  // an encoder stuck in its driver holds the output up: that is not a running buffer
+  if (buffer_stopping_) buffer_stop_issued_ms_ = now;
   ring_call("swap_cancel");
 }
 
@@ -8786,6 +8787,11 @@ void ObsHost::drain_saves(uint32_t limit_ms) {
 
 void ObsHost::tick() {
   if (!initialized_) return;
+  if (const int stop_log = replay_stop_log_.exchange(0); stop_log != 0) {
+    if (stop_log == 1) BX_LOG_NOTE("replay buffer stopped for an encoder swap");
+    else if (stop_log == 2) BX_LOG_WARN("replay buffer stopped on its own - the watchdog will restart it");
+    else BX_LOG_INFO("replay buffer stopped (as asked)");
+  }
   if (memory_watch_.observe(system_free_memory_mb(), buffer_active_, tick_ms())) {
     BX_LOG_WARN("memory is nearly full while the buffer runs (%lld MB free)", static_cast<long long>(system_free_memory_mb()));
     // A machine that runs out while buffering does not fail politely: libobs faults inside the graphics device.
@@ -10052,27 +10058,12 @@ void ObsHost::on_replay_saved(void* data, calldata* call) {
 void ObsHost::on_replay_stopped(void* data, calldata* call) {
   auto* self = static_cast<ObsHost*>(data);
   if (!self) return;
-  // This runs on libobs's own thread. An exception here has nowhere to go and ends the process, so
-  // it is caught and named.
-  try {
-    const char* reason = calldata_string(call, "reason");
-    self->note_output_stop_code(calldata_int(call, "code"));
-    // Only a stop nobody asked for is a warning: this used to say "the watchdog will restart it" on every stop the user
-    // (or an idle sleep, a settings change, a profile switch) asked for - 28 of them in a 25-cycle stress run, which
-    // buried the one that mattered. Read from libobs's thread; a stale flag at worst words one line the other way.
-    if (self->encoder_swapping_) {
-      BX_LOG_NOTE("replay buffer stopped for an encoder swap");
-    } else if (self->buffer_intent_) {
-      BX_LOG_WARN("replay buffer stopped on its own (%s) - the watchdog will restart it", reason ? reason : "no reason given");
-    } else {
-      BX_LOG_INFO("replay buffer stopped (%s)", reason ? reason : "as asked");
-    }
-  } catch (const std::exception& failure) {
-    BX_LOG_ERROR("the replay buffer's stop handler failed: %s", failure.what());
-  } catch (...) {
-    BX_LOG_ERROR("the replay buffer's stop handler failed with an unknown error");
-  }
-  (void)call;
+  // Runs on libobs's own thread inside obs_output_signal_stop, right after end_data_capture_thread is spawned.
+  // Never block on log I/O here: full_stop() must clear encoder->callbacks immediately or a GPU texture encoder
+  // can deadlock end_data_capture_thread on gpu_encode_inactive.
+  self->note_output_stop_code(calldata_int(call, "code"));
+  const int kind = self->encoder_swapping_ ? 1 : (self->buffer_intent_ ? 2 : 3);
+  self->replay_stop_log_.store(kind);
 }
 
 // Runs on the output's own thread, inside libobs's "file_changed" signal: the splitter has just opened a new

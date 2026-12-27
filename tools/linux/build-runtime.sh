@@ -27,12 +27,22 @@ mkdir "$work/obs"
 tar -xzf "$archive" -C "$work/obs" --strip-components=1
 # The module list, instead of a switch for each of the forty that are not wanted.
 cp "$root/tools/linux/obs-modules.cmake" "$work/obs/plugins/CMakeLists.txt"
+apply_patch() {
+  local dir=$1 p=$2
+  if command -v patch >/dev/null 2>&1; then
+    patch -p1 --batch -d "$dir" < "$p"
+  else
+    git -C "$dir" apply "$p"
+  fi
+}
 # BuffrX's changes to OBS's screen capture: all screens behind one portal question, a node by its name, a session that ended.
-patch -p1 --batch -d "$work/obs" < "$root/tools/linux/linux-pipewire.patch"
+apply_patch "$work/obs" "$root/tools/linux/linux-pipewire.patch"
 # Without hotkeys of its own to watch, libobs asks nobody for the keys: on X11 that was four questions, 40 times a second.
-patch -p1 --batch -d "$work/obs" < "$root/tools/linux/libobs-hotkeys.patch"
+apply_patch "$work/obs" "$root/tools/linux/libobs-hotkeys.patch"
 # The helper that writes a recording outlives a log-out long enough to finish the file.
-patch -p1 --batch -d "$work/obs" < "$root/tools/linux/obs-ffmpeg-mux.patch"
+apply_patch "$work/obs" "$root/tools/linux/obs-ffmpeg-mux.patch"
+# A failing GPU texture encoder must not self-deadlock gpu_encode_thread or race with end_data_capture_thread.
+apply_patch "$work/obs" "$root/tools/linux/libobs-gpu-encode-stop.patch"
 with_cmake obs -DOBS_VERSION_OVERRIDE="$obs_version" -DENABLE_FRONTEND=OFF -DENABLE_SCRIPTING=OFF -DENABLE_WAYLAND=ON \
   -DENABLE_PULSEAUDIO=ON -DENABLE_NEW_MPEGTS_OUTPUT=OFF -DENABLE_RELOCATABLE=ON
 cmake --install "$work/obs-build" --component Development

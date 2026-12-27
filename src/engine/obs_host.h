@@ -1617,6 +1617,9 @@ private:
   static constexpr uint32_t kSaveTimeoutMs = 60000;
   // Raised by the output's "saved" signal (its thread), consumed by the tick.
   std::atomic<bool> replay_saved_{false};
+  // Queued by on_replay_stopped (libobs thread) so the signal callback never blocks on log I/O while libobs unwinds.
+  // 0 = none, 1 = encoder swap, 2 = stopped on its own, 3 = stopped as asked.
+  std::atomic<int> replay_stop_log_{0};
   // One clip waiting for the trim worker: the path libobs reported, the request that asked for it,
   // and the held path the library must not list until the trim and the move are done.
   struct PendingSave {
