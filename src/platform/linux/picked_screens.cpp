@@ -122,14 +122,16 @@ obs_source* picked_source(const char* type, const char* name, obs_data* settings
       old = kept->second;
       g_picked.erase(kept);
     }
-    const Saved saved = saved_entry(saved_tokens(), token_key(type, name));
-    if (!saved.token.empty() && (signature.empty() || saved.signature == signature))
-      obs_data_set_string(settings, "RestoreToken", saved.token.c_str());
+    if (!gamescope_session()) {
+      const Saved saved = saved_entry(saved_tokens(), token_key(type, name));
+      if (!saved.token.empty() && (signature.empty() || saved.signature == signature))
+        obs_data_set_string(settings, "RestoreToken", saved.token.c_str());
+    }
   }
   if (old.source) let_go(old);
   obs_source_t* source = obs_source_create(type, name, settings, nullptr);
   if (!source) return nullptr;
-  signal_handler_connect(obs_source_get_signal_handler(source), "save", picked_saved, nullptr);
+  if (!gamescope_session()) signal_handler_connect(obs_source_get_signal_handler(source), "save", picked_saved, nullptr);
   std::lock_guard<std::mutex> lock(g_picked_mutex);
   g_picked[name] = Picked{obs_source_get_ref(source), type, signature};
   return source;

@@ -211,9 +211,10 @@ obs_source* create_source(const char* type, const char* name, obs_data* settings
     const bool cursor = obs_data_get_bool(settings, window ? "cursor" : "capture_cursor");
     if (gamescope_session()) {
       // Game Mode has no portal: gamescope publishes the whole screen as its own PipeWire node.
+      // Track it through picked_source so a PipeWire restart tears down the dead connection and reconnects.
       obs_data_set_string(settings, "NodeName", "gamescope");
       obs_data_set_bool(settings, "ShowCursor", cursor);
-      return obs_source_create("pipewire-screen-capture-source", name, settings, nullptr);
+      return picked_source("pipewire-screen-capture-source", name, settings);
     }
     if (on_wayland()) {
       obs_data_set_bool(settings, "ShowCursor", cursor);

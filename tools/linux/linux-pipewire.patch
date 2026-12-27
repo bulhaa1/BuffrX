@@ -1,7 +1,24 @@
 diff --git a/plugins/linux-pipewire/pipewire.c b/plugins/linux-pipewire/pipewire.c
 --- a/plugins/linux-pipewire/pipewire.c
 +++ b/plugins/linux-pipewire/pipewire.c
-@@ -126,6 +126,7 @@
+@@ -28,6 +28,7 @@
+ #include <gio/gunixfdlist.h>
+ #include <glib/gstdio.h>
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <glad/glad.h>
+ #include <libdrm/drm_fourcc.h>
+@@ -92,7 +93,8 @@
+ 	struct pw_registry *registry;
+ 	struct spa_hook registry_listener;
+ 
+ 	GPtrArray *streams;
++	gint disconnected; /* set on PipeWire's thread when the core drops */
+ };
+ 
+ struct _obs_pipewire_stream {
+@@ -126,6 +128,7 @@
  
  	struct obs_video_info video_info;
  	bool negotiated;
@@ -9,7 +26,7 @@ diff --git a/plugins/linux-pipewire/pipewire.c b/plugins/linux-pipewire/pipewire
  
  	DARRAY(struct format_info) format_info;
  
-@@ -1071,6 +1072,11 @@
+@@ -1071,6 +1074,11 @@
  
  	blog(LOG_INFO, "[pipewire] Stream %p state: \"%s\" (error: %s)", obs_pw_stream->stream,
  	     pw_stream_state_as_string(state), error ? error : "none");
@@ -21,7 +38,17 @@ diff --git a/plugins/linux-pipewire/pipewire.c b/plugins/linux-pipewire/pipewire
  }
  
  static const struct pw_stream_events stream_events = {
-@@ -1113,7 +1119,7 @@
+@@ -1093,6 +1101,9 @@
+ 
+ 	blog(LOG_ERROR, "[pipewire] Error id:%u seq:%d res:%d (%s): %s", id, seq, res, spa_strerror(res), message);
+ 
++	if (id == PW_ID_CORE && (res == -EPIPE || res == -ECONNRESET || res == -ESHUTDOWN))
++		g_atomic_int_set(&obs_pw->disconnected, 1);
++
+ 	pw_thread_loop_signal(obs_pw->thread_loop, FALSE);
+ }
+ 
+@@ -1113,7 +1124,7 @@
  
  /* obs_source_info methods */
  
@@ -75,10 +102,15 @@ diff --git a/plugins/linux-pipewire/pipewire.c b/plugins/linux-pipewire/pipewire
  struct pw_registry *obs_pipewire_get_registry(obs_pipewire *obs_pw)
  {
  	return obs_pw->registry;
-@@ -1271,6 +1296,11 @@
+@@ -1271,6 +1301,16 @@
  	}
  }
  
++bool obs_pipewire_disconnected(obs_pipewire *obs_pw)
++{
++	return obs_pw && g_atomic_int_get(&obs_pw->disconnected);
++}
++
 +bool obs_pipewire_stream_ended(obs_pipewire_stream *obs_pw_stream)
 +{
 +	return obs_pw_stream && g_atomic_int_get(&obs_pw_stream->ended);
@@ -90,15 +122,16 @@ diff --git a/plugins/linux-pipewire/pipewire.c b/plugins/linux-pipewire/pipewire
 diff --git a/plugins/linux-pipewire/pipewire.h b/plugins/linux-pipewire/pipewire.h
 --- a/plugins/linux-pipewire/pipewire.h
 +++ b/plugins/linux-pipewire/pipewire.h
-@@ -43,6 +43,7 @@
+@@ -43,6 +43,8 @@
  
  obs_pipewire *obs_pipewire_connect_fd(int pipewire_fd, const struct pw_registry_events *registry_events,
  				      void *user_data);
 +obs_pipewire *obs_pipewire_connect(const struct pw_registry_events *registry_events, void *user_data);
++bool obs_pipewire_disconnected(obs_pipewire *obs_pw);
  struct pw_registry *obs_pipewire_get_registry(obs_pipewire *obs_pw);
  void obs_pipewire_roundtrip(obs_pipewire *obs_pw);
  void obs_pipewire_destroy(obs_pipewire *obs_pw);
-@@ -52,6 +53,7 @@
+@@ -52,6 +54,7 @@
  
  void obs_pipewire_stream_show(obs_pipewire_stream *obs_pw_stream);
  void obs_pipewire_stream_hide(obs_pipewire_stream *obs_pw_stream);
@@ -819,7 +852,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	switch (capture->capture_type) {
  	case OBS_PORTAL_CAPTURE_TYPE_MONITOR:
  		reload_string_id = "PipeWireSelectMonitor";
-@@ -620,33 +1043,97 @@
+@@ -620,33 +1043,99 @@
  static void screencast_portal_capture_update(void *data, obs_data_t *settings)
  {
  	struct screencast_portal_capture *capture = data;
@@ -908,7 +941,9 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  
 +	if (node_capture(capture)) {
 +		obs_pipewire_stream *stream = node_stream(capture);
-+		return stream ? obs_pipewire_stream_get_width(stream) : 0;
++		if (obs_pipewire_disconnected(capture->obs_pw) || !stream || obs_pipewire_stream_ended(stream))
++			return 0;
++		return obs_pipewire_stream_get_width(stream);
 +	}
 +
 +	if (picture_over(capture))
@@ -920,13 +955,15 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	if (capture->obs_pw_stream)
  		return obs_pipewire_stream_get_width(capture->obs_pw_stream);
  	else
-@@ -657,6 +1144,17 @@
+@@ -657,6 +1146,19 @@
  {
  	struct screencast_portal_capture *capture = data;
  
 +	if (node_capture(capture)) {
 +		obs_pipewire_stream *stream = node_stream(capture);
-+		return stream ? obs_pipewire_stream_get_height(stream) : 0;
++		if (obs_pipewire_disconnected(capture->obs_pw) || !stream || obs_pipewire_stream_ended(stream))
++			return 0;
++		return obs_pipewire_stream_get_height(stream);
 +	}
 +
 +	if (picture_over(capture))
@@ -938,13 +975,13 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	if (capture->obs_pw_stream)
  		return obs_pipewire_stream_get_height(capture->obs_pw_stream);
  	else
-@@ -667,6 +1165,44 @@
+@@ -667,6 +1169,44 @@
  {
  	struct screencast_portal_capture *capture = data;
  
 +	if (node_capture(capture)) {
 +		obs_pipewire_stream *stream = node_stream(capture);
-+		if (stream)
++		if (!obs_pipewire_disconnected(capture->obs_pw) && stream && !obs_pipewire_stream_ended(stream))
 +			obs_pipewire_stream_video_render(stream, effect);
 +		return;
 +	}
@@ -983,7 +1020,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	if (capture->obs_pw_stream)
  		obs_pipewire_stream_video_render(capture->obs_pw_stream, effect);
  }
-@@ -678,16 +1214,15 @@
+@@ -678,16 +1218,15 @@
  	bool window_capture_available = (available_capture_types & PORTAL_CAPTURE_TYPE_WINDOW) != 0;
  
  	if (available_capture_types == 0) {
