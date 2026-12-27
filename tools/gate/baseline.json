@@ -1,5 +1,5 @@
 {
- "last_release": "0.6.1",
+ "last_release": "0.7.0",
  "checks": {
   "buffrx-tests": 6750,
   "page tests": 155,
