@@ -1971,9 +1971,10 @@ void ObsHost::drop_retiring_capture() {
 
 void ObsHost::settle_retiring_capture() {
   if (!retiring_item_) return;
-  // A screen or window the desktop asks the person about has no picture until they have answered.
+  // A screen or window the desktop asks the person about has no picture until they have answered. Linux's game layer has none until the
+  // game draws; check_game_fallback ends that wait, and the screen stays in the picture until then.
   const char* kind = capture_item_ ? obs_source_get_unversioned_id(obs_sceneitem_get_source(capture_item_)) : nullptr;
-  const uint32_t patience = kind && std::strncmp(kind, "pipewire-", 9) == 0 ? kRetireAskedMs : kRetireMaxMs;
+  const uint32_t patience = kind && (std::strncmp(kind, "pipewire-", 9) == 0 || std::strcmp(kind, "buffrx-game-capture") == 0) ? kRetireAskedMs : kRetireMaxMs;
   const bool timed_out = tick_ms() - retiring_since_ms_ >= patience;
   // No current source at all (it could not be created): nothing is left to take over, and the old frames
   // would be the wrong thing's.

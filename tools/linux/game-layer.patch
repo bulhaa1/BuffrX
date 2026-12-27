@@ -318,10 +318,19 @@ index 0bbc757..741f97a 100644
 -#define hlog(msg, ...) if (!hlog_quiet()) fprintf(stderr, "[obs-vkcapture] " msg "\n", ##__VA_ARGS__)
 +#define hlog(msg, ...) if (!hlog_quiet()) fprintf(stderr, "[buffrx-game-capture] " msg "\n", ##__VA_ARGS__)
 diff --git a/src/vkcapture.c b/src/vkcapture.c
-index 7ec543a..ffa1c96 100644
+index 7ec543a..e9612e2 100644
 --- a/src/vkcapture.c
 +++ b/src/vkcapture.c
-@@ -79,6 +79,8 @@ typedef struct {
+@@ -25,6 +25,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
+ #include <errno.h>
+ #include <unistd.h>
+ #include <string.h>
++#include <strings.h>
++#include <stdio.h>
+ #include <pthread.h>
+ #include <inttypes.h>
+ #include <sys/un.h>
+@@ -79,6 +81,8 @@ typedef struct {
      struct capture_client_data cdata;
      struct capture_texture_data tdata;
      pid_t pid;
@@ -330,7 +339,7 @@ index 7ec543a..ffa1c96 100644
  } vkcapture_client_t;
  
  static struct {
-@@ -91,6 +93,7 @@ static struct {
+@@ -91,6 +95,7 @@ static struct {
  } server;
  
  static int source_instances = 0;
@@ -338,7 +347,48 @@ index 7ec543a..ffa1c96 100644
  
  typedef struct {
      obs_source_t *source;
-@@ -693,13 +696,18 @@ static void vkcapture_source_render(void *data, gs_effect_t *effect)
+@@ -374,7 +379,7 @@ static vkcapture_client_t *find_matching_client(vkcapture_source_t *ctx)
+     if (ctx->window) {
+         for (size_t i = server.clients.num; i > 0; i--) {
+             vkcapture_client_t *c = server.clients.array + i - 1;
+-            bool match = !strcmp(c->cdata.exe, ctx->window);
++            bool match = !strncmp(c->cdata.exe, ctx->window, sizeof(c->cdata.exe) - 1);
+             if ((ctx->window_match && match) || (ctx->window_exclude && !match)) {
+                 if (ctx->pid) {
+                     if (ctx->pid == c->pid) {
+@@ -444,6 +449,31 @@ static void fill_capture_control_data(struct capture_control_data *msg, vkcaptur
+     memcpy(msg->device_uuid, gl_device_uuid, 16);
+ }
+ 
++/* Wine and Proton run every Windows program from one loader, which is what the layer inside the game sees. The program's own path
++ * comes first on the command line: BuffrX looks for that name, and for all of it. */
++static void windows_program_name(pid_t pid, char *exe, size_t size)
++{
++    char path[32], command[4096];
++    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
++    FILE *file = fopen(path, "r");
++    if (!file) {
++        return;
++    }
++    command[fread(command, 1, sizeof(command) - 1, file)] = '\0';
++    fclose(file);
++    const size_t length = strlen(command);
++    if (length <= 4 || strcasecmp(command + length - 4, ".exe") != 0) {
++        return;
++    }
++    const char *name = command;
++    for (const char *at = command; *at; ++at) {
++        if (*at == '\\' || *at == '/') {
++            name = at + 1;
++        }
++    }
++    snprintf(exe, size, "%s", name);
++}
++
+ static void activate_client(vkcapture_source_t *ctx, vkcapture_client_t *client, bool activate)
+ {
+     struct capture_control_data msg = {0};
+@@ -693,13 +723,18 @@ static void vkcapture_source_render(void *data, gs_effect_t *effect)
          }
      }
  
@@ -358,7 +408,7 @@ index 7ec543a..ffa1c96 100644
          gs_effect_set_texture_srgb(image, ctx->texture);
      else
          gs_effect_set_texture(image, ctx->texture);
-@@ -905,7 +913,7 @@ enum gs_color_space vkcapture_get_color_space(void *data, size_t count, const en
+@@ -905,7 +940,7 @@ enum gs_color_space vkcapture_get_color_space(void *data, size_t count, const en
  }
  
  static struct obs_source_info vkcapture_input = {
@@ -367,7 +417,7 @@ index 7ec543a..ffa1c96 100644
      .type = OBS_SOURCE_TYPE_INPUT,
      .get_name = vkcapture_source_get_name,
      .output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_SRGB,
-@@ -986,7 +994,9 @@ static void server_cleanup_client(vkcapture_client_t *client)
+@@ -986,7 +1021,9 @@ static void server_cleanup_client(vkcapture_client_t *client)
  
  static void *server_thread_run(void *data)
  {
@@ -378,7 +428,7 @@ index 7ec543a..ffa1c96 100644
  
      int bufid = 0;
      int clientid = 0;
-@@ -995,20 +1005,21 @@ static void *server_thread_run(void *data)
+@@ -995,20 +1032,21 @@ static void *server_thread_run(void *data)
      da_init(server.clients);
  
      struct sockaddr_un addr;
@@ -404,7 +454,16 @@ index 7ec543a..ffa1c96 100644
          return NULL;
      }
  
-@@ -1137,6 +1148,8 @@ static void *server_thread_run(void *data)
+@@ -1101,6 +1139,8 @@ static void *server_thread_run(void *data)
+                     }
+                     pthread_mutex_lock(&server.mutex);
+                     memcpy(&client->cdata, buf, CAPTURE_CLIENT_DATA_SIZE);
++                    client->cdata.exe[sizeof(client->cdata.exe) - 1] = '\0';
++                    windows_program_name(client->pid, client->cdata.exe, sizeof(client->cdata.exe));
+                     pthread_mutex_unlock(&server.mutex);
+                     break;
+                 } else if (buf[0] == CAPTURE_TEXTURE_DATA_TYPE) {
+@@ -1137,6 +1177,8 @@ static void *server_thread_run(void *data)
                          client->buf_fds[i] = buf_fds[i];
                      }
                      client->buf_id = ++bufid;
@@ -413,7 +472,7 @@ index 7ec543a..ffa1c96 100644
                      pthread_mutex_unlock(&server.mutex);
                  }
              }
-@@ -1155,6 +1168,33 @@ static void *server_thread_run(void *data)
+@@ -1155,6 +1197,33 @@ static void *server_thread_run(void *data)
      return NULL;
  }
  
@@ -447,7 +506,7 @@ index 7ec543a..ffa1c96 100644
  bool obs_module_load(void)
  {
      enum obs_nix_platform_type platform = obs_get_nix_platform();
-@@ -1163,7 +1203,7 @@ bool obs_module_load(void)
+@@ -1163,7 +1232,7 @@ bool obs_module_load(void)
  #else
      if (platform != OBS_NIX_PLATFORM_X11_EGL) {
  #endif
@@ -456,7 +515,7 @@ index 7ec543a..ffa1c96 100644
          return false;
      }
  
-@@ -1174,6 +1214,7 @@ bool obs_module_load(void)
+@@ -1174,6 +1243,7 @@ bool obs_module_load(void)
      }
  
      pthread_mutex_init(&server.mutex, NULL);
