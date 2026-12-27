@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 
 #include "../../shared/fs.h"
+#include "displays_math.h"
 #include "gamescope.h"
 #include "graphics_display.h"
 #include "picked_screens.h"
@@ -22,18 +24,24 @@
 namespace bx {
 namespace {
 
-bool on_wayland() { return std::strcmp(graphics_display_kind(), "wayland") == 0; }
+bool on_wayland() {
+  return displays_use_wayland(graphics_display_kind(), std::getenv("WAYLAND_DISPLAY"),
+                              std::getenv("GAMESCOPE_WAYLAND_DISPLAY"));
+}
 
 // ---------------------------------------------------------------- Wayland
 struct Output {
   Screen screen;
   int scale = 1;
+  int32_t transform = WL_OUTPUT_TRANSFORM_NORMAL;
 };
 
-void output_geometry(void* data, wl_output*, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {
-  auto& screen = static_cast<Output*>(data)->screen;
-  screen.x = x;
-  screen.y = y;
+void output_geometry(void* data, wl_output*, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char*, const char*,
+                     int32_t transform) {
+  auto& out = *static_cast<Output*>(data);
+  out.screen.x = x;
+  out.screen.y = y;
+  out.transform = transform;
 }
 void output_mode(void* data, wl_output*, uint32_t flags, int32_t width, int32_t height, int32_t refresh) {
   if (!(flags & WL_OUTPUT_MODE_CURRENT)) return;
@@ -77,8 +85,8 @@ std::vector<Screen> wayland_screens() {
   std::vector<Screen> list;
   for (const auto& output : outputs.list) {
     Screen screen = output->screen;
-    screen.width = static_cast<int>(screen.mode_width) / output->scale;
-    screen.height = static_cast<int>(screen.mode_height) / output->scale;
+    wayland_oriented_size(output->screen.mode_width, output->screen.mode_height, output->transform, output->scale,
+                          screen.mode_width, screen.mode_height, screen.width, screen.height);
     list.push_back(screen);
   }
   for (wl_output* output : outputs.bound) wl_output_destroy(output);
@@ -155,7 +163,8 @@ std::vector<Screen> screens() {
   const uint64_t now = uptime_ms();
   if (read_at == 0 || now - read_at >= 1000) {
     kept = on_wayland() ? wayland_screens() : x11_screens();
-    read_at = now;
+    // Never cache an empty list: a transient query before the compositor or graphics display is ready must retry immediately.
+    if (!kept.empty()) read_at = now;
   }
   return kept;
 }

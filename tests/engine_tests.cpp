@@ -93,6 +93,7 @@ static std::string source_root() {
 #include "../src/platform/linux/idle_watch.h"
 #include "../src/platform/linux/wayland_windows.h"
 #include "../src/platform/linux/game_layer.h"
+#include "../src/platform/linux/displays_math.h"
 #include "../src/platform/linux/gamescope.h"
 #include "../src/platform/linux/pad_events.h"
 #include "../src/engine/game_only.h"
@@ -5163,6 +5164,26 @@ void test_gamescope_session() {
   check(!bx::in_gamescope_session(nullptr, nullptr, nullptr), "no variables is not Game Mode");
   check(!bx::in_gamescope_session("", "", ""), "empty variables are not Game Mode");
   check(!bx::in_gamescope_session("SteamOS", nullptr, "wayland-0"), "a Wayland display alone is not Game Mode");
+}
+
+static void test_linux_displays_math() {
+  std::printf("linux displays math\n");
+  check(bx::displays_use_wayland("wayland", nullptr, nullptr), "initialized wayland graphics kind picks Wayland");
+  check(!bx::displays_use_wayland("x11", "wayland-1", nullptr), "initialized x11 graphics kind overrides WAYLAND_DISPLAY");
+  check(bx::displays_use_wayland("", "wayland-1", nullptr), "pre-init pure Wayland falls back to WAYLAND_DISPLAY");
+  check(bx::displays_use_wayland("", nullptr, "gamescope-0"), "pre-init gamescope falls back to GAMESCOPE_WAYLAND_DISPLAY");
+  check(!bx::displays_use_wayland("", "", ""), "pre-init X11 with empty Wayland env stays on X11");
+
+  uint32_t mw = 0, mh = 0;
+  int lw = 0, lh = 0;
+  bx::wayland_oriented_size(1920, 1080, 0, 1, mw, mh, lw, lh);
+  check(mw == 1920 && mh == 1080 && lw == 1920 && lh == 1080, "normal transform keeps landscape dimensions");
+  bx::wayland_oriented_size(1280, 720, 1, 1, mw, mh, lw, lh);
+  check(mw == 720 && mh == 1280 && lw == 720 && lh == 1280, "90-degree transform swaps width and height");
+  bx::wayland_oriented_size(2560, 1440, 3, 2, mw, mh, lw, lh);
+  check(mw == 1440 && mh == 2560 && lw == 720 && lh == 1280, "270-degree transform swaps and divides by scale");
+  bx::wayland_oriented_size(1920, 1080, 2, 0, mw, mh, lw, lh);
+  check(mw == 1920 && mh == 1080 && lw == 1920 && lh == 1080, "180-degree transform keeps dimensions and guards zero scale");
 }
 
 void test_wayland_windows() {
@@ -18792,6 +18813,7 @@ test_card_title();
   test_wide_text();
 #endif
   test_gpu_plan();
+  test_linux_displays_math();
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
