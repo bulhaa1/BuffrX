@@ -6,19 +6,26 @@
   <name>BuffrX</name>
   <summary>Keeps the last moments of your game and saves them as a clip</summary>
   <description>
-    <p>BuffrX keeps the last moments of your game and saves them as a clip.</p>
+    <p>
+      BuffrX is a free, open-source game clipping app that keeps a rolling buffer of your screen or
+      game in memory and saves the last moments on one hotkey. Trim, crop, and export clips in the
+      built-in editor, scrub back through the Timeline, capture audio per application, and share
+      directly PC to PC or to Discord with no account and no telemetry.
+    </p>
   </description>
   <launchable type="desktop-id">app.buffrx.BuffrX.desktop</launchable>
   <url type="homepage">https://buffrx.app</url>
+  <url type="bugtracker">https://github.com/bulhaa1/BuffrX/issues</url>
+  <url type="vcs-browser">https://github.com/bulhaa1/BuffrX</url>
   <developer id="app.buffrx">
     <name>BuffrX</name>
   </developer>
   <categories>
     <category>AudioVideo</category>
     <category>Recorder</category>
-    <category>Game</category>
   </categories>
   <provides>
     <binary>buffrx</binary>
   </provides>
+  <content_rating type="oars-1.1" />
 </component>

@@ -727,6 +727,15 @@ def step_package(packages_dir):
         with tempfile.TemporaryDirectory(prefix="buffrx-pkg-check-") as tmp:
             subprocess.run(["tar", "-C", tmp, "--strip-components=1", "-xf", str(tar_files[0])], check=True)
             stage = pathlib.Path(tmp)
+            for name in ("libbuffrx_game_vk.so", "libbuffrx_game_gl.so"):
+                for directory, elf_class in (("lib/game/32", b"\x01"), ("lib/game", b"\x02")):
+                    library = stage / directory / name
+                    if not library.is_file():
+                        findings.append(f"missing packaged game layer: {directory}/{name}")
+                        continue
+                    with library.open("rb") as binary:
+                        if binary.read(5) != b"\x7fELF" + elf_class:
+                            findings.append(f"wrong ELF class: {directory}/{name}")
             avcodecs = list((stage / "lib").glob("libavcodec.so.*"))
             if not avcodecs:
                 findings.append("libavcodec.so.* missing from archive")

@@ -4,7 +4,13 @@ name: Linux
 on:
   push:
     branches: [linux]
+    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      build_source_archive:
+        description: 'Build the corresponding GPL/LGPL third-party source archive (B4)'
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -37,7 +43,7 @@ jobs:
   # libobs and FFmpeg for Linux, then a recording made with them on a desktop without a screen or a graphics card.
   runtime:
     outputs:
-      packaged: ${{ steps.package.outcome }}
+      packaged: ${{ steps.check_packages.outcome }}
     # Never cancelled by the next push: the first build takes long, and the ones after it use its result.
     concurrency:
       group: linux-runtime-${{ github.ref }}
@@ -47,6 +53,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - if: github.ref_type == 'tag'
+        run: |
+          version=$(awk -F '"' '/^#define BUFFRX_VERSION / { print $2 }' src/version.h)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match src/version.h ($version)" >&2
+            exit 1
+          fi
       - run: sudo apt-get update -q && xargs -a tools/linux/build-packages.txt sudo apt-get install -qy --no-install-recommends
       - id: cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -108,8 +121,13 @@ jobs:
       - run: cd src-tauri && cargo build --release --locked && cp target/release/buffrx-ui ../runtime-linux/bin/
       # The helper that sends and receives BuffrX links.
       - run: cd src-share && cargo build --release --locked && cp target/release/buffrx-share ../runtime-linux/bin/
-      - id: package
-        run: bash tools/linux/package.sh runtime-linux "$RUNNER_TEMP/packages"
+      - run: bash tools/linux/package.sh runtime-linux "$RUNNER_TEMP/packages"
+      - if: github.ref_type == 'tag' || inputs.build_source_archive == true
+        run: |
+          bash tools/linux/make-source-archive.sh "$RUNNER_TEMP/source-work" "$RUNNER_TEMP/packages"
+          (cd "$RUNNER_TEMP/packages" && sha256sum BuffrX-*-linux-third-party-sources.tar.zst >> SHA256SUMS)
+      - id: check_packages
+        run: python3 tools/linux/release-gate.py --runtime runtime-linux --packages "$RUNNER_TEMP/packages" --out "$RUNNER_TEMP/pkg-gate" --only package
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: packages

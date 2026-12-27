@@ -5269,6 +5269,17 @@ void test_game_layer() {
   check(bx::game_layer_script_text("/tmp/a b's").find("'/tmp/a b'\\''s/libbuffrx_game_gl.so'") != std::string::npos,
         "a path with a space or apostrophe is safely quoted in the script");
 
+  const std::string manifest32 = bx::game_layer_manifest_text(dir, 32);
+  check(manifest32.find("\"name\": \"VK_LAYER_BUFFRX_game_capture_32\"") != std::string::npos &&
+            manifest32.find("\"library_path\": \"" + dir + "/32/libbuffrx_game_vk.so\"") != std::string::npos,
+        "the 32-bit layer manifest names the 32-bit layer and library path");
+  check(manifest.find("\"library_arch\": \"64\"") != std::string::npos &&
+            manifest32.find("\"library_arch\": \"32\"") != std::string::npos,
+        "the Vulkan loader can select the matching capture layer architecture");
+  const std::string script32 = bx::game_layer_script_text(dir, true);
+  check(script32.find("gl_lib='" + dir + "/$LIB/libbuffrx_game_gl.so'") != std::string::npos,
+        "the 32-bit-aware launcher uses literal $LIB so ld.so picks the matching ELF class");
+
   check(bx::game_layer_path_has_local_bin("/home/player", "/usr/bin:/home/player/.local/bin:/bin"),
         "PATH containing ~/.local/bin is found");
   check(!bx::game_layer_path_has_local_bin("/home/player", "/usr/bin:/home/player/.local/bin2:/bin"),

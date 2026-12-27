@@ -97,14 +97,18 @@ inline std::string game_layer_json_escape(const std::string& text) {
   return out;
 }
 
-inline std::string game_layer_manifest_text(const std::string& game_dir) {
-  const std::string library = game_layer_json_escape(game_dir + "/libbuffrx_game_vk.so");
+inline std::string game_layer_manifest_text(const std::string& game_dir, int bits = 64) {
+  const bool is32 = bits == 32;
+  const std::string library = game_layer_json_escape(game_dir + (is32 ? "/32/libbuffrx_game_vk.so" : "/libbuffrx_game_vk.so"));
+  const std::string name = is32 ? "VK_LAYER_BUFFRX_game_capture_32" : "VK_LAYER_BUFFRX_game_capture";
+  const std::string arch = is32 ? "32" : "64";
   return "{\n"
-         "    \"file_format_version\": \"1.1.2\",\n"
+         "    \"file_format_version\": \"1.2.1\",\n"
          "    \"layer\": {\n"
-         "        \"name\": \"VK_LAYER_BUFFRX_game_capture\",\n"
+         "        \"name\": \"" + name + "\",\n"
          "        \"type\": \"GLOBAL\",\n"
          "        \"library_path\": \"" + library + "\",\n"
+         "        \"library_arch\": \"" + arch + "\",\n"
          "        \"api_version\": \"1.3.221\",\n"
          "        \"implementation_version\": \"1\",\n"
          "        \"description\": \"BuffrX game capture\",\n"
@@ -131,9 +135,12 @@ inline std::string game_layer_shell_quote(const std::string& text) {
   return out;
 }
 
-inline std::string game_layer_script_text(const std::string& game_dir) {
+inline std::string game_layer_script_text(const std::string& game_dir, bool with_32bit = false) {
+  // With 32-bit libraries installed, literal $LIB lets glibc's dynamic linker pick the matching 64-bit or 32-bit
+  // symlink per process (including 32-bit games under a 64-bit Steam/Proton launcher) without wrong-ELF-class warnings.
+  const std::string target = with_32bit ? game_dir + "/$LIB/libbuffrx_game_gl.so" : game_dir + "/libbuffrx_game_gl.so";
   return "#!/bin/sh\n"
-         "gl_lib=" + game_layer_shell_quote(game_dir + "/libbuffrx_game_gl.so") + "\n"
+         "gl_lib=" + game_layer_shell_quote(target) + "\n"
          "if [ -n \"${LD_PRELOAD:-}\" ]; then\n"
          "    LD_PRELOAD=\"$gl_lib:$LD_PRELOAD\"\n"
          "else\n"

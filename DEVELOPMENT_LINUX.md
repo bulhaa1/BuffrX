@@ -1,90 +1,105 @@
-# Contributing on Linux
+# Building and contributing on Linux
 
-Linux contributions are welcome: editor improvements, native port work, packaging,
-audio/capture support, and testing on more distributions and hardware.
+BuffrX runs natively on Linux (x86-64, Wayland and X11) using the same native libobs 33.0.1 engine,
+Dear ImGui panel, WebKitGTK editor/Timeline shell, and Rust sharing helper as Windows.
+The Linux port started from ideas explored in [PR #7](https://github.com/bulhaa1/BuffrX/pull/7)
+(credit to `seblov`) and keeps platform code isolated under `src/platform/linux/`.
 
-## Choose your starting point
+## Prerequisites
 
-- **Editor or docs on main:** follow [DEVELOPMENT.md](DEVELOPMENT.md). Editor checks
-  use Node.js 24 and npm; they do not require a Windows build or a native Linux port.
-- **Native Linux app:** build on [PR #7](https://github.com/bulhaa1/BuffrX/pull/7),
-  currently open, from `seblov/BuffrX`, branch `linux-native-appimage`. Use a separate
-  checkout and contribute from your own fork. Check the current PR status and source
-  branch before starting so you can build on existing work.
+The reference build environment is **Ubuntu 24.04** (so the linked glibc version runs on Ubuntu 24.04+,
+Debian 13+, Mint 22+, Fedora 44+, openSUSE Tumbleweed, Arch, CachyOS, Bazzite, and SteamOS).
 
-The native instructions below describe PR revision
-`19aa8ca1b1418c5fcce5354f4f101e8cdd7a7736`, inspected on 2026-11-14.
-The port is not yet merged into main. If those scripts are absent, you are on a
-different branch; follow that branch's README rather than trying Windows scripts.
-Update this guide when the port lands or its setup changes.
-
-## Build the native port
-
-The PR reports a working build on Ubuntu 24.04, X11, Intel Iris Xe. Other distros,
-drivers and desktop sessions are useful contributions, but are not verified here.
-Review the commands and install these system prerequisites on your test machine:
+Install the build packages listed in `tools/linux/build-packages.txt`:
 
 ```bash
-sudo apt install build-essential cmake pkg-config libgtk-3-dev libx11-dev libxrandr-dev \
-  libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libavfilter-dev \
-  libcurl4-openssl-dev libssl-dev libwebkit2gtk-4.1-0
+sudo apt-get update
+xargs -a tools/linux/build-packages.txt sudo apt-get install -y --no-install-recommends
 ```
 
-From the port checkout's root, run each command only after the previous succeeds:
+You also need **Node.js 24** for `ui/` and a recent stable **Rust** toolchain. The Cargo lockfiles
+pin the Rust dependencies.
+
+## Quick check: unit tests only
+
+For changes to shared engine logic, you do not need FFmpeg, libobs, or a GPU:
 
 ```bash
-bash tools/bootstrap-linux.sh
-export RUSTUP_HOME="$PWD/work/rustup" CARGO_HOME="$PWD/work/cargo"
-export PATH="$PWD/work/cargo/bin:$PWD/work/toolchain-linux/node-v22.14.0-linux-x64/bin:$PATH"
-cmake -S linux -B build-linux
-cmake --build build-linux --parallel 2
-(cd ui && npm_config_script_shell=/bin/bash npm install --package-lock=false && npm run build)
-(cd src-tauri && PKG_CONFIG_PATH="$PWD/../work/linux-ui/pkgconfig" \
-  LIBRARY_PATH="$PWD/../work/linux-ui/lib" cargo build --release)
-bash tools/package-linux.sh
+cmake -S . -B build -G Ninja -DBUFFRX_TESTS_ONLY=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
-The expected package is `dist/BuffrX-0.5.0-x86_64.AppImage` for this revision.
-Run it with `./dist/BuffrX-0.5.0-x86_64.AppImage --show` on a graphical desktop.
-The editor needs GTK 3, WebKitGTK 4.1 and H.264-capable GStreamer on the host.
+## Full native build
 
-This recipe follows the PR's existing Node 22.14 bootstrap and page-install command.
-Main's contributor tooling uses Node 24 and `npm ci`; these are different branch
-setups. Avoid incidental lockfile or toolchain changes while fixing an unrelated
-port issue. Check the branch's bootstrap before changing the version or paths above.
+Run each step only after the previous one succeeds:
 
-## Check your contribution
+```bash
+# 1. Build pinned FFmpeg 8 (GPL-2.0-or-later), libobs 33.0.1, SDL3, Dear ImGui,
+#    the 64-bit/32-bit game layer, and the GStreamer web decoder into runtime-linux/
+bash tools/linux/build-runtime.sh work/runtime-work runtime-linux
 
-Rebuild the affected engine/editor target. For editor changes, also run these
-from the port checkout after setup:
+# 2. Build the native engine (buffrx-engine) and unit tests (buffrx-tests)
+cmake -S . -B build -G Ninja -DBUFFRX_TESTS_ONLY=ON -DBUFFRX_LINUX_RUNTIME="$PWD/runtime-linux"
+cmake --build build --target buffrx-engine buffrx-tests
+
+# 3. Build the React editor/Timeline page, Tauri/WebKitGTK shell, and Rust link helper
+npm ci --prefix ui && npm run build --prefix ui
+(cd src-tauri && cargo build --release --locked && cp target/release/buffrx-ui ../runtime-linux/bin/)
+(cd src-share && cargo build --release --locked && cp target/release/buffrx-share ../runtime-linux/bin/)
+
+# 4. Stage packages (.tar.zst, .AppImage, .deb, .rpm, Arch .pkg.tar.zst, PKGBUILD, .SRCINFO, SHA256SUMS)
+bash tools/linux/package.sh runtime-linux dist/linux-packages
+```
+
+To build the matching GPL/LGPL third-party source archive for a release:
+
+```bash
+bash tools/linux/make-source-archive.sh work/source-archive dist/linux-packages
+```
+
+Packages and source archives use the version in `src/version.h`. Debian and RPM map
+`0.8.0-beta.1` to `0.8.0~beta.1`, and Arch maps it to `0.8.0beta1`, so each package manager can
+upgrade to `0.8.0`. `BUFFRX_PACKAGE_VERSION` lets you exercise these package names locally without
+rebuilding the engine. CI checks that a release tag matches the compiled version.
+
+## Running and verifying
+
+Run the Linux release gate with the packages and unit tests you just built. It checks package
+contents, licenses, AppImage and package updates, and 11 fault and feature cases on a headless desktop.
+
+```bash
+python3 tools/linux/release-gate.py \
+  --runtime runtime-linux \
+  --packages dist/linux-packages \
+  --build build \
+  --out work/linux-gate
+```
+
+Add `--distros ubuntu:24.04,fedora:45,archlinux:latest` (requires Podman or Docker) to run install,
+start, reinstall, and removal tests inside distribution containers.
+
+For editor/page changes, also run:
 
 ```bash
 npm --prefix ui run typecheck
 npm --prefix ui test
-npm --prefix ui run build
+(cd src-tauri && cargo test --locked)
+(cd src-share && cargo test --locked)
 ```
 
-Fix any failures or describe them accurately in the PR. These instructions were
-checked against the PR's source and reported evidence; they have not been executed
-on Linux by the author of this guide. The Windows `tools/verify.ps1 -Area Native`
-and `-Area Build` commands do not validate this port.
+## Architecture map
 
-For app changes, include your distro, X11/Wayland session, GPU/driver when relevant,
-reproduction steps and actual results. Capture work should exercise the affected
-source and play back a saved clip; audio work should check the affected tracks;
-editor work should check the affected playback/export flow. Note checks that need
-hardware you do not have. Never include private recordings or tokens in a report.
+- `src/platform/linux/` — SDL3 window host, PipeWire/portal screen capture (`picked_screens`),
+  X11/Wayland/Hyprland/portal hotkeys, StatusNotifier tray, desktop notifications, D-Bus power/lock
+  integration, game detection, 64-bit/32-bit game layer installer, and AppImage/package updater.
+- `src/engine/` — shared libobs host, replay ring, Timeline, encoder controller/ladder, audio
+  routing, library, protocol, and Dear ImGui views (`src/engine/ui/`).
+- `tools/linux/` — pinned library/runtime build recipes, OBS/game-layer patches, packaging,
+  corresponding source archive script, headless desktop harness, and `release-gate.py`.
 
-## Where help is useful
+## Reporting Linux issues
 
-The PR uses `linux/CMakeLists.txt`, Linux platform layers in `src/linux/`, shared
-engine logic in `src/engine/`, and Unix-specific Tauri host code in `src-tauri/`.
-Keep platform changes behind the existing interfaces and preserve Windows behavior
-when editing shared code. Read [CONTRIBUTOR_AGENT.md](CONTRIBUTOR_AGENT.md) for agent work.
-
-The current port uses X11 capture; running through XWayland does not provide native
-Wayland capture. Sharing/Discord, controller hotkeys and update installation still
-have gaps or stubs. Useful work includes those features, Wayland support, hardware
-encoder/audio testing, packaging portability, and addressing the PR's unauthenticated
-loopback media service and fixed temporary muxer path. Check the current implementation
-before choosing a task, since this list describes the linked revision.
+Include your distribution, desktop and session (`Wayland` or `X11`), GPU and driver version,
+package type (`AppImage`, `.deb`, `.rpm`, Arch, or portable archive), and reproduction steps.
+Logs live in `~/.local/share/buffrx/logs/`; remove any personal paths or tokens before sharing.

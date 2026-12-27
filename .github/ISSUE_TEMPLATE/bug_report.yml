@@ -23,10 +23,10 @@ body:
     id: setup
     attributes:
       label: Your setup (if relevant)
-      description: Windows version, GPU/driver, game, capture mode, monitors or audio devices. Share what you know.
+      description: OS (Windows version or Linux distribution, Wayland/X11 desktop, package type), GPU/driver, game, capture mode, monitors or audio devices. Share what you know.
   - type: textarea
     id: logs
     attributes:
       label: Log excerpt or screenshot (optional)
-      description: Logs are under the BuffrX data folder in %LOCALAPPDATA%\BuffrX\logs for a normal install. Include only the lines around the problem; remove personal paths, webhook URLs and tokens. Logs and clips are not required.
+      description: Logs are in %LOCALAPPDATA%\BuffrX\logs on Windows or ~/.local/share/buffrx/logs on Linux. Settings > System > Bug report file can create a redacted report. Include only the lines around the problem and remove personal paths, webhook URLs and tokens. Logs and clips are optional.
       render: text

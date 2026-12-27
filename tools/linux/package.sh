@@ -45,7 +45,8 @@ cp -r "$runtime/lib/gstreamer-1.0" "$stage/lib/"  # H.264 and HEVC for the page 
 cp -r "$runtime/share/obs/." "$stage/share/obs/"
 cp -r "$runtime/data" "$stage/"
 
-strip --strip-unneeded "$stage"/bin/* "$stage"/lib/*.so* "$stage"/lib/obs-modules/core/*.so "$stage"/lib/game/*.so "$stage"/lib/gstreamer-1.0/*.so
+strip --strip-unneeded "$stage"/bin/* "$stage"/lib/*.so* "$stage"/lib/obs-modules/core/*.so "$stage"/lib/gstreamer-1.0/*.so
+find "$stage/lib/game" -name '*.so' -exec strip --strip-unneeded {} +
 patchelf --set-rpath '$ORIGIN/../lib' "$stage"/bin/buffrx-engine "$stage"/bin/obs-ffmpeg-mux "$stage"/bin/obs-nvenc-test
 patchelf --set-rpath '$ORIGIN' "$stage"/lib/*.so*
 patchelf --set-rpath '$ORIGIN/../..' "$stage"/lib/obs-modules/core/*.so

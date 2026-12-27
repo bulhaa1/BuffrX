@@ -28,3 +28,19 @@ install -m755 "$build_dir/linux-game-capture.so" "$prefix/lib/obs-modules/core/l
 install -m644 "$source_dir/data/locale/en-US.ini" "$prefix/share/obs/obs-modules/core/linux-game-capture/locale/en-US.ini"
 install -m755 "$build_dir/libbuffrx_game_vk.so" "$prefix/lib/game/libbuffrx_game_vk.so"
 install -m755 "$build_dir/libbuffrx_game_gl.so" "$prefix/lib/game/libbuffrx_game_gl.so"
+
+# 32-bit in-game capture libraries (L33): loaded by 32-bit native and Wine/Proton games alongside the 64-bit host.
+if echo 'int main(void){return 0;}' | gcc -m32 -x c - -o /dev/null 2>/dev/null; then
+  build_dir32="$work/obs-vkcapture-build-32"
+  rm -rf "$build_dir32"
+  cmake -S "$source_dir" -B "$build_dir32" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
+    -DBUILD_PLUGIN=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DCMAKE_C_FLAGS="-m32" -DCMAKE_SHARED_LINKER_FLAGS="-m32" -DCMAKE_MODULE_LINKER_FLAGS="-m32"
+  cmake --build "$build_dir32" -j "$jobs" --target VkLayer_obs_vkcapture obs_glcapture
+  mkdir -p "$prefix/lib/game/32"
+  install -m755 "$build_dir32/libbuffrx_game_vk.so" "$prefix/lib/game/32/libbuffrx_game_vk.so"
+  install -m755 "$build_dir32/libbuffrx_game_gl.so" "$prefix/lib/game/32/libbuffrx_game_gl.so"
+  file "$prefix/lib/game/32/libbuffrx_game_vk.so" "$prefix/lib/game/32/libbuffrx_game_gl.so" || true
+else
+  echo "WARNING: 32-bit compiler (gcc -m32 / gcc-multilib) unavailable; skipping 32-bit game layer" >&2
+fi

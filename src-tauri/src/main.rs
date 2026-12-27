@@ -523,23 +523,46 @@ fn offer_own_decoders() {
     }
 }
 
-/// On NVIDIA's own driver WebKitGTK's quick path to the screen can end the window ("Error 71") or leave it blank
-/// (tauri.app, "Linux graphics issues"). Its other path costs a copy of each picture and draws everywhere. Only where that
-/// card draws the desktop: a laptop whose screen hangs on its Intel or AMD card keeps the quick path. A value a person
-/// already set stays.
+/// Decides whether WebKitGTK's DMA-BUF renderer must be turned off before the first window opens.
+/// On NVIDIA's own driver it can end the window ("Error 71") or leave it blank (tauri.app, "Linux graphics issues").
+/// On X11 sessions (tested on Intel UHD Mesa + WebKitGTK 2.52), DMA-BUF corrupts WebGL2 video canvas previews
+/// (Sharpen turns black, Smooth Motion renders horizontal static bands) even with kcmp allowed; the copy path draws cleanly.
+#[cfg(any(target_os = "linux", test))]
+fn needs_dmabuf_off(
+    nvidia_draws: bool,
+    session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    x_display: Option<&str>,
+) -> bool {
+    if nvidia_draws {
+        return true;
+    }
+    if session_type.is_some_and(|s| s.eq_ignore_ascii_case("x11")) {
+        return true;
+    }
+    let has_wayland = wayland_display.is_some_and(|s| !s.is_empty());
+    let has_x11 = x_display.is_some_and(|s| !s.is_empty());
+    !has_wayland && has_x11
+}
+
+/// On NVIDIA's own driver and on X11 sessions, turns off WebKitGTK's DMA-BUF renderer (and explicit sync on NVIDIA).
+/// Its other path costs a copy of each picture and draws everywhere. A value a person already set stays.
 #[cfg(target_os = "linux")]
-fn settle_nvidia() {
+fn configure_webkit_graphics() {
     let cards = || fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().map(|card| card.path().join("device"));
     let nvidia = |device: &std::path::Path| fs::read_link(device.join("driver")).is_ok_and(|driver| driver.ends_with("nvidia"));
     let first = |device: &std::path::Path| fs::read_to_string(device.join("boot_vga")).is_ok_and(|flag| flag.trim() == "1");
     let draws = cards().any(|device| nvidia(&device) && first(&device)) || (cards().any(|d| nvidia(&d)) && !cards().any(|d| first(&d)));
-    if !draws {
-        return;
+    let session = env::var("XDG_SESSION_TYPE").ok();
+    let wayland = env::var("WAYLAND_DISPLAY").ok();
+    let x11 = env::var("DISPLAY").ok();
+    if needs_dmabuf_off(draws, session.as_deref(), wayland.as_deref(), x11.as_deref())
+        && env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+    {
+        env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
-    for name in ["WEBKIT_DISABLE_DMABUF_RENDERER", "__NV_DISABLE_EXPLICIT_SYNC"] {
-        if env::var_os(name).is_none() {
-            env::set_var(name, "1");
-        }
+    if draws && env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
+        env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
     }
 }
 
@@ -568,7 +591,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         offer_own_decoders();
-        settle_nvidia();
+        configure_webkit_graphics();
     }
     if args.iter().any(|a| a == "--self-test") {
         run_self_test();
@@ -1486,5 +1509,13 @@ mod tests {
     fn a_scale_factor_of_zero_does_not_divide_by_it() {
         assert_eq!(editor_sizes((1920, 1040), 0.0), editor_sizes((1920, 1040), 1.0));
         assert_eq!(editor_sizes((1920, 1040), f64::NAN), editor_sizes((1920, 1040), 1.0));
+    }
+
+    #[test]
+    fn dmabuf_renderer_is_off_on_nvidia_and_x11_but_kept_on_intel_wayland() {
+        assert!(needs_dmabuf_off(true, Some("wayland"), Some("wayland-1"), Some(":0")));
+        assert!(needs_dmabuf_off(false, Some("x11"), None, Some(":0")));
+        assert!(needs_dmabuf_off(false, None, None, Some(":7")));
+        assert!(!needs_dmabuf_off(false, Some("wayland"), Some("wayland-1"), Some(":0")));
     }
 }

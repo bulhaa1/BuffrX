@@ -4,7 +4,7 @@
 
 &nbsp;
 
-### A free, open-source game clipping app for Windows 10 and 11.
+### A free, open-source game clipping app for Windows and Linux.
 
 Save the last minute of your game on one hotkey, then rewind, edit and share it.<br>
 No account. No ads. No watermark. No telemetry.
@@ -19,6 +19,7 @@ No account. No ads. No watermark. No telemetry.
 ![Release](https://img.shields.io/github/v/release/bulhaa1/BuffrX?style=flat-square&color=ff6a1a)
 ![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue?style=flat-square)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square)
+![Linux](https://img.shields.io/badge/Linux-Wayland%20%7C%20X11%20(beta)-FCC624?style=flat-square&logo=linux&logoColor=black)
 ![Free](https://img.shields.io/badge/price-free%20forever-ff6a1a?style=flat-square)
 
 <a href="https://alternativeto.net/software/buffrx/about/?utm_source=badge&utm_medium=referral" target="_blank">
@@ -30,7 +31,7 @@ No account. No ads. No watermark. No telemetry.
 
 &nbsp;
 
- **Status:** in active development. Windows 10 and 11 today. The Timeline is in beta, and Linux is planned.
+ **Status:** in active development. Windows 10 and 11 are available. The Linux port is in testing, and the Timeline is in beta.
 
 </div>
 
@@ -229,10 +230,18 @@ for connections except the sharing helper, and only while a BuffrX link you made
 <a id="install"></a>
 <h2><img src="assets/readme/h-install.png" alt="Install" width="100%"></h2>
 
+**Windows**
+
 1. Open the [latest release](https://github.com/bulhaa1/BuffrX/releases/latest) and download
    **`BuffrX-Setup.exe`**. A portable zip is there too.
 2. Run it.
 3. Press `Alt+1` in a game.
+
+**Linux port**
+
+Linux branch builds produce an AppImage, `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/Nobara/openSUSE),
+Arch package (`buffrx-bin`), and portable `.tar.zst` archive. See [INSTALL_LINUX.md](INSTALL_LINUX.md)
+for install commands, Wayland and X11 notes, and current limits.
 
 > **"Windows protected your PC"?** Early releases may not be code-signed yet, so SmartScreen can show
 > that notice for any new app. Choose **More info**, then **Run anyway**. The source is public, so you
@@ -240,7 +249,7 @@ for connections except the sharing helper, and only while a BuffrX link you made
 
 | Requirement | |
 | :--- | :--- |
-| **OS** | Windows 10 or later, 64-bit |
+| **OS** | Windows 10 or later (64-bit), or 64-bit Linux (Ubuntu 24.04 / glibc 2.39 or newer) |
 | **Processor** | Any 64-bit x86 processor |
 | **Memory** | 512 MB RAM |
 | **Graphics** | Any GPU |

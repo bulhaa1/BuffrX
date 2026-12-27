@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@ struct LayerPaths {
   std::string game_dir;
   std::string manifest_dir;
   std::string manifest_path;
+  std::string manifest32_path;
   std::string script_path;
 };
 
@@ -43,6 +45,7 @@ bool layer_paths(LayerPaths& out) {
   out.game_dir = out.data_home + "/buffrx/game";
   out.manifest_dir = out.data_home + "/vulkan/implicit_layer.d";
   out.manifest_path = out.manifest_dir + "/buffrx_game_capture.json";
+  out.manifest32_path = out.manifest_dir + "/buffrx_game_capture_32.json";
   out.script_path = home + "/.local/bin/buffrx-game";
   return true;
 }
@@ -95,6 +98,30 @@ bool write_text_if_changed(const std::string& path, const std::string& text, boo
   return true;
 }
 
+bool ensure_symlink(const std::string& link_path, const std::string& target, bool& changed) {
+  char existing[4096];
+  const ssize_t len = ::readlink(link_path.c_str(), existing, sizeof(existing) - 1);
+  if (len >= 0) {
+    existing[len] = '\0';
+    if (target == existing) return true;
+    if (::unlink(link_path.c_str()) != 0) return false;
+  } else if (errno != ENOENT) {
+    return false;
+  }
+  if (!fs::make_dirs(parent_of(link_path))) return false;
+  if (::symlink(target.c_str(), link_path.c_str()) != 0) return false;
+  changed = true;
+  return true;
+}
+
+// True on Arch / SteamOS where /usr/lib64 is a symlink to lib (so 64-bit $LIB is "lib" and 32-bit is "lib32").
+// False on Fedora / openSUSE where /usr/lib64 is a real directory (so 64-bit $LIB is "lib64" and 32-bit is "lib").
+bool host_lib_is_64bit() {
+  struct stat st{};
+  if (::lstat("/usr/lib64", &st) == 0) return S_ISLNK(st.st_mode);
+  return true;
+}
+
 }  // namespace
 
 bool game_layer_install() {
@@ -115,9 +142,34 @@ bool game_layer_install() {
     return false;
   }
   any_changed = copied_vk || copied_gl;
+
+  // Install 32-bit libraries, Vulkan manifest and $LIB symlinks when the runtime includes 32-bit builds.
+  bool has_32 = false;
+  if (fs::exists(packaged + "/32/libbuffrx_game_vk.so") && fs::exists(packaged + "/32/libbuffrx_game_gl.so")) {
+    bool copied_vk32 = false, copied_gl32 = false, manifest32_changed = false;
+    if (copy_library(packaged + "/32/libbuffrx_game_vk.so", paths.game_dir + "/32/libbuffrx_game_vk.so", copied_vk32) &&
+        copy_library(packaged + "/32/libbuffrx_game_gl.so", paths.game_dir + "/32/libbuffrx_game_gl.so", copied_gl32)) {
+      bool link_changed = false;
+      const std::string gl64 = paths.game_dir + "/libbuffrx_game_gl.so";
+      const std::string gl32 = paths.game_dir + "/32/libbuffrx_game_gl.so";
+      const bool ok_links =
+          ensure_symlink(paths.game_dir + "/lib64/libbuffrx_game_gl.so", gl64, link_changed) &&
+          ensure_symlink(paths.game_dir + "/lib32/libbuffrx_game_gl.so", gl32, link_changed) &&
+          ensure_symlink(paths.game_dir + "/lib/x86_64-linux-gnu/libbuffrx_game_gl.so", gl64, link_changed) &&
+          ensure_symlink(paths.game_dir + "/lib/i386-linux-gnu/libbuffrx_game_gl.so", gl32, link_changed) &&
+          ensure_symlink(paths.game_dir + "/lib/libbuffrx_game_gl.so", host_lib_is_64bit() ? gl64 : gl32, link_changed);
+      has_32 = ok_links && write_text_if_changed(paths.manifest32_path, game_layer_manifest_text(paths.game_dir, 32), manifest32_changed);
+      if (!ok_links) BX_LOG_WARN("game layer could not set up the 32-bit OpenGL library paths");
+      any_changed = any_changed || copied_vk32 || copied_gl32 || manifest32_changed || link_changed;
+    }
+  }
+  if (!has_32 && ::unlink(paths.manifest32_path.c_str()) != 0 && errno != ENOENT) {
+    BX_LOG_WARN("game layer could not remove a stale 32-bit Vulkan manifest");
+  }
+
   bool manifest_changed = false, script_changed = false;
-  if (!write_text_if_changed(paths.manifest_path, game_layer_manifest_text(paths.game_dir), manifest_changed)) return false;
-  if (!write_text_if_changed(paths.script_path, game_layer_script_text(paths.game_dir), script_changed)) return false;
+  if (!write_text_if_changed(paths.manifest_path, game_layer_manifest_text(paths.game_dir, 64), manifest_changed)) return false;
+  if (!write_text_if_changed(paths.script_path, game_layer_script_text(paths.game_dir, has_32), script_changed)) return false;
   if (script_changed || ::access(paths.script_path.c_str(), X_OK) != 0) ::chmod(paths.script_path.c_str(), 0755);
   if (any_changed || manifest_changed || script_changed) BX_LOG_NOTE("game layer files are installed and up to date");
   return true;
@@ -127,16 +179,46 @@ void game_layer_remove() {
   LayerPaths paths;
   if (!layer_paths(paths)) return;
   bool existed = false;
-  const std::string files[] = {paths.manifest_path, paths.script_path, paths.game_dir + "/libbuffrx_game_vk.so",
-                               paths.game_dir + "/libbuffrx_game_gl.so"};
+  const std::string files[] = {
+      paths.manifest_path,
+      paths.manifest32_path,
+      paths.script_path,
+      paths.game_dir + "/libbuffrx_game_vk.so",
+      paths.game_dir + "/libbuffrx_game_gl.so",
+      paths.game_dir + "/32/libbuffrx_game_vk.so",
+      paths.game_dir + "/32/libbuffrx_game_gl.so",
+  };
+  const std::string links[] = {
+      paths.game_dir + "/lib64/libbuffrx_game_gl.so",
+      paths.game_dir + "/lib32/libbuffrx_game_gl.so",
+      paths.game_dir + "/lib/x86_64-linux-gnu/libbuffrx_game_gl.so",
+      paths.game_dir + "/lib/i386-linux-gnu/libbuffrx_game_gl.so",
+      paths.game_dir + "/lib/libbuffrx_game_gl.so",
+  };
   for (const std::string& file : files) {
-    if (!fs::exists(file)) continue;
+    struct stat st{};
+    if (::lstat(file.c_str(), &st) != 0) continue;
     existed = true;
-    if (!fs::remove_file(file) && fs::exists(file)) BX_LOG_WARN("game layer file could not be removed: %s", file.c_str());
+    if (::unlink(file.c_str()) != 0 && errno != ENOENT) BX_LOG_WARN("game layer file could not be removed: %s", file.c_str());
   }
-  fs::remove_dir(paths.game_dir);
-  fs::remove_dir(paths.manifest_dir);
-  fs::remove_dir(paths.data_home + "/vulkan");
+  for (const std::string& link : links) {
+    struct stat st{};
+    if (::lstat(link.c_str(), &st) != 0 || !S_ISLNK(st.st_mode)) continue;
+    existed = true;
+    if (::unlink(link.c_str()) != 0 && errno != ENOENT) BX_LOG_WARN("game layer link could not be removed: %s", link.c_str());
+  }
+  const std::string dirs[] = {
+      paths.game_dir + "/32",
+      paths.game_dir + "/lib64",
+      paths.game_dir + "/lib32",
+      paths.game_dir + "/lib/x86_64-linux-gnu",
+      paths.game_dir + "/lib/i386-linux-gnu",
+      paths.game_dir + "/lib",
+      paths.game_dir,
+      paths.manifest_dir,
+      paths.data_home + "/vulkan",
+  };
+  for (const std::string& d : dirs) fs::remove_dir(d);
   if (existed) BX_LOG_NOTE("game layer files are removed");
 }
 

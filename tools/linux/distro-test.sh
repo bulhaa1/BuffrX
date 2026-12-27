@@ -63,7 +63,7 @@ smoke() {
 
 check_archive() {
   mkdir -p /buffrx
-  tar -C /buffrx --strip-components=1 -xf /packages/BuffrX-*.tar.zst
+  tar -C /buffrx --strip-components=1 -xf /packages/BuffrX-*-linux-x86_64.tar.zst
   missing=$(ldd /buffrx/bin/* /buffrx/lib/*.so* /buffrx/lib/obs-modules/core/*.so 2>&1 | grep -E 'not found|error while loading' || true)
   if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
   /buffrx/buffrx --version
@@ -74,7 +74,7 @@ smoke_archive() {
   start_display
   smoke /buffrx/buffrx
   # The AppImage unpacks itself where the kernel's FUSE is not allowed, as in here.
-  cp /packages/BuffrX-*.AppImage /tmp/buffrx.AppImage
+  cp /packages/BuffrX-*-linux-x86_64.AppImage /tmp/buffrx.AppImage
   APPIMAGE_EXTRACT_AND_RUN=1 /tmp/buffrx.AppImage --version
 }
 
