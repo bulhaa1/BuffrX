@@ -3060,7 +3060,8 @@ async function main() {
     writerState = state
     // A review that was waiting at the newest footage when the writer stopped has reached the end.
     if (!stillArriving()) endTailWait()
-    if (playbackWaiting && !liveMode && !video.paused && !stillArriving() && session && player.positionMs() >= hi() - 300) video.pause()
+    // A clip on repeat is left alone, as in the `waiting` handler: its stream is about to end, and that takes it back to its start.
+    if (playbackWaiting && !liveMode && !previewingClip && !video.paused && !stillArriving() && session && player.positionMs() >= hi() - 300) video.pause()
     const writer = state === 'writing' ? 'Recording' : state === 'paused_no_game' ? 'Waiting for a game' : state === 'paused_idle' ? 'Idle' : state.startsWith('paused') ? 'Paused' : (state || 'unknown').replace(/_/g, ' ')
     const text = session && session.id !== currentSession ? `Earlier session · ${writer}` : writer
     if (stateText.textContent !== text) {

@@ -353,7 +353,7 @@ await press('In')  // ... which now start at the playhead, a second before the e
 await sleep(500)
 const loopFrom = (await state()).at
 await clickId('previewclip')
-await sleep(6000)
+await sleep(20000)  // many laps: a status poll in the instant before the start of a lap once stopped it
 const looped = await state()
 ok(!looped.paused && Math.abs(looped.at - loopFrom) < 2500, 'a clip at the newest footage repeats', `from ${loopFrom}, at ${looped.at}, paused ${looped.paused}`)
 await press('Escape')
