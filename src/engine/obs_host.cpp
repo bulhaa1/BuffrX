@@ -1142,6 +1142,8 @@ bool ObsHost::load_modules(std::string& error) {
   for (const RuntimeModule& module : runtime_modules()) {
     // The test encoders stand for a PC with an AMD card alone.
     if (test_encoders_active() && std::strcmp(module.name, "obs-nvenc") == 0) continue;
+    // Its start asks the desktop's portal, and an X11 desktop without one keeps it waiting 25 s for a capture nothing there uses.
+    if (captures_window_by_id() && std::strcmp(module.name, "linux-pipewire") == 0) continue;
     const std::string binary = slashify(runtime_module_file(runtime_root_, module.name));
     const std::string data = slashify(runtime_module_data(runtime_root_, module.name));
     if (!fs::exists(binary)) {
@@ -1967,12 +1969,15 @@ void ObsHost::drop_retiring_capture() {
 
 void ObsHost::settle_retiring_capture() {
   if (!retiring_item_) return;
-  const bool timed_out = tick_ms() - retiring_since_ms_ >= kRetireMaxMs;
+  // A screen or window the desktop asks the person about has no picture until they have answered.
+  const char* kind = capture_item_ ? obs_source_get_unversioned_id(obs_sceneitem_get_source(capture_item_)) : nullptr;
+  const uint32_t patience = kind && std::strncmp(kind, "pipewire-", 9) == 0 ? kRetireAskedMs : kRetireMaxMs;
+  const bool timed_out = tick_ms() - retiring_since_ms_ >= patience;
   // No current source at all (it could not be created): nothing is left to take over, and the old frames
   // would be the wrong thing's.
   if (capture_item_ready() || !capture_item_ || timed_out) {
     if (timed_out && capture_item_ && !capture_item_ready()) {
-      BX_LOG_WARN("the new capture source had no frame in %u ms; the one it replaced is let go", kRetireMaxMs);
+      BX_LOG_WARN("the new capture source had no frame in %u ms; the one it replaced is let go", patience);
     }
     drop_retiring_capture();
   }
@@ -8293,7 +8298,8 @@ std::string ObsHost::capture_folder() const {
     const std::string title = config_.window_name.empty()
                                   ? decode_window_part(config_.window_id.substr(0, config_.window_id.find(':')))
                                   : config_.window_name;
-    return media_folder_name(title);
+    // A window picked in the desktop's own dialog comes without a name: its clips are filed like the screen's.
+    if (!title.empty()) return media_folder_name(title);
   }
   // A display capture shows whatever is on the screen: the folder is the game being played, as a screenshot's is. The display's
   // own name ("Display 1 (Primary)") put every clip of every game into one folder.
@@ -8638,7 +8644,7 @@ void ObsHost::watchdog() {
   if (!active) buffer_stopping_ = false;
   replay_faulted_ = false;
   // Without this line a clip that turned black has no trace in a bug report.
-  const bool no_picture = buffer_active_ && !capture_source_ready();
+  const bool no_picture = buffer_active_ && !capture_source_ready() && !retiring_item_;
   if (no_picture != no_picture_logged_) {
     no_picture_logged_ = no_picture;
     if (no_picture) BX_LOG_WARN("the capture (%s) delivers no picture, so the buffer records black: the window can be closed or minimised", capture_mode_now().c_str());
@@ -9502,7 +9508,8 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
                        next.output_height != running.output_height ||
                        next.dynamic_range != running.dynamic_range || force_video_rebuild_;
   const bool all_displays_changed = config.capture_all_displays != config_.capture_all_displays;
-  const bool capture_changed = all_displays_changed || config.capture_mode != config_.capture_mode ||
+  const bool asked_again = std::exchange(make_capture_again_, false);
+  const bool capture_changed = all_displays_changed || asked_again || config.capture_mode != config_.capture_mode ||
                                config.display_id != config_.display_id ||
                                config.display_name != config_.display_name ||
                                config.window_id != config_.window_id ||

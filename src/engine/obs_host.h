@@ -548,6 +548,8 @@ public:
   bool take_display_device_restart(DisplayDeviceRestartRequest& request);
   void set_display_recovery_chain(const bx::DisplayRecoveryChain& chain);
   void retry_display_device();
+  // The desktop's dialog is wanted again: the next apply makes the capture anew though no setting changed.
+  void make_capture_again() { make_capture_again_ = true; }
   void note_display_restart_failure(const std::string& error);
   // Builds the video again so the selected display's card owns the device, keeping every other setting. Refuses
   // nothing and changes nothing while the engine sleeps: its next wake plans the canvas and the card from config_.
@@ -683,6 +685,7 @@ private:
   struct obs_scene_item* retiring_item_ = nullptr;
   uint32_t retiring_since_ms_ = 0;
   static constexpr uint32_t kRetireMaxMs = 4000;
+  static constexpr uint32_t kRetireAskedMs = 120000;
   // The capture and audio sources are torn down while the engine has nothing to do (the buffer off
   // and no manual record) and made again when it has: a live source costs CPU and GPU for frames
   // nobody watches, and the audio one holds the sound card open.
@@ -700,6 +703,7 @@ private:
   }
   bool performance_game_ = false;
   bool force_video_rebuild_ = false;
+  bool make_capture_again_ = false;
   int target_width_ = 0;
   int target_height_ = 0;
   bool deep_idle_ = false;
@@ -767,6 +771,7 @@ private:
   std::string capture_target_key_;
   int capture_display_method_override_ = 0;
   uint32_t capture_created_ms_ = 0;
+  uint32_t capture_seen_ms_ = 0;  // when it last had a picture
   // The start of the current attach: the fallback clock. libobs restarts its attach on an in-place update, so the clock does too.
   uint32_t hook_attempt_started_ms_ = 0;
   bool hook_attempt_away_ = false;  // the game was behind another window during this wait: no miss is recorded

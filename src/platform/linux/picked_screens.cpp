@@ -154,12 +154,13 @@ void pick_screens_again(bool only_failed) {
   std::vector<Picked> dropped;
   {
     std::lock_guard<std::mutex> lock(g_picked_mutex);
+    // Every kept answer goes, the one of the mode that is not in use too: it could bring back a screen the person just left.
+    if (!only_failed && !g_tokens_file.empty()) write_file_atomic(g_tokens_file, "{}");
     for (auto entry = g_picked.begin(); entry != g_picked.end();) {
       if (only_failed && obs_source_get_width(entry->second.source) > 0) {
         ++entry;
         continue;
       }
-      if (!only_failed) save_token(token_key(entry->second.type, entry->first), std::string(), entry->second.signature);
       dropped.push_back(entry->second);
       entry = g_picked.erase(entry);
     }

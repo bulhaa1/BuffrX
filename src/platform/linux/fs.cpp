@@ -266,7 +266,12 @@ int64_t SharedReader::read(void* out, size_t bytes) const {
 std::string executable_path() {
   std::error_code error;
   const std::filesystem::path path = std::filesystem::read_symlink("/proc/self/exe", error);
-  return error ? std::string() : path.string();
+  if (error) return {};
+  std::string found = path.string();
+  // An update put a new file in the running one's place: the helpers start from that.
+  constexpr std::string_view kReplaced = " (deleted)";
+  if (found.ends_with(kReplaced) && !exists(found)) found.resize(found.size() - kReplaced.size());
+  return found;
 }
 
 // An AppImage's own files are gone once its first process ends, so only the AppImage itself can start it again. APPIMAGE is

@@ -221,9 +221,7 @@ std::string process_image_stamp(uint32_t pid) {
 std::vector<std::string> window_process_paths() { return {}; }  // no window list on Wayland; see capture_enum.cpp
 
 std::string executable_path() {
-  char path[4096];
-  const ssize_t length = ::readlink("/proc/self/exe", path, sizeof(path));
-  return length > 0 && length < static_cast<ssize_t>(sizeof(path)) ? std::string(path, static_cast<size_t>(length)) : std::string();
+  return fs::executable_path();
 }
 
 std::string executable_directory() { return fs::executable_dir(); }

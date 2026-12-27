@@ -92,7 +92,9 @@ void ObsHost::observe_capture_recovery() {
   if (ticket.valid) { capture_recovery_ticket_ = ticket; capture_recovery_due_ = true; }
   if (!capture_recovery_.pending()) capture_recovery_due_ = false;
   const auto status = capture_recovery_status();
-  if (status.exhausted && tick_ms() - capture_created_ms_ >= 5000 && !capture_recovery_noticed_) {
+  // Counted from the last picture as well: a game that closes takes its picture away a moment before the display takes over.
+  if (f.ready) capture_seen_ms_ = tick_ms();
+  if (status.exhausted && tick_ms() - capture_created_ms_ >= 5000 && tick_ms() - capture_seen_ms_ >= 5000 && !capture_recovery_noticed_) {
     capture_recovery_noticed_ = true;
     if (last_error_.empty()) last_error_ = recovery_message();
     if (on_notice) on_notice(captures_window_by_id() ? "Capture unavailable" : "What should BuffrX record?", recovery_message());

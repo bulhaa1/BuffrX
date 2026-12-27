@@ -8,6 +8,7 @@
 #include <gio/gdesktopappinfo.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
@@ -51,6 +52,7 @@ guint32 say_on_desktop(GDBusConnection* bus, const std::string& body, bool stays
 // A portal whose picker is still open for a program that has ended answers nobody (Hyprland's, 1.5.0). libobs asks it once, when it
 // starts, and without an answer has no screen to record: BuffrX waits here, and says what it waits for.
 void wait_for_portal() {
+  if (!std::getenv("WAYLAND_DISPLAY")) return;  // X11 records its screens without one
   GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
   if (!bus) return;
   guint32 notice = 0;
@@ -170,10 +172,25 @@ void fatal_notice(const std::string& text, const std::string& url) {
   if (GDBusConnection* bus = session_bus()) say_on_desktop(bus, url.empty() ? text : text + "\n\n" + url, true);
 }
 
-// The editor's page is drawn by WebKitGTK, which the packages ask for: what can be missing is the editor itself.
-bool webview2_available() { return fs::exists(interface_program()); }
+// The editor's page is drawn by WebKitGTK. The packages ask for it; beside the AppImage and the plain archive it can be missing
+// (SteamOS). The system's loader itself says whether all the editor needs is there, without starting it.
+bool webview2_available() {
+  static std::atomic<bool> known{false};
+  if (known) return true;
+  if (!fs::exists(interface_program())) return false;
+  std::string needs;
+  if (const auto loader = PipedChild::start({"/usr/bin/env", "LD_TRACE_LOADED_OBJECTS=1", interface_program()}, true)) {
+    char part[4096];
+    while (const size_t got = loader->read(part, sizeof(part))) needs.append(part, got);
+  }
+  known = needs.find("not found") == std::string::npos;
+  if (!known) BX_LOG_WARN("the editor misses libraries of this system: %s", needs.c_str());
+  return known;
+}
 
-void notice_editor_needs_webview2() { fatal_notice("The editor is not part of this BuffrX package."); }
+void notice_editor_needs_webview2() {
+  fatal_notice("The editor needs WebKitGTK 4.1. Install it with your system's package manager and open the editor again.");
+}
 
 bool launch_editor(const std::vector<std::string>& files, const std::string&, unsigned long& pid, bool preview, void*) {
   if (!webview2_available()) {
@@ -280,16 +297,83 @@ std::string pick_sound(const std::string& title, const std::string& start) {
   return pick(title, start, false, "WAV", {"*.wav", "*.WAV"});
 }
 
-// ~/.config/autostart, which every desktop reads.
+namespace {
+
+// Game Mode runs from its own user unit and never reads ~/.config/autostart.
+std::string gamemode_unit() {
+  const std::string lib = "/usr/lib/systemd/user/";
+  if (fs::exists(lib + "gamescope-session.service")) return "gamescope-session.service";
+  if (fs::exists(lib + "gamescope-session-plus@.service")) return "gamescope-session-plus@.service";
+  if (fs::exists("/usr/share/wayland-sessions/gamescope-session.desktop")) return "gamescope-session.service";
+  return std::string();
+}
+
+std::string systemd_quoted(const std::string& text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\') out += '\\';
+    if (c == '%') out += '%';
+    out += c;
+  }
+  return out + "\"";
+}
+
+bool set_gamemode_autostart(bool enabled, const std::string& command) {
+  const std::string folder = std::string(g_get_user_config_dir()) + "/systemd/user";
+  const std::string service = folder + "/buffrx-gamemode.service";
+  const std::string units[] = {"gamescope-session.service", "gamescope-session-plus@.service"};
+  const auto link_of = [&folder](const std::string& unit) {
+    return folder + "/" + unit + ".wants/buffrx-gamemode.service";
+  };
+  if (!enabled) {
+    bool ok = !fs::exists(service) || fs::remove_file(service);
+    for (const std::string& unit : units) {
+      const std::string link = link_of(unit);
+      ok = (!fs::exists(link) || fs::remove_file(link)) && ok;
+      fs::remove_dir(folder + "/" + unit + ".wants");
+    }
+    return ok;
+  }
+  const std::string unit = gamemode_unit();
+  if (unit.empty()) return true;
+  const std::string text = "[Unit]\nDescription=BuffrX in Game Mode\nAfter=" + unit + "\nPartOf=" + unit +
+                           "\n\n[Service]\nType=simple\nExecStart=" + command +
+                           "\nRestart=no\n\n[Install]\nWantedBy=" + unit + "\n";
+  if (!write_file_atomic(service, text)) {
+    BX_LOG_WARN("the Game Mode service could not be written: BuffrX will not start in Game Mode");
+    return false;
+  }
+  for (const std::string& other : units) {
+    const std::string old = link_of(other);
+    if (other != unit && fs::exists(old)) fs::remove_file(old);
+  }
+  const std::string wants = folder + "/" + unit + ".wants";
+  const std::string link = link_of(unit);
+  if (!fs::make_dirs(wants) || (fs::exists(link) && !fs::remove_file(link))) return false;
+  if (::symlink("../buffrx-gamemode.service", link.c_str()) != 0) {
+    BX_LOG_WARN("the Game Mode service could not be linked");
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+// ~/.config/autostart, which every desktop reads; Game Mode also gets a unit of its own.
 bool set_launch_on_startup(bool enabled, const std::string& exe_path) {
   const std::string folder = std::string(g_get_user_config_dir()) + "/autostart";
   const std::string file = folder + "/buffrx.desktop";
-  if (!enabled) return !fs::exists(file) || fs::remove_file(file);
-  const std::string command = desktop_quoted(exe_path) + " --autostart";
-  std::error_code failed;
-  std::filesystem::create_directories(folder, failed);
-  return write_file_atomic(file, "[Desktop Entry]\nType=Application\nName=BuffrX\nComment=Keeps the last moments of your game\nExec=" + command +
-                                     "\nIcon=app.buffrx.BuffrX\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
+  bool autostart_ok = true;
+  if (!enabled) {
+    autostart_ok = !fs::exists(file) || fs::remove_file(file);
+  } else {
+    const std::string command = desktop_quoted(exe_path) + " --autostart";
+    std::error_code failed;
+    std::filesystem::create_directories(folder, failed);
+    autostart_ok = write_file_atomic(file, "[Desktop Entry]\nType=Application\nName=BuffrX\nComment=Keeps the last moments of your game\nExec=" + command +
+                                                "\nIcon=app.buffrx.BuffrX\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
+  }
+  return set_gamemode_autostart(enabled, systemd_quoted(exe_path) + " --autostart") && autostart_ok;
 }
 
 unsigned long relaunch_as_administrator() { return kElevationDeclined; }  // kAdministratorStart is false: nothing asks

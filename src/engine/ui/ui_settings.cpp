@@ -21,6 +21,7 @@
 #include "../public_links.h"
 #include "misc/cpp/imgui_stdlib.h"
 #include "../config.h"
+#include "../displays.h"
 #include "../audio_routing.h"
 #include "audio_speaker.h"
 #include "ui_audio_math.h"
@@ -280,6 +281,17 @@ void capture_section(ViewEnv& env) {
     end_row();
     ImGui::PopID();
   }
+  // The desktop's own dialog picks the window where BuffrX is not told which windows there are.
+  const bool desktop_picks = !captures_window_by_id();
+  const auto ask_for_window = [&] {
+    Json args = Json::object();
+    args.set("auto_game_capture", Json(false));
+    args.set("game_only", Json(false));
+    args.set("mode", Json("window"));
+    args.set("window_id", Json(""));
+    args.set("window_name", Json(""));
+    env.store.attempt("capture.set", args, "Window not selected", [&store = env.store](const Json&) { store.refresh_config(); });
+  };
   // One description per choice, shown when the pointer is over that choice (and the chosen one's when it is not).
   const std::vector<std::string> source_hints = {
       "Your display, switching to a game on its own when one is fullscreen, and back when it closes.",
@@ -289,7 +301,8 @@ void capture_section(ViewEnv& env) {
   begin_row("What to capture", source_hints[static_cast<size_t>(source)]);
   int choice = source;
   if (segmented("##source", {"Games + display", "Games only", "Display", "Window"}, choice, 0.0f, 28.0f, nullptr, 12.0f, source_hints)) {
-    panel.picking_window = choice == 3;
+    panel.picking_window = choice == 3 && !desktop_picks;
+    if (choice == 3 && desktop_picks) ask_for_window();
     Json patch = Json::object();
     if (choice < 3) {
       patch.set("auto_game_capture", Json(choice < 2));
@@ -298,7 +311,7 @@ void capture_section(ViewEnv& env) {
       // on the desktop while games only claimed it never would (and the game poll thought the game was still captured).
       if (!(choice < 2 && config["capture_mode"].as_string() == "game")) patch.set("capture_mode", Json("display"));
       env.store.set_config(patch);
-    } else {
+    } else if (!desktop_picks) {
       // The choice is not made until a window is: nothing is applied here.
       panel.windows = Json();
     }
@@ -373,6 +386,7 @@ void capture_section(ViewEnv& env) {
   // click was a thin border that was already there, so a pick looked like nothing happened. Change brings the list back.
   if (window_mode && !panel.picking_window) {
     std::string capturing = config["window_name"].as_string();
+    if (desktop_picks) capturing = "The window you picked";
     if (capturing.empty()) capturing = env.store.status["capture"]["target"].as_string();
     // The line is a row like every other one, so its label and its Change box share one centre and one pair of
     // seams. Placed by hand it drifted off both, because the label and the box were measured separately. The box is
@@ -384,7 +398,8 @@ void capture_section(ViewEnv& env) {
       // The list is read again on the way in: a window opened since it was last read had to be waited for and refreshed by
       // hand, which is why the list felt stale.
       panel.windows = Json();
-      panel.picking_window = true;
+      if (desktop_picks) ask_for_window();
+      else panel.picking_window = true;
     }
     end_row();
   }

@@ -272,10 +272,10 @@ void open_editor(ViewEnv& env, const std::vector<std::string>& files, bool previ
   // rather than a message box: this runs in the frame the panel is drawing, and a modal box here would race
   // that frame's own window messages.
   if (!webview2_available()) {
-    env.store.toast(UiToast::error, per_system("The editor needs WebView2", "The editor is missing"),
+    env.store.toast(UiToast::error, per_system("The editor needs WebView2", "The editor needs WebKitGTK 4.1"),
                     per_system("This PC does not have Microsoft's WebView2 runtime. Everything else still works; install it and "
                                "open the editor again.",
-                               "This BuffrX was installed without its editor. Everything else still works."));
+                               "This system does not have it. Everything else still works; install it and open the editor again."));
     return;
   }
   Json list = Json::array();

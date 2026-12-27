@@ -3630,9 +3630,13 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     if (args.has("game_only")) patch.set("game_only", Json(args["game_only"].as_bool(false)));
     // An explicit choice is a fresh ask: a display the device refused before must not be suppressed by the retry
     // cap, even when the card clicked is the one already saved.
-    if (args.has("display_id") || args.has("display_name")) {
+    // Where the desktop's own dialog picks the window, a window with no id is "ask me again".
+    const bool window_again = args.has("window_id") && args["window_id"].as_string().empty() && config_.capture_mode == "window" &&
+                              !captures_window_by_id();
+    if (args.has("display_id") || args.has("display_name") || window_again) {
       host_.retry_display_device();
       pick_screens_again(false);
+      if (!captures_window_by_id()) host_.make_capture_again();
     }
     apply_patch(patch, error);
     if (!error.empty()) return Json::object();

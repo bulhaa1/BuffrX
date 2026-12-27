@@ -1073,6 +1073,11 @@ void UiHost::frame() {
     BX_LOG_WARN("the desktop closed the interface's window");
     close_down();
   }
+  // libobs works on this thread too, between two frames. SDL's context left current makes libobs's own refuse to start (X11, where
+  // SDL's is GLX and libobs's is EGL), and libobs clearing it goes unseen by SDL, which then draws nothing.
+  const struct ReleaseContext {
+    ~ReleaseContext() { SDL_GL_MakeCurrent(nullptr, nullptr); }
+  } release_context;
   if (panel_.link_offer.empty()) offered_link_.clear();  // answered: the same link may be offered when it is copied again
   const uint32_t now = tick_ms();
   wait_hint_ms_ = 250;
