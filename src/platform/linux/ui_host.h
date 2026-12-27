@@ -57,6 +57,7 @@ public:
   void show(const std::string& view) override { request(view); }
   void save_layout() override;
   void set_preview_fullscreen(bool on) override;
+  bool can_pin() const override;
   void set_pinned(bool pinned) override;
   bool clip_owns_arrows() const override { return true; }
   ClipPicture clip_picture(const std::string& file, const PixelRect& place, bool covered) override;

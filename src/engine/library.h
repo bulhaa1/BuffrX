@@ -151,6 +151,14 @@ std::string timestamped_stem(const std::string& prefix, int year, int month, int
 // The same, at the current local time.
 std::string timestamped_stem_now(const std::string& prefix);
 
+// Formats a clip, recording or screenshot file stem using `format`. When `format` is empty or the
+// default "%CCYY-%MM-%DD %hh-%mm-%ss", returns `timestamped_stem(prefix, ...)` so default names
+// stay byte-identical. Otherwise expands OBS filename tokens (%CCYY, %YY, %MM, %DD, %hh, %mm, %ss,
+// %#m, %#s, %Y, %m, %d, %H, %M, %S, %%) and sanitizes path separators.
+std::string format_capture_stem(const std::string& prefix, const std::string& format, int year, int month, int day,
+                                int hour, int minute, int second);
+std::string formatted_stem_now(const std::string& prefix, const std::string& format);
+
 // The folders the library files clips into, under the clips root. Exposed for the listing rules:
 // these are not game folders.
 constexpr const char* kScreenshotsFolder = "Screenshots";

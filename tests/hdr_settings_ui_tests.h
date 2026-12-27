@@ -22,7 +22,9 @@ inline void test_hdr_settings_ui() {
   }
   {
     const HdrRowLine line = hdr_row_line("auto", true, "sdr", "", "h264");
-    check(line.text == "Auto: recording in SDR. HDR starts when the captured screen has Windows HDR on." && !line.warn,
+    check(line.text == std::string("Auto: recording in SDR. HDR starts when the captured screen has ") +
+                           bx::per_system("Windows HDR", "HDR") + " on." &&
+              !line.warn,
           "hdr row: auto with no reason explains SDR");
   }
   {

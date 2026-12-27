@@ -205,6 +205,98 @@ std::string timestamped_stem_now(const std::string& prefix) {
   return timestamped_stem(prefix, now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_hour, now.tm_min, now.tm_sec);
 }
 
+std::string format_capture_stem(const std::string& prefix, const std::string& format, int year, int month, int day,
+                                int hour, int minute, int second) {
+  if (format.empty() || format == "%CCYY-%MM-%DD %hh-%mm-%ss") {
+    return timestamped_stem(prefix, year, month, day, hour, minute, second);
+  }
+  auto pad2 = [](int v) {
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%02d", v);
+    return std::string(buf);
+  };
+  auto pad4 = [](int v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d", v);
+    return std::string(buf);
+  };
+  std::string out;
+  out.reserve(format.size() + 32);
+  for (size_t i = 0; i < format.size();) {
+    if (format[i] != '%' || i + 1 >= format.size()) {
+      out.push_back(format[i++]);
+      continue;
+    }
+    if (format.compare(i, 5, "%CCYY") == 0) {
+      out += pad4(year);
+      i += 5;
+    } else if (format.compare(i, 3, "%YY") == 0) {
+      out += pad2(year % 100);
+      i += 3;
+    } else if (format.compare(i, 3, "%MM") == 0) {
+      out += pad2(month);
+      i += 3;
+    } else if (format.compare(i, 3, "%DD") == 0) {
+      out += pad2(day);
+      i += 3;
+    } else if (format.compare(i, 3, "%hh") == 0) {
+      out += pad2(hour);
+      i += 3;
+    } else if (format.compare(i, 3, "%mm") == 0) {
+      out += pad2(minute);
+      i += 3;
+    } else if (format.compare(i, 3, "%ss") == 0) {
+      out += pad2(second);
+      i += 3;
+    } else if (format.compare(i, 3, "%#m") == 0) {
+      out += std::to_string(minute);
+      i += 3;
+    } else if (format.compare(i, 3, "%#s") == 0) {
+      out += std::to_string(second);
+      i += 3;
+    } else if (format.compare(i, 2, "%%") == 0) {
+      out.push_back('%');
+      i += 2;
+    } else if (format.compare(i, 2, "%Y") == 0) {
+      out += pad4(year);
+      i += 2;
+    } else if (format.compare(i, 2, "%m") == 0) {
+      out += pad2(month);
+      i += 2;
+    } else if (format.compare(i, 2, "%d") == 0) {
+      out += pad2(day);
+      i += 2;
+    } else if (format.compare(i, 2, "%H") == 0) {
+      out += pad2(hour);
+      i += 2;
+    } else if (format.compare(i, 2, "%M") == 0) {
+      out += pad2(minute);
+      i += 2;
+    } else if (format.compare(i, 2, "%S") == 0) {
+      out += pad2(second);
+      i += 2;
+    } else {
+      out.push_back(format[i++]);
+    }
+  }
+  std::string cleaned;
+  for (char c : out) {
+    if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') continue;
+    if (static_cast<unsigned char>(c) < 0x20) continue;
+    cleaned.push_back(c);
+  }
+  while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.')) cleaned.pop_back();
+  while (!cleaned.empty() && cleaned.front() == ' ') cleaned.erase(0, 1);
+  if (cleaned.empty()) return timestamped_stem(prefix, year, month, day, hour, minute, second);
+  return cleaned;
+}
+
+std::string formatted_stem_now(const std::string& prefix, const std::string& format) {
+  const std::tm now = local_now();
+  return format_capture_stem(prefix, format, now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_hour, now.tm_min,
+                             now.tm_sec);
+}
+
 std::string reserve_output_path(const std::string& directory, const std::string& stem, const std::string& extension) {
   ensure_directory(directory);
   // The stem can be a client's name for a clip or a screenshot, so it is stripped the way library_rename

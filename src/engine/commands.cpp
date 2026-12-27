@@ -5012,8 +5012,39 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
         return Json::object();
       }
     }
-    if (files.empty() || !copy_files_to_clipboard(files)) {
+    if (files.empty()) {
       error = "the clipboard could not be set";
+      return Json::object();
+    }
+    auto is_image = [](const std::string& p) {
+      const size_t dot = p.find_last_of('.');
+      if (dot == std::string::npos) return false;
+      std::string ext = p.substr(dot + 1);
+      for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      return ext == "png" || ext == "jpg" || ext == "jpeg";
+    };
+    if (files.size() == 1 && is_image(files[0])) {
+      if (!copy_screenshot_to_clipboard(files[0], error)) {
+        if (error.empty()) error = "the clipboard could not be set";
+        return Json::object();
+      }
+      return Json::object();
+    }
+    if (!copy_files_to_clipboard(files)) {
+      error = "the clipboard could not be set";
+      return Json::object();
+    }
+    return Json::object();
+  }
+  if (command == "clips.copy_image") {
+    const std::string file = args["file"].as_string();
+    const std::string expected = data_root_ + fs::kSep + "cache" + fs::kSep + "clipboard.png";
+    if (file.empty() || (!library_owns_path(file) && file != expected)) {
+      error = "that image cannot be copied";
+      return Json::object();
+    }
+    if (!copy_screenshot_to_clipboard(file, error)) {
+      if (error.empty()) error = "the clipboard could not be set";
       return Json::object();
     }
     return Json::object();

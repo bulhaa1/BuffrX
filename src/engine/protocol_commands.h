@@ -109,6 +109,7 @@ inline constexpr CommandSpec kProtocolCommands[] = {
     {"ui.frame_stats", true},
     {"profiles.update", false},
     {"clips.copy", true},
+    {"clips.copy_image", true},
     {"app.pick_folder", true},
     {"app.pick_file", true},
     {"sounds.import", true},

@@ -524,9 +524,17 @@ fn offer_own_decoders() {
 }
 
 /// Decides whether WebKitGTK's DMA-BUF renderer must be turned off before the first window opens.
-/// On NVIDIA's own driver it can end the window ("Error 71") or leave it blank (tauri.app, "Linux graphics issues").
-/// On X11 sessions (tested on Intel UHD Mesa + WebKitGTK 2.52), DMA-BUF corrupts WebGL2 video canvas previews
-/// (Sharpen turns black, Smooth Motion renders horizontal static bands) even with kcmp allowed; the copy path draws cleanly.
+/// On NVIDIA's own driver (including PRIME offload on hybrid laptops) it can end the window ("Error 71")
+/// or leave it blank (tauri.app, "Linux graphics issues"). On X11 sessions (tested on Intel UHD Mesa +
+/// WebKitGTK 2.52), DMA-BUF corrupts WebGL2 video canvas previews (Sharpen turns black, Smooth Motion
+/// renders horizontal static bands); the copy path draws cleanly.
+#[cfg(any(target_os = "linux", test))]
+fn nvidia_offload_env(prime: Option<&str>, glx_vendor: Option<&str>, gbm_backend: Option<&str>) -> bool {
+    prime.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || glx_vendor.is_some_and(|v| v.eq_ignore_ascii_case("nvidia"))
+        || gbm_backend.is_some_and(|v| v.eq_ignore_ascii_case("nvidia-drm"))
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn needs_dmabuf_off(
     nvidia_draws: bool,
@@ -552,7 +560,14 @@ fn configure_webkit_graphics() {
     let cards = || fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().map(|card| card.path().join("device"));
     let nvidia = |device: &std::path::Path| fs::read_link(device.join("driver")).is_ok_and(|driver| driver.ends_with("nvidia"));
     let first = |device: &std::path::Path| fs::read_to_string(device.join("boot_vga")).is_ok_and(|flag| flag.trim() == "1");
-    let draws = cards().any(|device| nvidia(&device) && first(&device)) || (cards().any(|d| nvidia(&d)) && !cards().any(|d| first(&d)));
+    let has_nvidia = cards().any(|d| nvidia(&d));
+    let offload = nvidia_offload_env(
+        env::var("__NV_PRIME_RENDER_OFFLOAD").ok().as_deref(),
+        env::var("__GLX_VENDOR_LIBRARY_NAME").ok().as_deref(),
+        env::var("GBM_BACKEND").ok().as_deref(),
+    );
+    let draws = cards().any(|device| nvidia(&device) && first(&device))
+        || (has_nvidia && (!cards().any(|d| first(&d)) || offload));
     let session = env::var("XDG_SESSION_TYPE").ok();
     let wayland = env::var("WAYLAND_DISPLAY").ok();
     let x11 = env::var("DISPLAY").ok();
@@ -641,6 +656,7 @@ fn main() {
             media_cancel,
             unique_path,
             write_image,
+            copy_image,
             pick_clips,
             pick_music
         ]);
@@ -1422,6 +1438,30 @@ fn write_image(path: String, bytes_base64: String, replace: bool, shared: tauri:
     media::publish_image(target, &bytes, replace).map(|saved| saved.to_string_lossy().into_owned())
 }
 
+/// Copies an edited screenshot PNG to the system clipboard through the engine, so the image works on
+/// Linux WebKitGTK (where navigator.clipboard.write rejects image/png) and survives closing the editor.
+#[tauri::command]
+fn copy_image(bytes_base64: String, shared: tauri::State<'_, Arc<Shared>>) -> Result<(), String> {
+    const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+    if bytes_base64.len() > MAX_IMAGE_BYTES * 4 / 3 + 8 {
+        return Err("the image is too large to copy".into());
+    }
+    let bytes = decode_base64(&bytes_base64)?;
+    let cache = shared.data_root.join("cache");
+    fs::create_dir_all(&cache).map_err(|e| format!("could not prepare clipboard cache: {e}"))?;
+    let target = cache.join("clipboard.png");
+    let temp = cache.join(format!("clipboard-{}.part", std::process::id()));
+    fs::write(&temp, &bytes).map_err(|e| format!("could not write clipboard image: {e}"))?;
+    fs::rename(&temp, &target).map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        format!("could not stage clipboard image: {e}")
+    })?;
+    if !engine_once("clips.copy_image", serde_json::json!({"file": target.to_string_lossy()})) {
+        return Err("the engine could not copy the image to the clipboard".into());
+    }
+    Ok(())
+}
+
 /// A thumbnail by name, confined to the engine's thumbnails folder.
 fn resolve_thumbnail(data: &std::path::Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') || name.contains("..") {
@@ -1517,5 +1557,9 @@ mod tests {
         assert!(needs_dmabuf_off(false, Some("x11"), None, Some(":0")));
         assert!(needs_dmabuf_off(false, None, None, Some(":7")));
         assert!(!needs_dmabuf_off(false, Some("wayland"), Some("wayland-1"), Some(":0")));
+        assert!(nvidia_offload_env(Some("1"), None, None));
+        assert!(nvidia_offload_env(None, Some("nvidia"), None));
+        assert!(nvidia_offload_env(None, None, Some("nvidia-drm")));
+        assert!(!nvidia_offload_env(Some("0"), Some("mesa"), None));
     }
 }

@@ -449,8 +449,16 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
   const copy = async () => {
     if (!picture) return
     try {
-      const blob = new Promise<Blob>((resolve, reject) => render().toBlob((b) => (b ? resolve(b) : reject(new Error('the image could not be encoded'))), 'image/png'))
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+      const canvas = render()
+      try {
+        const blob = new Promise<Blob>((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('the image could not be encoded'))), 'image/png'))
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+      } catch {
+        const url = canvas.toDataURL('image/png')
+        const comma = url.indexOf(',')
+        if (comma < 0) throw new Error('the image could not be encoded')
+        await shell('copy_image', { bytesBase64: url.slice(comma + 1) })
+      }
       toast('success', 'Picture copied')
     } catch (error) {
       toast('error', 'The picture was not copied', error instanceof Error ? error.message : String(error))

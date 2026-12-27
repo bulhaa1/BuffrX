@@ -16,6 +16,7 @@
 #include <ctime>
 
 #include "../../shared/fs.h"
+#include "../../shared/system_words.h"
 
 namespace bx::ui {
 
@@ -345,7 +346,7 @@ std::string rename_problem(const std::string& name) {
       lower[3] <= '9') {
     is_reserved = true;
   }
-  if (is_reserved) return "Windows reserves that name";
+  if (is_reserved) return per_system("Windows reserves that name", "That name is reserved");
   if (trimmed.size() > 100) return "At most 100 characters";
   return std::string();
 }

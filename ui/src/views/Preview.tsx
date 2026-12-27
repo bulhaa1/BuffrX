@@ -890,7 +890,9 @@ function SessionView({ id, fullscreen, onFullscreen }: { id: string; fullscreen:
   )
   const status = sdr.converting ? 'Preparing preview…'
     : sdr.sdr ? 'SDR preview'
-    : state === 'buffering' ? 'Loading…' : state === 'codec' ? 'Windows cannot decode this here' : state === 'error' ? 'The footage stopped playing' : ''
+    : state === 'buffering' ? 'Loading…'
+    : state === 'codec' ? ((globalThis as { __BUFFRX_FILES?: string }).__BUFFRX_FILES ? 'This system cannot decode this here' : 'Windows cannot decode this here')
+    : state === 'error' ? 'The footage stopped playing' : ''
 
   return (
     <div className="preview-root" data-idle={chrome.hidden && playing} onPointerMove={chrome.reveal}>

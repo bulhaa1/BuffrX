@@ -75,9 +75,9 @@ uint64_t nvidia_memory(const std::string& slot) {
   static std::map<std::string, uint64_t> known;
   std::lock_guard<std::mutex> lock(mutex);
   if (const auto found = known.find(slot); found != known.end()) return found->second;
-  uint64_t& total = known[slot];
+  uint64_t total = 0;
   void* library = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
-  if (!library) return total;
+  if (!library) return 0;
   struct Memory {
     unsigned long long total, free, used;
   } memory{};
@@ -91,6 +91,7 @@ uint64_t nvidia_memory(const std::string& slot) {
     end();
   }
   dlclose(library);
+  if (total > 0) known[slot] = total;
   return total;
 }
 
@@ -120,6 +121,10 @@ GpuLuid gpu_device_luid(void*) {
   EGLAttrib device = 0;
   if (!of_display || !text_of || !of_display(display, EGL_DEVICE_EXT, &device) || !device) return {};
   const char* node = text_of(reinterpret_cast<EGLDeviceEXT>(device), EGL_DRM_DEVICE_FILE_EXT);  // "/dev/dri/card1"
+#ifndef EGL_DRM_RENDER_NODE_FILE_EXT
+  constexpr EGLint EGL_DRM_RENDER_NODE_FILE_EXT = 0x3377;
+#endif
+  if (!node) node = text_of(reinterpret_cast<EGLDeviceEXT>(device), EGL_DRM_RENDER_NODE_FILE_EXT);  // "/dev/dri/renderD128"
   if (!node) return {};
   const std::string path = node;
   const GpuLuid card = pci_luid("/sys/class/drm/" + path.substr(path.find_last_of('/') + 1) + "/device/uevent");
@@ -170,6 +175,39 @@ std::vector<GpuAdapterInfo> gpu_adapters() {
     info.outputs_known = true;
     list.push_back(info);
   }
+  // Also discover render-only DRM nodes (e.g., NVIDIA with NVreg_EnableDRM=0 or compute-only secondary GPUs).
+  for (const fs::Entry& entry : entries) {
+    if (entry.name.compare(0, 7, "renderD") != 0) continue;
+    const std::string device = root + "/" + entry.name + "/device";
+    const uint32_t vendor_id = read_hex(device + "/vendor");
+    if (vendor_id == 0) continue;
+    const GpuLuid luid = pci_luid(device + "/uevent");
+    if (luid.known && std::any_of(list.begin(), list.end(), [&](const GpuAdapterInfo& existing) { return same_gpu_luid(existing.luid, luid); })) {
+      continue;
+    }
+    GpuAdapterInfo info;
+    info.vendor_id = vendor_id;
+    info.device_id = read_hex(device + "/device");
+    info.index = static_cast<int>(list.size());
+    info.luid = luid;
+    const std::string driver = key_value(device + "/uevent", "DRIVER=");
+    if (driver == "nvidia") {
+      const std::string slot = key_value(device + "/uevent", "PCI_SLOT_NAME=");
+      info.name = key_value("/proc/driver/nvidia/gpus/" + slot + "/information", "Model:");
+      info.driver = read_line("/sys/module/nvidia/version");
+      info.dedicated_bytes = nvidia_memory(slot);
+    }
+    if (info.driver.empty()) {
+      std::lock_guard<std::mutex> lock(g_opengl_mutex);
+      if (same_gpu_luid(info.luid, g_drawing)) info.driver = g_opengl;
+    }
+    if (info.name.empty()) info.name = pci_name(info.vendor_id, info.device_id);
+    const std::string memory = read_line(device + "/mem_info_vram_total");
+    if (!memory.empty()) info.dedicated_bytes = std::strtoull(memory.c_str(), nullptr, 10);
+    else if (info.dedicated_bytes == 0 && (info.vendor_id != 0x8086 || (info.luid.low >> 8) != 0)) info.dedicated_bytes = largest_window(device);
+    info.outputs_known = true;
+    list.push_back(info);
+  }
   return list;
 }
 
@@ -185,6 +223,16 @@ bool gpu_adapter(uint32_t& vendor_id, std::string& name) {
 std::string gpu_driver_version() {
   const std::vector<GpuAdapterInfo> list = gpu_adapters();
   if (list.empty()) return std::string();
+  GpuLuid drawing;
+  {
+    std::lock_guard<std::mutex> lock(g_opengl_mutex);
+    drawing = g_drawing;
+  }
+  if (drawing.known) {
+    for (const GpuAdapterInfo& adapter : list) {
+      if (same_gpu_luid(adapter.luid, drawing) && !adapter.driver.empty()) return adapter.driver;
+    }
+  }
   return list.front().driver.empty() ? "kernel " + read_line("/proc/sys/kernel/osrelease") : list.front().driver;
 }
 

@@ -122,6 +122,7 @@ their handlers and use isolated test state rather than invoking the list blindly
 | `ui.frame_stats` | No |
 | `profiles.update` | Yes |
 | `clips.copy` | No |
+| `clips.copy_image` | No |
 | `app.pick_folder` | No |
 | `app.pick_file` | No |
 | `sounds.import` | No |

@@ -88,6 +88,7 @@ void ObsHost::compat_fill(CompatFacts& facts) const {
     const char* id = nullptr;
     if (!obs_enum_encoder_types(index, &id) || !id) break;
     if (obs_get_encoder_type(id) != OBS_ENCODER_VIDEO) continue;
+    if ((obs_get_encoder_caps(id) & OBS_ENCODER_CAP_DEPRECATED) != 0) continue;
     CompatEncoder encoder;
     encoder.id = id;
     encoder.codec = encoder_codec(id);
@@ -95,6 +96,10 @@ void ObsHost::compat_fill(CompatFacts& facts) const {
     encoder.hardware = family == EncoderFamily::Nvenc || family == EncoderFamily::Amf || family == EncoderFamily::Qsv ||
                        family == EncoderFamily::Vaapi;
     if (obs_properties_t* properties = obs_get_encoder_properties(id)) {
+      if (obs_data_t* defaults = obs_encoder_defaults(id)) {
+        obs_properties_apply_settings(properties, defaults);
+        obs_data_release(defaults);
+      }
       encoder.rate_control = list_values(properties, "rate_control");
       encoder.preset = list_values(properties, "preset");
       encoder.has_pre_analysis = obs_properties_get(properties, "pre_analysis") != nullptr;
@@ -136,11 +141,17 @@ Json ObsHost::hardware_json() const {
   std::string vendor = "other";
   std::string gpu;
   std::string driver;
-  for (const GpuAdapterInfo& adapter : gpu_adapters()) {
+  const std::vector<GpuAdapterInfo> adapters = gpu_adapters();
+  for (const GpuAdapterInfo& adapter : adapters) {
     if (!same_gpu_luid(adapter.luid, {video_adapter_luid_low_, video_adapter_luid_high_, video_adapter_luid_known_})) continue;
     gpu = adapter.name;
     driver = adapter.driver;
     vendor = gpu_vendor_from_id(adapter.vendor_id);
+  }
+  if (vendor == "other" && !adapters.empty()) {
+    gpu = adapters.front().name;
+    driver = adapters.front().driver;
+    vendor = gpu_vendor_from_id(adapters.front().vendor_id);
   }
   const EncoderFamily wanted = vendor == "nvidia" ? EncoderFamily::Nvenc : vendor == "amd" ? EncoderFamily::Amf
                                : vendor == "intel" ? EncoderFamily::Qsv : EncoderFamily::Other;

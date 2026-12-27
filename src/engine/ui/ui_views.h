@@ -43,6 +43,7 @@ public:
   // version. Refused by the engine while a manual recording runs; a refusal arrives as an error toast.
   virtual void install_update() = 0;
   // The quick panel stays above other windows only while pinned (off by default): without it, clicking another window covers it.
+  virtual bool can_pin() const { return true; }
   virtual bool pinned() const = 0;
   virtual void set_pinned(bool pinned) = 0;
   // The clip the panel plays (web_clip.h): `file` plays in `rect` (client pixels of the panel) while `covered` is false.

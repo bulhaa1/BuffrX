@@ -7,6 +7,7 @@
 #include "../../engine/audio_auto.h"
 #include "../../shared/fs.h"
 #include "processes.h"
+#include "processes_math.h"
 
 namespace bx {
 namespace {
@@ -22,14 +23,9 @@ std::string leaf(const std::string& path) {
 }
 
 // The program a process is. Wine and Proton run every Windows program from one loader, which puts the program's own Windows path
-// first on its command line: that name is the game's.
+// first on its command line (sometimes with flags inside argv[0], or after the loader in argv[1]): that name is the game's.
 std::string program_name(const std::string& folder) {
-  const std::string command = read_all(folder + "/cmdline").c_str();  // up to the first NUL
-  if (command.size() > 4) {
-    std::string end = command.substr(command.size() - 4);
-    for (char& c : end) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-    if (end == ".exe") return leaf(command);
-  }
+  if (const std::string exe = wine_exe_from_cmdline(read_all(folder + "/cmdline")); !exe.empty()) return exe;
   char target[4096];
   const ssize_t length = ::readlink((folder + "/exe").c_str(), target, sizeof(target));
   std::string name = length > 0 ? leaf(std::string(target, static_cast<size_t>(length))) : std::string();

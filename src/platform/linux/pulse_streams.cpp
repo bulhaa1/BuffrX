@@ -5,6 +5,7 @@
 
 #include "../../shared/fs.h"
 #include "processes.h"
+#include "processes_math.h"
 
 namespace bx {
 namespace {
@@ -39,7 +40,7 @@ void find_process(PlayingStream& stream, uint32_t claimed, uint32_t seen, const 
   AutoProcessNode node;
   if (claimed && process_node(claimed, node)) {
     // Proton's programs are named after their Windows file, and the sound comes from the loader: any .exe is believed.
-    const bool windows_program = node.exe.size() > 4 && node.exe.compare(node.exe.size() - 4, 4, ".exe") == 0;
+    const bool windows_program = ends_with_exe(node.exe);
     if (binary.empty() || node.exe == binary || windows_program || node.exe.rfind(binary, 0) == 0 || binary.rfind(node.exe, 0) == 0) {
       name_stream(stream, node);
       return;

@@ -356,12 +356,12 @@ index 7ec543a..e9612e2 100644
              if ((ctx->window_match && match) || (ctx->window_exclude && !match)) {
                  if (ctx->pid) {
                      if (ctx->pid == c->pid) {
-@@ -444,6 +449,31 @@ static void fill_capture_control_data(struct capture_control_data *msg, vkcaptur
+@@ -444,6 +449,43 @@ static void fill_capture_control_data(struct capture_control_data *msg, vkcaptur
      memcpy(msg->device_uuid, gl_device_uuid, 16);
  }
  
 +/* Wine and Proton run every Windows program from one loader, which is what the layer inside the game sees. The program's own path
-+ * comes first on the command line: BuffrX looks for that name, and for all of it. */
++ * comes first on the command line (sometimes with flags in argv[0]): BuffrX looks for that name, and for all of it. */
 +static void windows_program_name(pid_t pid, char *exe, size_t size)
 +{
 +    char path[32], command[4096];
@@ -370,19 +370,31 @@ index 7ec543a..e9612e2 100644
 +    if (!file) {
 +        return;
 +    }
-+    command[fread(command, 1, sizeof(command) - 1, file)] = '\0';
++    size_t got = fread(command, 1, sizeof(command) - 1, file);
++    command[got] = '\0';
 +    fclose(file);
 +    const size_t length = strlen(command);
-+    if (length <= 4 || strcasecmp(command + length - 4, ".exe") != 0) {
++    const char *end = NULL;
++    for (size_t i = 0; i + 4 <= length; ++i) {
++        if (command[i] == '.' && strncasecmp(command + i, ".exe", 4) == 0 &&
++            (i + 4 == length || command[i + 4] == ' ' || command[i + 4] == '\t' || command[i + 4] == '"')) {
++            end = command + i + 4;
++            break;
++        }
++    }
++    if (!end) {
 +        return;
 +    }
 +    const char *name = command;
-+    for (const char *at = command; *at; ++at) {
++    while (name < end && (*name == '"' || *name == ' ' || *name == '\t')) ++name;
++    for (const char *at = name; at < end; ++at) {
 +        if (*at == '\\' || *at == '/') {
 +            name = at + 1;
 +        }
 +    }
-+    snprintf(exe, size, "%s", name);
++    if (end > name + 4) {
++        snprintf(exe, size, "%.*s", (int)(end - name), name);
++    }
 +}
 +
  static void activate_client(vkcapture_source_t *ctx, vkcapture_client_t *client, bool activate)
@@ -527,7 +539,83 @@ diff --git a/src/vklayer.c b/src/vklayer.c
 index d8b6f6a..f71b757 100644
 --- a/src/vklayer.c
 +++ b/src/vklayer.c
-@@ -1969,7 +1969,7 @@ VKAPI_ATTR VkResult VKAPI_CALL OBS_Negotiate(VkNegotiateLayerInterface *nli)
+@@ -1447,12 +1447,42 @@ static VkResult VKAPI_CALL OBS_CreateDevice(VkPhysicalDevice phy_device,
+     };
+     static uint32_t req_extensions_count = 11;
+ 
+-    int new_count = info->enabledExtensionCount + req_extensions_count;
+-    const char **exts = (const char**)malloc(sizeof(char*) * new_count);
+-    memcpy(exts, info->ppEnabledExtensionNames, sizeof(char*) * info->enabledExtensionCount);
++    uint32_t avail_count = 0;
++    VkExtensionProperties *avail = NULL;
++    if (ifuncs->EnumerateDeviceExtensionProperties(phy_device, NULL, &avail_count, NULL) == VK_SUCCESS && avail_count > 0) {
++        avail = (VkExtensionProperties *)malloc(sizeof(VkExtensionProperties) * avail_count);
++        if (avail && ifuncs->EnumerateDeviceExtensionProperties(phy_device, NULL, &avail_count, avail) != VK_SUCCESS) {
++            free(avail);
++            avail = NULL;
++            avail_count = 0;
++        }
++    }
++
++    uint32_t new_count = info->enabledExtensionCount;
++    const char **exts = (const char**)malloc(sizeof(char*) * (info->enabledExtensionCount + req_extensions_count));
++    if (info->enabledExtensionCount > 0) {
++        memcpy(exts, info->ppEnabledExtensionNames, sizeof(char*) * info->enabledExtensionCount);
++    }
++    uint32_t added_count = 0;
+     for (uint32_t i = 0; i < req_extensions_count; ++i) {
+-        exts[info->enabledExtensionCount + i] = req_extensions[i];
++        bool already = false;
++        for (uint32_t j = 0; j < info->enabledExtensionCount; ++j) {
++            if (!strcmp(info->ppEnabledExtensionNames[j], req_extensions[i])) {
++                already = true;
++                break;
++            }
++        }
++        if (already) continue;
++        bool supported = (avail == NULL);
++        for (uint32_t j = 0; j < avail_count && !supported; ++j) {
++            if (!strcmp(avail[j].extensionName, req_extensions[i])) supported = true;
++        }
++        if (supported) {
++            exts[new_count++] = req_extensions[i];
++            ++added_count;
++        }
+     }
++    free(avail);
+ 
+     VkDeviceCreateInfo create_info = *info;
+     create_info.enabledExtensionCount = new_count;
+@@ -1501,10 +1530,16 @@ static VkResult VKAPI_CALL OBS_CreateDevice(VkPhysicalDevice phy_device,
+     PFN_vkCreateDevice createFunc =
+         (PFN_vkCreateDevice)gipa(idata->instance, "vkCreateDevice");
+ 
++    bool capture_fallback = false;
+     ret = createFunc(phy_device, &create_info, ac, p_device);
+     free(exts);
++    if (ret != VK_SUCCESS && added_count > 0) {
++        hlog("CreateDevice with capture extensions failed (%s); retrying without capture", result_to_str(ret));
++        ret = createFunc(phy_device, info, ac, p_device);
++        capture_fallback = true;
++    }
+ #ifndef NDEBUG
+     hlog("CreateDevice %s", result_to_str(ret));
+ #endif
+     if (ret != VK_SUCCESS) {
+         vk_free(ac, data);
+@@ -1517,6 +1552,11 @@ static VkResult VKAPI_CALL OBS_CreateDevice(VkPhysicalDevice phy_device,
+ 
+     data->valid = false; /* set true below if it doesn't go to fail */
+     data->phy_device = phy_device;
++    if (capture_fallback) {
++        data->funcs.GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)gdpa(device, "vkGetDeviceProcAddr");
++        data->funcs.DestroyDevice = (PFN_vkDestroyDevice)gdpa(device, "vkDestroyDevice");
++        return ret;
++    }
+ 
+     /* -------------------------------------------------------- */
+     /* fetch the functions we need                              */
+@@ -1969,7 +2009,7 @@ VKAPI_ATTR VkResult VKAPI_CALL OBS_Negotiate(VkNegotiateLayerInterface *nli)
          capture_init();
  
          vulkan_seen = true;

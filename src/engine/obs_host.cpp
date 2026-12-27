@@ -154,8 +154,23 @@ bool apply_encoder_setting(obs_data_t* settings, obs_properties_t* properties, c
   if (!property) return false;
   switch (obs_property_get_type(property)) {
     case OBS_PROPERTY_LIST: {
-      Json allowed = Json::array();
+      const obs_combo_format format = obs_property_list_format(property);
       const size_t count = obs_property_list_item_count(property);
+      if (format == OBS_COMBO_FORMAT_INT) {
+        if (!setting.value.is_number()) return false;
+        const int64_t wanted = setting.value.as_int();
+        bool found = false;
+        for (size_t index = 0; index < count; ++index) {
+          if (obs_property_list_item_int(property, index) == wanted) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) return false;
+        obs_data_set_int(settings, setting.name.c_str(), wanted);
+        return true;
+      }
+      Json allowed = Json::array();
       for (size_t index = 0; index < count; ++index) {
         const char* value = obs_property_list_item_string(property, index);
         if (value) allowed.push(Json(value));
@@ -196,11 +211,16 @@ void apply_encoder_settings(obs_data_t* settings, obs_properties_t* properties,
 
 // One property read back out of an encoder's settings, typed the way the property is. The running values and the
 // requested ones are both read here, so they can differ only by the settings applied to them.
-Json encoder_value_of(obs_data_t* data, const char* name, obs_property_type type) {
+Json encoder_value_of(obs_data_t* data, const char* name, obs_property_type type, obs_property_t* property = nullptr) {
   switch (type) {
     case OBS_PROPERTY_BOOL: return Json(obs_data_get_bool(data, name));
     case OBS_PROPERTY_INT: return Json(static_cast<int64_t>(obs_data_get_int(data, name)));
     case OBS_PROPERTY_FLOAT: return Json(obs_data_get_double(data, name));
+    case OBS_PROPERTY_LIST:
+      if (property && obs_property_list_format(property) == OBS_COMBO_FORMAT_INT) {
+        return Json(static_cast<int64_t>(obs_data_get_int(data, name)));
+      }
+      return Json(obs_data_get_string(data, name));
     default: return Json(obs_data_get_string(data, name));
   }
 }
@@ -530,8 +550,10 @@ int peak_kbps_for(const Config& config, int canvas_width, int canvas_height) {
   encoder_size(config, canvas_width, canvas_height, width, height);
   int wanted = quality_kbps(config, width, height);
   if (config.encoder_mode == "custom" && config.encoder_options.is_object() && config.encoder_options.has("rate_control")) {
-    const int manual = static_cast<int>(std::max(config.encoder_options["bitrate"].as_int(0),
-                                                 config.encoder_options["max_bitrate"].as_int(0)));
+    const int64_t peak = std::max({config.encoder_options["bitrate"].as_int(0),
+                                   config.encoder_options["max_bitrate"].as_int(0),
+                                   config.encoder_options["maxrate"].as_int(0)});
+    const int manual = static_cast<int>(peak);
     if (manual > 0) wanted = manual;
   }
   return std::max(1000, wanted);
@@ -653,10 +675,21 @@ bx::HdrEncoderContract hdr_contract_for_id(const std::string& encoder_id) {
     if (profile) {
       facts.has_profile_property = true;
       if (obs_property_get_type(profile) == OBS_PROPERTY_LIST) {
+        const obs_combo_format format = obs_property_list_format(profile);
         const size_t count = obs_property_list_item_count(profile);
         for (size_t index = 0; index < count; ++index) {
-          const char* value = obs_property_list_item_string(profile, index);
-          if (value) facts.profile_options.emplace_back(value);
+          if (format == OBS_COMBO_FORMAT_INT) {
+            const char* name = obs_property_list_item_name(profile, index);
+            if (!name) continue;
+            std::string lower;
+            for (const char* p = name; *p; ++p) {
+              if (*p != ' ' && *p != '_' && *p != '-') lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+            }
+            if (!lower.empty()) facts.profile_options.push_back(std::move(lower));
+          } else {
+            const char* value = obs_property_list_item_string(profile, index);
+            if (value) facts.profile_options.emplace_back(value);
+          }
         }
       }
     }
@@ -4571,7 +4604,11 @@ std::vector<std::string> ObsHost::registered_encoders() const {
   for (size_t index = 0;; ++index) {
     const char* id = nullptr;
     if (!obs_enum_encoder_types(index, &id) || !id) break;
-    if (obs_get_encoder_type(id) == OBS_ENCODER_VIDEO) available.emplace_back(id);
+    if (obs_get_encoder_type(id) != OBS_ENCODER_VIDEO) continue;
+    // Skip OBS deprecated compatibility wrappers (jim_nvenc, obs_nvenc_*_cuda, obs_qsv11) which use legacy
+    // properties; keep OBS_ENCODER_CAP_INTERNAL so modern *_soft and non-texture VA-API encoders stay available.
+    if ((obs_get_encoder_caps(id) & OBS_ENCODER_CAP_DEPRECATED) != 0) continue;
+    available.emplace_back(id);
   }
 #ifndef _WIN32
   available = without_dead_quick_sync(available);
@@ -4751,6 +4788,17 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
   }
   obs_properties_t* properties = obs_get_encoder_properties(encoder_id.c_str());
   obs_data_t* settings = obs_encoder_defaults(encoder_id.c_str());
+  const EncoderFamily family = encoder_family(encoder_id);
+
+  // Pin VA-API to the render card first, then trigger property callbacks (vaapi_device_modified populates rate_control).
+  if (family == EncoderFamily::Vaapi && video_adapter_luid_known_) {
+    char card[64];
+    const unsigned where = video_adapter_luid_low_;  // gpu.cpp keeps the PCI address here
+    std::snprintf(card, sizeof(card), "/dev/dri/by-path/pci-%04x:%02x:%02x.%x-render", static_cast<unsigned>(video_adapter_luid_high_),
+                  where >> 8, (where >> 3) & 31u, where & 7u);
+    apply_encoder_setting(settings, properties, {"vaapi_device", Json(std::string(card))});
+  }
+  if (properties && settings) obs_properties_apply_settings(properties, settings);
 
   // One quality choice becomes two numbers: a constant-quality target the encoder aims at, and a peak rate it may not pass.
   const std::string quality = effective_quality(config);
@@ -4762,7 +4810,6 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
   // from a divided level must not outgrow a file that was sized for half.
   reserve_peak_kbps_ = peak_kbps_for(config, canvas_width_, canvas_height_);
   const int target = cq_for_codec(config.codec, quality_target(quality));
-  const EncoderFamily family = encoder_family(encoder_id);
   const int speed_step = governor_step_;
   BX_LOG_INFO("encoder %s: codec %s, quality %s -> target %d, peak %d kbps, ring %d s, speed step %d", encoder_id.c_str(),
               config.codec.c_str(), quality.c_str(), target, cap_kbps, config.buffer_seconds, speed_step);
@@ -4802,14 +4849,6 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
   apply_encoder_settings(settings, properties, encoder_settings);
   apply_encoder_rate_caps(settings, properties, family);  // after the person's own options: Custom can set the rate
   set_if_supported(settings, properties, "gpu", OBS_DATA_NUMBER, 0, nullptr);
-  if (family == EncoderFamily::Vaapi && video_adapter_luid_known_) {
-    // The card that draws the picture encodes it too, where it can: the plugin's default is the first card that can.
-    char card[64];
-    const unsigned where = video_adapter_luid_low_;  // gpu.cpp keeps the PCI address here
-    std::snprintf(card, sizeof(card), "/dev/dri/by-path/pci-%04x:%02x:%02x.%x-render", static_cast<unsigned>(video_adapter_luid_high_),
-                  where >> 8, (where >> 3) & 31u, where & 7u);
-    apply_encoder_setting(settings, properties, {"vaapi_device", Json(std::string(card))});
-  }
 #ifndef _WIN32
   if (family == EncoderFamily::Vaapi && !*obs_data_get_string(settings, "ffmpeg_opts") &&
       bx::card_low_power_encoder(obs_data_get_string(settings, "vaapi_device"), config.codec, hdr_lane)) {
@@ -4818,7 +4857,31 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
   }
 #endif
   // The HDR contract wins over any stale custom profile option (the Advanced page does not expose profile).
-  if (hdr_lane) obs_data_set_string(settings, "profile", hdr_profile.c_str());
+  bool hdr_profile_is_int = false;
+  int64_t hdr_profile_int = 0;
+  if (hdr_lane) {
+    obs_property_t* profile_prop = properties ? obs_properties_get(properties, "profile") : nullptr;
+    if (profile_prop && obs_property_get_type(profile_prop) == OBS_PROPERTY_LIST &&
+        obs_property_list_format(profile_prop) == OBS_COMBO_FORMAT_INT) {
+      const size_t count = obs_property_list_item_count(profile_prop);
+      for (size_t index = 0; index < count; ++index) {
+        const char* name = obs_property_list_item_name(profile_prop, index);
+        if (!name) continue;
+        std::string lower;
+        for (const char* p = name; *p; ++p) {
+          if (*p != ' ' && *p != '_' && *p != '-') lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+        }
+        if (lower == hdr_profile) {
+          hdr_profile_is_int = true;
+          hdr_profile_int = obs_property_list_item_int(profile_prop, index);
+          obs_data_set_int(settings, "profile", hdr_profile_int);
+          break;
+        }
+      }
+    } else {
+      obs_data_set_string(settings, "profile", hdr_profile.c_str());
+    }
+  }
 
   video_encoder_ = obs_video_encoder_create(encoder_id.c_str(), "BuffrX video", settings, nullptr);
   obs_data_release(settings);
@@ -4838,10 +4901,19 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
   }
   if (hdr_lane) {
     obs_data_t* created = obs_encoder_get_settings(video_encoder_);
-    const char* reported = created ? obs_data_get_string(created, "profile") : nullptr;
-    const std::string actual_profile = reported ? reported : "";
+    bool profile_ok = false;
+    std::string actual_profile;
+    if (hdr_profile_is_int) {
+      const int64_t got = created ? obs_data_get_int(created, "profile") : -1;
+      profile_ok = got == hdr_profile_int;
+      actual_profile = std::to_string(got);
+    } else {
+      const char* reported = created ? obs_data_get_string(created, "profile") : nullptr;
+      actual_profile = reported ? reported : "";
+      profile_ok = actual_profile == hdr_profile;
+    }
     if (created) obs_data_release(created);
-    if (actual_profile != hdr_profile) {
+    if (!profile_ok) {
       obs_encoder_release(video_encoder_);
       video_encoder_ = nullptr;
       error = "encoder did not create the requested HDR " + hdr_profile + " profile: " + encoder_id +
@@ -5584,7 +5656,12 @@ void ObsHost::note_processor_recording() {
     write_file_atomic(path, buffrx::crash_marker_to_json(marker).dump(2));
     return;
   }
-  const std::string vendor = render_vendor();
+  std::string vendor = render_vendor();
+  if (vendor.empty()) {
+    uint32_t vendor_id = 0;
+    std::string adapter_name;
+    if (gpu_adapter(vendor_id, adapter_name)) vendor = gpu_vendor_from_id(vendor_id);
+  }
   if (vendor != "amd" && vendor != "intel") return;
   processor_checked_ = true;
   const std::string key = "cpu|" + gpu_identity_;
@@ -5790,7 +5867,7 @@ int ObsHost::save_clip(int seconds, std::string& error) {
   request.seconds = seconds;
   request.whole_buffer = seconds >= config_.buffer_seconds;
   request.folder = capture_folder();
-  request.stem = timestamped_stem_now("Replay");
+  request.stem = formatted_stem_now("Replay", config_.filename_format);
   request.queued_at = tick_ms();
   save_queue_.push_back(request);
   return 0;
@@ -5937,7 +6014,7 @@ bool ObsHost::start_recording_output(std::string& error) {
   const std::string directory =
       chunked ? session_media_dir(session_.id) : manual_recording_dir(config_, capture_folder());
   if (!chunked) fs::make_dir(directory);
-  const std::string path = reserve_output_path(directory, timestamped_stem_now("Recording"), std::string(".") + chunk_container());
+  const std::string path = reserve_output_path(directory, formatted_stem_now("Recording", config_.filename_format), std::string(".") + chunk_container());
 
   recording_ = create_chunk_output(path, shared ? video_encoder_ : recording_video_encoder_,
                                    shared ? audio_encoders_ : recording_audio_encoders_, &ObsHost::on_recording_stopped, timeline, error);
@@ -6026,7 +6103,7 @@ bool ObsHost::start_shared_manual_recording(std::string& error) {
     // The routing this file is written with, kept for the sidecar a stop writes: a settings change while
     // the file runs must not rename tracks that were already recorded.
     manual_audio_plan_ = audio_plan_;
-    manual_file_ = reserve_output_path(directory, timestamped_stem_now("Recording"), std::string(".") + config_.container);
+    manual_file_ = reserve_output_path(directory, formatted_stem_now("Recording", config_.filename_format), std::string(".") + config_.container);
     auto_journal_.start_output(uptime_ms());
     manual_closed_ = false;
     manual_stop_requested_ms_ = 0;
@@ -8044,7 +8121,7 @@ bool ObsHost::capture_screenshot(const std::string& format, const std::string& g
   if (lower_folder == "shared with me" || lower_folder == "received") folder += " (game)";
   // A second screenshot inside the same second gets " (1)". The path is reserved here, under the
   // lock, so concurrent screenshots can never be handed the same name.
-  shot.path = reserve_output_path(config_.screenshots_dir + fs::kSep + folder, timestamped_stem_now("Screenshot"), extension);
+  shot.path = reserve_output_path(config_.screenshots_dir + fs::kSep + folder, formatted_stem_now("Screenshot", config_.filename_format), extension);
   shot.bgra.clear();
   shot.width = 0;
   shot.height = 0;
@@ -9339,9 +9416,11 @@ Json ObsHost::encoder_properties(bool configured) const {
   // included. `base` (configured only) is the person's own choice: the same build from the settings before relief. A
   // setting the encoder refuses shows the encoder's own default, and a setting nobody set shows its real default.
   obs_data_t* requested = nullptr;
+  if (live) obs_properties_apply_settings(properties, live);
   if (configured && live) {
     const EncoderFamily family = encoder_family(property_id);
     apply_encoder_settings(live, properties, configured_encoder_settings(family, planned, governor_step_, encoder_traits()));
+    obs_properties_apply_settings(properties, live);
     requested = obs_encoder_defaults(property_id.c_str());
     if (requested) apply_encoder_settings(requested, properties, configured_encoder_settings(family, planned, 0, encoder_traits()));
   }
@@ -9375,13 +9454,20 @@ Json ObsHost::encoder_properties(bool configured) const {
         field.set("kind", Json("list"));
         Json options = Json::array();
         Json labels = Json::array();
+        const obs_combo_format format = obs_property_list_format(property);
         const size_t count = obs_property_list_item_count(property);
         for (size_t index = 0; index < count; ++index) {
           if (obs_property_list_item_disabled(property, index)) continue;
-          const char* value = obs_property_list_item_string(property, index);
           const char* text = obs_property_list_item_name(property, index);
-          options.push(Json(value ? value : ""));
-          labels.push(Json(text && *text ? text : (value ? value : "")));
+          if (format == OBS_COMBO_FORMAT_INT) {
+            const int64_t value = obs_property_list_item_int(property, index);
+            options.push(Json(value));
+            labels.push(Json(text && *text ? text : std::to_string(value)));
+          } else {
+            const char* value = obs_property_list_item_string(property, index);
+            options.push(Json(value ? value : ""));
+            labels.push(Json(text && *text ? text : (value ? value : "")));
+          }
         }
         field.set("options", options);
         field.set("option_labels", labels);
@@ -9393,8 +9479,8 @@ Json ObsHost::encoder_properties(bool configured) const {
       default:
         continue;  // group/colour/font/button/editable-list: not a simple knob
     }
-    if (live) field.set("value", encoder_value_of(live, name, type));
-    if (requested) base.set(name, encoder_value_of(requested, name, type));
+    if (live) field.set("value", encoder_value_of(live, name, type, property));
+    if (requested) base.set(name, encoder_value_of(requested, name, type, property));
     properties_out.push(std::move(field));
   }
   // Only a configured reply carries `base`: a running encoder's reply is its own settings and has no requested side.

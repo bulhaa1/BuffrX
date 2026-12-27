@@ -94,6 +94,7 @@ static std::string source_root() {
 #include "../src/platform/linux/wayland_windows.h"
 #include "../src/platform/linux/game_layer.h"
 #include "../src/platform/linux/displays_math.h"
+#include "../src/platform/linux/processes_math.h"
 #include "../src/platform/linux/gamescope.h"
 #include "../src/platform/linux/pad_events.h"
 #include "../src/engine/game_only.h"
@@ -4499,7 +4500,17 @@ void test_gpu_driver_policy() {
         "32.0.16.2140 maps to 621.40");
   check(bx::nvidia_driver_version("27.21.14.5671").major == 456 && bx::nvidia_driver_version("27.21.14.5671").minor == 71,
         "27.21.14.5671 maps to 456.71");
-  check(!bx::nvidia_driver_version("").known && !bx::nvidia_driver_version("garbage").known,
+  check(bx::nvidia_driver_version("580.95.05").known && bx::nvidia_driver_version("580.95.05").major == 580 &&
+            bx::nvidia_driver_version("580.95.05").minor == 95,
+        "Linux NVIDIA 580.95.05 maps to 580.95");
+  check(bx::nvidia_driver_version("549.10.02").known && bx::nvidia_driver_version("549.10.02").major == 549 &&
+            bx::nvidia_driver_version("549.10.02").minor == 10,
+        "Linux NVIDIA 549.10.02 maps to 549.10");
+  check(bx::nvidia_driver_version("555.42").known && bx::nvidia_driver_version("555.42").major == 555 &&
+            bx::nvidia_driver_version("555.42").minor == 42,
+        "Linux two-part NVIDIA 555.42 maps to 555.42");
+  check(!bx::nvidia_driver_version("").known && !bx::nvidia_driver_version("garbage").known &&
+            !bx::nvidia_driver_version("32.0.16").known,
         "an unknown NVIDIA driver never guesses");
   const std::vector<bx::GpuDriverPolicyRow>& table = bx::gpu_driver_policy_table();
   check(table.size() == 1 && table[0].code == "nvenc_split_encoding" && table[0].codecs.size() == 2 &&
@@ -4513,6 +4524,11 @@ void test_gpu_driver_policy() {
         "an NVIDIA driver before 555.0 gets one non-blocking note");
   check(bx::gpu_driver_policy_notes("nvidia", "32.0.15.5500").empty(), "NVIDIA 555.0 gets no note");
   check(bx::gpu_driver_policy_notes("nvidia", "32.0.16.2140").empty(), "NVIDIA 621.40 gets no note");
+  const std::vector<bx::GpuDriverPolicyNote> old_linux_nvidia = bx::gpu_driver_policy_notes("nvidia", "549.10.02");
+  check(old_linux_nvidia.size() == 1 && old_linux_nvidia[0].current == "549.10" && !old_linux_nvidia[0].blocking,
+        "Linux NVIDIA driver before 555.0 gets the split-encoding note");
+  check(bx::gpu_driver_policy_notes("nvidia", "555.42.02").empty() && bx::gpu_driver_policy_notes("nvidia", "580.95.05").empty(),
+        "Linux NVIDIA 555+ gets no note");
   check(bx::gpu_driver_policy_notes("amd", "31.0.24033.1003").empty(), "AMD has no numeric note");
   check(bx::gpu_driver_policy_notes("intel", "31.0.101.5333").empty(), "Intel has no numeric note");
   check(bx::gpu_driver_policy_notes("other", "31.0.24033.1003").empty(), "other vendors get no note");
@@ -4710,8 +4726,8 @@ void test_encoder_candidates() {
   const std::vector<std::string> linux_ids{"obs_x264", "ffmpeg_svt_av1", "ffmpeg_vaapi", "ffmpeg_vaapi_tex", "av1_ffmpeg_vaapi", "av1_ffmpeg_vaapi_tex",
                                            "hevc_ffmpeg_vaapi", "hevc_ffmpeg_vaapi_tex", "obs_qsv11_v2", "obs_qsv11_soft_v2"};
   check(bx::encoder_candidates(linux_ids, "h264", "auto", "amd") ==
-            std::vector<std::string>{"ffmpeg_vaapi_tex", "ffmpeg_vaapi", "obs_qsv11_v2", "obs_qsv11_soft_v2", "obs_x264"},
-        "an AMD card on Linux encodes H.264 through VA-API before anything else");
+            std::vector<std::string>{"ffmpeg_vaapi_tex", "ffmpeg_vaapi", "obs_qsv11_soft_v2", "obs_qsv11_v2", "obs_x264"},
+        "an AMD card on Linux encodes H.264 through VA-API first, with non-preferred QSV soft before texture");
   check(bx::encoder_candidates(linux_ids, "av1", "vaapi", "amd") == std::vector<std::string>{"av1_ffmpeg_vaapi_tex", "av1_ffmpeg_vaapi"},
         "VA-API AV1 is the card's, not a software encoder's");
   check(bx::encoder_candidates(linux_ids, "h264", "auto", "intel") ==
@@ -5184,6 +5200,31 @@ static void test_linux_displays_math() {
   check(mw == 1440 && mh == 2560 && lw == 720 && lh == 1280, "270-degree transform swaps and divides by scale");
   bx::wayland_oriented_size(1920, 1080, 2, 0, mw, mh, lw, lh);
   check(mw == 1920 && mh == 1080 && lw == 1920 && lh == 1080, "180-degree transform keeps dimensions and guards zero scale");
+
+  check(bx::format_capture_stem("Replay", "%CCYY-%MM-%DD %hh-%mm-%ss", 2026, 12, 27, 9, 5, 3) ==
+            "Replay 2026-12-27 09-05-03",
+        "default filename format keeps Replay timestamp stem");
+  check(bx::format_capture_stem("Replay", "Clip_%CCYY%MM%DD_%#m-%#s", 2026, 12, 27, 9, 5, 3) ==
+            "Clip_20261227_5-3",
+        "custom filename format expands OBS tokens");
+  check(bx::format_capture_stem("Screenshot", "%YY/%MM:%DD%%", 2026, 12, 27, 9, 5, 3) == "261227%",
+        "custom filename format strips forbidden path characters and unescapes %%");
+  check(bx::format_capture_stem("Recording", "///...", 2026, 12, 27, 9, 5, 3) == "Recording 2026-12-27 09-05-03",
+        "empty sanitized custom filename falls back to default timestamped stem");
+
+  check(bx::ends_with_exe("Game.exe") && bx::ends_with_exe("GAME.EXE") && !bx::ends_with_exe(".exe") &&
+            !bx::ends_with_exe("firefox"),
+        "ends_with_exe matches case-insensitively and rejects bare .exe");
+  check(bx::wine_exe_from_cmdline(std::string("Z:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe -launcher-skip\0", 67)) ==
+            "Cyberpunk2077.exe",
+        "Proton argv[0] with inline arguments still yields the game executable");
+  check(bx::wine_exe_from_cmdline(std::string("/usr/bin/wine64-preloader\0C:\\Program Files\\My Game\\Game.EXE\0-dx12\0", 69)) ==
+            "Game.EXE",
+        "Wine loader followed by executable in argv[1] yields the game executable");
+  check(bx::wine_exe_from_cmdline(std::string("\"C:\\Games\\Test.exe\" --flag\0", 27)) == "Test.exe",
+        "quoted Windows path in Wine argv[0] strips quotes cleanly");
+  check(bx::wine_exe_from_cmdline(std::string("/usr/bin/firefox\0--new-tab\0https://example.com/setup.exe\0", 57)).empty(),
+        "native Linux program with .exe URL argument is not misidentified as Wine");
 }
 
 void test_wayland_windows() {

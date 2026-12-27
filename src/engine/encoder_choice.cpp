@@ -54,7 +54,8 @@ std::vector<std::string> encoder_candidates(const std::vector<std::string>& avai
     // VA-API before Quick Sync: both are the same Intel hardware, but Quick Sync needs a runtime most distributions do not install,
     // and OBS lists it all the same.
     const int rank = vendor == "nvenc" ? 0 : vendor == "amf" ? 1 : vendor == "vaapi" ? 2 : vendor == "qsv" ? 3 : 4;
-    const bool texture = identifier.find("_tex") != std::string::npos;
+    const bool texture = identifier.find("_tex") != std::string::npos ||
+                         (vendor == "qsv" && identifier.find("_soft") == std::string::npos);
     const bool is_preferred = (preferred_vendor == "nvidia" && vendor == "nvenc") ||
                               (preferred_vendor == "amd" && (vendor == "amf" || vaapi)) ||
                               (preferred_vendor == "intel" && (vendor == "qsv" || vaapi));

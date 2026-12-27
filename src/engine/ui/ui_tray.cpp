@@ -224,13 +224,17 @@ void draw_tray(ViewEnv& env) {
                   ImVec2(side + px(32), frame + (header - fonts().label->LegacySize) / 2), p.accent,
                   update_text.c_str());
   }
-  ImGui::SetCursorScreenPos(ImVec2(display.x - side - px(112), frame + (header - px(28)) / 2));
-  if (icon_button("##pin", "pin", env.shell.pinned() ? "Unpin" : "Keep on top",
-                  env.shell.pinned(), 28, 14)) {
-    env.shell.set_pinned(!env.shell.pinned());
+  const bool can_pin = env.shell.can_pin();
+  const float buttons_w = px(can_pin ? 112 : 84);
+  ImGui::SetCursorScreenPos(ImVec2(display.x - side - buttons_w, frame + (header - px(28)) / 2));
+  if (can_pin) {
+    if (icon_button("##pin", "pin", env.shell.pinned() ? "Unpin" : "Keep on top",
+                    env.shell.pinned(), 28, 14)) {
+      env.shell.set_pinned(!env.shell.pinned());
+    }
+    env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    ImGui::SameLine(0, 0);
   }
-  env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-  ImGui::SameLine(0, 0);
   if (icon_button("##open", "expand", "Expand BuffrX", false, 28, 14)) {
     env.shell.show("main");
     env.shell.close_window();

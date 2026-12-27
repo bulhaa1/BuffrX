@@ -57,6 +57,7 @@ inline std::string codec_hint(const std::string& id) {
 }
 
 inline std::string vendor_of(const std::string& id) {
+  if (id.find("vaapi") != std::string::npos) return "vaapi";
   if (id.rfind("ffmpeg_", 0) == 0 || id.rfind("lib", 0) == 0) return "software";
   if (id.find("nvenc") != std::string::npos) return "nvenc";
   if (id.find("amf") != std::string::npos) return "amf";

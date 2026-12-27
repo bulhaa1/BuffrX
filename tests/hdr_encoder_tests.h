@@ -62,6 +62,16 @@ void test_hdr_encoder() {
   check(qsv_hevc.eligible && qsv_hevc.profile == "main10" && qsv_av1.eligible && qsv_av1.profile == "main",
         "QSV HEVC Main10 and AV1 Main qualify");
 
+  const HdrEncoderContract vaapi_hevc =
+      hdr_encoder_contract(facts("hevc_ffmpeg_vaapi_tex", "hevc", true, {"main", "main10"}));
+  const HdrEncoderContract vaapi_av1 =
+      hdr_encoder_contract(facts("av1_ffmpeg_vaapi_tex", "av1", true, {"main"}));
+  const HdrEncoderContract vaapi_hevc_sdr =
+      hdr_encoder_contract(facts("hevc_ffmpeg_vaapi", "hevc", true, {"main"}));
+  check(vaapi_hevc.eligible && vaapi_hevc.profile == "main10" && vaapi_av1.eligible && vaapi_av1.profile == "main" &&
+            !vaapi_hevc_sdr.eligible,
+        "Linux VA-API HEVC Main10 and AV1 Main qualify as hardware while Main-only VA-API is refused");
+
   // OBS's AMF HEVC plugin has no profile property and forces Main10 internally for P010.
   const HdrEncoderContract amf_hevc =
       hdr_encoder_contract(facts("h265_texture_amf", "hevc", true, {}));

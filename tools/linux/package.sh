@@ -124,11 +124,11 @@ Maintainer: BuffrX <noreply@buffrx.app>
 Installed-Size: $deb_size
 Depends: libcurl4t64 | libcurl4, libgnutls30t64 | libgnutls30, libglib2.0-0t64 | libglib2.0-0,
  libpulse0, libpipewire-0.3-0, libva2, libva-drm2, libx11-6, libx11-xcb1, libxrandr2, libxcb-composite0,
- libxcb-randr0, libxcb-res0, libxcb-shm0, libxcb-xfixes0, libxcb-xinerama0, libxcb-xinput0,
+ libxcb-dri3-0, libxcb-randr0, libxcb-res0, libxcb-shm0, libxcb-xfixes0, libxcb-xinerama0, libxcb-xinput0,
  libwayland-client0, libwayland-egl1, libdrm2, libegl1, libgl1, libopengl0, libgl1-mesa-dri, libpci3,
  libjansson4, libxkbcommon0, libwebkit2gtk-4.1-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good,
  gstreamer1.0-plugins-bad, gstreamer1.0-libav
-Recommends: pipewire, xdg-desktop-portal
+Recommends: pipewire, xdg-desktop-portal, mesa-va-drivers, intel-media-va-driver-non-free | intel-media-va-driver
 Homepage: https://buffrx.app
 Description: game clip recorder
  BuffrX keeps the last moments of your game and saves them as a clip.

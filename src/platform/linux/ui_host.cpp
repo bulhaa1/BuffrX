@@ -879,6 +879,11 @@ void UiHost::minimise() {
 }
 
 // X11 keeps a window above the others; Wayland leaves that to the person (the window's own menu).
+bool UiHost::can_pin() const {
+  const char* driver = started_sdl_ ? SDL_GetCurrentVideoDriver() : nullptr;
+  return !driver || std::strcmp(driver, "wayland") != 0;
+}
+
 void UiHost::set_pinned(bool pinned) {
   quick_pinned_ = pinned;
   if (showing(true)) {

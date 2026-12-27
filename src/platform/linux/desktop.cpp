@@ -27,6 +27,11 @@ namespace bx {
 namespace {
 
 bool open_with_desktop(const std::string& what) {
+  // Strip AppImage and bundled-runtime variables so external browsers and file managers never inherit BuffrX's paths.
+  if (start_detached({"/usr/bin/env", "-u", "APPDIR", "-u", "APPIMAGE", "-u", "ARGV0", "-u", "OWD", "-u", "GST_PLUGIN_PATH",
+                      "-u", "GST_PLUGIN_SYSTEM_PATH", "-u", "LD_LIBRARY_PATH", "xdg-open", what})) {
+    return true;
+  }
   if (start_detached({"xdg-open", what})) return true;
   BX_LOG_WARN("xdg-open could not be started: nothing on this desktop opens files");
   return false;
@@ -151,13 +156,15 @@ bool open_url(const std::string& url) { return open_with_desktop(url); }
 void reveal_file(const std::string& path) {
   if (GDBusConnection* bus = session_bus()) {
     const std::string uri = file_uri(path);
-    const gchar* uris[] = {uri.c_str(), nullptr};
-    GVariant* done = g_dbus_connection_call_sync(bus, "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
-                                                 "org.freedesktop.FileManager1", "ShowItems", g_variant_new("(^ass)", uris, ""), nullptr,
-                                                 G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr);
-    if (done) {
-      g_variant_unref(done);
-      return;
+    if (!uri.empty()) {
+      const gchar* uris[] = {uri.c_str(), nullptr};
+      GVariant* done = g_dbus_connection_call_sync(bus, "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                                                   "org.freedesktop.FileManager1", "ShowItems", g_variant_new("(^ass)", uris, ""), nullptr,
+                                                   G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr);
+      if (done) {
+        g_variant_unref(done);
+        return;
+      }
     }
   }
   const size_t slash = path.find_last_of('/');
@@ -183,7 +190,7 @@ bool webview2_available() {
     char part[4096];
     while (const size_t got = loader->read(part, sizeof(part))) needs.append(part, got);
   }
-  known = needs.find("not found") == std::string::npos;
+  known = !needs.empty() && needs.find("not found") == std::string::npos;
   if (!known) BX_LOG_WARN("the editor misses libraries of this system: %s", needs.c_str());
   return known;
 }

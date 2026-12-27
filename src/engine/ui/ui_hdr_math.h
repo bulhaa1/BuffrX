@@ -4,6 +4,8 @@
 
 #include <string>
 
+#include "../../shared/system_words.h"
+
 namespace bx::ui {
 
 struct HdrRowLine {
@@ -20,7 +22,11 @@ inline HdrRowLine hdr_row_line(const std::string& requested, bool status_present
   }
   if (requested == "sdr") return {"", false};
   if (requested == "auto") {
-    if (reason.empty()) return {"Auto: recording in SDR. HDR starts when the captured screen has Windows HDR on.", false};
+    if (reason.empty()) {
+      return {std::string("Auto: recording in SDR. HDR starts when the captured screen has ") +
+                  per_system("Windows HDR", "HDR") + " on.",
+              false};
+    }
     return {reason, false};
   }
   if (requested == "hdr") {
