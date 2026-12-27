@@ -28,7 +28,7 @@ void fill(const Data& data, Info& out) {
   out.link = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
   out.hidden = (data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
   out.size = joined(data.nFileSizeHigh, data.nFileSizeLow);
-  out.modified_ms = (joined(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime) - kEpochDifference) / 10000;
+  out.modified_ms = std::max<int64_t>(0, joined(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime) - kEpochDifference) / 10000;
 }
 
 }  // namespace

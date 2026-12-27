@@ -156,7 +156,7 @@ void run_startup_speed_check(const std::string& data_root, const Config& config)
   // At the usual priority: it measures what this PC can encode.
   const ChildResult child = run_child({fs::executable_path(), "--speed-check"}, kSpeedCheckParentTimeoutMs, false);
   if (!child.started) {
-    BX_LOG_WARN("startup speed check could not be started; starting normally");
+    BX_LOG_WARN("startup speed check could not be started (system error %lu); starting normally", fs::last_error());
   } else if (child.exit_code == 0 && !child.timed_out) {
     BX_LOG_NOTE("startup speed check finished");
   } else {

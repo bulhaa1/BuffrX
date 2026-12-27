@@ -679,7 +679,7 @@ class GrowingFile {
         self->position_ += got;
         return static_cast<int>(got);
       }
-      if (!written || self->state_.over()) return AVERROR_EOF;
+      if (!written || !fs::exists(self->path_) || self->state_.over()) return AVERROR_EOF;
       if (self->state_.newer() && Clock::now() - quiet_since > std::chrono::seconds(1)) return AVERROR_EOF;
       sleep_ms(15);
     }
