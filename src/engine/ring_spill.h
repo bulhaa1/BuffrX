@@ -13,6 +13,7 @@
 #include <cstring>
 #include <vector>
 
+#include "config.h"  // kMaxAudioTracks
 #include "ring_index.h"
 
 namespace bx {
@@ -20,7 +21,7 @@ namespace bx {
 constexpr int64_t kRingRamBytes = 2048LL * 1024 * 1024;       // the most footage RAM holds before it spills
 constexpr int64_t kRingRamFloorBytes = 128LL * 1024 * 1024;   // a small machine still gets this much, if its ceiling allows
 constexpr int64_t kSpillMarginBytes = 64LL * 1024 * 1024;     // RAM beyond the spill start that absorbs a disk that stalls
-constexpr int kMaxSpillTracks = 6;
+constexpr int kMaxSpillTracks = kMaxAudioTracks;
 
 // The RAM the ring may hold: 2 GiB, but never more than three quarters of the safety ceiling (an eighth of the machine's memory), so a small
 // machine keeps room for a stalled disk, and never under 128 MiB unless the ceiling itself is lower.

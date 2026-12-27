@@ -1048,6 +1048,10 @@ bool media_audio_track(const std::string& path, int track, const std::string& ou
     error = "the file has no audio track " + std::to_string(track + 1);
     return false;
   }
+  // The demuxer skips what the copy never takes (picture, other tracks): a long recording is read much faster.
+  for (unsigned i = 0; i < input.format->nb_streams; ++i) {
+    if (static_cast<int>(i) != stream_index) input.format->streams[i]->discard = AVDISCARD_ALL;
+  }
   AVStream* in = input.format->streams[stream_index];
   std::filesystem::create_directories(target.parent_path(), fs_error);
   const std::string part = out + ".part";
@@ -1104,11 +1108,15 @@ bool media_audio_track(const std::string& path, int track, const std::string& ou
     error = "the audio file could not be saved";
     return false;
   }
-  // The folder is a cache: a copy nobody opened for a week goes, so it never grows without end.
-  const auto week_ago = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * 7);
+  // The folder is a cache: a copy nobody opened for a week goes, so it never grows without end. A `.part` a killed
+  // copy left goes after an hour; a younger one may belong to a copy still being written beside this one.
+  const auto now = std::filesystem::file_time_type::clock::now();
+  const auto week_ago = now - std::chrono::hours(24 * 7), hour_ago = now - std::chrono::hours(1);
   for (const auto& entry : std::filesystem::directory_iterator(target.parent_path(), fs_error)) {
     std::error_code entry_error;
-    if (entry.path().extension() == ".m4a" && entry.last_write_time(entry_error) < week_ago && !entry_error) {
+    const bool copy_file = entry.path().extension() == ".m4a";
+    const bool part_file = entry.path().extension() == ".part" && entry.path().stem().extension() == ".m4a";
+    if ((copy_file || part_file) && entry.last_write_time(entry_error) < (copy_file ? week_ago : hour_ago) && !entry_error) {
       std::filesystem::remove(entry.path(), entry_error);
     }
   }

@@ -39,7 +39,9 @@ namespace bx {
 
 namespace {
 
-constexpr int kMaxTracks = 6;  // libobs's MAX_AUDIO_MIXES
+constexpr int kMaxTracks = kMaxAudioTracks;
+static_assert(kMaxAudioTracks <= MAX_AUDIO_MIXES && kMaxAudioTracks <= MAX_OUTPUT_AUDIO_ENCODERS,
+              "libobs was built with fewer audio tracks than BuffrX offers");
 
 // What obs-ffmpeg-mux.exe reads from its stdin ahead of every packet (plugins/obs-ffmpeg/ffmpeg-mux/ffmpeg-mux.h): the same layout,
 // field for field, so the same muxer process writes the file and a clip is the one OBS's replay buffer would have written.

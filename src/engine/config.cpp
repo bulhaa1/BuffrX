@@ -163,7 +163,7 @@ int mixer_threshold_value(double value) {
 int mixer_track_value(double value) {
   if (!std::isfinite(value)) return -1;
   const int track = static_cast<int>(std::llround(std::clamp(value, -1000.0, 1000.0)));
-  if (track == -1 || track == 0 || (track >= 2 && track <= 6)) return track;
+  if (track == -1 || track == 0 || (track >= 2 && track <= kMaxAudioTracks)) return track;
   return -1;
 }
 
@@ -689,8 +689,8 @@ bool valid_mixer_sources(const Json& array, std::string& error, bool group_layou
         return false;
       }
       const double track = item["track"].as_double(0.0);
-      if (std::floor(track) != track || !(track == -1.0 || track == 0.0 || (track >= 2.0 && track <= 6.0))) {
-        error = "audio_sources track must be -1, 0 or 2 through 6.";
+      if (std::floor(track) != track || !(track == -1.0 || track == 0.0 || (track >= 2.0 && track <= kMaxAudioTracks))) {
+        error = "audio_sources track must be -1, 0 or 2 through " + std::to_string(kMaxAudioTracks) + ".";
         return false;
       }
     }
@@ -700,7 +700,7 @@ bool valid_mixer_sources(const Json& array, std::string& error, bool group_layou
       const double track = item["device_track"].as_double(-1.0);
       if (!item["device_track"].is_number() ||
           !(track == 0 || (track >= kMixerFirstDeviceTrack && track <= kMixerLastDeviceTrack && std::floor(track) == track))) {
-        error = "A device track must be shared or track 4 through 6.";
+        error = "A device track must be shared or track 4 through " + std::to_string(kMixerLastDeviceTrack) + ".";
         return false;
       }
       if (track != 0) {
@@ -733,7 +733,7 @@ bool valid_mixer_sources(const Json& array, std::string& error, bool group_layou
         return false;
       }
       if (enabled && ++active_manual > kMixerActiveManualMax) {
-        error = "Four active app and game routes at most can be selected.";
+        error = std::string(kAudioRouteLimitWord) + " active app and game routes at most can be selected.";
         return false;
       }
       if (!audio_target_allowed(exe)) {
@@ -749,7 +749,7 @@ bool valid_mixer_sources(const Json& array, std::string& error, bool group_layou
       }
     } else if (kind == "game") {
       if (enabled && ++active_manual > kMixerActiveManualMax) {
-        error = "Four active app and game routes at most can be selected.";
+        error = std::string(kAudioRouteLimitWord) + " active app and game routes at most can be selected.";
         return false;
       }
       if (++game_sources > 1) {
@@ -1060,7 +1060,7 @@ void config_apply_audio(const Json& j, Config& c) {
   else if (apps_written) c.audio_apps_chosen = true;
   const bool sources_written = j.has("audio_sources") && j["audio_sources"].is_array();
   if (sources_written) mixer_sources_from_json(j["audio_sources"], c.audio_sources);
-  c.audio_tracks = std::clamp(c.audio_tracks, 1, 6);
+  c.audio_tracks = std::clamp(c.audio_tracks, 1, kMaxAudioTracks);
   c.desktop_volume = std::clamp(c.desktop_volume, 0.0, 1.0);
   c.mic_volume = std::clamp(c.mic_volume, 0.0, 1.0);
   c.mic_gain_db = std::clamp(c.mic_gain_db, -12, 20);

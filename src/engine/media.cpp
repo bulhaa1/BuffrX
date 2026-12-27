@@ -444,7 +444,7 @@ bool give_card_frames(AVCodecContext* encoder, int pixels) {
   if (media_name_refused(card_encoder_suffix() + 1)) return false;
   const auto sw_format = static_cast<AVPixelFormat>(pixels);
   if (sw_format != AV_PIX_FMT_NV12 && sw_format != AV_PIX_FMT_P010LE) return false;
-  AVBufferRef* device = card_encode_device();
+  AVBufferRef* device = card_encode_device(encoder->codec_id, sw_format == AV_PIX_FMT_P010LE);
   AVBufferRef* frames = device ? av_hwframe_ctx_alloc(device) : nullptr;
   if (!frames) return false;
   auto* context = reinterpret_cast<AVHWFramesContext*>(frames->data);

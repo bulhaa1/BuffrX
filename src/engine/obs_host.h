@@ -848,6 +848,18 @@ private:
   std::string display_warned_name_;
   static constexpr uint32_t kDisplayCheckMs = 2000;
   bool configure_audio(const Config& config);
+  // Lets go of the desktop, microphone and mixer device captures, their filters and meters.
+  void release_device_audio();
+#ifndef _WIN32
+  // PipeWire and PulseAudio (obs_host.cpp): captures bound to "default" follow a new default, and every capture is
+  // let go when their shared server connection died. Looked at while capturing, on the action worker.
+  static constexpr uint32_t kPulseCheckMs = 5000;
+  bool holds_device_audio() const;
+  bool refresh_pulse_sources();
+  std::string default_output_endpoint_;  // what "default" meant when last looked at
+  std::string default_input_endpoint_;
+  uint32_t pulse_check_at_ms_ = 0;
+#endif
   struct MixerDeviceChannel;
   // Independent WASAPI input/output channels for mixer entries beyond the first projected input and
   // output (config.h audio_sources), on canvas channels 3..14. `configure_mixer_audio` reconciles them
@@ -1055,6 +1067,7 @@ private:
   // The scale filter the scene item was last given (obs_scale_type). When the canvas already has the output's
   // shape, the item's own bounds scaling is the only scale left, so the Advanced filter has to reach it too.
   int capture_scale_filter_ = -1;
+  int capture_item_filter_ = -1;  // what the game source's item got: the above, or "disable" (config.h)
   // The capture source lives in the scene; this is the only accessor for it.
   obs_source* capture_source() const;
 

@@ -48,6 +48,7 @@ using Clock = std::chrono::steady_clock;
 using MediaLock = std::unique_lock<std::recursive_timed_mutex>;
 
 constexpr size_t kVideoSlots = 6;
+constexpr size_t kAudioBacklog = 512;  // packets: about ten seconds of AAC
 
 enum class SeekMode { exact, keyframe, step };
 
@@ -524,6 +525,57 @@ class Worker {
     pending_audio_set_ = false;
     pending_video_failed_ = false;
     step_times_.clear();
+    clear_audio_backlog();
+  }
+
+  void clear_audio_backlog() {
+    for (AVPacket*& packet : audio_backlog_) av_packet_free(&packet);
+    audio_backlog_.clear();
+  }
+
+  // Keeps an audio packet read while looking for a picture, so the opening sound is not lost. A full backlog drops
+  // its oldest packet: after an exact seek the sound that is wanted is the newest.
+  void keep_audio_packet() {
+    AVPacket* kept = av_packet_alloc();
+    if (!kept) {
+      av_packet_unref(packet_);
+      return;
+    }
+    av_packet_move_ref(kept, packet_);
+    audio_backlog_.push_back(kept);
+    if (audio_backlog_.size() > kAudioBacklog) {
+      av_packet_free(&audio_backlog_.front());
+      audio_backlog_.pop_front();
+    }
+  }
+
+  // Decodes the backlog in order until it is empty or the queue is full (that frame waits in pending_audio_).
+  // The caller holds the media lock.
+  void feed_audio_backlog() {
+    while (audio_dec_ && !audio_broken_ && !pending_audio_set_) {
+      const int received = avcodec_receive_frame(audio_dec_, audio_frame_);
+      if (received == 0) {
+        if (queue_audio_frame(audio_frame_)) {
+          av_frame_unref(audio_frame_);
+        } else {
+          av_frame_unref(pending_audio_);
+          av_frame_move_ref(pending_audio_, audio_frame_);
+          pending_audio_set_ = true;
+        }
+        continue;
+      }
+      if (received != AVERROR(EAGAIN)) {
+        if (received != AVERROR_EOF) mark_audio_broken();
+        break;
+      }
+      if (audio_backlog_.empty()) break;
+      const int sent = avcodec_send_packet(audio_dec_, audio_backlog_.front());
+      if (sent == AVERROR(EAGAIN)) break;  // the next call receives first
+      av_packet_free(&audio_backlog_.front());
+      audio_backlog_.pop_front();
+      if (sent < 0 && sent != AVERROR_EOF) mark_audio_broken();
+    }
+    if (audio_broken_) clear_audio_backlog();
   }
 
   bool handle_request(const Request& request) {
@@ -768,6 +820,8 @@ class Worker {
           if (hardware_) fallback_needed_ = true;
           return NextResult::error;
         }
+      } else if (audio_dec_ && !audio_broken_ && packet_->stream_index == audio_index_) {
+        keep_audio_packet();
       } else {
         av_packet_unref(packet_);
       }
@@ -815,6 +869,7 @@ class Worker {
       return false;
     }
     av_frame_unref(frame);
+    if (meta.seek_result) feed_audio_backlog();  // before the picture: the sound is queued when the clock starts
     {
       std::lock_guard<std::mutex> core_lock(core_->mutex);
       core_->video.push_back(slot);
@@ -885,7 +940,7 @@ class Worker {
         }
       }
       if (!hdr_converter_.convert(picture, hdr_out_, error_)) return false;
-      const int chroma_w = width / 2, chroma_h = height / 2;
+      const int chroma_w = chroma_size(width), chroma_h = chroma_size(height);
       slot.width = width;
       slot.height = height;
       slot.format = ClipPixelFormat::iyuv;
@@ -905,17 +960,18 @@ class Worker {
       slot.height = height;
       slot.format = ClipPixelFormat::nv12;
       slot.full_range = picture->color_range == AVCOL_RANGE_JPEG;
+      const int uv_bytes = 2 * chroma_size(width), uv_rows = chroma_size(height);
       slot.y_pitch = width;
-      slot.u_pitch = width;
+      slot.u_pitch = uv_bytes;
       slot.v_pitch = 0;
       slot.u_offset = static_cast<size_t>(width) * height;
       slot.v_offset = 0;
-      const size_t size = slot.u_offset + static_cast<size_t>(width) * (height / 2);
+      const size_t size = slot.u_offset + static_cast<size_t>(uv_bytes) * uv_rows;
       slot.bytes.resize(size);
       copy_plane(slot.bytes.data(), picture->data[0], height, width, picture->linesize[0]);
-      copy_plane(slot.bytes.data() + slot.u_offset, picture->data[1], height / 2, width, picture->linesize[1]);
+      copy_plane(slot.bytes.data() + slot.u_offset, picture->data[1], uv_rows, uv_bytes, picture->linesize[1]);
     } else if (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
-      const int chroma_w = width / 2, chroma_h = height / 2;
+      const int chroma_w = chroma_size(width), chroma_h = chroma_size(height);
       slot.width = width;
       slot.height = height;
       slot.format = ClipPixelFormat::iyuv;
@@ -963,15 +1019,16 @@ class Worker {
       slot.height = height;
       slot.format = ClipPixelFormat::nv12;
       slot.full_range = false;
+      const int uv_bytes = 2 * chroma_size(width), uv_rows = chroma_size(height);
       slot.y_pitch = width;
-      slot.u_pitch = width;
+      slot.u_pitch = uv_bytes;
       slot.v_pitch = 0;
       slot.u_offset = static_cast<size_t>(width) * height;
       slot.v_offset = 0;
-      const size_t size = slot.u_offset + static_cast<size_t>(width) * (height / 2);
+      const size_t size = slot.u_offset + static_cast<size_t>(uv_bytes) * uv_rows;
       slot.bytes.resize(size);
       copy_plane(slot.bytes.data(), sws_out_->data[0], height, width, sws_out_->linesize[0]);
-      copy_plane(slot.bytes.data() + slot.u_offset, sws_out_->data[1], height / 2, width, sws_out_->linesize[1]);
+      copy_plane(slot.bytes.data() + slot.u_offset, sws_out_->data[1], uv_rows, uv_bytes, sws_out_->linesize[1]);
     }
     slot.pts_ms = pts;
     slot.duration_ms = duration_ms;
@@ -1058,6 +1115,12 @@ class Worker {
     }
     if (core_->stop.load(std::memory_order_relaxed) || !is_playing()) return StepResult::progress;
     if (request_changed(handled_serial_)) return StepResult::progress;
+
+    // Before anything newer is read or the decoder is flushed, the sound kept from the seek goes out.
+    if (!audio_backlog_.empty()) {
+      feed_audio_backlog();
+      if (pending_audio_set_ || !audio_backlog_.empty()) return StepResult::progress;
+    }
 
     if (video_dec_) {
       const int received = avcodec_receive_frame(video_dec_, decode_frame_);
@@ -1350,6 +1413,7 @@ class Worker {
       sws_ = nullptr;
     }
     av_packet_free(&packet_);
+    clear_audio_backlog();
     if (video_dec_) avcodec_free_context(&video_dec_);
     if (audio_dec_) avcodec_free_context(&audio_dec_);
     if (format_) avformat_close_input(&format_);
@@ -1362,6 +1426,7 @@ class Worker {
   AVCodecContext* video_dec_ = nullptr;
   AVCodecContext* audio_dec_ = nullptr;
   AVPacket* packet_ = nullptr;
+  std::deque<AVPacket*> audio_backlog_;
   AVFrame* decode_frame_ = nullptr;
   AVFrame* software_ = nullptr;
   AVFrame* cand_frame_ = nullptr;
@@ -1778,7 +1843,8 @@ struct ClipPlayer::Impl {
         core_->free_slots.push_back(core_->video.front());
         core_->video.pop_front();
       }
-      if (snap_on_frame_ && !core_->video.empty()) {
+      if (!core_->video.empty() && frame_snaps(snap_on_frame_, core_->video.front()->meta.seek_result,
+                                               core_->video.front()->pts_ms, position_ms_)) {
         newest = core_->video.front();
         core_->video.pop_front();
         snap_on_frame_ = false;
@@ -1930,7 +1996,7 @@ struct ClipPlayer::Impl {
         core_->free_audio.push_back(chunk);
         core_->cv.notify_all();
       }
-    } else if (audio_failed_ || !audio_stream_) {
+    } else if (audio_failed_) {  // with no device yet, the opening sound waits for it (the worker caps the queue)
       std::lock_guard<std::mutex> lock(core_->mutex);
       while (!core_->audio.empty()) {
         AudioChunk* chunk = core_->audio.front();

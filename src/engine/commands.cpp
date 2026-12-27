@@ -1284,7 +1284,7 @@ Json Protocol::apply_patch(const Json& patch, std::string& error) {
     const std::vector<AudioApp> stored = normalize_audio_apps(before.audio_apps);
     if (patched.size() > static_cast<size_t>(kAudioAppMax) && patched.size() > stored.size()) {
       config_ = before;
-      error = "Four apps at most can be recorded. Remove one first.";
+      error = std::string(kAudioRouteLimitWord) + " apps at most can be recorded. Remove one first.";
       return Json::object();
     }
     const std::string blocked_error = newly_added_blocked_audio_app_error(before.audio_apps, config_.audio_apps);
@@ -3495,6 +3495,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     Json capability = Json::array();
     for (const auto& name : capabilities()) capability.push(Json(name));
     data.set("capabilities", capability);
+    data.set("max_audio_tracks", Json(kMaxAudioTracks));
     return data;
   }
   if (command == "status.get") return status_json();

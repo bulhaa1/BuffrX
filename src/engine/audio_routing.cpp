@@ -408,14 +408,13 @@ struct MixerOccupant {
 
 AudioRoutingPlan plan_group_mixer_audio(const Config& config, const std::vector<AutoAudioLane>& lanes) {
   AudioRoutingPlan plan;
-  plan.track_count = 6;
+  plan.track_count = group_track_count(config);
   plan.desktop_captured = false;
   const std::vector<MixerSource>& sources = config.audio_sources;
   const size_t count = sources.size();
   const auto device_tracks = group_device_track_owners(sources);
   plan.source_mixers.assign(count, 0u);
   plan.source_warnings.assign(count, std::string());
-  for (int lane = 0; lane < 4; ++lane) plan.auto_mixers[lane] = 0;
 
   int first_input = -1;
   int first_output = -1;
@@ -444,6 +443,14 @@ AudioRoutingPlan plan_group_mixer_audio(const Config& config, const std::vector<
   plan.auto_mixers[1] = track4 != nullptr ? 0x09u : 0u;
   plan.auto_mixers[2] = track5 != nullptr ? 0x11u : 0u;
   plan.auto_mixers[3] = 0u;
+  // Linux: more apps kept apart, on tracks 7 and up.
+  std::array<const AutoAudioLane*, kMaxAudioTracks + 1> more{};
+  for (const AutoAudioLane& lane : lanes) {
+    if (lane.track < 7 || lane.track > plan.track_count || lane.other || lane.roots.empty()) continue;
+    if (device_tracks[static_cast<size_t>(lane.track)] || more[static_cast<size_t>(lane.track)]) continue;
+    more[static_cast<size_t>(lane.track)] = &lane;
+    plan.auto_mixers[lane.track - 3] = 1u | (1u << (lane.track - 1));
+  }
   plan.spare_mixers = (device_tracks[6] || !desktop_enabled) ? 0u : 0x20u;
 
   std::vector<std::string> input_ids;
@@ -493,11 +500,14 @@ AudioRoutingPlan plan_group_mixer_audio(const Config& config, const std::vector<
   }
   for (const std::string& id : output_ids) desktop_sources.push_back(id);
 
+  const auto lane_key = [](const AutoAudioLane& lane) {
+    if (!lane.apps.empty() && !lane.apps[0].key.empty()) return lane.apps[0].key;
+    return audio_exe_key(lane.exe);
+  };
   std::vector<std::string> track5_sources;
   std::string track5_key;
   if (track5 != nullptr) {
-    if (!track5->apps.empty() && !track5->apps[0].key.empty()) track5_key = track5->apps[0].key;
-    if (track5_key.empty()) track5_key = audio_exe_key(track5->exe);
+    track5_key = lane_key(*track5);
     track5_sources.push_back("app:" + track5_key);
   }
 
@@ -512,6 +522,10 @@ AudioRoutingPlan plan_group_mixer_audio(const Config& config, const std::vector<
   if (device_tracks[5]) append_mix(device_ids[5]);
   else for (const std::string& id : track5_sources) append_mix(id);
   if (device_tracks[6]) append_mix(device_ids[6]);
+  for (int track = 7; track <= plan.track_count; ++track) {
+    if (device_tracks[static_cast<size_t>(track)]) append_mix(device_ids[static_cast<size_t>(track)]);
+    else if (more[static_cast<size_t>(track)]) append_mix("app:" + lane_key(*more[static_cast<size_t>(track)]));
+  }
 
   const auto push_track = [&plan](int track, const char* role, const std::string& title,
                                   const std::vector<std::string>& track_sources) {
@@ -563,6 +577,18 @@ AudioRoutingPlan plan_group_mixer_audio(const Config& config, const std::vector<
   if (device_tracks[6]) push_device(6);
   else if (!desktop_enabled) push_empty(6);
   else push_track(6, "isolated", "BuffrX Spare", {"spare"});
+  for (int track = 7; track <= plan.track_count; ++track) {
+    const AutoAudioLane* lane = more[static_cast<size_t>(track)];
+    if (device_tracks[static_cast<size_t>(track)]) {
+      push_device(track);
+    } else if (lane) {
+      const std::string key = lane_key(*lane);
+      const std::string name = !lane->name.empty() ? lane->name : auto_display_name(key);
+      push_track(track, "application", "BuffrX " + name, {"app:" + key});
+    } else {
+      push_empty(track);
+    }
+  }
   return plan;
 }
 
@@ -607,7 +633,6 @@ AudioRoutingPlan plan_mixer_audio(const Config& config, const GameAudioTarget& g
   plan.track_count = audio_track_count(config);
   plan.source_mixers.assign(count, 0u);
   plan.source_warnings.assign(count, std::string());
-  for (int lane = 0; lane < 4; ++lane) plan.auto_mixers[lane] = 0;
   const auto warn = [&plan, count](size_t index, const std::string& message) {
     if (index >= count || message.empty()) return;
     std::string& warning = plan.source_warnings[index];
@@ -655,7 +680,7 @@ AudioRoutingPlan plan_mixer_audio(const Config& config, const GameAudioTarget& g
     }
     if (kind == "app" || kind == "game") {
       if (manual_seen >= kMixerActiveManualMax) {
-        warn(i, "Four active app and game routes at most; this route is not active.");
+        warn(i, std::string(kAudioRouteLimitWord) + " active app and game routes at most; this route is not active.");
         continue;
       }
       ++manual_seen;
@@ -691,10 +716,10 @@ AudioRoutingPlan plan_mixer_audio(const Config& config, const GameAudioTarget& g
     return kind == "output" || kind == "input" ? 1 : 2;
   };
 
-  // Track slots 2..6: explicit reservations first, then each fixed auto lane 3..6, then automatic
+  // Track slots 2..kMaxAudioTracks: explicit reservations first, then each fixed auto lane 3..6, then automatic
   // routes with category fairness and compatible grouping for overflow.
-  bool track_allocated[7] = {};
-  int track_category[7] = {};
+  bool track_allocated[kMaxAudioTracks + 1] = {};
+  int track_category[kMaxAudioTracks + 1] = {};
   std::vector<int> assigned(count, 0);
   std::vector<bool> slot_ok(count, false);
   for (size_t i = 0; i < count; ++i) {
@@ -702,7 +727,7 @@ AudioRoutingPlan plan_mixer_audio(const Config& config, const GameAudioTarget& g
     const MixerSource& source = sources[i];
     const std::string kind = mixer_kind(source);
     if (kind == "auto") continue;
-    if (source.track >= 2 && source.track <= 6) {
+    if (source.track >= 2 && source.track <= kMaxAudioTracks) {
       const int track = source.track;
       if (track > plan.track_count) {
         warn(i, "Track " + std::to_string(track) + " is outside the planned layout; this route is not active.");

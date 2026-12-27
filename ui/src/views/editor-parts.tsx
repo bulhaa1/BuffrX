@@ -403,7 +403,7 @@ export function useTrackMix(
     // a 250 ms interval on every play that did nothing at all.
     const startTicker = () => {
       if (gone || failedOnce || !extras.length) return
-      if (!ticker) ticker = window.setInterval(() => follow(), 250)
+      if (!ticker) ticker = window.setInterval(() => follow(true), 250)
     }
     // A copy that cannot play must never be counted as ready: the mix falls back and says so, with Retry.
     const fail = () => {
@@ -417,10 +417,12 @@ export function useTrackMix(
     // A copy that fails after it was ready (a decode error mid-play) is still owned by this graph.
     const onCopyError = () => fail()
     // Follow the picture: play, pause, seek and speed, and pull a track back when it drifts.
-    const follow = () => {
+    // The drift ticker leaves a copy that is still seeking alone (GStreamer starts over on every reseek); a
+    // picture seek moves it anyway, and play, pause and speed always apply.
+    const follow = (drift = false) => {
       if (gone || failedOnce) return
       for (const audio of extras) {
-        if (Math.abs(audio.currentTime - element.currentTime) > 0.06) audio.currentTime = element.currentTime
+        if (!(drift && audio.seeking) && Math.abs(audio.currentTime - element.currentTime) > 0.06) audio.currentTime = element.currentTime
         audio.playbackRate = element.playbackRate
         if (element.paused && !audio.paused) audio.pause()
         else if (!element.paused && audio.paused) {

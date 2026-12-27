@@ -223,29 +223,38 @@ void test_mixer_ui() {
         "eleven devices still have room and an unknown kind never passes the menu limit");
 
   Json manual = Json::array();
-  for (int i = 0; i < 4; ++i) manual.push(audio_source_make_app(
-      ("src-" + std::to_string(i + 1)).c_str(), window));
-  manual.items()[0].set("exe", Json("One.exe"));
-  manual.items()[1].set("exe", Json("Two.exe"));
-  manual.items()[2].set("exe", Json("Three.exe"));
-  manual.items()[3].set("exe", Json("Four.exe"));
-  check(audio_source_manual_active(manual) == 4 && !audio_source_add_block_reason(manual, "app").empty() &&
-            !audio_source_add_block_reason(manual, "game").empty() &&
+#ifdef _WIN32
+  const size_t manual_cap = 4;
+#else
+  const size_t manual_cap = 14;
+#endif
+  for (size_t i = 0; i < manual_cap; ++i) {
+    Json entry = audio_source_make_app(("src-" + std::to_string(i + 1)).c_str(), window);
+    entry.set("exe", Json("App" + std::to_string(i + 1) + ".exe"));
+    manual.push(entry);
+  }
+  const auto capped = [](const std::string& reason) {
+    return reason.find(std::string(bx::kAudioRouteLimitWord) + " app and game sources can be active") != std::string::npos;
+  };
+  check(audio_source_manual_active(manual) == manual_cap && capped(audio_source_add_block_reason(manual, "app")) &&
+            capped(audio_source_add_block_reason(manual, "game")) &&
             audio_source_add_block_reason(manual, "output").empty(),
-        "four active manual app/game sources stop another app or game while devices still fit");
+        "a full set of active manual app/game sources stops another app or game while devices still fit");
   manual.items()[0].set("enabled", Json(false));
-  check(audio_source_manual_active(manual) == 3 && audio_source_add_block_reason(manual, "app").empty() &&
+  check(audio_source_manual_active(manual) == manual_cap - 1 && audio_source_add_block_reason(manual, "app").empty() &&
             audio_source_enable_block_reason(manual, "src-1").empty(),
         "disabling a manual app or game frees its active slot for another");
   Json manual_with_fifth = manual;
   manual_with_fifth.items()[0].set("enabled", Json(true));
-  Json fifth = audio_source_make_app("src-5", window);
+  const std::string extra_id = "src-" + std::to_string(manual_cap + 1);
+  Json fifth = audio_source_make_app(extra_id.c_str(), window);
+  fifth.set("exe", Json("Extra.exe"));
   fifth.set("enabled", Json(false));
   manual_with_fifth.push(fifth);
-  check(audio_source_manual_active(manual_with_fifth) == 4 &&
+  check(audio_source_manual_active(manual_with_fifth) == manual_cap &&
             audio_source_enable_block_reason(manual_with_fifth, "src-1").empty() &&
-            !audio_source_enable_block_reason(manual_with_fifth, "src-5").empty(),
-        "enabling a disabled fifth app/game source is refused while four are active");
+            capped(audio_source_enable_block_reason(manual_with_fifth, extra_id)),
+        "enabling a disabled app/game source past the cap is refused while the cap is active");
   check(audio_source_add_block_reason(twelve_devices, "auto").empty() &&
             audio_source_add_block_reason(list_of({source("src-1", "output", "Speakers")}), "auto").empty(),
         "twelve devices still leave room for Automatic applications");
@@ -428,11 +437,20 @@ void test_mixer_ui() {
   // ---- routing choices, truthful track text and the two explanations
   const std::vector<std::string> route_labels = audio_source_routing_choices();
   const std::vector<int> route_values = audio_source_routing_values();
-  check(route_labels.size() == 7 && route_values.size() == 7 &&
+#ifdef _WIN32
+  const size_t route_count = 7;
+#else
+  const size_t route_count = 17;
+#endif
+  for (size_t i = 2; i < route_values.size(); ++i) {
+    check(route_labels[i] == "Track " + std::to_string(i) && route_values[i] == static_cast<int>(i),
+          "every track choice names its own contract value");
+  }
+  check(route_labels.size() == route_count && route_values.size() == route_count &&
             route_labels[0] == "Automatic" && route_values[0] == -1 && route_labels[1] == "Mix only" &&
             route_values[1] == 0 && route_labels[2] == "Track 2" && route_values[2] == 2 &&
             route_labels[6] == "Track 6" && route_values[6] == 6,
-        "the routing dropdown offers Automatic, Mix only and tracks 2 through 6 with the exact contract values");
+        "the routing dropdown offers Automatic, Mix only and tracks 2 through the last with the exact contract values");
   for (size_t i = 0; i < route_values.size(); ++i) {
     check(audio_source_track_index(route_values[i]) == static_cast<int>(i) &&
               audio_source_track_value(static_cast<int>(i)) == route_values[i],
@@ -527,7 +545,12 @@ void test_mixer_ui() {
           "only the first input source is the legacy microphone");
   }
   const std::string tracks_note = audio_tracks_note();
-  check(tracks_note.find("Track 1") != std::string::npos && tracks_note.find("2-6") != std::string::npos &&
+#ifdef _WIN32
+  const char* const track_range = "2-6";
+#else
+  const char* const track_range = "2-16";
+#endif
+  check(tracks_note.find("Track 1") != std::string::npos && tracks_note.find(track_range) != std::string::npos &&
             tracks_note.size() < 120,
         "Advanced explains tracks in one short sentence");
   check(audio_sources_has_kind(warn_sources, "app") && audio_sources_has_kind(warn_sources, "auto") &&
@@ -562,6 +585,7 @@ void test_mixer_ui() {
   group_prefs.set("discord.exe", group_pref("desktop", false, 1.0, false, true));
   group_prefs.set("chrome.exe", group_pref("", true, 0.75, false, false));
   const Json move_out = audio_move_out_patch(group_prefs, "discord.exe", false);
+#ifdef _WIN32
   check(audio_own_holder(group_prefs, "discord.exe") == "firefox" && audio_own_holder(group_prefs, "firefox.exe").empty(),
         "the own-track holder names the other app on track 5 and is empty for the holder itself");
   check(move_out.fields().size() == 1 && move_out.has("audio_app_prefs") &&
@@ -571,23 +595,46 @@ void test_mixer_ui() {
             !move_out["audio_app_prefs"].has("chrome.exe") &&
             !move_out["audio_app_prefs"]["discord.exe"].has("pinned"),
         "moving an app to its own track sets its place and clears the other own-track app in the same patch");
+#else
+  check(audio_own_holder(group_prefs, "discord.exe").empty() && audio_own_holder(group_prefs, "firefox.exe").empty(),
+        "Linux keeps several apps apart, so no app holds the own track against another");
+  check(move_out.fields().size() == 1 && move_out.has("audio_app_prefs") &&
+            move_out["audio_app_prefs"].fields().size() == 1 &&
+            move_out["audio_app_prefs"]["discord.exe"]["place"].as_string() == "own" &&
+            !move_out["audio_app_prefs"].has("firefox.exe") && !move_out["audio_app_prefs"].has("chrome.exe") &&
+            !move_out["audio_app_prefs"]["discord.exe"].has("pinned"),
+        "moving an app to its own track sets only its place and leaves the other own-track app where it is");
+#endif
   Json merged = group_prefs;
   for (const auto& field : move_out["audio_app_prefs"].fields())
     merged = audio_prefs_merged(merged, field.first, field.second);
+#ifdef _WIN32
+  const char* const firefox_place = "";
+#else
+  const char* const firefox_place = "own";
+#endif
   check(merged["discord.exe"]["place"].as_string() == "own" &&
             merged["discord.exe"]["pinned"].as_bool(false) &&
-            merged["firefox.exe"]["place"].as_string().empty() &&
+            merged["firefox.exe"]["place"].as_string() == firefox_place &&
             merged["firefox.exe"]["volume"].as_double(0.0) == 0.5 &&
             merged["firefox.exe"]["muted"].as_bool(false) &&
             merged["chrome.exe"]["excluded"].as_bool(false) &&
             merged["chrome.exe"]["volume"].as_double(0.0) == 0.75,
-        "merging a move-out patch changes only the two targeted keys and leaves every other key and field");
+        "merging a move-out patch changes only the targeted keys and leaves every other key and field");
   const Json move_out_alone = audio_move_out_patch(group_prefs, "chrome.exe", false);
+#ifdef _WIN32
   check(move_out_alone["audio_app_prefs"].fields().size() == 2 &&
             move_out_alone["audio_app_prefs"]["chrome.exe"]["place"].as_string() == "own" &&
             move_out_alone["audio_app_prefs"]["firefox.exe"]["place"].as_string().empty() &&
             !move_out_alone["audio_app_prefs"].has("discord.exe"),
         "moving an app out while another has place own carries the clear beside it");
+#else
+  check(move_out_alone["audio_app_prefs"].fields().size() == 1 &&
+            move_out_alone["audio_app_prefs"]["chrome.exe"]["place"].as_string() == "own" &&
+            !move_out_alone["audio_app_prefs"].has("firefox.exe") &&
+            !move_out_alone["audio_app_prefs"].has("discord.exe"),
+        "moving an app out while another has place own sends only its own key on Linux");
+#endif
   const Json game_out = audio_move_out_patch(group_prefs, "game.exe", true);
   check(game_out.fields().size() == 1 && game_out["audio_app_prefs"].fields().size() == 1 &&
             game_out["audio_app_prefs"]["game.exe"]["place"].as_string().empty() &&
@@ -865,6 +912,7 @@ void test_mixer_ui() {
     check(audio_diagram_model(diagram_status, diagram_prefs, with_off).group(2)->members.size() == 1,
           "a device that is switched off is not drawn");
     const AudioWhy why = audio_why();
+#ifdef _WIN32
     bool named_like_diagram = why.rows.size() == 6;
     for (size_t i = 0; named_like_diagram && i < 6; ++i) named_like_diagram = why.rows[i].name == full.tracks[i].title;
     check(why.heading == "Why only six tracks?" && why.reason.size() == 2 &&
@@ -872,6 +920,17 @@ void test_mixer_ui() {
               why.reason[1].find("Track 1 is the full mix") != std::string::npos &&
               why.callout.find("one app you pick") != std::string::npos && named_like_diagram,
           "the six-track explanation connects recording slots to tracks, lists every track, and states the one-app limit");
+#else
+    bool named_like_diagram = why.rows.size() == 7;
+    for (size_t i = 0; named_like_diagram && i < 7; ++i) named_like_diagram = why.rows[i].name == full.tracks[i].title;
+    check(why.heading == "Why sixteen tracks?" && why.reason.size() == 2 &&
+              why.reason[0].find("sixteen audio tracks") != std::string::npos &&
+              why.reason[1].find("Track 1 is the full mix") != std::string::npos &&
+              why.reason[1].find("Tracks 7 to 16") != std::string::npos &&
+              why.callout.find("up to eleven apps") != std::string::npos && named_like_diagram &&
+              why.rows[6].name == "Extra" && full.tracks[15].title == "Extra",
+          "the sixteen-track explanation connects recording slots to tracks, lists the extra ones, and states the limit");
+#endif
   }
 
   GroupAppRow word_row;

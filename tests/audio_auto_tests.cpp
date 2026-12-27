@@ -1171,6 +1171,13 @@ int test_audio_auto() {
     const auto c_pref = apps.audio_app_prefs.find("c.exe");
     const auto d_pref = apps.audio_app_prefs.find("d.exe");
     const auto e_pref = apps.audio_app_prefs.find("e.exe");
+#ifdef _WIN32
+    const bool fifth_as_expected = e_pref == apps.audio_app_prefs.end();  // four slots: the fifth was never enabled
+#else
+    const bool fifth_as_expected = e_pref != apps.audio_app_prefs.end() && e_pref->second.volume == 0.2 &&
+                                   e_pref->second.muted && e_pref->second.place == "selected" &&
+                                   e_pref->second.pinned && !e_pref->second.excluded;
+#endif
     expect(failures, a_pref != apps.audio_app_prefs.end() && a_pref->second.place == "own" &&
                          a_pref->second.pinned && !a_pref->second.excluded && a_pref->second.volume == 1.0 &&
                          !a_pref->second.muted &&
@@ -1183,8 +1190,8 @@ int test_audio_auto() {
                          d_pref != apps.audio_app_prefs.end() && d_pref->second.volume == 0.4 &&
                          !d_pref->second.muted && d_pref->second.place == "selected" &&
                          d_pref->second.pinned && !d_pref->second.excluded &&
-                         e_pref == apps.audio_app_prefs.end(),
-           "the first enabled app gets its own track, the rest become selected apps with their own gain/mute, and disabled apps are ignored");
+                         fifth_as_expected,
+           "the first enabled app gets its own track, the rest become selected apps with their own gain/mute, and apps past the slot cap are ignored");
     bx::Json stored_apps = bx::config_to_json(apps);
     bx::Config reloaded_apps;
     bx::config_from_json(stored_apps, reloaded_apps);
@@ -1193,6 +1200,10 @@ int test_audio_auto() {
                          reloaded_apps.audio_app_prefs["c.exe"].place == "selected" &&
                          reloaded_apps.audio_app_prefs["d.exe"].place == "selected",
            "a migrated version 13 apps config keeps place selected through config_to_json and config_from_json");
+#ifndef _WIN32
+    expect(failures, reloaded_apps.audio_app_prefs["e.exe"].place == "selected",
+           "Linux also keeps the fifth app through a reload");
+#endif
 
     bx::Config desktop_config;
     desktop_config.config_version = 13;
@@ -1826,9 +1837,23 @@ int test_audio_auto() {
     prefs["a.exe"].place = "own";
     expect(failures, bx::group_place_error(prefs).empty(), "one own-track app passes validation");
     prefs["b.exe"].place = "own";
+#ifdef _WIN32
     expect(failures, bx::group_place_error(prefs) ==
                          "Only one app can have its own track. Move a back first.",
            "two own-track apps name the first key to move back");
+#else
+    expect(failures, bx::group_place_error(prefs).empty(), "two own-track apps pass validation on Linux");
+    bx::AutoAudioPrefs crowded = prefs;
+    for (int i = 3; i <= 11; ++i) crowded["app" + std::to_string(i) + ".exe"].place = "own";
+    expect(failures, crowded.size() == 11 && bx::group_place_error(crowded).empty(),
+           "eleven own-track apps pass validation");
+    crowded["app12.exe"].place = "own";
+    expect(failures, bx::group_place_error(crowded) ==
+                         "Only 11 apps can each have their own track. Move a back first.",
+           "twelve own-track apps name the first key to move back");
+    crowded["a.exe"].excluded = true;
+    expect(failures, bx::group_place_error(crowded).empty(), "an excluded app does not count toward the eleven");
+#endif
     prefs["a.exe"].excluded = true;
     expect(failures, bx::group_place_error(prefs).empty(), "an excluded app is ignored by the own-track rule");
 

@@ -1382,9 +1382,10 @@ void draw_audio_source_group(ViewEnv& env, const Json& source, const Json& sourc
   if (audio_source_is_device(kind)) {
     if (audio_status["auto"]["group"].as_bool()) {
       ImGui::PushID("device_track");
-      const std::vector<std::string> labels = {
+      std::vector<std::string> labels = {
           kind == "input" ? "Shared microphone track" : "Shared desktop track",
           "Track 4 (Game)", "Track 5 (App)", "Track 6 (Backup)"};
+      for (int extra = 7; extra <= kMixerLastDeviceTrack; ++extra) labels.push_back("Track " + std::to_string(extra));
       std::vector<bool> unavailable(labels.size(), false);
       for (const Json& other : sources.items()) {
         if (audio_source_id(other) == sid) continue;
@@ -1894,7 +1895,7 @@ void audio_section(ViewEnv& env) {
       ImGui::SetCursorScreenPos(ImVec2(top.x, bottom));
       ImGui::Dummy(ImVec2(0, 0));
       end_section(12);  // the card ends as close under its last row and the add buttons as it is to its sides
-      // Under the sources, above Advanced: where each one lands among the six tracks, and why there are only six.
+      // Under the sources, above Advanced: where each one lands among the tracks, and why there are that many.
       begin_section("##audiolayout", "");
       {
         const float diagram_w = ImGui::GetContentRegionAvail().x;

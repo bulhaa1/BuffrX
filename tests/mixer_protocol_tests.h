@@ -168,20 +168,26 @@ void test_mixer_protocol() {
   check(!valid_sources(twelve_devices, error) && !error.empty(),
         "a thirteenth device source is refused");
 
-  Json five_apps = Json::array();
-  for (int i = 0; i < 4; ++i) {
+  Json full_apps = Json::array();
+  for (int i = 0; i < bx::kMixerActiveManualMax; ++i) {
     const string id = "app:" + std::to_string(i);
-    five_apps.push(source_json(id.c_str(), i == 0 ? "game" : "app"));
+    full_apps.push(source_json(id.c_str(), i == 0 ? "game" : "app"));
   }
-  check(valid_sources(five_apps, error), "four active app/game routes validate");
-  Json fifth_active = five_apps;
-  fifth_active.push(source_json("app:5", "app"));
-  check(!valid_sources(fifth_active, error) && !error.empty(),
-        "a fifth active app/game route is refused");
-  Json fifth_inactive = five_apps;
-  fifth_inactive.push(source_json("app:5", "app", false));
-  check(valid_sources(fifth_inactive, error),
-        "an inactive fifth app route stays saved without becoming active capture");
+#ifdef _WIN32
+  const char* const limit_words = "Four active";
+#else
+  const char* const limit_words = "Fourteen active";
+#endif
+  check(valid_sources(full_apps, error), "the cap of active app/game routes validates");
+  const std::string extra_app = "app:" + std::to_string(bx::kMixerActiveManualMax + 1);
+  Json extra_active = full_apps;
+  extra_active.push(source_json(extra_app.c_str(), "app"));
+  check(!valid_sources(extra_active, error) && error.find(limit_words) != std::string::npos,
+        "an active app/game route past the cap is refused");
+  Json extra_inactive = full_apps;
+  extra_inactive.push(source_json(extra_app.c_str(), "app", false));
+  check(valid_sources(extra_inactive, error),
+        "an inactive app route past the cap stays saved without becoming active capture");
 
   Json two_auto = Json::array();
   two_auto.push(source_json("auto", "auto"));
@@ -195,7 +201,14 @@ void test_mixer_protocol() {
     one.push(entry);
     check(valid_sources(one, error), "automatic, mix-only and 2..6 tracks are valid");
   }
-  for (int track : {-2, 1, 7}) {
+  for (int track = 7; track <= bx::kMaxAudioTracks; ++track) {  // Linux only: Windows stops at six
+    Json one = Json::array();
+    Json entry = source_json("app:track", "app");
+    entry.set("track", Json(track));
+    one.push(entry);
+    check(valid_sources(one, error), "a track past six is valid where the build has it");
+  }
+  for (int track : {-2, 1, bx::kMaxAudioTracks + 1}) {
     Json one = Json::array();
     Json entry = source_json("app:track", "app");
     entry.set("track", Json(track));

@@ -130,11 +130,22 @@ struct GpuDriverPolicyNote {
 };
 
 // Several distributions ship AMD's and Intel's drivers without H.264 and HEVC, for the patents, and put the full one elsewhere.
+// NVIDIA's cards encode with NVIDIA's own driver and its libnvidia-encode only: nouveau has no encoder.
 // What to install there, for a card whose driver encodes no H.264. `os` is ID and ID_LIKE of /etc/os-release, in small letters.
 inline std::string encode_driver_advice(const std::string& os, const std::string& vendor) {
   const bool amd = vendor == "amd";
-  if (!amd && vendor != "intel") return std::string();
+  if (!amd && vendor != "intel" && vendor != "nvidia") return std::string();
   const auto is = [&os](const char* name) { return (" " + os + " ").find(std::string(" ") + name + " ") != std::string::npos; };
+  if (vendor == "nvidia") {
+    const auto install = [](const std::string& what) { return "Install " + what + " to use the graphics card (nouveau cannot encode)."; };
+    if (is("fedora")) return install("akmod-nvidia and xorg-x11-drv-nvidia-cuda-libs from RPM Fusion");
+    if (is("suse") || is("opensuse")) return install("NVIDIA's driver with its video libraries from NVIDIA's openSUSE repository");
+    // Ubuntu says it is like Debian, and names the packages its own way: asked first.
+    if (is("ubuntu")) return install("NVIDIA's driver and its libnvidia-encode (\"sudo ubuntu-drivers install\")");
+    if (is("debian")) return install("nvidia-driver and libnvidia-encode1 from non-free");
+    if (is("arch")) return install("NVIDIA's driver and nvidia-utils");
+    return install("NVIDIA's own driver with libnvidia-encode");
+  }
   if (is("fedora")) return std::string("Install ") + (amd ? "mesa-va-drivers-freeworld" : "intel-media-driver") + " from RPM Fusion to use the graphics card.";
   if (is("suse") || is("opensuse")) return std::string("Install ") + (amd ? "Mesa-libva" : "intel-media-driver") + " from Packman to use the graphics card.";
   if (is("debian") || is("ubuntu")) return std::string("Install ") + (amd ? "mesa-va-drivers" : "intel-media-va-driver-non-free") + " to use the graphics card.";

@@ -43,6 +43,14 @@ apply_patch "$work/obs" "$root/tools/linux/libobs-hotkeys.patch"
 apply_patch "$work/obs" "$root/tools/linux/obs-ffmpeg-mux.patch"
 # A failing GPU texture encoder must not self-deadlock gpu_encode_thread or race with end_data_capture_thread.
 apply_patch "$work/obs" "$root/tools/linux/libobs-gpu-encode-stop.patch"
+# Sixteen audio tracks instead of six. Everything that includes the libobs headers is built against the new size.
+apply_patch "$work/obs" "$root/tools/linux/libobs-16-tracks.patch"
+# Two GL buffer unbinds from OBS 33.0.3.
+apply_patch "$work/obs" "$root/tools/linux/libobs-gl-state.patch"
+# A VAAPI surface is imported into OpenGL once, not once a frame.
+apply_patch "$work/obs" "$root/tools/linux/obs-vaapi-surface-cache.patch"
+# A sound server that goes away must not leave its callers waiting for ever.
+apply_patch "$work/obs" "$root/tools/linux/linux-pulseaudio-reconnect.patch"
 with_cmake obs -DOBS_VERSION_OVERRIDE="$obs_version" -DENABLE_FRONTEND=OFF -DENABLE_SCRIPTING=OFF -DENABLE_WAYLAND=ON \
   -DENABLE_PULSEAUDIO=ON -DENABLE_NEW_MPEGTS_OUTPUT=OFF -DENABLE_RELOCATABLE=ON
 cmake --install "$work/obs-build" --component Development

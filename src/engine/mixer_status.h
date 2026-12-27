@@ -54,7 +54,7 @@ inline std::map<std::string, MixerSourceStateView> mixer_source_states_by_id(con
     view.state = item["state"].as_string();
     view.warning = item["warning"].as_string();
     const int track = static_cast<int>(item["track"].as_int(0));
-    view.track = track >= 2 && track <= 6 ? track : 0;
+    view.track = track >= 2 && track <= kMaxAudioTracks ? track : 0;
     by_id[id] = std::move(view);
   }
   return by_id;

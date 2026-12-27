@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <thread>
 #include <utility>
@@ -15,6 +16,8 @@
 #include "hyprland_keys.h"
 #include "key_names.h"
 #include "picked_screens.h"
+#include "sway_keys.h"
+#include "sway_keys_math.h"
 
 namespace bx {
 namespace {
@@ -43,23 +46,10 @@ class X11Keys final : public GlobalKeys {
       for (HotkeyBinding& binding : settled) binding.registered = false;
     }
     const bool alive = !xcb_connection_has_error(connection_);
-    if (alive) read_keys();
-    for (HotkeyBinding& binding : settled) {
-      if (binding.registered || !binding.valid) continue;
-      const uint8_t code = alive ? code_of(linux_key(binding.virtual_key).keysym) : 0;
-      if (!code) {
-        binding.problem = "this keyboard has no such key";
-        continue;
-      }
-      const uint16_t modifiers = mask_of(binding.modifiers);
-      if (!grab(code, modifiers)) {
-        binding.problem = "in use by another app";
-        continue;
-      }
-      binding.registered = true;
-      binding.problem.clear();
-      held_.push_back(Held{code, modifiers, binding.action});
-    }
+    // While keys are held the map stays theirs: keys_moved reads the new one, and sees by the difference that they have to move.
+    if (alive && held_.empty()) read_keys();
+    grab_all(settled);
+    wanted_ = settled;
     settled_(std::move(settled));
     // A press that came in between the questions above is in xcb's own queue, where the descriptor does not show it.
     if (alive && watch_) on_ready(0, G_IO_IN, this);
@@ -107,6 +97,40 @@ class X11Keys final : public GlobalKeys {
     return keysym && found != codes_.end() ? found->second : 0;
   }
 
+  // Every chord that is not held yet; `registered` and `problem` say how it went.
+  void grab_all(std::vector<HotkeyBinding>& bindings) {
+    const bool alive = !xcb_connection_has_error(connection_);
+    for (HotkeyBinding& binding : bindings) {
+      if (binding.registered || !binding.valid) continue;
+      const uint8_t code = alive ? code_of(linux_key(binding.virtual_key).keysym) : 0;
+      if (!code) {
+        binding.problem = "this keyboard has no such key";
+        continue;
+      }
+      const uint16_t modifiers = mask_of(binding.modifiers);
+      if (!grab(code, modifiers)) {
+        binding.problem = "in use by another app";
+        continue;
+      }
+      binding.registered = true;
+      binding.problem.clear();
+      held_.push_back(Held{code, modifiers, binding.action});
+    }
+  }
+
+  // Another keyboard, or another layout: the same keys may sit elsewhere now, and a grab is on the place.
+  void keys_moved() {
+    const std::map<uint32_t, uint8_t> before = codes_;
+    read_keys();
+    if (released_ || codes_ == before || wanted_.empty()) return;
+    for (const Held& held : held_) release(held.code, held.modifiers);
+    held_.clear();
+    for (HotkeyBinding& binding : wanted_) binding.registered = false;
+    grab_all(wanted_);
+    xcb_flush(connection_);
+    settled_(wanted_);
+  }
+
   bool grab(uint8_t code, uint16_t modifiers) {
     for (const uint16_t lock : kLocks) {
       xcb_generic_error_t* refused = xcb_request_check(
@@ -136,8 +160,8 @@ class X11Keys final : public GlobalKeys {
 
   void handle(const xcb_generic_event_t& event) {
     const uint8_t kind = event.response_type & 0x7f;
-    if (kind == XCB_MAPPING_NOTIFY) {  // another keyboard, or another layout
-      if (reinterpret_cast<const xcb_mapping_notify_event_t&>(event).request != XCB_MAPPING_POINTER) read_keys();
+    if (kind == XCB_MAPPING_NOTIFY) {
+      if (reinterpret_cast<const xcb_mapping_notify_event_t&>(event).request != XCB_MAPPING_POINTER) keys_moved();
       return;
     }
     if (kind != XCB_KEY_PRESS && kind != XCB_KEY_RELEASE) return;
@@ -168,6 +192,7 @@ class X11Keys final : public GlobalKeys {
   guint watch_ = 0;
   std::map<uint32_t, uint8_t> codes_;
   std::vector<Held> held_;
+  std::vector<HotkeyBinding> wanted_;  // as they were last settled
   bool released_ = false;  // everything in held_ was let go of
 };
 
@@ -392,15 +417,24 @@ class PortalKeys final : public GlobalKeys {
 };
 
 // ---------------------------------------------------------------- neither
+// What a shortcut of the desktop's has to run: "buffrx" only where that is this program, else its whole path.
+std::string command_here() {
+  const std::string self = fs::launch_path();  // the AppImage itself when this runs from one
+  std::error_code failed;
+  if (std::filesystem::equivalent("/usr/bin/buffrx", self, failed)) return "buffrx";
+  return shell_word(self);
+}
+
 class NoKeys final : public GlobalKeys {
  public:
   explicit NoKeys(Settled settled) : settled_(std::move(settled)) {}
   const char* name() const override { return "none"; }
   void take(const std::vector<HotkeyBinding>& bindings) override {
     std::vector<HotkeyBinding> settled = bindings;
+    const std::string command = command_here();
     for (HotkeyBinding& binding : settled) {
       binding.registered = false;
-      if (binding.valid) binding.problem = std::string("this desktop gives apps no hotkeys: bind \"buffrx ") + action_switch(binding.action) + "\" in its settings";
+      if (binding.valid) binding.problem = "this desktop gives apps no hotkeys: bind \"" + command + " " + action_switch(binding.action) + "\" in its settings";
     }
     settled_(std::move(settled));
   }
@@ -416,6 +450,7 @@ std::unique_ptr<GlobalKeys> open_global_keys(bool wayland, GlobalKeys::Pressed p
   if (!wayland) return std::make_unique<X11Keys>(std::move(pressed), std::move(settled));
   GDBusConnection* bus = session_bus();
   if (bus && portal_version(bus) > 0) return std::make_unique<PortalKeys>(bus, std::move(pressed), std::move(settled));
+  if (SwayKeys::here()) return std::make_unique<SwayKeys>(std::move(settled));
   return std::make_unique<NoKeys>(std::move(settled));
 }
 

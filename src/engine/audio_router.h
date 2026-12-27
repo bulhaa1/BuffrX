@@ -43,6 +43,8 @@ inline const Router kRouters[] = {
     {"voicemeeter", "Voicemeeter"},       {"steelseriessonar", "SteelSeries Sonar"},
     {"wavelink", "Wave Link"},            {"mixline", "Logitech MIXLINE"},
     {"nvidiabroadcast", "NVIDIA Broadcast"}, {"fxsound", "FxSound"},
+    // Linux: both take what every program plays and play it again themselves.
+    {"easyeffects", "EasyEffects"},       {"jamesdsp", "JamesDSP"},
 };
 // Deliberately absent: GoXLR and RODECaster mix in hardware, so their utilities do not replay other apps.
 // Nahimic (NahimicSvc64.exe / Nahimic3.exe) and Dolby Access are APO enhancers on the output device, not

@@ -30,6 +30,16 @@ inline PlayerRect letterbox_rect(double x, double y, double w, double h, double 
 // A frame is due once the clock reaches its presentation time. Half a millisecond absorbs clock rounding.
 inline bool frame_is_due(double pts_ms, double clock_ms) { return pts_ms <= clock_ms + 0.5; }
 
+// Whether the clock moves onto a picture and does not wait for it: a frame step always, and the first picture after a
+// start, seek or loop when it lies past the clock. A first frame can start late (B-frames, imported files), and a
+// stopped clock would never reach it.
+inline bool frame_snaps(bool step, bool seek_result, double pts_ms, double clock_ms) {
+  return step || (seek_result && !frame_is_due(pts_ms, clock_ms));
+}
+
+// The samples 4:2:0 chroma needs for this many luma samples: a last odd column or row has one of its own.
+inline int chroma_size(int luma) { return (luma + 1) / 2; }
+
 // When several queued frames are due at once, keep the newest and drop the older ones: the decoder fell behind.
 inline std::size_t frames_to_drop(std::size_t due_count) { return due_count > 1 ? due_count - 1 : 0; }
 

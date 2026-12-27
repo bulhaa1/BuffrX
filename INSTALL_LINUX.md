@@ -75,16 +75,26 @@ tar -xf BuffrX-*-linux-x86_64.tar.zst
 ## Desktop notes and known limits
 
 - **Wayland screen picker:** Wayland desktops ask you once what to record and remember your choice.
-- **Hotkeys on Sway, wlroots desktops, and COSMIC:** Their portals do not expose global shortcuts.
-  Bind keys in your desktop's settings to `buffrx --save`, `buffrx --quick`,
-  `buffrx --screenshot`, `buffrx --record`, `buffrx --timeline`, `buffrx --marker`, or
-  `buffrx --panel` (and `buffrx --quit` to exit). Hyprland, KDE Plasma, GNOME, and X11 desktops bind hotkeys automatically.
+- **Hotkeys:** KDE Plasma, Hyprland, GNOME 48 or newer (through the shortcuts portal) and X11
+  desktops bind them automatically.
+  - **Sway** binds them automatically through Sway's IPC socket, into the running session only; your
+    config file is not changed. A key your main config file already uses is left alone. Keys bound in
+    files it `include`s are not seen: pick another key in BuffrX if one of those stops working.
+  - **GNOME 46** (Ubuntu 24.04, Linux Mint 22) has no GlobalShortcuts portal. Add shortcuts in the
+    desktop's keyboard settings to `<path> --save`, where `<path>` is `buffrx` for a system package,
+    or the full path of the AppImage or the unpacked archive's `buffrx`. BuffrX shows the exact command
+    beside each hotkey.
+  - **Other wlroots desktops and COSMIC** work the same way as GNOME 46.
+  - The commands are `--save`, `--quick`, `--screenshot`, `--record`, `--timeline`, `--marker` and
+    `--panel` (`--quit` exits).
 - **GNOME tray icon:** Stock GNOME requires the AppIndicator extension to show tray icons. You can
   always open BuffrX with its panel hotkey (`Alt+X`) or from your app launcher.
 - **Game capture layer (opt-in):** Enable **Game layer** in Settings to record a Vulkan or OpenGL
   game directly (64-bit and 32-bit supported), then set the game's Steam launch option to
   `buffrx-game %command%`. Do not use the game layer with games whose anti-cheat forbids injected
-  layers.
+  layers. The layer works with Steam, Wine, Lutris and Heroic installed on the system itself. A game
+  launcher installed as a Flatpak runs in a sandbox the layer does not reach: record it with Screen or
+  Window capture.
 - **Game Mode:** Direct gamescope capture was tested in a container. If PipeWire restarts and
   gamescope stops publishing its capture stream, restart the gamescope session.
 - **HDR recording:** Not yet supported on Linux (HDR playback and export work).

@@ -497,11 +497,20 @@ void test_config() {
   bx::Json audio = bx::Json::object();
   audio.set("desktop_volume", bx::Json(3.5));
   audio.set("mic_gain_db", bx::Json(99));
-  audio.set("audio_tracks", bx::Json(9));
+  audio.set("audio_tracks", bx::Json(bx::kMaxAudioTracks + 3));  // one value past every build's cap
   audio.set("mic_muted", bx::Json(true));
   bx::config_apply_audio(audio, patched);
-  check(patched.desktop_volume == 1.0 && patched.mic_gain_db == 20 && patched.audio_tracks == 6,
+  check(patched.desktop_volume == 1.0 && patched.mic_gain_db == 20 && patched.audio_tracks == bx::kMaxAudioTracks,
         "a patched audio value is held to the same range as a stored one");
+#ifndef _WIN32
+  for (const int count : {9, 16}) {
+    bx::Config accepted;
+    bx::Json wide_patch = bx::Json::object();
+    wide_patch.set("audio_tracks", bx::Json(count));
+    bx::config_apply_audio(wide_patch, accepted);
+    check(accepted.audio_tracks == count, "Linux keeps a patched track count past six");
+  }
+#endif
   check(patched.mic_muted, "a patched audio switch arrives");
   check(patched.mic_volume == 1.0, "an audio field a patch leaves out keeps its value");
 
@@ -1045,14 +1054,19 @@ void test_audio_routing() {
 
   // Legacy files: entries past the fourth are kept in the file, reported as not recorded and never built.
   bx::Config over = four;
+  for (int i = 4; i < bx::kAudioAppMax; ++i) {  // none on Windows, whose four slots are already full
+    const std::string exe = "fill" + std::to_string(i) + ".exe";
+    over.audio_apps.push_back(bx::AudioApp{"w", exe, exe, "", 4});
+  }
   over.audio_apps.push_back(bx::AudioApp{"w", "extra.exe", "Extra", "", 4});
   over.audio_apps.push_back(bx::AudioApp{"w", "extra2.exe", "Extra 2", "", 5});
   const bx::AudioRoutingPlan over_plan = bx::plan_audio_routing(over);
-  check(over_plan.apps.size() == 4 && bx::over_limit_audio_apps(over).size() == 2,
-        "a file with more than four slots records four and reports the rest");
-  check(over_plan.track_count == 6, "the extra legacy entries reserve no encoder");
-  check(bx::effective_audio_apps(over).size() == 4 && over.audio_apps.size() == 6,
-        "the plan takes four slots and the stored list keeps every entry");
+  const size_t slot_cap = static_cast<size_t>(bx::kAudioAppMax);
+  check(over_plan.apps.size() == slot_cap && bx::over_limit_audio_apps(over).size() == 2,
+        "a file with more slots than the cap records the cap and reports the rest");
+  check(over_plan.track_count == bx::kMaxAudioTracks, "the extra legacy entries reserve no encoder");
+  check(bx::effective_audio_apps(over).size() == slot_cap && over.audio_apps.size() == slot_cap + 2,
+        "the plan takes the cap's slots and the stored list keeps every entry");
 
   // The Current game slot: one slot, on a fixed track, that is never filled with the desktop and whose label
   // stays generic while the game changes, so a replay that spans two games is still described truthfully.
@@ -4741,7 +4755,8 @@ void test_encoder_candidates() {
             bx::encode_driver_advice("nobara fedora", "intel").find("intel-media-driver from RPM Fusion") != std::string::npos &&
             bx::encode_driver_advice("linuxmint ubuntu debian", "intel").find("intel-media-va-driver-non-free") != std::string::npos &&
             bx::encode_driver_advice("cachyos arch", "intel").find("intel-media-driver") != std::string::npos &&
-            bx::encode_driver_advice("fedora", "nvidia").empty() && !bx::encode_driver_advice("gentoo ", "amd").empty(),
+            bx::encode_driver_advice("fedora", "nvidia").find("akmod-nvidia") != std::string::npos &&
+            bx::encode_driver_advice("fedora", "nvidia").find("nouveau") != std::string::npos && !bx::encode_driver_advice("gentoo ", "amd").empty(),
         "a driver without H.264 is answered with the package that has it");
   check(bx::encoder_candidates(linux_ids, "hevc", "auto", "nvidia").front() == "hevc_ffmpeg_vaapi",
         "another vendor's card gets its pictures through system memory");
@@ -14303,6 +14318,9 @@ void test_crash_report() {
 #include "mixer_ui_tests.h"
 #include "mixer_protocol_tests.h"
 #include "isolated_layout_tests.h"
+#include "linux_ux_test_cases.h"
+#include "linux_wave2a_test_cases.h"
+#include "linux_wave2b_test_cases.h"
 
 // A save cut short of the whole ring while part of the ring is in Timeline chunks: the job's references must be exactly the RAM
 // packets of the snapshot it was cut to, and every picture it writes must be the one the ring received at that place. The cut used
@@ -15511,8 +15529,14 @@ void test_ui_format() {
   tracks.audio_tracks = 4;
   check(bx::audio_track_count(tracks) == 4, "an explicit count wins over the alias");
   tracks.separate_tracks = false;
-  tracks.audio_tracks = 9;
-  check(bx::audio_track_count(tracks) == 1, "a count outside 1..6 falls back to one");
+  tracks.audio_tracks = bx::kMaxAudioTracks + 3;
+  check(bx::audio_track_count(tracks) == 1, "a count outside 1..the build's last track falls back to one");
+#ifndef _WIN32
+  for (const int count : {9, 16}) {
+    tracks.audio_tracks = count;
+    check(bx::audio_track_count(tracks) == count, "Linux builds an explicit count past six");
+  }
+#endif
 #ifdef _WIN32
   const std::wstring wide = bx::wide_path("C:/clips/\xC3\xA9.mp4");
   check(wide.size() == 14 && wide[9] == L'\u00e9', "a UTF-8 path becomes Windows' own text");
@@ -18681,6 +18705,9 @@ int main(int argc, char** argv) {
   test_mixer_ui();
   test_mixer_protocol();
   test_isolated_layout();
+  test_linux_ux_wave1b();
+  test_linux_wave2a();
+  test_linux_wave2b();
   test_media_color();
   test_hdr_tonemap();
   test_hdr_status();

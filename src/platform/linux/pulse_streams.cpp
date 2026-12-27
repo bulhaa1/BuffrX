@@ -4,8 +4,8 @@
 #include <cstring>
 
 #include "../../shared/fs.h"
+#include "platform_math.h"
 #include "processes.h"
-#include "processes_math.h"
 
 namespace bx {
 namespace {
@@ -38,15 +38,11 @@ void name_stream(PlayingStream& stream, AutoProcessNode node) {
 // else's or nobody's. So its number counts only when the program behind it is the one that plays; else the server's own does.
 void find_process(PlayingStream& stream, uint32_t claimed, uint32_t seen, const std::string& binary) {
   AutoProcessNode node;
-  if (claimed && process_node(claimed, node)) {
-    // Proton's programs are named after their Windows file, and the sound comes from the loader: any .exe is believed.
-    const bool windows_program = ends_with_exe(node.exe);
-    if (binary.empty() || node.exe == binary || windows_program || node.exe.rfind(binary, 0) == 0 || binary.rfind(node.exe, 0) == 0) {
-      name_stream(stream, node);
-      return;
-    }
+  if (claimed && process_node(claimed, node) && claimed_process_plays(node.exe, binary)) {
+    name_stream(stream, node);
+    return;
   }
-  if (seen && process_node(seen, node) && node.exe.rfind("pipewire", 0) != 0 && node.exe.rfind("pulseaudio", 0) != 0) {
+  if (seen && process_node(seen, node) && seen_process_plays(node.exe)) {
     name_stream(stream, node);
     return;
   }
@@ -63,6 +59,7 @@ void PlayingStreams::ask(pa_context* context) {
   asking_ = true;
   again_ = false;
   client_pids_.clear();
+  client_claimed_pids_.clear();
   sinks_.clear();
   reading_.clear();
   // The server answers in the order it is asked, so the streams come when the other two are known.
@@ -75,7 +72,9 @@ void PlayingStreams::ask(pa_context* context) {
 
 void PlayingStreams::on_client(pa_context*, const pa_client_info* info, int end, void* data) {
   if (end || !info) return;
-  static_cast<PlayingStreams*>(data)->client_pids_[info->index] = number(info->proplist, "pipewire.sec.pid");
+  auto& self = *static_cast<PlayingStreams*>(data);
+  self.client_pids_[info->index] = number(info->proplist, "pipewire.sec.pid");
+  self.client_claimed_pids_[info->index] = number(info->proplist, PA_PROP_APPLICATION_PROCESS_ID);
 }
 
 void PlayingStreams::on_sink(pa_context*, const pa_sink_info* info, int end, void* data) {
@@ -103,7 +102,13 @@ void PlayingStreams::on_stream(pa_context* context, const pa_sink_input_info* in
   const char* role = pa_proplist_gets(info->proplist, PA_PROP_MEDIA_ROLE);
   stream.event_sound = role && std::strcmp(role, "event") == 0;
   const auto client = self.client_pids_.find(info->client);
-  find_process(stream, number(info->proplist, PA_PROP_APPLICATION_PROCESS_ID), client == self.client_pids_.end() ? 0 : client->second,
+  uint32_t claimed = number(info->proplist, PA_PROP_APPLICATION_PROCESS_ID);
+  // Plain PulseAudio may give the number to the connection only, not to each stream of it.
+  if (!claimed) {
+    const auto said = self.client_claimed_pids_.find(info->client);
+    if (said != self.client_claimed_pids_.end()) claimed = said->second;
+  }
+  find_process(stream, claimed, client == self.client_pids_.end() ? 0 : client->second,
                leaf(pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_PROCESS_BINARY)));
   const auto sink = self.sinks_.find(info->sink);
   if (sink != self.sinks_.end()) {

@@ -37,4 +37,24 @@ inline std::string desktop_entry_for(const std::string& packaged, const std::str
   return out;
 }
 
+// The program a file written by desktop_entry_for stands for (its TryExec), empty for one that is not of that kind.
+inline std::string desktop_entry_program(const std::string& text) {
+  const std::string key = "\nTryExec=";
+  const size_t at = text.find(key);
+  if (at == std::string::npos) return std::string();
+  std::string out;
+  for (size_t i = at + key.size(); i < text.size() && text[i] != '\n' && text[i] != '\r'; ++i) {
+    if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\\') ++i;
+    out += text[i];
+  }
+  return out;
+}
+
+// Whether the copy in the person's own folder hides a package's entry for nothing: BuffrX wrote it for an AppImage, or for a
+// program that is gone. One written by hand has no TryExec and stays.
+inline bool stale_desktop_entry(const std::string& program, bool program_exists) {
+  constexpr const char* kImage = ".AppImage";
+  return !program.empty() && (!program_exists || (program.size() > 9 && program.compare(program.size() - 9, 9, kImage) == 0));
+}
+
 }  // namespace bx

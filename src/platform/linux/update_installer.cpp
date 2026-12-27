@@ -212,6 +212,25 @@ void restore_backup(const std::string& target, const std::string& backup) {
   if (::rename(backup.c_str(), target.c_str()) == 0) sync_folder(folder_of(target));
 }
 
+// Puts the new image at the target and keeps the old one as the backup. With a hard link as the backup one rename
+// swaps them, so the target path is never empty. A filesystem that refuses links (FAT, some FUSE mounts) takes two.
+bool put_in_place(const std::string& temp, const std::string& target, const std::string& backup, std::string& error) {
+  if (::link(target.c_str(), backup.c_str()) == 0) {
+    if (::rename(temp.c_str(), target.c_str()) == 0) return true;
+    error = "the new AppImage could not be put in place";
+    ::unlink(backup.c_str());  // both names are one file here: renaming the backup over the target would do nothing
+  } else if (::rename(target.c_str(), backup.c_str()) != 0) {
+    error = "the running AppImage could not be moved aside";
+  } else if (::rename(temp.c_str(), target.c_str()) != 0) {
+    error = "the new AppImage could not be put in place";
+    ::rename(backup.c_str(), target.c_str());
+  } else {
+    return true;
+  }
+  ::unlink(temp.c_str());
+  return false;
+}
+
 }  // namespace
 
 // Only the AppImage's own path can be replaced. A run from the extracted mount keeps its executable as
@@ -331,51 +350,42 @@ int run_update_apply_helper(const std::string& data_root, const std::string& par
     if (error.empty() && !copy_verified_image(pending.setup, temp, pending.sha256, error)) {
       // copy_verified_image already removed its partial file
     }
-    if (error.empty()) {
-      if (::rename(target.c_str(), backup.c_str()) != 0) {
-        error = "the running AppImage could not be moved aside";
-        ::unlink(temp.c_str());
-      } else if (::rename(temp.c_str(), target.c_str()) != 0) {
-        error = "the new AppImage could not be put in place";
-        ::rename(backup.c_str(), target.c_str());
-        ::unlink(temp.c_str());
+    if (error.empty() && put_in_place(temp, target, backup, error)) {
+      sync_folder(folder);
+      pid_t child = 0;
+      std::string spawn_error;
+      if (!launch_target(target, autostart, log_path, child, spawn_error)) {
+        error = "the new AppImage did not start: " + spawn_error;
+        restore_backup(target, backup);
       } else {
-        sync_folder(folder);
-        pid_t child = 0;
-        std::string spawn_error;
-        if (!launch_target(target, autostart, log_path, child, spawn_error)) {
-          error = "the new AppImage did not start: " + spawn_error;
+        const uint64_t until = uptime_ms() + kHealthyStartMs;
+        while (uptime_ms() < until) {
+          // Without FUSE an AppImage unpacks itself and starts BuffrX as a child, so any engine but the old one is the new one.
+          const pid_t engine = running_engine_pid(data_root);
+          if (engine > 0 && engine != parent && !process_gone(engine)) {
+            healthy = true;
+            break;
+          }
+          int status = 0;
+          const pid_t done = ::waitpid(child, &status, WNOHANG);
+          if (done == child) {
+            error = "the new version did not start";
+            break;
+          }
+          sleep_ms(50);
+        }
+        // One that still runs after all that time is held up (by a question of the desktop's, say), not broken. The old
+        // file stays beside it then: nothing has proved yet that the new one works. The next update clears it away.
+        const bool proven = healthy;
+        if (error.empty()) healthy = true;
+        if (!healthy) {
           restore_backup(target, backup);
         } else {
-          const uint64_t until = uptime_ms() + kHealthyStartMs;
-          while (uptime_ms() < until) {
-            // Without FUSE an AppImage unpacks itself and starts BuffrX as a child, so any engine but the old one is the new one.
-            const pid_t engine = running_engine_pid(data_root);
-            if (engine > 0 && engine != parent && !process_gone(engine)) {
-              healthy = true;
-              break;
-            }
-            int status = 0;
-            const pid_t done = ::waitpid(child, &status, WNOHANG);
-            if (done == child) {
-              error = "the new version did not start";
-              break;
-            }
-            sleep_ms(50);
-          }
-          // One that still runs after all that time is held up (by a question of the desktop's, say), not broken. The old
-          // file stays beside it then: nothing has proved yet that the new one works. The next update clears it away.
-          const bool proven = healthy;
-          if (error.empty()) healthy = true;
-          if (!healthy) {
-            restore_backup(target, backup);
-          } else {
-            if (proven) ::unlink(backup.c_str());
-            sync_folder(folder);
-            helper_log(data_root, "update helper: BuffrX %s started", pending.version.c_str());
-            update_cleanup_applied(data_root, pending.version);
-            return 0;
-          }
+          if (proven) ::unlink(backup.c_str());
+          sync_folder(folder);
+          helper_log(data_root, "update helper: BuffrX %s started", pending.version.c_str());
+          update_cleanup_applied(data_root, pending.version);
+          return 0;
         }
       }
     }

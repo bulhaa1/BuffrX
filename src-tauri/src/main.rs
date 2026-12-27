@@ -921,6 +921,14 @@ fn run_timeline(launch: Launch) {
                     (size.width / 1440.0).min(size.height / 900.0)
                 });
                 let _ = window.set_zoom(take_text_scale().min(room).max(1.0));
+                // A page that never says it is ready is shown after 3 s, so a broken one is never an invisible process.
+                let window = window.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if !TIMELINE_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        show_timeline(&window);
+                    }
+                });
             }
             #[cfg(windows)]
             if let Ok(hwnd) = window.hwnd() {
@@ -982,13 +990,23 @@ async fn timeline_ready(window: tauri::WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
         timeline_window::reveal(hwnd.0 as isize);
     }
-    // A fullscreen window is the one thing every Linux desktop puts over a fullscreen game.
     #[cfg(unix)]
     {
-        let _ = window.set_fullscreen(true);
-        let _ = window.show();
-        let _ = window.set_focus();
+        TIMELINE_SHOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        show_timeline(&window);
     }
+}
+
+/// Whether the Linux Timeline window has been shown, so the 3 s fallback leaves a working page alone.
+#[cfg(unix)]
+static TIMELINE_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// A fullscreen window is the one thing every Linux desktop puts over a fullscreen game.
+#[cfg(unix)]
+fn show_timeline(window: &tauri::WebviewWindow) {
+    let _ = window.set_fullscreen(true);
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 /// The page's arrival has started: the window fades in (it was shown at alpha 0).

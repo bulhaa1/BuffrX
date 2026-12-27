@@ -240,11 +240,16 @@ void test_audio_device_choice() {
   Json separate_alias = Json::object();
   separate_alias.set("audio_tracks", Json(1));
   separate_alias.set("separate_tracks", Json(true));
+#ifdef _WIN32
+  const char* const apps_note = "four apps";
+#else
+  const char* const apps_note = "fourteen apps";
+#endif
   check(audio_mode_description(Json::object(), false, false).find("one track") != std::string::npos &&
             audio_mode_description(multi_tracks, false, false).find("one track") == std::string::npos &&
             audio_mode_description(separate_alias, false, false).find("one track") == std::string::npos &&
             audio_mode_description(Json::object(), true, false).find("discovered automatically") != std::string::npos &&
-            audio_mode_description(Json::object(), false, true).find("four apps") != std::string::npos,
+            audio_mode_description(Json::object(), false, true).find(apps_note) != std::string::npos,
         "a desktop mode note never claims one track when retained settings allow separate tracks");
 
   const Json stale_patch = audio_output_choice_patch(idle, true, stale_id);

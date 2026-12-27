@@ -99,13 +99,19 @@ constexpr uint32_t kDesktopViewChannel = 1;
 constexpr uint32_t kMicViewChannel = 2;
 // Extra mixer device captures use canvas channels 3..14 (at most twelve independent devices), kept
 // clear of the two legacy channels and of the application/automatic ranges below.
-// Application captures sit above the two fixed channels. Five tracks can carry apps (2..6) and up to
-// eight routes may share them; libobs has 64 channels and only these are cleared and set here.
+// Application captures sit above the two fixed channels, one per application slot (kAudioAppMax); libobs has 64
+// channels and only these are cleared and set here.
 constexpr uint32_t kAppAudioViewChannelBase = 16;
-// Automatic mode's four buses (tracks 3..6). Kept clear of the manual slots so the two plans can never
-// share a channel, and small enough that no other view channel is touched.
-constexpr uint32_t kAutoAudioViewChannelBase = 24;
-constexpr uint32_t kSpareViewChannel = 28;  // group layout: the hidden spare copy beside the four auto lanes
+// Automatic mode's buses (tracks 3..6, on Linux up to 16). Kept clear of the manual slots so the two plans can never
+// share a channel, and small enough that no other view channel is touched: 24 on Windows.
+constexpr uint32_t kAutoLaneMax = kMaxAudioTracks - 2;
+constexpr uint32_t kAutoAudioViewChannelBase =
+    std::max<uint32_t>(24, kAppAudioViewChannelBase + static_cast<uint32_t>(kAudioAppMax));
+constexpr uint32_t kSpareViewChannel = kAutoAudioViewChannelBase + kAutoLaneMax;  // group layout: the hidden spare copy
+static_assert(kSpareViewChannel < MAX_CHANNELS, "the audio view channels do not fit libobs");
+static_assert(kMaxAudioTracks <= MAX_AUDIO_MIXES && kMaxAudioTracks <= MAX_OUTPUT_AUDIO_ENCODERS,
+              "libobs was built with fewer audio tracks than BuffrX offers");
+static_assert(kScaleDisable == OBS_SCALE_DISABLE && kScaleBilinear == OBS_SCALE_BILINEAR, "libobs scale types moved");
 
 // Automatic audio or the redesigned Desktop group layout, the two modes that carry automatic lanes.
 bool auto_pipeline(const Config& c) { return mixer_group_audio(c) || c.audio_capture_mode == "auto"; }
@@ -2036,30 +2042,10 @@ void ObsHost::release_idle_sources() {
   capture_display_device_.clear();
   stitched_signature_.clear();
   stitched_skipped_ = false;
-  // The audio sources go with it: a WASAPI client holds the sound card open, and Windows lists that
-  // client as a source in the user's mixer. The canvas channel holds its own reference, so the meter is
-  // detached and the channel cleared first (as shutdown and update_audio_channel do); releasing the
-  // source alone left every audio source alive, with its device and its audio thread, while idle.
-  detach_meter(&desktop_volmeter_);
-  detach_meter(&mic_volmeter_);
-  obs_set_output_source(kDesktopViewChannel, nullptr);
-  obs_set_output_source(kMicViewChannel, nullptr);
+  // The audio sources go with it (release_device_audio says why the order matters).
   release_app_audio();
   release_auto_audio();
-  release_mixer_audio();
-  if (desktop_) {
-    obs_source_release(desktop_);
-    desktop_ = nullptr;
-  }
-  detach_mic_watch();
-  release_mixer_mic_gate();
-  if (mic_) {
-    if (mic_noise_suppress_) { obs_source_filter_remove(mic_, mic_noise_suppress_); obs_source_release(mic_noise_suppress_); mic_noise_suppress_ = nullptr; }
-    if (mic_noise_gate_) { obs_source_filter_remove(mic_, mic_noise_gate_); obs_source_release(mic_noise_gate_); mic_noise_gate_ = nullptr; }
-    if (mic_limiter_) { obs_source_filter_remove(mic_, mic_limiter_); obs_source_release(mic_limiter_); mic_limiter_ = nullptr; }
-    obs_source_release(mic_);
-    mic_ = nullptr;
-  }
+  release_device_audio();
   sources_released_ = true;
   BX_LOG_INFO("the capture and audio sources were released: the engine has nothing to do");
 }
@@ -2476,18 +2462,25 @@ void ObsHost::update_capture_fit() {
                                                          explicit_hdr_requested(config_), hdr_fallback_to_sdr());
   static const int performance_filter = scale_type_for_filter(bx::performance_plan().scale_filter);
   const int filter = performance ? performance_filter : scale_type_for_filter(config_.scale_filter);
-  if (capture_fit_applied_ && fill == capture_stretched_ && filter == capture_scale_filter_) return;
+  // The game source's own item skips the extra filter pass when it can (config.h); it is asked again as the source
+  // reports its size or changes it.
+  const int item_filter = effective_capture_scale_filter(filter, width, height, canvas_width_, canvas_height_);
+  if (capture_fit_applied_ && fill == capture_stretched_ && filter == capture_scale_filter_ &&
+      item_filter == capture_item_filter_) {
+    return;
+  }
   obs_sceneitem_set_bounds_type(capture_item_, fill ? OBS_BOUNDS_STRETCH : OBS_BOUNDS_SCALE_INNER);
   // When the canvas already has the output's shape (config.h: plan_canvas) the video output scale is 1:1, so the
   // item's own bounds scaling is the only scale the picture gets. The Advanced filter has to reach it too, or
   // choosing Lanczos changes nothing. One enum (obs_scale_type) drives both scales.
-  obs_sceneitem_set_scale_filter(capture_item_, static_cast<obs_scale_type>(filter));
+  obs_sceneitem_set_scale_filter(capture_item_, static_cast<obs_scale_type>(item_filter));
   if (backdrop_item_) {  // F2: the standing window follows the game source's fit, so the picture does not jump when it stands in
     obs_sceneitem_set_bounds_type(backdrop_item_, fill ? OBS_BOUNDS_STRETCH : OBS_BOUNDS_SCALE_INNER);
     obs_sceneitem_set_scale_filter(backdrop_item_, static_cast<obs_scale_type>(filter));
   }
   capture_stretched_ = fill;
   capture_scale_filter_ = filter;
+  capture_item_filter_ = item_filter;
   capture_fit_applied_ = true;
   if (width > 0) {
     BX_LOG_INFO("capture %dx%d %s the %dx%d canvas", width, height, fill ? "stretched to fill" : "fitted inside",
@@ -2624,6 +2617,10 @@ bool ObsHost::mic_recovery_due() {
   if (!initialized_ || sources_released_ || deep_idle_ || (!capture_wanted() && !timeline_writer_.load()))
     return false;
   const uint32_t now = tick_ms();
+#ifndef _WIN32
+  // The question itself is asked on the action worker (recover_mic): this runs on the window thread.
+  if (holds_device_audio() && now - pulse_check_at_ms_ >= kPulseCheckMs) return true;
+#endif
   if (config_.mic_enabled) {
     if (!mic_) {
       if (mic_retry_ && now - mic_retry_started_ >= mic_clock_.backoff()) return true;
@@ -2673,6 +2670,16 @@ void ObsHost::recover_mic() {
   if (!initialized_ || sources_released_ || deep_idle_ || (!capture_wanted() && !timeline_writer_.load()))
     return;
   const uint32_t now = tick_ms();
+#ifndef _WIN32
+  // Before any reopen of one stalled input: a dead server connection is only cured by letting go of every capture.
+  if (now - pulse_check_at_ms_ >= kPulseCheckMs) {
+    pulse_check_at_ms_ = now;
+    if (refresh_pulse_sources()) {
+      configure_audio(effective_config());
+      return;
+    }
+  }
+#endif
   bool legacy_due = false;
   if (config_.mic_enabled) {
     if (!mic_) {
@@ -2808,7 +2815,84 @@ bool ObsHost::update_audio_channel(obs_source*& source, obs_volmeter** meter, st
   return source != nullptr;
 }
 
+void ObsHost::release_device_audio() {
+  // A WASAPI client holds the sound card open, and Windows lists that client as a source in the user's mixer. The
+  // canvas channel holds its own reference, so the meter is detached and the channel cleared first (as shutdown and
+  // update_audio_channel do); releasing the source alone left every audio source alive, with its device and its audio
+  // thread, while idle.
+  detach_meter(&desktop_volmeter_);
+  detach_meter(&mic_volmeter_);
+  obs_set_output_source(kDesktopViewChannel, nullptr);
+  obs_set_output_source(kMicViewChannel, nullptr);
+  release_mixer_audio();
+  if (desktop_) {
+    obs_source_release(desktop_);
+    desktop_ = nullptr;
+  }
+  detach_mic_watch();
+  release_mixer_mic_gate();
+  if (mic_) {
+    if (mic_noise_suppress_) { obs_source_filter_remove(mic_, mic_noise_suppress_); obs_source_release(mic_noise_suppress_); mic_noise_suppress_ = nullptr; }
+    if (mic_noise_gate_) { obs_source_filter_remove(mic_, mic_noise_gate_); obs_source_release(mic_noise_gate_); mic_noise_gate_ = nullptr; }
+    if (mic_limiter_) { obs_source_filter_remove(mic_, mic_limiter_); obs_source_release(mic_limiter_); mic_limiter_ = nullptr; }
+    obs_source_release(mic_);
+    mic_ = nullptr;
+  }
+}
+
+#ifndef _WIN32
+bool ObsHost::holds_device_audio() const {
+  if (desktop_ || mic_) return true;
+  for (const auto& channel : mixer_devices_) {
+    if (channel && channel->source) return true;
+  }
+  return false;
+}
+
+// OBS's Pulse captures need two things done for them. "default" is resolved to a device once, when the source is
+// made, so a capture bound to it stays on the old device after the person switches; and all of them share one server
+// connection that is only made again once the last of them is gone, so after a PipeWire or PulseAudio restart every
+// one of them is silent for good. True when a source was let go or marked for it: the caller configures the audio again.
+bool ObsHost::refresh_pulse_sources() {
+  // Asked on a connection of BuffrX's own. Empty: the server is away, or has no device; nothing to compare with.
+  const std::string output = default_audio_endpoint_id(false);
+  if (output.empty()) return false;
+  const std::string input = default_audio_endpoint_id(true);
+  const bool output_moved = !default_output_endpoint_.empty() && output != default_output_endpoint_;
+  const bool input_moved = !input.empty() && !default_input_endpoint_.empty() && input != default_input_endpoint_;
+  default_output_endpoint_ = output;
+  if (!input.empty()) default_input_endpoint_ = input;
+  if (!holds_device_audio()) return false;
+  // The server answers, and the captures' own connection lists nothing: it died with the old server. A device
+  // plugged in or out never empties the list, so nothing else gets here. Every capture goes before one is made.
+  invalidate_audio_device_cache();
+  if (audio_devices(false).empty()) {
+    BX_LOG_WARN("the sound server was restarted; every device capture is made again");
+    release_device_audio();
+    desktop_device_.clear();
+    mic_device_.clear();
+    obs_wait_for_destroy_queue();  // libobs destroys sources on its own thread, and the connection goes with the last
+    invalidate_audio_device_cache();
+    return true;
+  }
+  if (!output_moved && !input_moved) return false;
+  // Only what follows the default: clearing the bound name is what makes it be made again (update_audio_channel,
+  // configure_mixer_audio).
+  if (output_moved && desktop_device_ == "default") desktop_device_.clear();
+  if (input_moved && mic_device_ == "default") mic_device_.clear();
+  for (const auto& channel : mixer_devices_) {
+    if (channel && channel->bound_device == "default" && (channel->input ? input_moved : output_moved))
+      channel->bound_device.clear();
+  }
+  BX_LOG_INFO("the default %s device changed; its capture follows", output_moved ? "output" : "input");
+  return true;
+}
+#endif
+
 bool ObsHost::configure_audio(const Config& config) {
+#ifndef _WIN32
+  refresh_pulse_sources();  // whatever asked for this, a dead or moved capture is not kept
+#endif
   // One plan owns the mixer bits for every source, including the legacy desktop/microphone helpers,
   // manual application/game captures, the automatic group and extra input/output devices. Automatic
   // mode's four buses are part of the same plan, so manual and automatic sources can record together.
@@ -3815,6 +3899,7 @@ void ObsHost::configure_auto_audio(const std::vector<AutoAudioSession>& sessions
     const auto device_tracks = group_device_track_owners(config_.audio_sources);
     inputs.group_game_track = !device_tracks[4];
     inputs.group_app_track = !device_tracks[5];
+    inputs.extra_own_tracks = group_extra_own_tracks(config_);
     for (const MixerSource& source : config_.audio_sources) {
       if (mixer_kind_of(source) != "desktop") continue;
       inputs.desktop_on = source.enabled;
@@ -4092,7 +4177,7 @@ void ObsHost::sync_auto_bus(AutoAudioChannel& channel, const std::string& key, c
 }
 
 void ObsHost::reconcile_auto_channels(const AutoAudioPlan& plan) {
-  while (auto_channels_.size() < 4) {
+  while (auto_channels_.size() < kAutoLaneMax) {
     auto channel = std::make_unique<AutoAudioChannel>();
     channel->track = 3 + static_cast<int>(auto_channels_.size());
     auto_channels_.push_back(std::move(channel));
@@ -4110,7 +4195,7 @@ void ObsHost::reconcile_auto_channels(const AutoAudioPlan& plan) {
   const bool group_mute = group_mode ? false : (has_group && group_muted);
   const auto lane_mixers = [this](int track) -> uint32_t {
     const int index = track - 3;
-    if (index < 0 || index >= 4) return 0;
+    if (index < 0 || index >= static_cast<int>(kAutoLaneMax)) return 0;
     const uint32_t mask = audio_plan_.auto_mixers[index];
     if (mask != 0) return mask;
     // Legacy automatic mode's plan predates mixer auto masks; keep its old bit for a non-mixer config.
@@ -4118,8 +4203,11 @@ void ObsHost::reconcile_auto_channels(const AutoAudioPlan& plan) {
     return 0;
   };
 
-  for (int track = 3; track <= 5; ++track) {
-    AutoAudioChannel& channel = *auto_channels_[static_cast<size_t>(track - 3)];
+  for (int track = 3; track <= kMaxAudioTracks; ++track) {
+    if (track == 6) continue;
+    const size_t channel_index = static_cast<size_t>(track - 3);
+    if (channel_index >= auto_channels_.size()) continue;
+    AutoAudioChannel& channel = *auto_channels_[channel_index];
     const auto found = lanes.find(track);
     const AutoAudioLane* lane = found == lanes.end() ? nullptr : found->second;
     const uint32_t mixers = lane_mixers(track);
@@ -4221,7 +4309,7 @@ ObsHost::AutoAudioView ObsHost::auto_audio_view() const {
     }
   };
   for (AutoAudioLane& lane : view.lanes) {
-    if (lane.track < 3 || lane.track > 6) continue;
+    if (lane.track < 3 || lane.track > kMaxAudioTracks) continue;
     const int index = lane.track - 3;
     if (index >= static_cast<int>(channels.size()) || !channels[static_cast<size_t>(index)]) continue;
     AutoAudioChannel& channel = *channels[static_cast<size_t>(index)];
@@ -4344,7 +4432,7 @@ AudibleFacts ObsHost::audible_facts(const AutoAudioSession& session,
     }
     if (!facts.captured && planned_app->capturable && !planned_app->roots.empty()) {
       const int index = planned_lane->track - 3;
-      if (index >= 0 && index < 4 && index < static_cast<int>(auto_channels_.size()) &&
+      if (index >= 0 && index < static_cast<int>(kAutoLaneMax) && index < static_cast<int>(auto_channels_.size()) &&
           auto_channels_[static_cast<size_t>(index)] &&
           auto_channels_[static_cast<size_t>(index)]->source && audio_plan_.auto_mixers[index] != 0) {
         const AutoAudioChannel& channel = *auto_channels_[static_cast<size_t>(index)];
@@ -4476,13 +4564,17 @@ AudioRoutingPlan ObsHost::audio_plan_for_span(uint64_t start_ms, uint64_t end_ms
     const auto lane_names_for = [&](int track) {
       return whole_output ? auto_journal_.output_names(track) : auto_journal_.names_in_span(track, start_ms, end_ms);
     };
-    std::vector<std::vector<std::string>> lane_names(4);
-    for (int lane = 0; lane < 4; ++lane) {
+    std::vector<std::vector<std::string>> lane_names(kAutoLaneMax);
+    for (int lane = 0; lane < static_cast<int>(kAutoLaneMax); ++lane) {
       if (plan.auto_mixers[lane] == 0) continue;
       lane_names[static_cast<size_t>(lane)] = lane_names_for(lane + 3);
     }
     mixer_apply_auto_span_names(plan, lane_names);
-    if (mixer_has_desktop_group(config_)) mixer_apply_group_span_names(plan, lane_names_for(4), lane_names_for(5));
+    if (mixer_has_desktop_group(config_)) {
+      std::vector<std::vector<std::string>> more;  // apps kept apart past track 6 (Linux)
+      for (int track = 7; track <= plan.track_count; ++track) more.push_back(lane_names_for(track));
+      mixer_apply_group_span_names(plan, lane_names_for(4), lane_names_for(5), more);
+    }
     return plan;
   }
   for (AudioTrackInfo& track : plan.tracks) {
@@ -5662,7 +5754,12 @@ void ObsHost::note_processor_recording() {
     std::string adapter_name;
     if (gpu_adapter(vendor_id, adapter_name)) vendor = gpu_vendor_from_id(vendor_id);
   }
+#ifndef _WIN32
+  // nouveau has no encoder: an NVIDIA card on it records on the processor too, and there is a driver to name.
+  if (vendor != "amd" && vendor != "intel" && vendor != "nvidia") return;
+#else
   if (vendor != "amd" && vendor != "intel") return;
+#endif
   processor_checked_ = true;
   const std::string key = "cpu|" + gpu_identity_;
   if (capacity_read_step(ladder_path_, key) != 0) return;
@@ -9356,6 +9453,17 @@ std::string ObsHost::preferred_codec() const {
     // driver resets. H.264 is what every vendor's driver has been through; AV1 stays a choice on the Video page.
     if (name.find("obs_nvenc_av1") == 0) return "av1";
   }
+#ifndef _WIN32
+  // Fedora and openSUSE ship Mesa without H.264 and HEVC, for the patents, and with AV1: a card that can encode AV1
+  // records with it, not the processor.
+  Config automatic;
+  automatic.encoder = "auto";
+  if (hardware_ids(automatic, "h264").empty()) {
+    for (const std::string& id : hardware_ids(automatic, "av1")) {
+      if (id.find("vaapi") != std::string::npos) return "av1";
+    }
+  }
+#endif
   return "h264";
 }
 

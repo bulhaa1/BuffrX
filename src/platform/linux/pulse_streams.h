@@ -45,6 +45,7 @@ class PlayingStreams {
   std::function<void()> ready_;
   bool asking_ = false, again_ = false, answered_ = false;
   std::map<uint32_t, uint32_t> client_pids_;  // the process the server itself saw at the other end
+  std::map<uint32_t, uint32_t> client_claimed_pids_;  // the number the program gave for itself: checked before it counts
   std::map<uint32_t, Sink> sinks_;
   std::vector<PlayingStream> reading_, streams_;
 };

@@ -41,7 +41,7 @@
 
 namespace bx {
 
-inline constexpr int kAudioAppMax = 4;          // the four selected slots, tracks 3..6
+inline constexpr int kAudioAppMax = kAudioAppTrackSlots;  // the selected slots: tracks 3..6, on Linux 3..16
 inline constexpr int kAudioAppStoredMax = 16;   // a hand-edited file is read whole, never truncated on load
 inline constexpr int kAudioAppFirstTrack = 3;   // slot 0's track; slot i is 3 + i
 inline constexpr const char* kAudioSidecarSuffix = ".buffrx-audio.json";
@@ -89,7 +89,7 @@ std::vector<AudioApp> effective_audio_apps(const Config& config);
 std::vector<AudioApp> over_limit_audio_apps(const Config& config);
 
 struct AudioTrackInfo {
-  int track = 1;                     // 1..6, as the product and OBS count them
+  int track = 1;                     // 1..kMaxAudioTracks, as the product and OBS count them
   std::string role;                  // mix | desktop | microphone | application | combined | empty
   std::string title;                 // "BuffrX Mix", "BuffrX Microphone", "BuffrX Game", ...
   std::vector<std::string> sources;  // desktop | microphone | app:<exe> | app:game
@@ -110,10 +110,10 @@ struct AudioRoutingPlan {
   int game_covered_slot = -1;
   // Universal mixer fields: one mixer mask and one warning per config.audio_sources entry. An inactive or
   // conflicting route has mask 0 and says why in its warning. Automatic lanes keep their stable bus tracks
-  // 3..6 and their own masks (index 0 = track 3).
+  // and their own masks (index 0 = track 3; past track 6 only the group layout's apps kept apart, on Linux).
   std::vector<uint32_t> source_mixers;
   std::vector<std::string> source_warnings;
-  uint32_t auto_mixers[4] = {0, 0, 0, 0};
+  uint32_t auto_mixers[kMaxAudioTracks - 2] = {};
   uint32_t spare_mixers = 0;  // group layout: the hidden track 6 spare copy
 };
 

@@ -65,6 +65,10 @@ apply_patch "$stage/obs-studio-$obs_version" "$root/tools/linux/linux-pipewire.p
 apply_patch "$stage/obs-studio-$obs_version" "$root/tools/linux/libobs-hotkeys.patch"
 apply_patch "$stage/obs-studio-$obs_version" "$root/tools/linux/obs-ffmpeg-mux.patch"
 apply_patch "$stage/obs-studio-$obs_version" "$root/tools/linux/libobs-gpu-encode-stop.patch"
+apply_patch "$stage/obs-studio-$obs_version" "$root/tools/linux/libobs-16-tracks.patch"
+apply_patch "$stage/obs-studio-$obs_version" "$root/tools/linux/libobs-gl-state.patch"
+apply_patch "$stage/obs-studio-$obs_version" "$root/tools/linux/obs-vaapi-surface-cache.patch"
+apply_patch "$stage/obs-studio-$obs_version" "$root/tools/linux/linux-pulseaudio-reconnect.patch"
 
 # 2. FFmpeg (GPL-2.0-or-later)
 read -r ff_url ff_commit ff_tag <<< "$(extract_pin "$root/tools/linux/build-libraries.sh" ffmpeg)"
@@ -98,7 +102,7 @@ Corresponding third-party GPL/LGPL source code for BuffrX $version (Linux x86_64
 
 Included (already pinned and patched exactly as compiled into the release binaries):
 - obs-studio-$obs_version/   GPL-2.0-or-later (sha256: $obs_sha256)
-    Patched with build-scripts/{obs-modules.cmake,linux-pipewire.patch,libobs-hotkeys.patch,obs-ffmpeg-mux.patch,libobs-gpu-encode-stop.patch}
+    Patched with build-scripts/{obs-modules.cmake,linux-pipewire.patch,libobs-hotkeys.patch,obs-ffmpeg-mux.patch,libobs-gpu-encode-stop.patch,libobs-16-tracks.patch,libobs-gl-state.patch,obs-vaapi-surface-cache.patch,linux-pulseaudio-reconnect.patch}
 - ffmpeg/                    GPL-2.0-or-later (commit $ff_commit, built with --enable-gpl, no --enable-version3)
 - x264/                      GPL-2.0-or-later (commit $x264_commit)
 - obs-vkcapture/             GPL-2.0-or-later (commit $vk_commit)

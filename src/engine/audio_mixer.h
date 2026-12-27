@@ -65,7 +65,8 @@ inline std::array<const MixerSource*, kMixerLastDeviceTrack + 1> group_device_tr
   return owners;
 }
 
-// At most one non-excluded program may be moved to its own track; the error names the first key to move back.
+// At most one non-excluded program may be moved to its own track (eleven with Linux's sixteen tracks); the error
+// names the first key to move back.
 inline std::string group_place_error(const AutoAudioPrefs& prefs) {
   std::string first;
   int count = 0;
@@ -74,8 +75,11 @@ inline std::string group_place_error(const AutoAudioPrefs& prefs) {
     if (first.empty()) first = key;
     ++count;
   }
-  if (count <= 1) return "";
-  return "Only one app can have its own track. Move " + auto_display_name(first) + " back first.";
+  if (count <= kOwnTrackAppMax) return "";
+  return kOwnTrackAppMax == 1
+             ? "Only one app can have its own track. Move " + auto_display_name(first) + " back first."
+             : "Only " + std::to_string(kOwnTrackAppMax) + " apps can each have their own track. Move " +
+                   auto_display_name(first) + " back first.";
 }
 
 inline double mixer_volume(double value) {
@@ -327,11 +331,11 @@ inline AutoAudioPrefs mixer_auto_prefs(const Config& config, const std::string& 
   return prefs;
 }
 
-// The 1-based isolated track (2..6) a mixer mask puts a source on, or 0 for mix-only/ambiguous masks.
+// The 1-based isolated track (2..kMaxAudioTracks) a mixer mask puts a source on, or 0 for mix-only/ambiguous masks.
 inline int mixer_isolated_track(uint32_t mixers) {
-  const uint32_t isolated = mixers & 0x3Eu;  // bits 1..5, tracks 2..6
+  const uint32_t isolated = mixers & ((1u << kMaxAudioTracks) - 1u) & ~1u;  // every track but the mix
   if (isolated == 0 || (isolated & (isolated - 1)) != 0) return 0;
-  for (int bit = 1; bit <= 5; ++bit) {
+  for (int bit = 1; bit < kMaxAudioTracks; ++bit) {
     if ((isolated & (1u << bit)) != 0) return bit + 1;
   }
   return 0;
@@ -380,7 +384,7 @@ inline std::string join_names(const std::vector<std::string>& names) {
 // is rewritten. lane_names is indexed by lane (track - 3).
 inline void mixer_apply_auto_span_names(AudioRoutingPlan& plan,
                                         const std::vector<std::vector<std::string>>& lane_names) {
-  for (size_t lane = 0; lane < lane_names.size() && lane < 4; ++lane) {
+  for (size_t lane = 0; lane < lane_names.size() && lane < static_cast<size_t>(kMaxAudioTracks - 2); ++lane) {
     if (plan.auto_mixers[lane] == 0) continue;
     const int track_number = static_cast<int>(lane) + 3;
     if (track_number > plan.track_count || static_cast<size_t>(track_number) > plan.tracks.size()) continue;
@@ -406,10 +410,13 @@ inline void mixer_apply_auto_span_names(AudioRoutingPlan& plan,
 // The Desktop group layout labels tracks 4 and 5 from the apps open at the save. One that closed first still has its
 // sound in the ring: name it from the lane journal and put it back in the mix's list, or the editor hides the track and
 // plays and exports the clip without it.
+// `extra[i]` names the app kept apart on track 7 + i (Linux).
 inline void mixer_apply_group_span_names(AudioRoutingPlan& plan, const std::vector<std::string>& game,
-                                         const std::vector<std::string>& app) {
-  for (const int number : {4, 5}) {
-    const std::vector<std::string>& names = number == 4 ? game : app;
+                                         const std::vector<std::string>& app,
+                                         const std::vector<std::vector<std::string>>& extra = {}) {
+  for (int number = 4; number <= kMaxAudioTracks; ++number) {
+    if (number == 6 || (number > 6 && static_cast<size_t>(number - 7) >= extra.size())) continue;
+    const std::vector<std::string>& names = number == 4 ? game : number == 5 ? app : extra[static_cast<size_t>(number - 7)];
     if (names.empty() || static_cast<size_t>(number) > plan.tracks.size()) continue;
     AudioTrackInfo& track = plan.tracks[static_cast<size_t>(number - 1)];
     if (track.role != "empty") continue;

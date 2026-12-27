@@ -1,0 +1,144 @@
+diff --git a/libobs/media-io/audio-io.h b/libobs/media-io/audio-io.h
+--- a/libobs/media-io/audio-io.h
++++ b/libobs/media-io/audio-io.h
+@@ -25,7 +25,7 @@
+ extern "C" {
+ #endif
+ 
+-#define MAX_AUDIO_MIXES 6
++#define MAX_AUDIO_MIXES 16
+ #define MAX_AUDIO_CHANNELS 8
+ #define MAX_DEVICE_INPUT_CHANNELS 64
+ #define AUDIO_OUTPUT_FRAMES 1024
+diff --git a/libobs/obs-output.h b/libobs/obs-output.h
+--- a/libobs/obs-output.h
++++ b/libobs/obs-output.h
+@@ -33,7 +33,7 @@ extern "C" {
+ #define OBS_OUTPUT_MULTI_TRACK_VIDEO (1 << 6)
+ #define OBS_OUTPUT_MULTI_TRACK_AV (OBS_OUTPUT_MULTI_TRACK_AUDIO | OBS_OUTPUT_MULTI_TRACK_VIDEO)
+ 
+-#define MAX_OUTPUT_AUDIO_ENCODERS 6
++#define MAX_OUTPUT_AUDIO_ENCODERS 16
+ #define MAX_OUTPUT_VIDEO_ENCODERS 10
+ 
+ struct encoder_packet;
+diff --git a/libobs/obs-source.c b/libobs/obs-source.c
+--- a/libobs/obs-source.c
++++ b/libobs/obs-source.c
+@@ -258,7 +258,7 @@ static bool obs_source_init(struct obs_source *source)
+ 	obs_context_init_control(&source->context, source, (obs_destroy_cb)obs_source_destroy);
+ 
+ 	source->deinterlace_top_first = true;
+-	source->audio_mixers = 0xFF;
++	source->audio_mixers = 0xFFFF;
+ 
+ 	source->private_settings = obs_data_create();
+ 	return true;
+diff --git a/libobs/obs.c b/libobs/obs.c
+--- a/libobs/obs.c
++++ b/libobs/obs.c
+@@ -2326,7 +2326,7 @@ static obs_source_t *obs_load_source_type(obs_data_t *source_data, bool is_priva
+ 	sync = obs_data_get_int(source_data, "sync");
+ 	obs_source_set_sync_offset(source, sync);
+ 
+-	obs_data_set_default_int(source_data, "mixers", 0x3F);
++	obs_data_set_default_int(source_data, "mixers", 0xFFFF);
+ 	mixers = (uint32_t)obs_data_get_int(source_data, "mixers");
+ 	obs_source_set_audio_mixers(source, mixers);
+ 
+@@ -2365,7 +2365,7 @@ static obs_source_t *obs_load_source_type(obs_data_t *source_data, bool is_priva
+ 			 * automatically if they added monitoring by default in
+ 			 * version 24 */
+ 			monitoring_type = OBS_MONITORING_TYPE_MONITOR_ONLY;
+-			obs_source_set_audio_mixers(source, 0x3F);
++			obs_source_set_audio_mixers(source, 0xFFFF);
+ 		}
+ 	}
+ 
+diff --git a/libobs/media-io/audio-io.c b/libobs/media-io/audio-io.c
+--- a/libobs/media-io/audio-io.c
++++ b/libobs/media-io/audio-io.c
+@@ -129,7 +129,7 @@
+ 	pthread_mutex_unlock(&audio->input_mutex);
+ }
+ 
+-static inline void clamp_audio_output(struct audio_output *audio, size_t bytes)
++static inline void clamp_audio_output(struct audio_output *audio, size_t bytes, uint32_t active_mixes)
+ {
+ 	size_t float_size = bytes / sizeof(float);
+ 
+@@ -137,7 +137,7 @@
+ 		struct audio_mix *mix = &audio->mixes[mix_idx];
+ 
+ 		/* do not process mixing if a specific mix is inactive */
+-		if (!mix->inputs.num)
++		if (!(active_mixes & (1u << mix_idx)) || !mix->inputs.num)
+ 			continue;
+ 
+ 		for (size_t plane = 0; plane < audio->planes; plane++) {
+@@ -175,7 +175,7 @@
+ 	pthread_mutex_lock(&audio->input_mutex);
+ 	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+ 		if (audio->mixes[i].inputs.num)
+-			active_mixes |= (1 << i);
++			active_mixes |= (1u << i);
+ 	}
+ 	pthread_mutex_unlock(&audio->input_mutex);
+ 
+@@ -183,7 +183,8 @@
+ 	for (size_t mix_idx = 0; mix_idx < MAX_AUDIO_MIXES; mix_idx++) {
+ 		struct audio_mix *mix = &audio->mixes[mix_idx];
+ 
+-		memset(mix->buffer, 0, sizeof(mix->buffer));
++		if (active_mixes & (1u << mix_idx))
++			memset(mix->buffer, 0, sizeof(mix->buffer));
+ 
+ 		for (size_t i = 0; i < audio->planes; i++)
+ 			data[mix_idx].data[i] = mix->buffer[i];
+@@ -195,11 +196,13 @@
+ 		return;
+ 
+ 	/* clamps audio data to -1.0..1.0 */
+-	clamp_audio_output(audio, bytes);
++	clamp_audio_output(audio, bytes, active_mixes);
+ 
+ 	/* output */
+-	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++)
+-		do_audio_output(audio, i, new_ts, AUDIO_OUTPUT_FRAMES);
++	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
++		if (active_mixes & (1u << i))
++			do_audio_output(audio, i, new_ts, AUDIO_OUTPUT_FRAMES);
++	}
+ }
+ 
+ static void *audio_thread(void *param)
+diff --git a/libobs/obs-audio.c b/libobs/obs-audio.c
+--- a/libobs/obs-audio.c
++++ b/libobs/obs-audio.c
+@@ -89,7 +89,7 @@ static inline size_t convert_time_to_frames(size_t sample_rate, uint64_t t)
+ }
+ 
+ static inline void mix_audio(struct audio_output_data *mixes, obs_source_t *source, size_t channels, size_t sample_rate,
+-			     struct ts_info *ts)
++			     struct ts_info *ts, uint32_t mixers)
+ {
+ 	size_t total_floats = AUDIO_OUTPUT_FRAMES;
+ 	size_t start_point = 0;
+@@ -105,6 +105,8 @@ static inline void mix_audio(struct audio_output_data *mixes, obs_source_t *sour
+ 	}
+ 
+ 	for (size_t mix_idx = 0; mix_idx < MAX_AUDIO_MIXES; mix_idx++) {
++		if (!(mixers & (1u << mix_idx)))
++			continue;
+ 		for (size_t ch = 0; ch < channels; ch++) {
+ 			register float *mix = mixes[mix_idx].data[ch];
+ 			register float *aud = source->audio_output_buf[mix_idx][ch];
+@@ -678,7 +680,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
+ 			pthread_mutex_lock(&source->audio_buf_mutex);
+ 
+ 			if (source->audio_output_buf[0][0] && source->audio_ts)
+-				mix_audio(mixes, source, channels, sample_rate, &ts);
++				mix_audio(mixes, source, channels, sample_rate, &ts, mixers);
+ 
+ 			pthread_mutex_unlock(&source->audio_buf_mutex);
+ 		}

@@ -727,25 +727,31 @@ int test_audio_settings() {
     expect(failures, bx::valid_mixer_sources(thirteen_devices, error),
            "twelve output/input devices are accepted together");
 
-    bx::Json five_apps = bx::Json::array();
-    for (int i = 0; i < 4; ++i) {
+    bx::Json full_apps = bx::Json::array();
+    for (int i = 0; i < bx::kMixerActiveManualMax; ++i) {
       bx::Json entry = wire_source("app:" + std::to_string(i), i == 0 ? "game" : "app");
       if (i > 0) entry.set("exe", bx::Json("app" + std::to_string(i) + ".exe"));
-      five_apps.push(entry);
+      full_apps.push(entry);
     }
-    expect(failures, bx::valid_mixer_sources(five_apps, error), "four active manual app/game routes validate");
-    bx::Json fifth_active = five_apps;
-    bx::Json fifth_entry = wire_source("app:5", "app");
-    fifth_entry.set("exe", bx::Json("app5.exe"));
-    fifth_active.push(fifth_entry);
-    expect(failures, !bx::valid_mixer_sources(fifth_active, error) && !error.empty(),
-           "a fifth active app/game route is refused");
-    bx::Json fifth_inactive = five_apps;
-    bx::Json inactive = fifth_entry;
+#ifdef _WIN32
+    const char* const limit_words = "Four active";
+#else
+    const char* const limit_words = "Fourteen active";
+#endif
+    expect(failures, bx::valid_mixer_sources(full_apps, error), "the cap of active manual app/game routes validates");
+    bx::Json extra_active = full_apps;
+    const std::string extra_number = std::to_string(bx::kMixerActiveManualMax + 1);
+    bx::Json extra_entry = wire_source("app:" + extra_number, "app");
+    extra_entry.set("exe", bx::Json("app" + extra_number + ".exe"));
+    extra_active.push(extra_entry);
+    expect(failures, !bx::valid_mixer_sources(extra_active, error) && error.find(limit_words) != std::string::npos,
+           "an active app/game route past the cap is refused");
+    bx::Json extra_inactive = full_apps;
+    bx::Json inactive = extra_entry;
     inactive.set("enabled", bx::Json(false));
-    fifth_inactive.push(inactive);
-    expect(failures, bx::valid_mixer_sources(fifth_inactive, error),
-           "a saved inactive fifth app route is allowed");
+    extra_inactive.push(inactive);
+    expect(failures, bx::valid_mixer_sources(extra_inactive, error),
+           "a saved inactive app route past the cap is allowed");
 
     bx::Json two_auto = bx::Json::array();
     two_auto.push(wire_source("auto:1", "auto"));
@@ -827,7 +833,15 @@ int test_audio_settings() {
     nonfinite.items()[0].set("volume", bx::Json(2.5));
     expect(failures, !bx::valid_mixer_sources(nonfinite, error), "an out-of-range volume is refused");
 
-    for (int track : {-2, 1, 7}) {
+    for (int track = 7; track <= bx::kMaxAudioTracks; ++track) {  // Linux only: Windows stops at six
+      bx::Json wide_track = bx::Json::array();
+      bx::Json entry = wire_source("app:track", "app");
+      entry.set("exe", bx::Json("track.exe"));
+      entry.set("track", bx::Json(track));
+      wide_track.push(entry);
+      expect(failures, bx::valid_mixer_sources(wide_track, error), "a track past six is valid where the build has it");
+    }
+    for (int track : {-2, 1, bx::kMaxAudioTracks + 1}) {
       bx::Json bad_track = bx::Json::array();
       bx::Json entry = wire_source("app:track", "app");
       entry.set("exe", bx::Json("track.exe"));
@@ -1068,20 +1082,22 @@ int test_audio_settings() {
 
     bx::Config grouped;
     grouped.mixer_enabled = true;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < bx::kMaxAudioTracks; ++i) {  // one more microphone than there are stems
       bx::MixerSource mic = source(("mic-" + std::to_string(i)).c_str(), "input");
       mic.device_id = "device-" + std::to_string(i);
       grouped.audio_sources.push_back(mic);
     }
     const bx::AudioRoutingPlan grouped_plan = bx::plan_mixer_audio(grouped);
-    expect(failures, grouped_plan.track_count == 6 && grouped_plan.track_count == bx::audio_track_count(grouped) &&
-                         grouped_plan.tracks[5].sources.size() == 2 &&
-                         grouped_plan.tracks[5].role == "combined" &&
-                         !grouped_plan.source_warnings[5].empty() &&
-                         grouped_plan.source_warnings[5].find("grouped") != std::string::npos,
+    const size_t last = static_cast<size_t>(bx::kMaxAudioTracks - 1);
+    expect(failures, grouped_plan.track_count == bx::kMaxAudioTracks &&
+                         grouped_plan.track_count == bx::audio_track_count(grouped) &&
+                         grouped_plan.tracks[last].sources.size() == 2 &&
+                         grouped_plan.tracks[last].role == "combined" &&
+                         !grouped_plan.source_warnings[last].empty() &&
+                         grouped_plan.source_warnings[last].find("grouped") != std::string::npos,
            "excess automatic sources group on the last automatic track with a warning");
     bool all_tracks_in_mix = true;
-    for (int i = 0; i < 6; ++i) all_tracks_in_mix = all_tracks_in_mix && (grouped_plan.source_mixers[i] & 1u) != 0;
+    for (int i = 0; i < bx::kMaxAudioTracks; ++i) all_tracks_in_mix = all_tracks_in_mix && (grouped_plan.source_mixers[i] & 1u) != 0;
     expect(failures, all_tracks_in_mix, "every grouped input still feeds the track 1 mix");
   }
 
@@ -1243,6 +1259,7 @@ int test_audio_settings() {
       lanes.push_back(lane);
     }
     const bx::AudioRoutingPlan plan = bx::plan_mixer_audio(config, bx::GameAudioTarget{}, lanes);
+#ifdef _WIN32
     expect(failures, plan.track_count == bx::audio_track_count(config) &&
                          plan.source_mixers[2] == (1u << 5) &&
                          plan.source_warnings[2].find("No free track") != std::string::npos &&
@@ -1263,6 +1280,28 @@ int test_audio_settings() {
                          plan.tracks[5].role == "isolated" &&
                          plan.tracks[5].title == "BuffrX Discord + Other audio",
            "the grouped app and Other audio share only their compatible isolated stem and combined title");
+#else
+    expect(failures, plan.track_count == 8 && plan.track_count == bx::audio_track_count(config) &&
+                         plan.source_mixers[2] == (1u << 7) &&
+                         plan.source_warnings[2].find("No free track") == std::string::npos &&
+                         plan.source_warnings[2].find("grouped") == std::string::npos,
+           "full Auto lanes leave an isolated app its own track past six");
+    expect(failures, plan.source_mixers[0] == ((1u << 0) | (1u << 1)) &&
+                         plan.source_mixers[1] == ((1u << 0) | (1u << 6)) &&
+                         plan.tracks[1].sources == std::vector<std::string>{"desktop"} &&
+                         plan.tracks[6].sources == std::vector<std::string>{"microphone"},
+           "with sixteen tracks each device keeps a stem of its own");
+    expect(failures, plan.auto_mixers[0] == (1u << 2) && plan.auto_mixers[1] == (1u << 3) &&
+                         plan.auto_mixers[2] == (1u << 4) && plan.auto_mixers[3] == (1u << 5) &&
+                         plan.tracks[2].sources == std::vector<std::string>{"auto:bus:3"} &&
+                         plan.tracks[3].sources == std::vector<std::string>{"auto:bus:4"} &&
+                         plan.tracks[4].sources == std::vector<std::string>{"auto:bus:5"} &&
+                         plan.tracks[5].sources == std::vector<std::string>{"auto:bus:6"} &&
+                         plan.tracks[5].title == "BuffrX Other audio" &&
+                         plan.tracks[7].sources == std::vector<std::string>{"app:discord.exe"} &&
+                         plan.tracks[7].role == "isolated" && plan.tracks[7].title == "BuffrX Discord",
+           "the app and Other audio have separate isolated stems and titles");
+#endif
     expect(failures, plan.tracks[0].sources == std::vector<std::string>{"desktop", "microphone"},
            "track 1 lists exactly the two mixed device sources and no isolated app or Auto bus");
   }
@@ -1288,6 +1327,7 @@ int test_audio_settings() {
     bx::MixerSource automatic = source("auto", "auto");
     output_mic_app_auto.audio_sources = {output, input, app, automatic};
     const bx::AudioRoutingPlan plan = bx::plan_mixer_audio(output_mic_app_auto);
+#ifdef _WIN32
     expect(failures, plan.track_count == bx::audio_track_count(output_mic_app_auto) &&
                          plan.source_mixers[0] == ((1u << 0) | (1u << 1)) &&
                          plan.source_mixers[1] == ((1u << 0) | (1u << 1)) &&
@@ -1299,6 +1339,20 @@ int test_audio_settings() {
                          plan.tracks[5].role == "isolated" &&
                          plan.tracks[0].sources == std::vector<std::string>{"desktop", "microphone"},
            "output, mic and a manual app stay active beside Auto with one stem per mix category");
+#else
+    expect(failures, plan.track_count == 8 && plan.track_count == bx::audio_track_count(output_mic_app_auto) &&
+                         plan.source_mixers[0] == ((1u << 0) | (1u << 1)) &&
+                         plan.source_mixers[1] == ((1u << 0) | (1u << 6)) &&
+                         plan.source_mixers[2] == (1u << 7) &&
+                         plan.source_mixers[3] == ((1u << 2) | (1u << 3) | (1u << 4) | (1u << 5)) &&
+                         plan.tracks[1].sources == std::vector<std::string>{"desktop"} &&
+                         plan.tracks[5].sources == std::vector<std::string>{"auto:bus:6"} &&
+                         plan.tracks[6].sources == std::vector<std::string>{"microphone"} &&
+                         plan.tracks[7].sources == std::vector<std::string>{"app:discord.exe"} &&
+                         plan.tracks[7].role == "isolated" &&
+                         plan.tracks[0].sources == std::vector<std::string>{"desktop", "microphone"},
+           "output, mic and a manual app stay active beside Auto with a stem each");
+#endif
 
     const auto six_devices_and_app = [&](bool app_first) {
       bx::Config config;
@@ -1359,22 +1413,25 @@ int test_audio_settings() {
     explicit_overflow.mixer_enabled = true;
     bx::MixerSource explicit_app = source("app", "app");
     explicit_app.exe = "Discord.exe";
-    explicit_app.track = 6;
+    explicit_app.track = bx::kMaxAudioTracks;
     explicit_overflow.audio_sources.push_back(explicit_app);
-    for (int i = 1; i <= 5; ++i) {
+    for (int i = 1; i < bx::kMaxAudioTracks; ++i) {
       bx::MixerSource mic = source("in-" + std::to_string(i), "input");
       mic.device_id = "mic-" + std::to_string(i);
       explicit_overflow.audio_sources.push_back(mic);
     }
     const bx::AudioRoutingPlan overflow_plan = bx::plan_mixer_audio(explicit_overflow);
-    expect(failures, overflow_plan.track_count == bx::audio_track_count(explicit_overflow) &&
-                         overflow_plan.source_mixers[0] == ((1u << 0) | (1u << 5)) &&
-                         overflow_plan.source_mixers[5] == ((1u << 0) | (1u << 5)) &&
-                         overflow_plan.source_warnings[5].find("No free track") != std::string::npos &&
-                         overflow_plan.source_warnings[5].find("6") != std::string::npos &&
-                         overflow_plan.tracks[5].sources ==
-                             std::vector<std::string>{"app:discord.exe", "mixer:in-5"} &&
-                         overflow_plan.tracks[5].title == "BuffrX Discord + Microphone 5",
+    const size_t top = static_cast<size_t>(bx::kMaxAudioTracks - 1);
+    const std::string top_mic = std::to_string(bx::kMaxAudioTracks - 1);
+    expect(failures, overflow_plan.track_count == bx::kMaxAudioTracks &&
+                         overflow_plan.track_count == bx::audio_track_count(explicit_overflow) &&
+                         overflow_plan.source_mixers[0] == ((1u << 0) | (1u << top)) &&
+                         overflow_plan.source_mixers[top] == ((1u << 0) | (1u << top)) &&
+                         overflow_plan.source_warnings[top].find("No free track") != std::string::npos &&
+                         overflow_plan.source_warnings[top].find(std::to_string(bx::kMaxAudioTracks)) != std::string::npos &&
+                         overflow_plan.tracks[top].sources ==
+                             std::vector<std::string>{"app:discord.exe", "mixer:in-" + top_mic} &&
+                         overflow_plan.tracks[top].title == "BuffrX Discord + Microphone " + top_mic,
            "overflow finds the highest compatible explicit stem and records both sources");
 
     // Impossible routes (all stems occupied by the incompatible category) warn and stay inactive.
@@ -1384,7 +1441,7 @@ int test_audio_settings() {
     device_out.device_id = "speaker";
     device_out.track = 2;
     all_in_mix.audio_sources.push_back(device_out);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < bx::kMaxAudioTracks - 2; ++i) {  // tracks 3 to the last one
       bx::MixerSource mic = source("pin-" + std::to_string(i), "input");
       mic.device_id = "pin-mic-" + std::to_string(i);
       mic.track = 3 + i;
@@ -1398,13 +1455,15 @@ int test_audio_settings() {
     for (const bx::AudioTrackInfo& info : impossible.tracks) {
       for (const std::string& id : info.sources) app_in_metadata = app_in_metadata || id == "app:discord.exe";
     }
-    expect(failures, impossible.track_count == bx::audio_track_count(all_in_mix) &&
-                         impossible.source_mixers[5] == 0 &&
-                         impossible.source_warnings[5].find("No free track") != std::string::npos &&
-                         impossible.source_warnings[5].find("not active") != std::string::npos &&
+    const size_t stranded = static_cast<size_t>(bx::kMaxAudioTracks - 1);  // the app is the last source
+    expect(failures, impossible.track_count == bx::kMaxAudioTracks &&
+                         impossible.track_count == bx::audio_track_count(all_in_mix) &&
+                         impossible.source_mixers[stranded] == 0 &&
+                         impossible.source_warnings[stranded].find("No free track") != std::string::npos &&
+                         impossible.source_warnings[stranded].find("not active") != std::string::npos &&
                          !app_in_metadata &&
                          impossible.source_mixers[0] == ((1u << 0) | (1u << 1)) &&
-                         impossible.source_mixers[4] == ((1u << 0) | (1u << 5)),
+                         impossible.source_mixers[stranded - 1] == ((1u << 0) | (1u << stranded)),
            "an isolated route with no compatible stem warns and records nothing rather than sharing an in-mix stem");
 
     bx::Config all_in_mix_auto;

@@ -1,0 +1,204 @@
+diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c
+--- a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c
++++ b/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c
+@@ -67,6 +67,16 @@ struct vaapi_surface {
+ 	uint32_t num_textures;
+ };
+ 
++/* FFmpeg's surface pool stays far under this; a surface over the limit is imported every frame. */
++#define VAAPI_TEX_CACHE_SIZE 64
++
++/* A pool surface already imported into OpenGL. The pool keeps its surfaces until the frames context goes. */
++struct vaapi_tex_entry {
++	uintptr_t va_surface;
++	uint32_t num_textures;
++	gs_texture_t *textures[4];
++};
++
+ struct vaapi_encoder {
+ 	obs_encoder_t *encoder;
+ 	enum codec_type codec;
+@@ -82,6 +92,9 @@ struct vaapi_encoder {
+ 
+ 	AVFrame *vframe;
+ 
++	struct vaapi_tex_entry tex_cache[VAAPI_TEX_CACHE_SIZE];
++	uint32_t tex_cache_count;
++
+ 	DARRAY(uint8_t) buffer;
+ 
+ 	uint8_t *header;
+@@ -398,22 +411,13 @@ static void vaapi_destroy_surface(struct vaapi_surface *out)
+ 	av_frame_free(&out->frame);
+ }
+ 
+-static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface *out)
++/* Takes a surface from the pool. */
++static bool vaapi_alloc_surface(struct vaapi_encoder *enc, struct vaapi_surface *out)
+ {
+ 	int ret;
+-	VAStatus vas;
+-	VADRMPRIMESurfaceDescriptor desc;
+-	const AVPixFmtDescriptor *fmt_desc;
+-	bool ok = true;
+ 
+ 	memset(out, 0, sizeof(*out));
+ 
+-	fmt_desc = av_pix_fmt_desc_get(enc->context->pix_fmt);
+-	if (!fmt_desc) {
+-		warn("Failed to get pix fmt descriptor");
+-		return false;
+-	}
+-
+ 	out->frame = av_frame_alloc();
+ 	if (!out->frame) {
+ 		warn("Failed to allocate hw frame");
+@@ -423,14 +427,32 @@ static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface
+ 	ret = av_hwframe_get_buffer(enc->vaframes_ref, out->frame, 0);
+ 	if (ret < 0) {
+ 		warn("Failed to get hw frame buffer: %s", av_err2str(ret));
+-		goto fail;
++		av_frame_free(&out->frame);
++		return false;
++	}
++
++	return true;
++}
++
++/* Imports the surface's planes as textures. Inside the graphics context; on failure the caller destroys `out`. */
++static bool vaapi_import_surface(struct vaapi_encoder *enc, struct vaapi_surface *out)
++{
++	VAStatus vas;
++	VADRMPRIMESurfaceDescriptor desc;
++	const AVPixFmtDescriptor *fmt_desc;
++	bool ok = true;
++
++	fmt_desc = av_pix_fmt_desc_get(enc->context->pix_fmt);
++	if (!fmt_desc) {
++		warn("Failed to get pix fmt descriptor");
++		return false;
+ 	}
+ 
+ 	vas = vaExportSurfaceHandle(enc->va_dpy, (uintptr_t)out->frame->data[3], VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+ 				    VA_EXPORT_SURFACE_WRITE_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &desc);
+ 	if (vas != VA_STATUS_SUCCESS) {
+ 		warn("Failed to export VA surface handle: %s", vaErrorStr(vas));
+-		goto fail;
++		return false;
+ 	}
+ 
+ 	for (uint32_t i = 0; i < desc.num_layers; ++i) {
+@@ -457,14 +479,34 @@ static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface
+ 	for (uint32_t i = 0; i < desc.num_objects; ++i)
+ 		close(desc.objects[i].fd);
+ 
+-	if (ok)
++	return ok;
++}
++
++static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface *out)
++{
++	if (!vaapi_alloc_surface(enc, out))
++		return false;
++	if (vaapi_import_surface(enc, out))
+ 		return true;
+ 
+-fail:
+ 	vaapi_destroy_surface(out);
+ 	return false;
+ }
+ 
++static void vaapi_clear_tex_cache(struct vaapi_encoder *enc)
++{
++	if (!enc->tex_cache_count)
++		return;
++
++	obs_enter_graphics();
++	for (uint32_t e = 0; e < enc->tex_cache_count; ++e) {
++		for (uint32_t i = 0; i < enc->tex_cache[e].num_textures; ++i)
++			gs_texture_destroy(enc->tex_cache[e].textures[i]);
++	}
++	obs_leave_graphics();
++	enc->tex_cache_count = 0;
++}
++
+ static inline void flush_remaining_packets(struct vaapi_encoder *enc)
+ {
+ 	int r_pkt = 1;
+@@ -489,6 +531,8 @@ static void vaapi_destroy(void *data)
+ 	avcodec_free_context(&enc->context);
+ 	av_frame_unref(enc->vframe);
+ 	av_frame_free(&enc->vframe);
++	/* Before the pool: the textures are its surfaces. */
++	vaapi_clear_tex_cache(enc);
+ 	av_buffer_unref(&enc->vaframes_ref);
+ 	av_buffer_unref(&enc->vadevice_ref);
+ 	da_free(enc->buffer);
+@@ -771,29 +815,60 @@ static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_
+ 
+ 	*received_packet = false;
+ 
++	if (!vaapi_alloc_surface(enc, &surface)) {
++		warn("vaapi_encode_tex: failed to create texture hw frame");
++		return false;
++	}
++
++	const uintptr_t va_surface = (uintptr_t)surface.frame->data[3];
++	struct vaapi_tex_entry *entry = NULL;
++	for (uint32_t i = 0; i < enc->tex_cache_count; ++i) {
++		if (enc->tex_cache[i].va_surface == va_surface) {
++			entry = &enc->tex_cache[i];
++			break;
++		}
++	}
++
+ 	obs_enter_graphics();
+ 
+-	// Destroyed piecemeal to avoid taking the graphics lock again.
+-	if (!vaapi_create_surface(enc, &surface)) {
++	if (!entry && !vaapi_import_surface(enc, &surface)) {
+ 		warn("vaapi_encode_tex: failed to create texture hw frame");
++		vaapi_destroy_surface(&surface);
+ 		obs_leave_graphics();
+ 		return false;
+ 	}
+ 
+-	for (uint32_t i = 0; i < surface.num_textures; ++i) {
++	gs_texture_t **textures = entry ? entry->textures : surface.textures;
++	const uint32_t num_textures = entry ? entry->num_textures : surface.num_textures;
++	bool copied = true;
++
++	for (uint32_t i = 0; i < num_textures; ++i) {
+ 		if (!texture->tex[i]) {
+ 			warn("vaapi_encode_tex: unexpected number of textures");
+-			obs_leave_graphics();
+-			goto fail;
++			copied = false;
++			break;
+ 		}
+-		gs_copy_texture(surface.textures[i], texture->tex[i]);
+-		gs_texture_destroy(surface.textures[i]);
++		gs_copy_texture(textures[i], texture->tex[i]);
++	}
++
++	/* A new import is kept for the surface's next turn, or destroyed when there is no room. */
++	if (!entry && enc->tex_cache_count < VAAPI_TEX_CACHE_SIZE) {
++		entry = &enc->tex_cache[enc->tex_cache_count++];
++		entry->va_surface = va_surface;
++		entry->num_textures = surface.num_textures;
++		memcpy(entry->textures, surface.textures, sizeof(entry->textures));
++	} else if (!entry) {
++		for (uint32_t i = 0; i < surface.num_textures; ++i)
++			gs_texture_destroy(surface.textures[i]);
+ 	}
+ 
+ 	gs_flush();
+ 
+ 	obs_leave_graphics();
+ 
++	if (!copied)
++		goto fail;
++
+ 	enc->vframe->pts = pts;
+ 
+ 	ret = av_frame_copy_props(surface.frame, enc->vframe);

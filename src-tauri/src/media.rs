@@ -459,11 +459,13 @@ pub fn run(data_root: &Path, exports: &Exports, args: Vec<String>, id: Option<St
         let _ = sender.send(text);
     });
     // A probe that never finishes used to hold the page's editor on a blank frame with no answer.
-    // Peaks walk the whole audio track, so they get minutes; a metadata read gets one.
-    let mut limit = std::time::Duration::from_secs(60);
-    if flag == "--media-peaks" {
-        limit = std::time::Duration::from_secs(600);
-    }
+    // Peaks walk the whole audio track, so they get minutes; a track copy of a long recording gets three;
+    // a metadata read gets one.
+    let limit = std::time::Duration::from_secs(match flag.as_str() {
+        "--media-peaks" => 600,
+        "--media-audio" => 180,
+        _ => 60,
+    });
     let outcome = receiver.recv_timeout(limit);
     // Whichever way it ended, the child is reaped here (or was already taken and ended by a cancel),
     // and its name is free again: nothing outlives the call.
@@ -476,7 +478,15 @@ pub fn run(data_root: &Path, exports: &Exports, args: Vec<String>, id: Option<St
     }
     match outcome {
         Ok(text) => Ok(text),
-        Err(_) => Err("the media probe did not finish in time".into()),
+        Err(_) => {
+            // The killed track copy leaves its half-written file. An absolute path passed the folder check above.
+            if let Some(out) = args.get(3).filter(|out| {
+                flag == "--media-audio" && out.ends_with(".m4a") && Path::new(out.as_str()).is_absolute()
+            }) {
+                let _ = std::fs::remove_file(format!("{out}.part"));
+            }
+            Err("the media probe did not finish in time".into())
+        }
     }
 }
 

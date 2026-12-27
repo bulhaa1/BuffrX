@@ -127,7 +127,7 @@ struct AutoAudioApp {
 };
 
 struct AutoAudioLane {
-  int track = 0;          // 3..6
+  int track = 0;          // 3..6; group layout on Linux also 7..16 (apps kept apart)
   std::string exe;        // the isolated program, empty for Other
   std::string name;       // "Discord", "Other audio"
   std::string state;      // connected | waiting | failed
@@ -179,6 +179,7 @@ struct AutoAudioInputs {
   std::vector<std::string> device_endpoints;  // render endpoint ids recorded by an extra output device
   bool group_game_track = true;
   bool group_app_track = true;
+  std::vector<int> extra_own_tracks;  // group layout, Linux: tracks past 6 an app kept apart may take
 };
 
 // The plan a snapshot produces. Pure: no COM, no libobs, no device. `memory` is updated in place with

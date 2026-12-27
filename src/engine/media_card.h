@@ -20,7 +20,8 @@ AVBufferRef* card_decode_device(AVCodecID codec, bool deep);
 
 const char* card_encoder_suffix();   // "_d3d12va", "_vaapi": how FFmpeg's encoder names end
 AVPixelFormat card_encode_format();  // what those encoders take
-AVBufferRef* card_encode_device();   // the same rules as card_decode_device
+// A card that encodes `codec`, in ten bits when `deep`; the same rules as card_decode_device.
+AVBufferRef* card_encode_device(AVCodecID codec, bool deep);
 void card_encoder_options(AVCodecContext* encoder);  // what this card's driver needs set before the encoder opens
 
 #ifndef _WIN32

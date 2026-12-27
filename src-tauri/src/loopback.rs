@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_CONNECTIONS: usize = 32;
+// A clip of sixteen audio tracks holds a connection each, beside the picture, the waveform and the thumbnails.
+const MAX_CONNECTIONS: usize = 128;
 const MAX_HEAD: usize = 16 * 1024;
 
 /// Starts the server and returns the address the page puts a file's encoded path behind.

@@ -224,7 +224,8 @@ inline Json audio_move_out_patch(const Json& prefs, const std::string& key, bool
   Json entries = Json::object();
   entries.set(normalized, audio_place_field("own"));
   for (const auto& field : prefs.fields()) {
-    if (audio_exe_key(field.first) == normalized) continue;
+    // Where only one app can be kept apart (Windows), the one that was goes back.
+    if (kOwnTrackAppMax > 1 || audio_exe_key(field.first) == normalized) continue;
     if (field.second["place"].as_string() != "own") continue;
     entries.set(field.first, audio_place_field(""));
   }
@@ -237,8 +238,10 @@ inline Json audio_move_back_patch(const std::string& key, bool game) {
   return audio_pref_patch(key, audio_place_field(game ? "desktop" : ""));
 }
 
-// The program already on track 5 other than `key`: moving `key` out replaces it. Empty when the track is free.
+// The program already on track 5 other than `key`: moving `key` out replaces it. Empty when the track is free, and
+// where several apps can be kept apart (Linux).
 inline std::string audio_own_holder(const Json& prefs, const std::string& key) {
+  if (kOwnTrackAppMax > 1) return std::string();
   const std::string want = audio_exe_key(key);
   for (const auto& field : prefs.fields()) {
     if (audio_exe_key(field.first) == want || field.second["place"].as_string() != "own") continue;
@@ -313,15 +316,22 @@ inline std::vector<GroupAppRow> audio_group_rows(const Json& auto_status, const 
   std::vector<GroupAppRow> lanes_head;
   std::vector<GroupAppRow> desktop;
   bool game_track_taken = false;
-  bool app_track_taken = false;
+  bool own_track_device[kMaxAudioTracks + 1] = {};
   for (const Json& source : sources.items()) {
     if (!source["enabled"].as_bool(true)) continue;
-    game_track_taken = game_track_taken || source["device_track"].as_int() == 4;
-    app_track_taken = app_track_taken || source["device_track"].as_int() == 5;
+    const int device_track = static_cast<int>(source["device_track"].as_int());
+    game_track_taken = game_track_taken || device_track == 4;
+    if (device_track >= 4 && device_track <= kMaxAudioTracks) own_track_device[device_track] = true;
   }
+  // The tracks an app can be kept apart on: 5, then 7 and up (Linux), less those a device holds.
+  std::vector<int> own_slots;
+  for (int track = 5; track <= kMaxAudioTracks; ++track) {
+    if (track != 6 && !own_track_device[track]) own_slots.push_back(track);
+  }
+  const bool app_track_taken = own_slots.empty();
   for (const Json& lane : auto_info["lanes"].items()) {
     const int track = static_cast<int>(lane["track"].as_int(0));
-    if (track == 4 || track == 5) {
+    if (track == 4 || track == 5 || track > 6) {
       Json app = Json::object();
       if (!lane["apps"].items().empty()) {
         app = lane["apps"].items()[0];
@@ -366,9 +376,21 @@ inline std::vector<GroupAppRow> audio_group_rows(const Json& auto_status, const 
   // The one program the person put on its own track is shown there from the moment they choose it, whether or not
   // the engine has a lane for it yet (nothing records, or the lane list is a moment behind). The program it replaced
   // goes back to the shared list the same way, so a press never leaves the wrong row in either place.
+  // The engine gives the tracks out in the order of the preference keys (audio_auto.cpp).
+  std::map<std::string, int> own_order;
+  for (const auto& field : prefs.fields()) {
+    if (!field.first.empty() && field.second["place"].as_string() == "own" && !field.second["excluded"].as_bool(false))
+      own_order[field.first] = 0;
+  }
+  {
+    size_t next = 0;
+    for (auto& entry : own_order) entry.second = next < own_slots.size() ? own_slots[next++] : 0;
+  }
   for (const auto& field : prefs.fields()) {
     const std::string key = audio_exe_key(field.first);
     if (key.empty() || field.second["place"].as_string() != "own" || field.second["excluded"].as_bool(false)) continue;
+    const int assigned = kOwnTrackAppMax > 1 ? own_order[field.first] : (own_slots.empty() ? 0 : own_slots.front());
+    if (assigned == 0) continue;  // no free own-track slot: engine keeps it in Sound
     const auto same = [&key](const GroupAppRow& row) { return audio_exe_key(row.key) == key; };
     if (std::any_of(lanes_head.begin(), lanes_head.end(), same)) continue;
     GroupAppRow row;
@@ -382,9 +404,9 @@ inline std::vector<GroupAppRow> audio_group_rows(const Json& auto_status, const 
       app.set("exe", Json(key));
       app.set("name", Json(key == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(key)));
       app.set("state", Json("closed"));
-      row = audio_group_row(app, 5, false, prefs);
+      row = audio_group_row(app, assigned, false, prefs);
     }
-    row.track = 5;
+    row.track = assigned;
     row.capturable = true;
     lanes_head.push_back(std::move(row));
   }
@@ -394,7 +416,8 @@ inline std::vector<GroupAppRow> audio_group_rows(const Json& auto_status, const 
     const bool game_to_desktop = row->track == 4 && row->game && !key.empty() && prefs.has(key) &&
                                  prefs[key]["place"].as_string() == "desktop";
     if (game_to_desktop ||
-        (row->track == 5 && !row->game && !key.empty() && prefs.has(key) && prefs[key]["place"].as_string() != "own")) {
+        ((row->track == 5 || row->track > 6) && !row->game && !key.empty() && prefs.has(key) &&
+         prefs[key]["place"].as_string() != "own")) {
       row->track = 3;
       desktop.push_back(std::move(*row));
       row = lanes_head.erase(row);
@@ -676,8 +699,8 @@ inline Json audio_mode_choice_patch(int selected_mode) {
 // settings really build one; a retained multi-track layout keeps a truthful sentence.
 inline std::string audio_mode_description(const Json& config, bool auto_mode, bool apps_mode) {
   if (auto_mode) return "Apps are discovered automatically; up to three have their own track and the rest share Other audio.";
-  if (apps_mode) return "Choose up to four apps to record on separate tracks.";
-  const int tracks = std::clamp(static_cast<int>(config["audio_tracks"].as_int(1)), 1, 6);
+  if (apps_mode) return std::string("Choose up to ") + (kMaxAudioTracks == 6 ? "four" : "fourteen") + " apps to record on separate tracks.";
+  const int tracks = std::clamp(static_cast<int>(config["audio_tracks"].as_int(1)), 1, kMaxAudioTracks);
   const bool separate = config["separate_tracks"].as_bool(false);
   if (tracks <= 1 && !separate) return "Desktop sound and the enabled microphone are recorded together on one track.";
   return "Desktop sound and the enabled microphone are recorded using your saved track layout.";
@@ -762,11 +785,11 @@ inline const char* audio_auto_line(AutoAudioState state) {
 // app/game entries beyond four stay visible, removable and replaceable.
 inline constexpr size_t kAudioSourceDeviceMax = 12;
 inline constexpr size_t kAudioSourceMax = kAudioSourceDeviceMax;  // kept name: device bound, not total list size
-inline constexpr size_t kAudioSourceManualAppMax = 4;
+inline constexpr size_t kAudioSourceManualAppMax = static_cast<size_t>(kMixerActiveManualMax);
 inline constexpr int kAudioSourceTrackAutomatic = -1;
 inline constexpr int kAudioSourceTrackMixOnly = 0;
 inline constexpr int kAudioSourceTrackMin = 2;
-inline constexpr int kAudioSourceTrackMax = 6;
+inline constexpr int kAudioSourceTrackMax = kMaxAudioTracks;
 inline constexpr int kAudioSourceThresholdOff = -60;
 inline constexpr int kAudioSourceThresholdMin = -60;
 inline constexpr int kAudioSourceThresholdMax = 0;
@@ -1023,7 +1046,7 @@ inline std::string audio_source_add_block_reason(const Json& sources, const std:
   if (audio_source_is_device(kind) && audio_source_device_count(sources) >= kAudioSourceDeviceMax)
     return "Twelve output and input devices can be selected at most. Remove one first.";
   if ((kind == "app" || kind == "game") && audio_source_manual_active(sources) >= kAudioSourceManualAppMax)
-    return "Four app and game sources can be active. Disable or remove one first.";
+    return std::string(kAudioRouteLimitWord) + " app and game sources can be active. Disable or remove one first.";
   if (kind == "game" && audio_sources_has_kind(sources, "game"))
     return "Only one Current game source can be selected.";
   if (kind == "auto" && audio_sources_has_kind(sources, "auto"))
@@ -1094,7 +1117,7 @@ inline std::string audio_source_enable_block_reason(const Json& sources, const s
     }
   }
   if ((kind == "app" || kind == "game") && audio_source_manual_active(sources) >= kAudioSourceManualAppMax)
-    return "Four app and game sources can be active. Disable or remove one first.";
+    return std::string(kAudioRouteLimitWord) + " app and game sources can be active. Disable or remove one first.";
   return std::string();
 }
 
@@ -1292,7 +1315,7 @@ inline std::string audio_device_line(const Json& devices, bool is_input, const s
 }
 
 // Live source states and wording. status.audio.source_states is keyed by the opaque source ID; the actual
-// track is 0 for a shared/mix-only capture or 2..6 for an isolated track.
+// track is 0 for a shared/mix-only capture or 2..kMaxAudioTracks for an isolated track.
 enum class SourceState { off, muted, waiting, failed, recording, ready };
 
 struct AudioSourceState {
@@ -1432,10 +1455,16 @@ inline std::string audio_source_threshold_text(int threshold_db) {
 }
 
 inline std::vector<std::string> audio_source_routing_choices() {
-  return {"Automatic", "Mix only", "Track 2", "Track 3", "Track 4", "Track 5", "Track 6"};
+  std::vector<std::string> out{"Automatic", "Mix only"};
+  for (int track = kAudioSourceTrackMin; track <= kAudioSourceTrackMax; ++track) out.push_back("Track " + std::to_string(track));
+  return out;
 }
 
-inline std::vector<int> audio_source_routing_values() { return {-1, 0, 2, 3, 4, 5, 6}; }
+inline std::vector<int> audio_source_routing_values() {
+  std::vector<int> out{-1, 0};
+  for (int track = kAudioSourceTrackMin; track <= kAudioSourceTrackMax; ++track) out.push_back(track);
+  return out;
+}
 
 inline int audio_source_track_index(int track) {
   if (track == kAudioSourceTrackMixOnly) return 1;
@@ -1572,7 +1601,8 @@ inline std::string audio_source_routing_line(const Json& source, const AudioSour
 
 // The one sentence above the routing choices.
 inline std::string audio_tracks_note() {
-  return "Track 1 is the full mix. Tracks 2-6 keep a source on its own, so the editor can change it separately.";
+  return "Track 1 is the full mix. Tracks 2-" + std::to_string(kMaxAudioTracks) +
+         " keep a source on its own, so the editor can change it separately.";
 }
 
 // ---- the diagram of how the six tracks are shared out (panel pane and Settings, ui_audio_diagram.cpp)
@@ -1596,8 +1626,8 @@ struct AudioDiagramTrack {
   int tone = 0;  // 0 plain, 1 full (amber), 2 free or open (accent)
 };
 struct AudioDiagram {
-  std::vector<AudioDiagramGroup> groups;  // tracks 2..5, then 6 only when a device sits on it
-  AudioDiagramTrack tracks[6];
+  std::vector<AudioDiagramGroup> groups;  // tracks 2..5, then 6 and up only when something sits there
+  AudioDiagramTrack tracks[kMaxAudioTracks];
   int used = 0;                           // tracks carrying something: the mix and the backup always count
   AudioDiagramGroup* group(int track) {
     for (AudioDiagramGroup& g : groups)
@@ -1624,7 +1654,7 @@ inline AudioDiagram audio_diagram_model(const Json& audio_status, const Json& pr
     const std::string kind = audio_source_kind(source);
     if (kind != "input" && kind != "output" && kind != "desktop") continue;
     const int device_track = static_cast<int>(source["device_track"].as_int(0));
-    const int track = device_track >= 4 && device_track <= 6 ? device_track : kind == "input" ? 2 : 3;
+    const int track = device_track >= 4 && device_track <= kMaxAudioTracks ? device_track : kind == "input" ? 2 : 3;
     AudioDiagramMember member;
     member.key = audio_source_id(source);
     member.name = audio_source_settings_name(source);
@@ -1641,7 +1671,7 @@ inline AudioDiagram audio_diagram_model(const Json& audio_status, const Json& pr
     member.closed = row.state == "closed";
     member.game = row.game;
     member.to_own = row.track == 3 && row.capturable;
-    member.to_sound = row.track == 5;
+    member.to_sound = row.track == 5 || row.track > 6;
     group.members.push_back(std::move(member));
   }
   std::sort(out.groups.begin(), out.groups.end(),
@@ -1651,9 +1681,9 @@ inline AudioDiagram audio_diagram_model(const Json& audio_status, const Json& pr
     return g ? g->members.size() : size_t(0);
   };
   const char* const titles[6] = {"Mix", "Mic", "Sound", "Game", "Own track", "Backup"};
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < kMaxAudioTracks; ++i) {
     out.tracks[i].n = i + 1;
-    out.tracks[i].title = titles[i];
+    out.tracks[i].title = i < 6 ? titles[i] : "Extra";
   }
   out.tracks[0].tag = "Everything";
   out.tracks[1].tag = "Your voice";
@@ -1673,6 +1703,7 @@ inline AudioDiagram audio_diagram_model(const Json& audio_status, const Json& pr
   }
   out.used = 2 + (count(2) > 0) + (count(3) > 0) + (count(4) > 0) + (count(5) > 0);  // mix and backup, then the rest
   if (count(6) > 0) out.used = std::min(6, out.used);
+  for (int track = 7; track <= kMaxAudioTracks; ++track) out.used += count(track) > 0;
   return out;
 }
 
@@ -1684,7 +1715,7 @@ struct AudioWhy {
   std::string heading;
   std::vector<std::string> reason;  // paragraphs
   std::string callout;              // the consequence for the person
-  std::vector<AudioWhyRow> rows;    // tracks 1..6, named as the diagram names them
+  std::vector<AudioWhyRow> rows;    // tracks 1..6, named as the diagram names them; then one row for 7 and up
 };
 inline AudioWhy audio_why() {
   AudioWhy out;
@@ -1702,6 +1733,15 @@ inline AudioWhy audio_why() {
       {"Own track", "One app you pick."},
       {"Backup", "Spare, if app sound is missed."},
   };
+#ifndef _WIN32
+  out.heading = "Why sixteen tracks?";
+  out.reason = {
+      "BuffrX on Linux records with its own build of the engine, with sixteen audio tracks instead of the usual six.",
+      "Track 1 is the full mix, so a clip sounds right in any player. Tracks 2 to 5 keep your mic, apps and game apart, so you can turn each one up, down or off in the editor. Track 6 is a spare copy, used if an app's sound is missed. Tracks 7 to 16 hold more apps and devices you keep apart.",
+  };
+  out.callout = "The game and up to eleven apps you pick get a track of their own. All your other apps share the Sound track.";
+  out.rows.push_back({"Extra", "Tracks 7 to 16: more apps and devices."});
+#endif
   return out;
 }
 

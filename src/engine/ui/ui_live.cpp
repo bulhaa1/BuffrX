@@ -1543,16 +1543,7 @@ void other_member_row(ViewEnv& env, const Json& member, float width, bool group 
       const bool capturable = member["capturable"].as_bool(true);
       const std::string note = member["note"].as_string();
       const bool pinned = prefs[key]["pinned"].as_bool(false);
-      std::string replace;
-      if (!game) {
-        for (const auto& field : prefs.fields()) {
-          if (audio_exe_key(field.first) == audio_exe_key(key)) continue;
-          if (field.second["place"].as_string() != "own") continue;
-          replace = audio_exe_key(field.first) == kWindowsSoundsKey ? std::string("Windows sounds")
-                                                                     : auto_display_name(field.first);
-          break;
-        }
-      }
+      const std::string replace = game ? std::string() : audio_own_holder(prefs, key);
       const std::string move_tip = !capturable ? (note.empty() ? std::string("Can't have its own track") : note)
                                   : !replace.empty() ? "Replaces " + replace
                                                      : std::string();
@@ -1627,7 +1618,7 @@ void draw_auto_mixer(ViewEnv& env, float width) {
       if (track == 3) {
         other = lane;
         has_other = true;
-      } else if (track == 4 || track == 5) {
+      } else if (track == 4 || track == 5 || track > 6) {
         app_lanes.push_back(lane);
       }
     }
@@ -1696,7 +1687,7 @@ void draw_auto_mixer(ViewEnv& env, float width) {
       strip.pref_exe = pref;
       if (group) {
         const int track = static_cast<int>(lane["track"].as_int(0));
-        strip.back = track == 4 || track == 5;
+        strip.back = track == 4 || track == 5 || track > 6;
         strip.game = track == 4;
       }
       ImGui::SetCursorScreenPos(ImVec2(x0 + (index % cols) * (strip_w + gap),
@@ -2164,10 +2155,12 @@ void draw_audio_group_body(ViewEnv& env, float width) {
   std::vector<const GroupAppRow*> in_desktop;
   const GroupAppRow* game_slot = nullptr;
   const GroupAppRow* app_slot = nullptr;
+  std::vector<const GroupAppRow*> more_apart;  // apps kept apart past track 6 (Linux)
   bool game_in_desktop = false;
   for (const GroupAppRow& row : rows) {
     if (row.track == 4) game_slot = &row;
     if (row.track == 5) app_slot = &row;
+    if (row.track > 6) more_apart.push_back(&row);
     if (row.track == 3) {
       in_desktop.push_back(&row);
       game_in_desktop = game_in_desktop || row.game;
@@ -2342,7 +2335,9 @@ void draw_audio_group_body(ViewEnv& env, float width) {
   });
   lane(5, "App track", "One app on its own track", [&] {
     if (app_slot) app_row(*app_slot);
-    else if (track_has_device(5)) empty_row("speaker", "Used by an audio device");
+    for (const GroupAppRow* row : more_apart) app_row(*row);
+    if (app_slot || !more_apart.empty()) return;
+    if (track_has_device(5)) empty_row("speaker", "Used by an audio device");
     else empty_row("appPlus", "Give an app its own track");
   });
   ImGui::EndChild();

@@ -17,6 +17,35 @@
 
 namespace bx {
 
+// Audio tracks a file carries: libobs's MAX_AUDIO_MIXES. The Linux runtime is built with sixteen
+// (tools/linux/libobs-16-tracks.patch); Windows ships OBS's own six. Tracks 1..6 keep one layout on both.
+#ifdef _WIN32
+inline constexpr int kMaxAudioTracks = 6;
+inline constexpr const char* kAudioRouteLimitWord = "Four";
+#else
+inline constexpr int kMaxAudioTracks = 16;
+inline constexpr const char* kAudioRouteLimitWord = "Fourteen";
+#endif
+// Track 1 is the mix and track 2 the microphone: every other one can hold an app of its own.
+inline constexpr int kAudioAppTrackSlots = kMaxAudioTracks - 2;
+// Apps the Desktop group layout can move to a track of their own: track 5, then 7 and up.
+inline constexpr int kOwnTrackAppMax = kMaxAudioTracks - 5;
+
+// libobs's enum obs_scale_type, spelled here so this header needs no libobs (obs_host.cpp checks the values).
+inline constexpr int kScaleDisable = 0;
+inline constexpr int kScaleBilinear = 3;
+
+// The scale filter the capture's scene item is given. Any filter but "disable" makes libobs draw the item into a
+// texture of its own first (obs-scene.c), a whole extra GPU pass: skip it when the source already has the canvas's
+// size, and when bilinear can sample it straight onto the canvas (no more than twice as big). A size not yet known
+// keeps the chosen filter.
+inline int effective_capture_scale_filter(int configured_filter, int src_w, int src_h, int canvas_w, int canvas_h) {
+  if (src_w <= 0 || src_h <= 0) return configured_filter;
+  if (src_w == canvas_w && src_h == canvas_h) return kScaleDisable;
+  if (configured_filter == kScaleBilinear && src_w <= canvas_w * 2 && src_h <= canvas_h * 2) return kScaleDisable;
+  return configured_filter;
+}
+
 // The static link page that makes a BuffrX link clickable in a chat.
 inline constexpr char kDefaultLinkPage[] = "https://buffrx.app/l/";
 
@@ -56,25 +85,25 @@ struct MixerSource {
   bool muted = false;
   double volume = 1.0;
   int threshold_db = -60;  // -60 = noise gate off
-  int track = -1;          // -1 automatic, 0 mix only, 2..6 explicit
+  int track = -1;          // -1 automatic, 0 mix only, 2..kMaxAudioTracks explicit
   // True only for a blocked process route carried from an older file: it stays in the list disabled
   // so it can be seen, edited or removed, never enabled or newly added by a patch.
   bool legacy_blocked = false;
-  int device_track = 0;   // group mixer: 0 uses the shared track, 4..6 replaces a reserved track
+  int device_track = 0;   // group mixer: 0 uses the shared track, 4..kMaxAudioTracks takes one of its own
   // Input devices only. The microphone boost in dB (the legacy mic_gain_db range), applied before the volume
   // slider, and a force-to-one-channel switch for a mic that is only heard on one side.
   int gain_db = 0;
   bool mono = false;
 };
 
-// At most twelve output/input device sources together and four active manual app/game routes.
+// At most twelve output/input device sources together and four (Linux: fourteen) active manual app/game routes.
 inline constexpr int kMixerDeviceSourceMax = 12;
 // An input's boost range in dB; the same limits the legacy mic_gain_db always had.
 inline constexpr int kMixerGainMinDb = -12;
 inline constexpr int kMixerGainMaxDb = 20;
-inline constexpr int kMixerActiveManualMax = 4;
+inline constexpr int kMixerActiveManualMax = kAudioAppTrackSlots;
 inline constexpr int kMixerFirstDeviceTrack = 4;
-inline constexpr int kMixerLastDeviceTrack = 6;
+inline constexpr int kMixerLastDeviceTrack = kMaxAudioTracks;
 
 struct Config {
   std::string capture_mode = "display";  // display | window | game
@@ -164,7 +193,7 @@ struct Config {
   bool mic_mono = false;            // force the microphone to one channel (a source flag, not a filter)
   bool mic_limiter = false;         // -1 dB limiter after the noise filters, so a shout cannot clip
   bool separate_tracks = false;     // deprecated alias: on means "three tracks" unless audio_tracks says otherwise
-  int audio_tracks = 1;             // 1..6 mixer tracks / audio encoders (OBS's track 1..6)
+  int audio_tracks = 1;             // 1..kMaxAudioTracks mixer tracks / audio encoders (OBS's track numbers)
   int audio_bitrate_kbps = 192;
   // What the audio encoders capture: "auto" is the normal mode (audio_auto.h: the programs Windows says
   // are playing, three isolated lanes and Other audio), "desktop" is the output loopback and the
@@ -355,12 +384,48 @@ inline constexpr int kQuickClipChoices[] = {10, 15, 20, 30, 45, 60, 90};
 // press refuses it and explains instead (ui::quick_clip_press).
 int quick_clip_for_buffer(int chosen_seconds, int buffer_seconds);
 
-// Mixer tracks actually built: 1..6, with the older `separate_tracks` alias meaning three when the
+// The tracks the Desktop group layout can give to apps kept apart, after track 5: 7 and up, less those a device
+// holds. None on Windows, whose six are all spoken for.
+inline std::vector<int> group_extra_own_tracks(const Config& config) {
+  std::vector<int> tracks;
+  for (int track = 7; track <= kMaxAudioTracks; ++track) {
+    bool device = false;
+    for (const MixerSource& source : config.audio_sources)
+      device = device || (source.enabled && source.device_track == track);
+    if (!device) tracks.push_back(track);
+  }
+  return tracks;
+}
+
+// The Desktop group layout: the six fixed tracks, and as many more as a device or an app kept apart reaches. Only
+// what is used is built, so the default layout costs no extra encoder.
+inline int group_track_count(const Config& config) {
+  int highest = 6;
+  bool app_track_device = false;
+  for (const MixerSource& source : config.audio_sources) {
+    if (!source.enabled || source.device_track < 4 || source.device_track > kMaxAudioTracks) continue;
+    if (source.device_track == 5) app_track_device = true;
+    if (source.device_track > highest) highest = source.device_track;
+  }
+  const std::vector<int> extra = group_extra_own_tracks(config);
+  int own = 0;
+  for (const auto& entry : config.audio_app_prefs) {
+    if (!entry.second.excluded && entry.second.place == "own") ++own;
+  }
+  const size_t beyond = static_cast<size_t>(own > 0 ? own - (app_track_device ? 0 : 1) : 0);
+  if (beyond > 0 && !extra.empty()) {
+    const int last = extra[(beyond < extra.size() ? beyond : extra.size()) - 1];
+    if (last > highest) highest = last;
+  }
+  return highest;
+}
+
+// Mixer tracks actually built: 1..kMaxAudioTracks, with the older `separate_tracks` alias meaning three when the
 // explicit count does not ask for more. The spill reservation and the encoders must agree on this.
 // The universal mixer allocates the mix plus the stems used by its enabled sources; its plan's
 // track_count is always this answer.
 inline int mixer_track_count(const Config& config) {
-  if (mixer_has_desktop_group(config)) return 6;
+  if (mixer_has_desktop_group(config)) return group_track_count(config);
   bool auto_on = false;
   for (const MixerSource& source : config.audio_sources) {
     if (source.enabled && source.kind == "auto") {
@@ -368,10 +433,13 @@ inline int mixer_track_count(const Config& config) {
       break;
     }
   }
-  // Automatic lanes keep their fixed tracks 3..6 and the build keeps all six encoders once it is on.
-  if (auto_on) return 6;
-  bool used[7] = {};
+  bool used[kMaxAudioTracks + 1] = {};
   int highest = 0;
+  // Automatic lanes keep their fixed tracks 3..6 and the build keeps those six encoders once it is on.
+  if (auto_on) {
+    for (int track = 3; track <= 6; ++track) used[track] = true;
+    highest = 6;
+  }
   int manual = 0;
   for (const MixerSource& source : config.audio_sources) {
     if (!source.enabled || source.kind == "auto") continue;
@@ -379,14 +447,14 @@ inline int mixer_track_count(const Config& config) {
       if (manual >= kMixerActiveManualMax) continue;
       ++manual;
     }
-    if (source.track >= 2 && source.track <= 6) {
+    if (source.track >= 2 && source.track <= kMaxAudioTracks) {
       used[source.track] = true;
       if (source.track > highest) highest = source.track;
     }
   }
-  int free_tracks[5] = {};
+  int free_tracks[kMaxAudioTracks] = {};
   int free_count = 0;
-  for (int track = 2; track <= 6; ++track) {
+  for (int track = 2; track <= kMaxAudioTracks; ++track) {
     if (!used[track]) free_tracks[free_count++] = track;
   }
   int automatic = 0;
@@ -406,13 +474,13 @@ inline int mixer_track_count(const Config& config) {
 }
 
 inline int audio_track_count(const Config& config) {
-  if (mixer_has_desktop_group(config)) return 6;
+  if (mixer_has_desktop_group(config)) return group_track_count(config);
   if (config.mixer_enabled) return mixer_track_count(config);
   // Automatic capture always builds six: the mix, the microphone, three isolated lanes and Other audio.
   // They are made once and never rebuilt because a program arrived or left, so a lane keeps its encoder
   // through a whole recording.
   if (config.audio_capture_mode == "auto") return 6;
-  int tracks = config.audio_tracks >= 1 && config.audio_tracks <= 6 ? config.audio_tracks : 1;
+  int tracks = config.audio_tracks >= 1 && config.audio_tracks <= kMaxAudioTracks ? config.audio_tracks : 1;
   if (config.separate_tracks && tracks < 2) tracks = 3;
   if (config.separate_tracks && config.mic_enabled && tracks < 3) tracks = 3;
   // An app slot needs its own encoder even when the explicit count says one: the plan puts slot i on
@@ -420,7 +488,8 @@ inline int audio_track_count(const Config& config) {
   // mixer writes to. Saved routes count only while the app mode records them; a route kept for later must
   // not build encoders in desktop mode.
   if (config.audio_capture_mode == "apps") {
-    const size_t slots = config.audio_apps.size() < 4 ? config.audio_apps.size() : 4;  // kAudioAppMax
+    const size_t most = static_cast<size_t>(kAudioAppTrackSlots);  // kAudioAppMax
+    const size_t slots = config.audio_apps.size() < most ? config.audio_apps.size() : most;
     if (slots > 0 && tracks < static_cast<int>(slots) + 2) tracks = static_cast<int>(slots) + 2;
   }
   return tracks;

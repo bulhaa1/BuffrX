@@ -1,0 +1,26 @@
+diff --git a/plugins/linux-pulseaudio/pulse-wrapper.c b/plugins/linux-pulseaudio/pulse-wrapper.c
+--- a/plugins/linux-pulseaudio/pulse-wrapper.c
++++ b/plugins/linux-pulseaudio/pulse-wrapper.c
+@@ -83,13 +83,16 @@ static int_fast32_t pulse_context_ready()
+ {
+ 	pulse_lock();
+ 
+-	if (!PA_CONTEXT_IS_GOOD(pa_context_get_state(pulse_context))) {
+-		pulse_unlock();
+-		return -1;
+-	}
+-
+-	while (pa_context_get_state(pulse_context) != PA_CONTEXT_READY)
++	/* A context can fail while still connecting (the server restarting): READY then never comes. The state
++	 * callback signals every change, so the check is made again after each wake. */
++	pa_context_state_t state;
++	while ((state = pa_context_get_state(pulse_context)) != PA_CONTEXT_READY) {
++		if (!PA_CONTEXT_IS_GOOD(state)) {
++			pulse_unlock();
++			return -1;
++		}
+ 		pulse_wait();
++	}
+ 
+ 	pulse_unlock();
+ 	return 0;

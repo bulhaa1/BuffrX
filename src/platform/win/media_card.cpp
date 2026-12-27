@@ -67,7 +67,8 @@ AVBufferRef* card_decode_device(AVCodecID codec, bool deep) {
 const char* card_encoder_suffix() { return "_d3d12va"; }
 AVPixelFormat card_encode_format() { return AV_PIX_FMT_D3D12; }
 
-AVBufferRef* card_encode_device() {
+// One Direct3D device for all: the encoder says itself what it cannot do.
+AVBufferRef* card_encode_device(AVCodecID, bool) {
   static AVBufferRef* const device = [] {
     AVBufferRef* made = nullptr;
     return av_hwdevice_ctx_create(&made, AV_HWDEVICE_TYPE_D3D12VA, nullptr, nullptr, 0) >= 0 ? made : nullptr;

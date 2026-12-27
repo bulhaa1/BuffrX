@@ -61,6 +61,28 @@ Metrics metrics_for(float width) {
   return m;
 }
 
+// Tracks 7 and up (Linux) are a short list under the picture, two to a row, and only the ones in use.
+constexpr float kExtraRow = 24.0f, kExtraGap = 4.0f;
+
+struct ExtraTrack {
+  int track = 0;
+  const AudioDiagramMember* member = nullptr;
+  size_t more = 0;  // other members on the same track
+};
+
+std::vector<ExtraTrack> extras_of(const AudioDiagram& model) {
+  std::vector<ExtraTrack> out;
+  for (const AudioDiagramGroup& group : model.groups) {
+    if (group.track <= 6 || group.members.empty()) continue;
+    out.push_back({group.track, &group.members.front(), group.members.size() - 1});
+  }
+  return out;
+}
+
+float extras_height(const std::vector<ExtraTrack>& extras) {
+  return extras.empty() ? 0.0f : static_cast<float>((extras.size() + 1) / 2) * px(kExtraRow + kExtraGap) + px(kExtraGap);
+}
+
 constexpr float kBodyMargin = 8.0f;   // room under the picture, design pixels
 constexpr float kFootHeight = 30.0f;  // the footer row and the space above it
 constexpr size_t kShown = 3;          // a track shows at most this many apps in the row; the rest are "+N"
@@ -106,7 +128,7 @@ struct Item {
 std::vector<Item> items_of(const AudioDiagram& model) {
   std::vector<Item> items;
   for (const AudioDiagramGroup& group : model.groups) {
-    if (group.members.empty()) continue;
+    if (group.members.empty() || group.track > 6) continue;  // 7 and up have their own list under the picture
     const bool capped = group.members.size() > kShown;
     const size_t shown = capped ? kShown - 1 : group.members.size();
     for (size_t i = 0; i < shown; ++i) {
@@ -217,7 +239,7 @@ ImU32 track_color(int track) {
     case 4: return IM_COL32(176, 124, 255, 255);  // the game: violet
     case 5: return pal().warn;                // one app kept apart: amber
     case 6: return IM_COL32(120, 150, 175, 255);  // the hidden copy: slate
-    default: return pal().accent;             // the Mix
+    default: return track > 6 ? pal().warn : pal().accent;  // more apps kept apart (Linux), then the Mix
   }
 }
 
@@ -228,7 +250,7 @@ float audio_diagram_height(ViewEnv& env, float width) {
   static const AudioWhy text = audio_why();
   const float open = tween_to(ImGui::GetID("##why_open"), env.panel.live.mixer.why ? 1.0f : 0.0f, kDurBase);
   const float why = open > 0.0f ? std::round(why_layout(m.inner, text).height * open) : 0.0f;
-  return place_for(m).height + px(kBodyMargin) + px(kFootHeight) + why;
+  return place_for(m).height + extras_height(extras_of(model)) + px(kBodyMargin) + px(kFootHeight) + why;
 }
 
 void audio_diagram(ViewEnv& env, float width, float height) {
@@ -245,7 +267,8 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   const float why_open = tween_to(ImGui::GetID("##why_open"), mixer.why ? 1.0f : 0.0f, kDurBase);
   const WhyLayout why_l = why_open > 0.0f ? why_layout(m.inner, text) : WhyLayout{};  // nothing to measure while folded
   const float why_h = why_open > 0.0f ? std::round(why_l.height * why_open) : 0.0f;
-  const float body_content = place.height + px(kBodyMargin);
+  const std::vector<ExtraTrack> extras = extras_of(model);
+  const float body_content = place.height + extras_height(extras) + px(kBodyMargin);
 
   // Live sound, from the same readings the mixer meters use: a program's session peak, or a device's own level.
   // level[t] is track t's loudest member (track 1, the Mix, the loudest of all); chip_level is each app's own.
@@ -256,7 +279,7 @@ void audio_diagram(ViewEnv& env, float width, float height) {
                                           : program_peak(sessions, member.exe);
     return member.closed ? 0.0f : seen(peak);
   };
-  float level[7] = {};
+  float level[kMaxAudioTracks + 1] = {};
   for (const AudioDiagramGroup& group : model.groups)
     for (const AudioDiagramMember& member : group.members) {
       level[group.track] = std::max(level[group.track], member_peak(member));
@@ -485,6 +508,26 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   }
   tooltip_rect(mix_min, mix_max, "Everything you record, mixed. The bars show how loud it has been lately");
 
+  const float extra_w = std::floor((m.inner - m.box_gap) / 2);
+  for (size_t i = 0; i < extras.size(); ++i) {
+    const ExtraTrack& extra = extras[i];
+    const AudioDiagramMember& member = *extra.member;
+    const ImVec2 lo(origin.x + (i % 2) * (extra_w + m.box_gap), std::round(mix_max.y + px(kExtraGap) + (i / 2) * px(kExtraRow + kExtraGap)));
+    const ImVec2 hi(lo.x + extra_w, lo.y + px(kExtraRow));
+    draw->AddRect(lo, hi, fade(with_alpha(track_color(extra.track), 0.55f), extra.track));
+    const std::string label = std::to_string(extra.track) + " \xC2\xB7 " + member.name +
+                              (extra.more > 0 ? " +" + std::to_string(extra.more) : std::string());
+    ImGui::SetCursorScreenPos(ImVec2(lo.x + px(8), (lo.y + hi.y - fonts().strong->LegacySize) / 2));
+    text_ellipsis(fonts().strong, member.closed ? pal().muted : pal().ink, label, extra_w - px(16), false);
+    if (member.to_sound) {
+      ImGui::PushID(static_cast<int>(1000 + i));
+      ImGui::SetCursorScreenPos(lo);
+      if (ImGui::InvisibleButton("##extra", ImVec2(hi.x - lo.x, hi.y - lo.y))) store.set_config(audio_move_back_patch(member.key, false));
+      if (ImGui::IsItemHovered()) tooltip_rect(lo, hi, label + "\nClick: mix it back into Sound");
+      ImGui::PopID();
+    }
+  }
+
   ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + body_content));
   ImGui::Dummy(ImVec2(m.inner, 0.0f));
   ImGui::EndChild();
@@ -494,18 +537,22 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   const float fx = std::round(outer.x);
   ImDrawList* foot = ImGui::GetWindowDrawList();
   float cx = fx;
-  for (int i = 1; i <= 6; ++i) {
+  // Six marks, and on Linux as many more as the highest track in use; past six they sit closer.
+  int marks = 6;
+  for (const ExtraTrack& extra : extras) marks = std::max(marks, extra.track);
+  const float mark_w = marks > 6 ? px(6) : px(14), mark_step = marks > 6 ? px(8) : px(17);
+  for (int i = 1; i <= marks; ++i) {
     const bool has = i == 1 || i == 6 || (model.group(i) && !model.group(i)->members.empty());
-    foot->AddRectFilled(ImVec2(cx, foot_y + px(6)), ImVec2(cx + px(14), foot_y + px(12)), has ? track_color(i) : pal().line);
-    cx += px(17);
+    foot->AddRectFilled(ImVec2(cx, foot_y + px(6)), ImVec2(cx + mark_w, foot_y + px(12)), has ? track_color(i) : pal().line);
+    cx += mark_step;
   }
   size_t loud_apps = 0;
   for (size_t i = 0; i < items.size(); ++i) loud_apps += items[i].member && chip_level[i] * chip_level[i] >= kAudiblePeak;
-  std::string used = perf ? std::string("Performance mode: one mixed track") : std::to_string(model.used) + " of 6 tracks in use";
+  std::string used = perf ? std::string("Performance mode: one mixed track") : std::to_string(model.used) + " of " + std::to_string(kMaxAudioTracks) + " tracks in use";
   if (!perf && loud_apps > 0) used += " \xC2\xB7 " + std::to_string(loud_apps) + " making sound";
   foot->AddText(fonts().small, fonts().small->LegacySize, ImVec2(cx + px(6), foot_y + (px(18) - fonts().small->LegacySize) / 2), pal().faint,
                 used.c_str());
-  const std::string link = "Why only 6?";
+  const std::string link = kMaxAudioTracks == 6 ? "Why only 6?" : "Why 16 tracks?";
   const float chevron = px(12), link_w = text_width(fonts().small, link) + chevron + px(6);
   const ImVec2 link_min(fx + m.inner - link_w, foot_y);
   ImGui::SetCursorScreenPos(link_min);
@@ -549,7 +596,7 @@ void audio_diagram(ViewEnv& env, float width, float height) {
     // Right: the six tracks in rows of one height, each in its own colour. Narrow, they sit under the reason.
     const float rx = fx + why_l.right_x;
     const float ry0 = why_l.two ? y0 : body_top + why_l.body_h + px(16);
-    head(rx, ry0, "The six tracks");
+    head(rx, ry0, kMaxAudioTracks == 6 ? "The six tracks" : "The tracks");
     if (why_l.two) {
       const float seam = std::round(fx + why_l.col_w + px(kWhyGap) / 2);
       foot->AddLine(ImVec2(seam, y0), ImVec2(seam, body_top + why_l.body_h), pal().line);

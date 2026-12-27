@@ -6,7 +6,39 @@
 #include <cstring>
 #include <string>
 
+#include "processes_math.h"
+
 namespace bx {
+
+// Whether the process behind the number a program claims is the one that plays `binary`. A sandboxed program claims the number
+// it has inside, which here may be a kernel thread's or another user's: a process without a name never is. An empty name would
+// otherwise be the start of every binary.
+inline bool claimed_process_plays(const std::string& exe, const std::string& binary) {
+  if (exe.empty()) return false;
+  // Proton's programs are named after their Windows file, and the sound comes from the loader: any .exe is believed.
+  return binary.empty() || exe == binary || ends_with_exe(exe) || exe.rfind(binary, 0) == 0 || binary.rfind(exe, 0) == 0;
+}
+
+// The same for the number the sound server saw itself: it counts unless it is the server's own relay.
+inline bool seen_process_plays(const std::string& exe) {
+  return !exe.empty() && exe.rfind("pipewire", 0) != 0 && exe.rfind("pulseaudio", 0) != 0;
+}
+
+// Lock screens that are a program of their own on Wayland and may tell logind nothing. `comm` as /proc has it.
+inline bool is_screen_locker(const std::string& comm) {
+  return comm == "swaylock" || comm == "gtklock" || comm == "waylock" || comm == "hyprlock";
+}
+
+// The session is locked while logind hints it or a watched lock screen says so. Often both do, one after the other.
+struct SessionLock {
+  bool hint = false, screen = false, locked = false;
+  // True when what the two say together has changed: only that is news.
+  bool changed() {
+    if ((hint || screen) == locked) return false;
+    locked = !locked;
+    return true;
+  }
+};
 
 // Mains and USB/USB-C PD chargers (Steam Deck, modern laptops) count as AC power; batteries and UPS do not.
 inline bool is_ac_power_supply_type(const std::string& type) {

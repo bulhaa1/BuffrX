@@ -328,6 +328,18 @@ void join_desktop(bool own_files) {
       if (fs::exists(std::string(*folder) + "/applications/" + id + ".desktop")) return true;
     return false;
   };
+  // A system package's own start: a copy an AppImage or an archive left in the person's folder would hide the package's entry.
+  if (own_files && installed() && fs::launch_path().rfind("/usr/", 0) == 0) {
+    for (const std::string& name : {id + ".desktop", id + ".link.desktop"}) {
+      const std::string file = std::string(g_get_user_data_dir()) + "/applications/" + name;
+      gchar* text = nullptr;
+      if (!g_file_get_contents(file.c_str(), &text, nullptr, nullptr)) continue;
+      const std::string program = desktop_entry_program(text);
+      g_free(text);
+      if (stale_desktop_entry(program, fs::exists(program)) && fs::remove_file(file))
+        BX_LOG_NOTE("an old menu entry that hid the package's own was removed: %s", name.c_str());
+    }
+  }
   if (own_files && !installed()) {
     const std::string from = std::filesystem::path(fs::executable_path()).parent_path().parent_path().string() + "/";
     const std::string data = g_get_user_data_dir();

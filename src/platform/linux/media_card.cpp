@@ -102,11 +102,13 @@ AVBufferRef* card_decode_device(AVCodecID codec, bool deep) {
 const char* card_encoder_suffix() { return "_vaapi"; }
 AVPixelFormat card_encode_format() { return AV_PIX_FMT_VAAPI; }
 
-// Any card that encodes H.264: one that cannot also encode the codec asked for refuses it when the encoder opens, and the
-// next name on the list is tried.
-AVBufferRef* card_encode_device() {
-  static AVBufferRef* const device = card_with(VAProfileH264High, {VAEntrypointEncSlice, VAEntrypointEncSliceLP});
-  return device;
+// Asked for each codec by itself: a driver may encode AV1 and no H.264 (stock Mesa on Fedora and openSUSE).
+AVBufferRef* card_encode_device(AVCodecID codec, bool deep) {
+  const auto with = [](VAProfile profile) { return card_with(profile, {VAEntrypointEncSlice, VAEntrypointEncSliceLP}); };
+  if (codec == AV_CODEC_ID_H264 && !deep) return with(VAProfileH264High);
+  if (codec == AV_CODEC_ID_HEVC) return with(deep ? VAProfileHEVCMain10 : VAProfileHEVCMain);
+  if (codec == AV_CODEC_ID_AV1) return with(VAProfileAV1Profile0);
+  return nullptr;
 }
 
 bool card_low_power_encoder(const std::string& card, const std::string& codec, bool deep) {
@@ -134,9 +136,11 @@ bool card_low_power_encoder(const std::string& card, const std::string& codec, b
 
 // Newer Intel cards have only the fixed-function ("low power") encoder, and FFmpeg looks for the other one unless told.
 void card_encoder_options(AVCodecContext* encoder) {
-  AVBufferRef* device = card_encode_device();
-  if (!device || !encoder->codec) return;
-  const bool deep_hevc = encoder->profile == AV_PROFILE_HEVC_MAIN_10 || encoder->sw_pix_fmt == AV_PIX_FMT_P010;
+  if (!encoder->hw_frames_ctx || !encoder->codec) return;
+  // The card the frames are on, which need not be the first one.
+  const auto* frames = reinterpret_cast<const AVHWFramesContext*>(encoder->hw_frames_ctx->data);
+  const AVBufferRef* device = frames->device_ref;
+  const bool deep_hevc = encoder->profile == AV_PROFILE_HEVC_MAIN_10 || frames->sw_format == AV_PIX_FMT_P010;
   const VAProfile profile = encoder->codec->id == AV_CODEC_ID_AV1    ? VAProfileAV1Profile0
                             : encoder->codec->id == AV_CODEC_ID_HEVC ? (deep_hevc ? VAProfileHEVCMain10 : VAProfileHEVCMain)
                                                                      : VAProfileH264High;

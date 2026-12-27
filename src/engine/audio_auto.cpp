@@ -1,6 +1,7 @@
 // The automatic routing policy. See audio_auto.h for the rules; nothing here touches Windows audio.
 #include "audio_auto.h"
 #include "audio_router.h"
+#include "config.h"  // kMaxAudioTracks
 
 #include <algorithm>
 #include <cctype>
@@ -176,7 +177,7 @@ bool auto_bus_track(const std::string& source, int& track) {
     if (c < '0' || c > '9') return false;
   }
   const int value = std::stoi(tail);
-  if (value < 3 || value > 6) return false;
+  if (value < 3 || value > kMaxAudioTracks) return false;
   track = value;
   return true;
 }
@@ -478,16 +479,33 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
         }
       }
     }
+    // Linux: several apps can be kept apart. Each takes a track by its preference key's place in the list (track 5,
+    // then 7 and up), so it keeps it while other apps open and close, and the engine knows how many tracks to build.
+    const bool many_own = !inputs.extra_own_tracks.empty();
+    std::map<std::string, int> own_tracks;
+    if (many_own) {
+      std::vector<int> slots;
+      if (inputs.group_app_track) slots.push_back(5);
+      slots.insert(slots.end(), inputs.extra_own_tracks.begin(), inputs.extra_own_tracks.end());
+      size_t next = 0;
+      for (const auto& [key, pref] : inputs.prefs) {
+        if (pref.excluded || pref.place != "own" || next >= slots.size()) continue;
+        own_tracks[key] = slots[next++];
+      }
+    }
+    const auto kept_apart = [&](const Group& group) {
+      return !group.device_recorded && &group != game_lane && own_tracks.count(group.key) != 0;
+    };
     const Group* own_lane = nullptr;
     for (const Group& group : groups) {
-      if (!inputs.group_app_track) break;
+      if (many_own || !inputs.group_app_track) break;
       if (group.device_recorded) continue;
       if (&group == game_lane || group.pref.place != "own") continue;
       if (own_lane == nullptr || group.key < own_lane->key) own_lane = &group;
     }
     const AutoAudioPref* closed_own = nullptr;
     std::string closed_own_key;
-    if (inputs.group_app_track && own_lane == nullptr) {
+    if (!many_own && inputs.group_app_track && own_lane == nullptr) {
       for (const auto& [key, pref] : inputs.prefs) {
         if (pref.excluded || pref.place != "own") continue;
         bool has_group = false;
@@ -533,10 +551,10 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
     desktop.volume = auto_volume(inputs.other_volume);
     desktop.muted = inputs.other_muted;
     for (const Group& group : groups) {
-      if (!group.device_recorded && (&group == game_lane || &group == own_lane)) continue;
+      if (!group.device_recorded && (&group == game_lane || &group == own_lane || kept_apart(group))) continue;
       AutoAudioApp app = make_lane_app(group, auto_volume(group.pref.volume), group.pref.muted);
-      if (!group.device_recorded && group.pref.place == "own" && inputs.group_app_track)
-        app.note = "Only one app can have its own track";
+      if (!group.device_recorded && group.pref.place == "own" && (many_own || inputs.group_app_track))
+        app.note = many_own ? "No track is left for this app" : "Only one app can have its own track";
       desktop.apps.push_back(std::move(app));
     }
     if (sounds_visible && !sounds_excluded) {
@@ -547,7 +565,8 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
     std::set<std::string> group_keys;
     for (const Group& group : groups) group_keys.insert(group.key);
     for (const auto& [key, pref] : inputs.prefs) {
-      if (pref.excluded || (pref.place == "own" ? inputs.group_app_track : !pref.pinned)) continue;
+      const bool apart = many_own ? own_tracks.count(key) != 0 : inputs.group_app_track;
+      if (pref.excluded || (pref.place == "own" ? apart : !pref.pinned)) continue;
       if (group_keys.count(key) != 0) continue;
       AutoAudioApp app;
       app.key = key;
@@ -595,21 +614,18 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
       lane.apps.push_back(make_lane_app(group, lane.volume, lane.muted));
       plan.lanes.push_back(std::move(lane));
     };
-    if (game_lane != nullptr) add_group_lane(*game_lane, 4);
-    if (own_lane != nullptr) {
-      add_group_lane(*own_lane, 5);
-    } else if (closed_own != nullptr) {
+    // A track kept for an app that is not running: it carries nothing, and the page still shows the app there.
+    const auto add_closed_lane = [&plan](const std::string& key, const AutoAudioPref& pref, int track) {
       AutoAudioLane lane;
-      lane.track = 5;
-      lane.exe = closed_own_key == kWindowsSoundsKey ? std::string() : closed_own_key;
-      lane.name = closed_own_key == kWindowsSoundsKey ? std::string("Windows sounds")
-                                                       : auto_display_name(closed_own_key);
+      lane.track = track;
+      lane.exe = key == kWindowsSoundsKey ? std::string() : key;
+      lane.name = key == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(key);
       lane.state = "closed";
-      lane.volume = auto_volume(closed_own->volume);
-      lane.muted = closed_own->muted;
+      lane.volume = auto_volume(pref.volume);
+      lane.muted = pref.muted;
       lane.other = false;
       AutoAudioApp app;
-      app.key = closed_own_key;
+      app.key = key;
       app.exe = lane.exe;
       app.name = lane.name;
       app.state = "closed";
@@ -617,6 +633,17 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
       app.muted = lane.muted;
       lane.apps.push_back(std::move(app));
       plan.lanes.push_back(std::move(lane));
+    };
+    if (game_lane != nullptr) add_group_lane(*game_lane, 4);
+    if (own_lane != nullptr) {
+      add_group_lane(*own_lane, 5);
+    } else if (closed_own != nullptr) {
+      add_closed_lane(closed_own_key, *closed_own, 5);
+    }
+    for (const auto& [key, track] : own_tracks) {
+      const auto group = std::find_if(groups.begin(), groups.end(), [&key = key](const Group& g) { return g.key == key; });
+      if (group == groups.end()) add_closed_lane(key, inputs.prefs.at(key), track);
+      else if (kept_apart(*group)) add_group_lane(*group, track);
     }
     return plan;
   }
@@ -729,7 +756,7 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
 void AutoJournal::observe(const AutoAudioPlan& plan, uint64_t now_ms) {
   std::map<int, std::string> next;
   for (const AutoAudioLane& lane : plan.lanes) {
-    if (lane.track < 3 || lane.track > 6) continue;
+    if (lane.track < 3 || lane.track > kMaxAudioTracks) continue;
     // A track kept for an app that is not running carries no sound: a clip must not name it.
     if (!lane.other && lane.state == "closed") continue;
     std::string name = lane.name;

@@ -2,12 +2,16 @@
 // (hotkeys.h) and the tray icon (tray.h).
 #include "../../engine/platform_window.h"
 
+#include <dirent.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <signal.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 
 #include "../../shared/fs.h"
@@ -19,6 +23,7 @@
 #include "hyprland_keys.h"
 #include "idle_watch.h"
 #include "kwin_windows.h"
+#include "platform_math.h"
 #include "tray.h"
 
 namespace bx {
@@ -33,6 +38,11 @@ struct Listener {
 Listener g_listener;  // one PlatformWindow in a process
 std::unique_ptr<GlobalKeys> g_keys;
 std::unique_ptr<TrayIcon> g_tray;
+SessionLock g_lock;  // window thread
+
+void tell_lock() {
+  if (g_lock.changed() && g_listener.on_command) g_listener.on_command(session_lock_command(g_lock.locked ? kWtsSessionLock : kWtsSessionUnlock));
+}
 
 // The session is ending, or somebody asked the engine to stop: accepted saves are written first (kMenuQuitNow).
 gboolean on_end(gpointer) {
@@ -50,8 +60,10 @@ void on_sleep(GDBusConnection*, const gchar*, const gchar*, const gchar*, const 
 void on_session_changed(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*, GVariant* parameters, gpointer) {
   GVariant* changed = g_variant_get_child_value(parameters, 1);
   gboolean locked = FALSE;
-  if (g_variant_lookup(changed, "LockedHint", "b", &locked) && g_listener.on_command)
-    g_listener.on_command(session_lock_command(locked ? kWtsSessionLock : kWtsSessionUnlock));
+  if (g_variant_lookup(changed, "LockedHint", "b", &locked)) {
+    g_lock.hint = locked;
+    tell_lock();
+  }
   g_variant_unref(changed);
 }
 
@@ -170,19 +182,65 @@ namespace {
 // Hyprland's lock screens tell nobody but Hyprland, so it is asked, once with every tick (a second or so).
 void ask_hyprland_for_lock() {
   static const std::string folder = hyprland_folder();
-  static bool locked = false;
   std::string answer;
   if (folder.empty() || !hyprland_request(folder, "locked", 200, answer)) return;
-  const bool now = answer == "true";
-  if ((!now && answer != "false") || now == locked) return;
-  locked = now;
-  if (g_listener.on_command) g_listener.on_command(session_lock_command(locked ? kWtsSessionLock : kWtsSessionUnlock));
+  if (answer != "true" && answer != "false") return;
+  g_lock.screen = answer == "true";
+  tell_lock();
+}
+
+// Whether a lock screen of this user's runs. The name is read first: it is all that most processes are asked.
+bool locker_runs() {
+  DIR* all = opendir("/proc");
+  if (!all) return false;
+  bool found = false;
+  while (const dirent* one = found ? nullptr : readdir(all)) {
+    if (one->d_name[0] < '1' || one->d_name[0] > '9') continue;
+    const std::string folder = std::string("/proc/") + one->d_name;
+    std::string line;
+    std::ifstream name(folder + "/comm");
+    if (!std::getline(name, line) || !is_screen_locker(line)) continue;
+    // The real user: a lock screen installed setuid has another effective one. One that ended but was not collected locks nothing.
+    std::ifstream status(folder + "/status");
+    bool ended = false;
+    while (std::getline(status, line)) {
+      if (line.rfind("State:", 0) == 0) ended = line.find('Z') != std::string::npos;
+      if (line.rfind("Uid:", 0) != 0) continue;
+      found = !ended && std::strtoul(line.c_str() + 4, nullptr, 10) == getuid();
+      break;
+    }
+  }
+  closedir(all);
+  return found;
+}
+
+// Sway's and other standalone Wayland lock screens need not tell logind: they are looked for, once a second.
+// Hyprland is asked directly, GNOME and KDE report through logind, and Game Mode has no lock screen.
+bool desktop_reports_lock_to_logind() {
+  char desktop[128] = {0};
+  if (read_env("XDG_CURRENT_DESKTOP", desktop, sizeof(desktop)) <= 0) return false;
+  std::string upper(desktop);
+  for (char& c : upper) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+  }
+  return upper.find("GNOME") != std::string::npos || upper.find("KDE") != std::string::npos;
+}
+
+void look_for_locker() {
+  static const bool watched = hyprland_folder().empty() && std::strcmp(graphics_display_kind(), "wayland") == 0 &&
+                              !gamescope_session() && !desktop_reports_lock_to_logind();
+  static uint32_t looked_at = 0;
+  if (!watched || (looked_at && tick_ms() - looked_at < 1000)) return;
+  looked_at = tick_ms() | 1;
+  g_lock.screen = locker_runs();
+  tell_lock();
 }
 
 }  // namespace
 
 void PlatformWindow::retry_pending() {
   ask_hyprland_for_lock();
+  look_for_locker();
   // The keys the desktop kept for BuffrX went with it.
   static int returns = 0;
   static uint32_t returned_at = 0;
