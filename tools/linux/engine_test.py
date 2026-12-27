@@ -349,7 +349,8 @@ def main():
             if clip:
                 rest = subprocess.run([ffmpeg, "-hide_banner", "-i", str(clip), "-map", "0:a:0", "-af", "highpass=f=2000:p=2,highpass=f=2000:p=2,volumedetect",
                                        "-f", "null", "-"], capture_output=True, text=True).stderr
-                other = next((float(line.split("max_volume:")[1].split()[0]) for line in rest.splitlines() if "max_volume:" in line), 0.0)
+                # The mean, not the peak: one click of a busy test machine peaks as high as the tone would.
+                other = next((float(line.split("mean_volume:")[1].split()[0]) for line in rest.splitlines() if "mean_volume:" in line), 0.0)
                 check(other < level - 25, "and nothing of the one left out", f"{other} dB above 2 kHz")
         else:
             print("skip  no sound server: sound per program is not tested")

@@ -38,6 +38,10 @@ class X11Keys final : public GlobalKeys {
     // One that is registered already comes back when a key another app had is tried again: it is not let go for that.
     if (std::none_of(bindings.begin(), bindings.end(), [](const HotkeyBinding& b) { return b.registered; })) let_go();
     std::vector<HotkeyBinding> settled = bindings;
+    // After a pause the list still calls the keys registered, but none is held any more.
+    if (std::exchange(released_, false)) {
+      for (HotkeyBinding& binding : settled) binding.registered = false;
+    }
     const bool alive = !xcb_connection_has_error(connection_);
     if (alive) read_keys();
     for (HotkeyBinding& binding : settled) {
@@ -64,6 +68,7 @@ class X11Keys final : public GlobalKeys {
   void let_go() override {
     for (const Held& held : held_) release(held.code, held.modifiers);
     held_.clear();
+    released_ = true;
     xcb_flush(connection_);
   }
 
@@ -163,6 +168,7 @@ class X11Keys final : public GlobalKeys {
   guint watch_ = 0;
   std::map<uint32_t, uint8_t> codes_;
   std::vector<Held> held_;
+  bool released_ = false;  // everything in held_ was let go of
 };
 
 // ---------------------------------------------------------------- the GlobalShortcuts portal
@@ -263,6 +269,8 @@ class PortalKeys final : public GlobalKeys {
     self.asking_ = false;
     self.session_ = answer->session;
     self.settled_(answer->bindings);
+    // Refused, or the dialog was closed: the next time the hotkeys are looked at, the desktop is asked again.
+    if (std::none_of(answer->bindings.begin(), answer->bindings.end(), [](const HotkeyBinding& b) { return b.registered; })) self.asked_.clear();
     if (self.hyprland_ && self.held_) self.hyprland_->hold(answer->bindings);
     if (!self.next_.empty()) {
       const std::vector<HotkeyBinding> next = std::exchange(self.next_, {});

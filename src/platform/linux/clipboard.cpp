@@ -1,7 +1,9 @@
 // The clipboard. A program without a window has two ways to it on Linux: the data-control protocol that KDE, Hyprland, Sway and the
 // like give clipboard managers, and an X11 selection, which is X11's own way and reaches GNOME's Wayland clipboard through XWayland.
 // Whoever pastes asks the owner for the bytes, so they are kept here until somebody else copies.
+#include <fcntl.h>
 #include <glib-unix.h>
+#include <poll.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xcb/xcb.h>
@@ -56,13 +58,19 @@ struct Control {
   }
 };
 
-// What a paste reads. On its own thread: the reader may be slow, or stop.
+// What a paste reads. On its own thread: the reader may be slow. One that stops reading is given up on after half a minute.
 void write_to(int descriptor, Offer offer, std::string type) {
   std::thread([descriptor, offer = std::move(offer), type = std::move(type)] {
+    fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK);
     if (const std::string* bytes = offer->find(type)) {
       for (size_t at = 0; at < bytes->size();) {
         const ssize_t wrote = write(descriptor, bytes->data() + at, bytes->size() - at);
         if (wrote < 0 && errno == EINTR) continue;
+        if (wrote < 0 && errno == EAGAIN) {
+          pollfd room{descriptor, POLLOUT, 0};
+          if (poll(&room, 1, 30000) > 0) continue;
+          break;
+        }
         if (wrote <= 0) break;
         at += static_cast<size_t>(wrote);
       }

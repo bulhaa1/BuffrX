@@ -363,12 +363,14 @@ int run_update_apply_helper(const std::string& data_root, const std::string& par
             }
             sleep_ms(50);
           }
-          // One that still runs after all that time is held up (by a question of the desktop's, say), not broken.
+          // One that still runs after all that time is held up (by a question of the desktop's, say), not broken. The old
+          // file stays beside it then: nothing has proved yet that the new one works. The next update clears it away.
+          const bool proven = healthy;
           if (error.empty()) healthy = true;
           if (!healthy) {
             restore_backup(target, backup);
           } else {
-            ::unlink(backup.c_str());
+            if (proven) ::unlink(backup.c_str());
             sync_folder(folder);
             helper_log(data_root, "update helper: BuffrX %s started", pending.version.c_str());
             update_cleanup_applied(data_root, pending.version);

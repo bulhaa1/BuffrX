@@ -148,9 +148,13 @@ int main(int argc, char** argv) {
       PipeClient client;
       std::string reply, problem;
       Json answer;
-      if (client.connect(pipe_name(), 3000) && client.send(request.dump()) && client.receive(reply) && Json::parse(reply, answer, problem) &&
-          answer["ok"].as_bool(false)) return 0;
-      std::fprintf(stderr, "BuffrX is not running\n");
+      // What the action sets off is told to every client, and can arrive before this one's own answer.
+      bool answered = client.connect(pipe_name(), 3000) && client.send(request.dump());
+      for (int heard = 0; answered && heard < 100 && answer["id"].as_int(0) != 1; ++heard)
+        answered = client.receive(reply) && Json::parse(reply, answer, problem);
+      if (answered && answer["ok"].as_bool(false)) return 0;
+      const std::string refused = answered ? answer["error"].as_string() : std::string();
+      std::fprintf(stderr, "%s\n", refused.empty() ? "BuffrX is not running" : refused.c_str());
       return 1;
     }
   }
@@ -1024,7 +1028,9 @@ int main(int argc, char** argv) {
   std::atomic<bool> clean_restart_quit{false};
   std::atomic<bool> quit_asked{false};  // "buffrx --quit": the window thread quits, because it may ask first
   protocol.editor_router = [&](const std::vector<std::string>& files, bool preview) {
-    std::scoped_lock lock(roles_mutex, editor_mutex);
+    std::unique_lock roles_lock(roles_mutex, std::defer_lock);
+    std::unique_lock editor_lock(editor_mutex, std::defer_lock);
+    std::lock(roles_lock, editor_lock);
     if (protocol.restarting()) return true;
     if (!server.running()) return false;
     const bool editor_connected = std::any_of(client_roles.begin(), client_roles.end(),
@@ -1042,6 +1048,10 @@ int main(int argc, char** argv) {
       }
       return false;
     }
+    // Not under the locks: a client that does not read is dropped by the send, and the server says so to a handler that takes
+    // roles_mutex on this same thread.
+    editor_lock.unlock();
+    roles_lock.unlock();
     let_others_take_focus();
     Json list = Json::array();
     for (const std::string& file : files) list.push(Json(file));

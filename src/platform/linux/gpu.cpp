@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <map>
 #include <mutex>
 #include <fstream>
 #include <sstream>
@@ -67,6 +68,32 @@ uint64_t largest_window(const std::string& device) {
   return largest;
 }
 
+// NVIDIA keeps a card's memory size out of /sys, and the window above is 256 MB on a machine without Resizable BAR, whatever
+// the card has. Its management library knows. Asked once for each card: the size does not change, and asking wakes the card.
+uint64_t nvidia_memory(const std::string& slot) {
+  static std::mutex mutex;
+  static std::map<std::string, uint64_t> known;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto found = known.find(slot); found != known.end()) return found->second;
+  uint64_t& total = known[slot];
+  void* library = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+  if (!library) return total;
+  struct Memory {
+    unsigned long long total, free, used;
+  } memory{};
+  void* card = nullptr;
+  const auto begin = reinterpret_cast<int (*)()>(dlsym(library, "nvmlInit_v2"));
+  const auto end = reinterpret_cast<int (*)()>(dlsym(library, "nvmlShutdown"));
+  const auto find = reinterpret_cast<int (*)(const char*, void**)>(dlsym(library, "nvmlDeviceGetHandleByPciBusId_v2"));
+  const auto ask = reinterpret_cast<int (*)(void*, Memory*)>(dlsym(library, "nvmlDeviceGetMemoryInfo"));
+  if (begin && end && find && ask && begin() == 0) {
+    if (find(slot.c_str(), &card) == 0 && ask(card, &memory) == 0) total = memory.total;
+    end();
+  }
+  dlclose(library);
+  return total;
+}
+
 // Where the card sits on the PCI bus stands in for the LUID Windows gives it.
 GpuLuid pci_luid(const std::string& uevent) {
   unsigned domain = 0, bus = 0, slot = 0, function = 0;
@@ -125,6 +152,7 @@ std::vector<GpuAdapterInfo> gpu_adapters() {
     if (driver == "nvidia") {
       info.name = key_value("/proc/driver/nvidia/gpus/" + key_value(device + "/uevent", "PCI_SLOT_NAME=") + "/information", "Model:");
       info.driver = read_line("/sys/module/nvidia/version");
+      info.dedicated_bytes = nvidia_memory(key_value(device + "/uevent", "PCI_SLOT_NAME="));
     }
     if (info.driver.empty()) {
       std::lock_guard<std::mutex> lock(g_opengl_mutex);
@@ -133,7 +161,7 @@ std::vector<GpuAdapterInfo> gpu_adapters() {
     if (info.name.empty()) info.name = pci_name(info.vendor_id, info.device_id);
     const std::string memory = read_line(device + "/mem_info_vram_total");  // amdgpu
     if (!memory.empty()) info.dedicated_bytes = std::strtoull(memory.c_str(), nullptr, 10);
-    else if (info.vendor_id != 0x8086 || (info.luid.low >> 8) != 0) info.dedicated_bytes = largest_window(device);  // an Intel card on bus 0 is in the processor
+    else if (info.dedicated_bytes == 0 && (info.vendor_id != 0x8086 || (info.luid.low >> 8) != 0)) info.dedicated_bytes = largest_window(device);  // an Intel card on bus 0 is in the processor
     for (const fs::Entry& output : entries) {
       const std::string prefix = entry.name + "-";
       if (output.name.compare(0, prefix.size(), prefix) != 0) continue;

@@ -68,7 +68,7 @@ else()
     src/platform/linux/wayland_windows.cpp src/platform/linux/game_layer.cpp)
   set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image hook_files machine_facts media_card pad_reader play_sound
     process_audio_worker program_icon rec_mark sleep_patch toast
-    clipboard desktop desktop_bus graphics_display hotkeys hyprland_keys idle_watch picked_screens platform_window pulse pulse_streams tray ui_host
+    clipboard desktop desktop_bus graphics_display hotkeys hyprland_keys idle_watch kwin_windows picked_screens platform_window pulse pulse_streams tray ui_host
     clip_player)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")

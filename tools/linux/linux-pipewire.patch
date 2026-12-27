@@ -1,7 +1,115 @@
+diff --git a/plugins/linux-pipewire/pipewire.c b/plugins/linux-pipewire/pipewire.c
+--- a/plugins/linux-pipewire/pipewire.c
++++ b/plugins/linux-pipewire/pipewire.c
+@@ -126,6 +126,7 @@
+ 
+ 	struct obs_video_info video_info;
+ 	bool negotiated;
++	bool ended;
+ 
+ 	DARRAY(struct format_info) format_info;
+ 
+@@ -1071,6 +1072,11 @@
+ 
+ 	blog(LOG_INFO, "[pipewire] Stream %p state: \"%s\" (error: %s)", obs_pw_stream->stream,
+ 	     pw_stream_state_as_string(state), error ? error : "none");
++
++	if (state == PW_STREAM_STATE_ERROR ||
++	    (state == PW_STREAM_STATE_UNCONNECTED &&
++	     (old == PW_STREAM_STATE_PAUSED || old == PW_STREAM_STATE_STREAMING)))
++		obs_pw_stream->ended = true;
+ }
+ 
+ static const struct pw_stream_events stream_events = {
+@@ -1113,7 +1119,7 @@
+ 
+ /* obs_source_info methods */
+ 
+-obs_pipewire *obs_pipewire_connect_fd(int pipewire_fd, const struct pw_registry_events *registry_events,
++static obs_pipewire *connect_pipewire(int pipewire_fd, const struct pw_registry_events *registry_events,
+ 				      void *user_data)
+ {
+ 	obs_pipewire *obs_pw;
+@@ -1125,6 +1131,8 @@
+ 
+ 	if (pw_thread_loop_start(obs_pw->thread_loop) < 0) {
+ 		blog(LOG_WARNING, "Error starting threaded mainloop");
++		g_clear_pointer(&obs_pw->context, pw_context_destroy);
++		g_clear_pointer(&obs_pw->thread_loop, pw_thread_loop_destroy);
+ 		bfree(obs_pw);
+ 		return NULL;
+ 	}
+@@ -1132,10 +1140,16 @@
+ 	pw_thread_loop_lock(obs_pw->thread_loop);
+ 
+ 	/* Core */
+-	obs_pw->core = pw_context_connect_fd(obs_pw->context, fcntl(obs_pw->pipewire_fd, F_DUPFD_CLOEXEC, 5), NULL, 0);
++	if (pipewire_fd >= 0)
++		obs_pw->core = pw_context_connect_fd(obs_pw->context, fcntl(pipewire_fd, F_DUPFD_CLOEXEC, 5), NULL, 0);
++	else
++		obs_pw->core = pw_context_connect(obs_pw->context, NULL, 0);
+ 	if (!obs_pw->core) {
+ 		blog(LOG_WARNING, "Error creating PipeWire core: %m");
+ 		pw_thread_loop_unlock(obs_pw->thread_loop);
++		pw_thread_loop_stop(obs_pw->thread_loop);
++		g_clear_pointer(&obs_pw->context, pw_context_destroy);
++		g_clear_pointer(&obs_pw->thread_loop, pw_thread_loop_destroy);
+ 		bfree(obs_pw);
+ 		return NULL;
+ 	}
+@@ -1160,6 +1174,17 @@
+ 	return obs_pw;
+ }
+ 
++obs_pipewire *obs_pipewire_connect_fd(int pipewire_fd, const struct pw_registry_events *registry_events,
++				      void *user_data)
++{
++	return connect_pipewire(pipewire_fd, registry_events, user_data);
++}
++
++obs_pipewire *obs_pipewire_connect(const struct pw_registry_events *registry_events, void *user_data)
++{
++	return connect_pipewire(-1, registry_events, user_data);
++}
++
+ struct pw_registry *obs_pipewire_get_registry(obs_pipewire *obs_pw)
+ {
+ 	return obs_pw->registry;
+@@ -1271,6 +1296,11 @@
+ 	}
+ }
+ 
++bool obs_pipewire_stream_ended(obs_pipewire_stream *obs_pw_stream)
++{
++	return obs_pw_stream && obs_pw_stream->ended;
++}
++
+ uint32_t obs_pipewire_stream_get_width(obs_pipewire_stream *obs_pw_stream)
+ {
+ 	bool has_crop;
+diff --git a/plugins/linux-pipewire/pipewire.h b/plugins/linux-pipewire/pipewire.h
+--- a/plugins/linux-pipewire/pipewire.h
++++ b/plugins/linux-pipewire/pipewire.h
+@@ -43,6 +43,7 @@
+ 
+ obs_pipewire *obs_pipewire_connect_fd(int pipewire_fd, const struct pw_registry_events *registry_events,
+ 				      void *user_data);
++obs_pipewire *obs_pipewire_connect(const struct pw_registry_events *registry_events, void *user_data);
+ struct pw_registry *obs_pipewire_get_registry(obs_pipewire *obs_pw);
+ void obs_pipewire_roundtrip(obs_pipewire *obs_pw);
+ void obs_pipewire_destroy(obs_pipewire *obs_pw);
+@@ -52,6 +53,7 @@
+ 
+ void obs_pipewire_stream_show(obs_pipewire_stream *obs_pw_stream);
+ void obs_pipewire_stream_hide(obs_pipewire_stream *obs_pw_stream);
++bool obs_pipewire_stream_ended(obs_pipewire_stream *obs_pw_stream);
+ uint32_t obs_pipewire_stream_get_width(obs_pipewire_stream *obs_pw_stream);
+ uint32_t obs_pipewire_stream_get_height(obs_pipewire_stream *obs_pw_stream);
+ void obs_pipewire_stream_video_render(obs_pipewire_stream *obs_pw_stream, gs_effect_t *effect);
 diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire/screencast-portal.c
 --- a/plugins/linux-pipewire/screencast-portal.c
 +++ b/plugins/linux-pipewire/screencast-portal.c
-@@ -41,8 +41,93 @@
+@@ -41,13 +41,99 @@
  	OBS_PORTAL_CAPTURE_TYPE_UNIFIED = PORTAL_CAPTURE_TYPE_MONITOR | PORTAL_CAPTURE_TYPE_WINDOW,
  };
  
@@ -95,8 +203,19 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  
  	GCancellable *cancellable;
  
-@@ -57,7 +142,67 @@
+ 	char *session_handle;
+ 	char *restore_token;
++	char *node_name;
  
+ 	obs_source_t *source;
+ 	obs_data_t *settings;
+@@ -55,10 +141,190 @@
+ 	uint32_t pipewire_node;
+ 	bool cursor_visible;
+ 
++	GMutex node_mutex;
++	bool node_stopping;
++
  	obs_pipewire *obs_pw;
  	obs_pipewire_stream *obs_pw_stream;
 +
@@ -107,7 +226,7 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +	bool layout_ready;
 +	uint32_t layout_width;
 +	uint32_t layout_height;
- };
++};
 +
 +static void clear_all_screens(struct screencast_portal_capture *capture)
 +{
@@ -128,6 +247,123 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +{
 +	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
 +	clear_all_screens(capture);
++}
++
++/* A named PipeWire node, such as gamescope's picture in Steam Deck's Game Mode: no portal is involved. */
++
++static bool node_capture(const struct screencast_portal_capture *capture)
++{
++	return capture->node_name && *capture->node_name;
++}
++
++static obs_pipewire_stream *node_stream(struct screencast_portal_capture *capture)
++{
++	return (obs_pipewire_stream *)g_atomic_pointer_get((gpointer *)&capture->obs_pw_stream);
++}
++
++static void set_node_stream(struct screencast_portal_capture *capture, obs_pipewire_stream *stream)
++{
++	g_atomic_pointer_set((gpointer *)&capture->obs_pw_stream, stream);
++}
++
++static obs_pipewire_stream *connect_node_stream(struct screencast_portal_capture *capture, uint32_t node)
++{
++	struct obs_pipewire_connect_stream_info connect_info = {
++		.stream_name = "OBS Studio",
++		.stream_properties = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
++						       PW_KEY_MEDIA_ROLE, "Screen", NULL),
++		.screencast =
++			{
++				.cursor_visible = capture->cursor_visible,
++			},
++	};
++
++	return obs_pipewire_connect_stream(capture->obs_pw, capture->source, (int)node, &connect_info);
++}
++
++static void on_node_global(void *data, uint32_t id, uint32_t permissions, const char *type, uint32_t version,
++			   const struct spa_dict *props)
++{
++	struct screencast_portal_capture *capture = data;
++	const char *name;
++
++	UNUSED_PARAMETER(permissions);
++	UNUSED_PARAMETER(version);
++
++	if (!type || strcmp(type, PW_TYPE_INTERFACE_Node) != 0)
++		return;
++	name = props ? spa_dict_lookup(props, PW_KEY_NODE_NAME) : NULL;
++	if (!name || strcmp(name, capture->node_name) != 0)
++		return;
++
++	g_mutex_lock(&capture->node_mutex);
++	if (!capture->node_stopping && !(capture->pipewire_node == id && node_stream(capture))) {
++		obs_pipewire_stream *old = node_stream(capture);
++		obs_pipewire_stream *stream;
++
++		capture->pipewire_node = id;
++		stream = connect_node_stream(capture, id);
++		if (stream) {
++			set_node_stream(capture, stream);
++			if (old && old != stream)
++				obs_pipewire_stream_hide(old);
++			blog(LOG_INFO, "[pipewire] Connected to node \"%s\" (id %u)", capture->node_name, id);
++		} else {
++			capture->pipewire_node = 0;
++			blog(LOG_WARNING, "[pipewire] Could not connect to node \"%s\" (id %u)", capture->node_name,
++			     id);
++		}
++	}
++	g_mutex_unlock(&capture->node_mutex);
++}
++
++static void on_node_global_remove(void *data, uint32_t id)
++{
++	struct screencast_portal_capture *capture = data;
++
++	g_mutex_lock(&capture->node_mutex);
++	if (capture->pipewire_node == id) {
++		obs_pipewire_stream *old = node_stream(capture);
++
++		capture->pipewire_node = 0;
++		set_node_stream(capture, NULL);
++		if (old)
++			obs_pipewire_stream_hide(old);
++		blog(LOG_INFO, "[pipewire] Node \"%s\" went away; waiting for it to come back", capture->node_name);
++	}
++	g_mutex_unlock(&capture->node_mutex);
++}
++
++static const struct pw_registry_events node_registry_events = {
++	PW_VERSION_REGISTRY_EVENTS,
++	.global = on_node_global,
++	.global_remove = on_node_global_remove,
+ };
+ 
++static void init_node_capture(struct screencast_portal_capture *capture)
++{
++	/* The first node can be announced before the connection is stored: its callback waits for this lock. */
++	g_mutex_lock(&capture->node_mutex);
++	capture->obs_pw = obs_pipewire_connect(&node_registry_events, capture);
++	g_mutex_unlock(&capture->node_mutex);
++	if (!capture->obs_pw) {
++		blog(LOG_WARNING, "[pipewire] Could not connect to PipeWire for node \"%s\"", capture->node_name);
++		return;
++	}
++	blog(LOG_INFO, "[pipewire] Waiting for PipeWire node \"%s\"", capture->node_name);
++}
++
++static void close_node_capture(struct screencast_portal_capture *capture)
++{
++	/* Wait for any registry callback in flight; ones that arrive later see node_stopping and leave. */
++	g_mutex_lock(&capture->node_mutex);
++	capture->node_stopping = true;
++	g_mutex_unlock(&capture->node_mutex);
++
++	set_node_stream(capture, NULL);
++	capture->pipewire_node = 0;
++	obs_pipewire_destroy(capture->obs_pw);
++	capture->obs_pw = NULL;
 +}
 +
 +static bool update_all_screens_layout(struct screencast_portal_capture *capture)
@@ -160,10 +396,11 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +	capture->layout_ready = true;
 +	return true;
 +}
- 
++
  /* ------------------------------------------------- */
  
-@@ -183,18 +328,36 @@
+ static GDBusProxy *screencast_proxy = NULL;
+@@ -183,18 +449,36 @@
  	if (!capture->obs_pw)
  		return;
  
@@ -176,9 +413,6 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 -				.cursor_visible = capture->cursor_visible,
 -			},
 -	};
--
--	capture->obs_pw_stream =
--		obs_pipewire_connect_stream(capture->obs_pw, capture->source, capture->pipewire_node, &connect_info);
 +	if (capture->all_screens) {
 +		for (size_t i = 0; i < capture->screen_count; i++) {
 +			connect_info = (struct obs_pipewire_connect_stream_info){
@@ -205,14 +439,16 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +					.cursor_visible = capture->cursor_visible,
 +				},
 +		};
-+
+ 
+-	capture->obs_pw_stream =
+-		obs_pipewire_connect_stream(capture->obs_pw, capture->source, capture->pipewire_node, &connect_info);
 +		capture->obs_pw_stream =
 +			obs_pipewire_connect_stream(capture->obs_pw, capture->source, capture->pipewire_node, &connect_info);
 +	}
  }
  
  static void open_pipewire_remote(struct screencast_portal_capture *capture)
-@@ -229,28 +392,70 @@
+@@ -229,28 +513,70 @@
  	}
  
  	streams = g_variant_lookup_value(result, "streams", G_VARIANT_TYPE_ARRAY);
@@ -236,17 +472,12 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 -		for (size_t i = 0; i < n_streams - 1; i++) {
 -			g_autoptr(GVariant) throwaway_properties = NULL;
 -			uint32_t throwaway_pipewire_node;
--
--			g_variant_iter_loop(&iter, "(u@a{sv})", &throwaway_pipewire_node, &throwaway_properties);
 +	if (capture->all_screens) {
 +		clear_all_screens(capture);
 +		if (n_streams == 0) {
 +			blog(LOG_WARNING, "[pipewire] Received no streams for all screens");
 +			return;
- 		}
--	}
--
--	g_variant_iter_loop(&iter, "(u@a{sv})", &capture->pipewire_node, &stream_properties);
++		}
 +		capture->screen_count = n_streams;
 +		capture->screen_layouts = g_new0(struct screen_layout, n_streams);
 +		capture->screen_streams = g_new0(obs_pipewire_stream *, n_streams);
@@ -290,17 +521,20 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +			for (size_t i = 0; i < n_streams - 1; i++) {
 +				g_autoptr(GVariant) throwaway_properties = NULL;
 +				uint32_t throwaway_pipewire_node;
-+
+ 
+-			g_variant_iter_loop(&iter, "(u@a{sv})", &throwaway_pipewire_node, &throwaway_properties);
 +				g_variant_iter_loop(&iter, "(u@a{sv})", &throwaway_pipewire_node, &throwaway_properties);
 +			}
-+		}
-+
+ 		}
+-	}
+ 
+-	g_variant_iter_loop(&iter, "(u@a{sv})", &capture->pipewire_node, &stream_properties);
 +		g_variant_iter_loop(&iter, "(u@a{sv})", &capture->pipewire_node, &stream_properties);
 +	}
  
  	if (get_screencast_version() >= 4) {
  		g_autoptr(GVariant) restore_token = NULL;
-@@ -354,8 +559,9 @@
+@@ -354,8 +680,9 @@
  	portal_signal_subscribe(request_path, capture->cancellable, on_select_source_response_received_cb, capture);
  
  	g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
@@ -312,57 +546,155 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	g_variant_builder_add(&builder, "{sv}", "handle_token", g_variant_new_string(request_token));
  
  	available_cursor_modes = get_available_cursor_modes();
-@@ -478,7 +684,7 @@
+@@ -477,8 +804,17 @@
+ 
  	struct screencast_portal_capture *capture = data;
  
++	if (node_capture(capture)) {
++		close_node_capture(capture);
++		g_mutex_lock(&capture->node_mutex);
++		capture->node_stopping = false;
++		g_mutex_unlock(&capture->node_mutex);
++		init_node_capture(capture);
++		return false;
++	}
++
  	g_clear_pointer(&capture->restore_token, bfree);
 -	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
 +	clear_streams(capture);
  	g_clear_pointer(&capture->obs_pw, obs_pipewire_destroy);
  
  	if (capture->session_handle) {
-@@ -515,6 +721,7 @@
+@@ -509,48 +845,41 @@
+ 	return obs_module_text("PipeWireWindowCapture");
+ }
+ 
+-static void *screencast_portal_desktop_capture_create(obs_data_t *settings, obs_source_t *source)
++static struct screencast_portal_capture *create_capture(obs_data_t *settings, obs_source_t *source,
++							enum obs_portal_capture_type type)
+ {
+ 	struct screencast_portal_capture *capture;
  
  	capture = bzalloc(sizeof(struct screencast_portal_capture));
- 	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_MONITOR;
+-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_MONITOR;
++	capture->capture_type = type;
 +	capture->all_screens = obs_data_get_bool(settings, "AllScreens");
  	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
  	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
++	capture->node_name = bstrdup(obs_data_get_string(settings, "NodeName"));
  	capture->source = source;
-@@ -529,6 +736,7 @@
++	g_mutex_init(&capture->node_mutex);
  
- 	capture = bzalloc(sizeof(struct screencast_portal_capture));
- 	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_WINDOW;
-+	capture->all_screens = obs_data_get_bool(settings, "AllScreens");
- 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
- 	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
- 	capture->source = source;
-@@ -544,6 +752,7 @@
+-	init_screencast_capture(capture);
++	if (node_capture(capture))
++		init_node_capture(capture);
++	else
++		init_screencast_capture(capture);
  
- 	capture = bzalloc(sizeof(struct screencast_portal_capture));
- 	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_UNIFIED;
-+	capture->all_screens = obs_data_get_bool(settings, "AllScreens");
- 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
- 	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
- 	capture->source = source;
-@@ -570,7 +779,7 @@
+ 	return capture;
+ }
+-static void *screencast_portal_window_capture_create(obs_data_t *settings, obs_source_t *source)
+-{
+-	struct screencast_portal_capture *capture;
  
- 	g_clear_pointer(&capture->restore_token, bfree);
+-	capture = bzalloc(sizeof(struct screencast_portal_capture));
+-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_WINDOW;
+-	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
+-	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
+-	capture->source = source;
+-
+-	init_screencast_capture(capture);
++static void *screencast_portal_desktop_capture_create(obs_data_t *settings, obs_source_t *source)
++{
++	return create_capture(settings, source, OBS_PORTAL_CAPTURE_TYPE_MONITOR);
++}
+ 
+-	return capture;
++static void *screencast_portal_window_capture_create(obs_data_t *settings, obs_source_t *source)
++{
++	return create_capture(settings, source, OBS_PORTAL_CAPTURE_TYPE_WINDOW);
+ }
+ 
+ static void *screencast_portal_capture_create(obs_data_t *settings, obs_source_t *source)
+ {
+-	struct screencast_portal_capture *capture;
+-
+-	capture = bzalloc(sizeof(struct screencast_portal_capture));
+-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_UNIFIED;
+-	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
+-	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
+-	capture->source = source;
+-
+-	init_screencast_capture(capture);
+-
+-	return capture;
++	return create_capture(settings, source, OBS_PORTAL_CAPTURE_TYPE_UNIFIED);
+ }
+ 
+ static void screencast_portal_capture_destroy(void *data)
+@@ -560,20 +889,27 @@
+ 	if (!capture)
+ 		return;
+ 
+-	if (capture->session_handle) {
+-		g_dbus_connection_call(portal_get_dbus_connection(), "org.freedesktop.portal.Desktop",
+-				       capture->session_handle, "org.freedesktop.portal.Session", "Close", NULL, NULL,
+-				       G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++	if (node_capture(capture)) {
++		close_node_capture(capture);
++	} else {
++		if (capture->session_handle) {
++			g_dbus_connection_call(portal_get_dbus_connection(), "org.freedesktop.portal.Desktop",
++					       capture->session_handle, "org.freedesktop.portal.Session", "Close", NULL,
++					       NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+ 
+-		g_clear_pointer(&capture->session_handle, g_free);
+-	}
++			g_clear_pointer(&capture->session_handle, g_free);
++		}
+ 
+-	g_clear_pointer(&capture->restore_token, bfree);
++		g_clear_pointer(&capture->restore_token, bfree);
  
 -	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
-+	clear_streams(capture);
- 	obs_pipewire_destroy(capture->obs_pw);
- 	g_cancellable_cancel(capture->cancellable);
- 	g_clear_object(&capture->cancellable);
-@@ -587,6 +796,7 @@
+-	obs_pipewire_destroy(capture->obs_pw);
+-	g_cancellable_cancel(capture->cancellable);
+-	g_clear_object(&capture->cancellable);
++		clear_streams(capture);
++		obs_pipewire_destroy(capture->obs_pw);
++		g_cancellable_cancel(capture->cancellable);
++		g_clear_object(&capture->cancellable);
++	}
++
++	g_clear_pointer(&capture->node_name, bfree);
++	g_mutex_clear(&capture->node_mutex);
+ 	bfree(capture);
+ }
+ 
+@@ -587,7 +923,9 @@
  static void screencast_portal_capture_get_defaults(obs_data_t *settings)
  {
  	obs_data_set_default_bool(settings, "ShowCursor", true);
 +	obs_data_set_default_bool(settings, "AllScreens", false);
  	obs_data_set_default_string(settings, "RestoreToken", NULL);
++	obs_data_set_default_string(settings, "NodeName", "");
  }
  
-@@ -620,32 +830,66 @@
+ static obs_properties_t *screencast_portal_capture_get_properties(void *data)
+@@ -596,6 +934,12 @@
+ 	const char *reload_string_id;
+ 	obs_properties_t *properties;
+ 
++	if (node_capture(capture)) {
++		properties = obs_properties_create();
++		obs_properties_add_bool(properties, "ShowCursor", obs_module_text("ShowCursor"));
++		return properties;
++	}
++
+ 	switch (capture->capture_type) {
+ 	case OBS_PORTAL_CAPTURE_TYPE_MONITOR:
+ 		reload_string_id = "PipeWireSelectMonitor";
+@@ -620,33 +964,93 @@
  static void screencast_portal_capture_update(void *data, obs_data_t *settings)
  {
  	struct screencast_portal_capture *capture = data;
@@ -371,6 +703,13 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
  
 -	if (capture->obs_pw_stream)
++	if (node_capture(capture)) {
++		obs_pipewire_stream *stream = node_stream(capture);
++		if (stream)
++			obs_pipewire_stream_set_cursor_visible(stream, capture->cursor_visible);
++		return;
++	}
++
 +	if (all_screens != capture->all_screens) {
 +		capture->all_screens = all_screens;
 +		g_clear_pointer(&capture->restore_token, bfree);
@@ -400,6 +739,13 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	struct screencast_portal_capture *capture = data;
  
 -	if (capture->obs_pw_stream)
++	if (node_capture(capture)) {
++		obs_pipewire_stream *stream = node_stream(capture);
++		if (stream)
++			obs_pipewire_stream_show(stream);
++		return;
++	}
++
 +	if (capture->all_screens) {
 +		for (size_t i = 0; i < capture->screen_count; i++)
 +			if (capture->screen_streams && capture->screen_streams[i])
@@ -414,6 +760,13 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  	struct screencast_portal_capture *capture = data;
  
 -	if (capture->obs_pw_stream)
++	if (node_capture(capture)) {
++		obs_pipewire_stream *stream = node_stream(capture);
++		if (stream)
++			obs_pipewire_stream_hide(stream);
++		return;
++	}
++
 +	if (capture->all_screens) {
 +		for (size_t i = 0; i < capture->screen_count; i++)
 +			if (capture->screen_streams && capture->screen_streams[i])
@@ -426,26 +779,43 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
  static uint32_t screencast_portal_capture_get_width(void *data)
  {
  	struct screencast_portal_capture *capture = data;
+ 
++	if (node_capture(capture)) {
++		obs_pipewire_stream *stream = node_stream(capture);
++		return stream ? obs_pipewire_stream_get_width(stream) : 0;
++	}
 +
 +	if (capture->all_screens)
 +		return update_all_screens_layout(capture) ? capture->layout_width : 0;
- 
++
  	if (capture->obs_pw_stream)
  		return obs_pipewire_stream_get_width(capture->obs_pw_stream);
-@@ -657,6 +901,9 @@
+ 	else
+@@ -657,6 +1061,14 @@
  {
  	struct screencast_portal_capture *capture = data;
  
++	if (node_capture(capture)) {
++		obs_pipewire_stream *stream = node_stream(capture);
++		return stream ? obs_pipewire_stream_get_height(stream) : 0;
++	}
++
 +	if (capture->all_screens)
 +		return update_all_screens_layout(capture) ? capture->layout_height : 0;
 +
  	if (capture->obs_pw_stream)
  		return obs_pipewire_stream_get_height(capture->obs_pw_stream);
  	else
-@@ -666,6 +913,34 @@
- static void screencast_portal_capture_video_render(void *data, gs_effect_t *effect)
+@@ -667,6 +1079,41 @@
  {
  	struct screencast_portal_capture *capture = data;
+ 
++	if (node_capture(capture)) {
++		obs_pipewire_stream *stream = node_stream(capture);
++		if (stream)
++			obs_pipewire_stream_video_render(stream, effect);
++		return;
++	}
 +
 +	if (capture->all_screens) {
 +		if (!update_all_screens_layout(capture))
@@ -474,52 +844,31 @@ diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire
 +		}
 +		return;
 +	}
- 
++
  	if (capture->obs_pw_stream)
  		obs_pipewire_stream_video_render(capture->obs_pw_stream, effect);
-diff --git a/plugins/linux-pipewire/pipewire.c b/plugins/linux-pipewire/pipewire.c
---- a/plugins/linux-pipewire/pipewire.c
-+++ b/plugins/linux-pipewire/pipewire.c
-@@ -126,6 +126,7 @@
- 
- 	struct obs_video_info video_info;
- 	bool negotiated;
-+	bool ended;
- 
- 	DARRAY(struct format_info) format_info;
- 
-@@ -1071,6 +1072,11 @@
- 
- 	blog(LOG_INFO, "[pipewire] Stream %p state: \"%s\" (error: %s)", obs_pw_stream->stream,
- 	     pw_stream_state_as_string(state), error ? error : "none");
-+
-+	if (state == PW_STREAM_STATE_ERROR ||
-+	    (state == PW_STREAM_STATE_UNCONNECTED &&
-+	     (old == PW_STREAM_STATE_PAUSED || old == PW_STREAM_STATE_STREAMING)))
-+		obs_pw_stream->ended = true;
  }
+@@ -678,16 +1125,15 @@
+ 	bool window_capture_available = (available_capture_types & PORTAL_CAPTURE_TYPE_WINDOW) != 0;
  
- static const struct pw_stream_events stream_events = {
-@@ -1269,6 +1275,11 @@
- 		pw_stream_set_active(obs_pw_stream->stream, false);
- 		pw_thread_loop_unlock(obs_pw_stream->obs_pw->thread_loop);
+ 	if (available_capture_types == 0) {
+-		blog(LOG_INFO, "[pipewire] No capture sources available");
+-		return;
++		blog(LOG_INFO, "[pipewire] No portal capture sources; capture by PipeWire node name is available");
++	} else {
++		blog(LOG_INFO, "[pipewire] Available capture sources:");
++		if (desktop_capture_available)
++			blog(LOG_INFO, "[pipewire]     - Monitor source");
++		if (window_capture_available)
++			blog(LOG_INFO, "[pipewire]     - Window source");
  	}
-+}
-+
-+bool obs_pipewire_stream_ended(obs_pipewire_stream *obs_pw_stream)
-+{
-+	return obs_pw_stream && obs_pw_stream->ended;
- }
  
- uint32_t obs_pipewire_stream_get_width(obs_pipewire_stream *obs_pw_stream)
-diff --git a/plugins/linux-pipewire/pipewire.h b/plugins/linux-pipewire/pipewire.h
---- a/plugins/linux-pipewire/pipewire.h
-+++ b/plugins/linux-pipewire/pipewire.h
-@@ -52,6 +52,7 @@
- 
- void obs_pipewire_stream_show(obs_pipewire_stream *obs_pw_stream);
- void obs_pipewire_stream_hide(obs_pipewire_stream *obs_pw_stream);
-+bool obs_pipewire_stream_ended(obs_pipewire_stream *obs_pw_stream);
- uint32_t obs_pipewire_stream_get_width(obs_pipewire_stream *obs_pw_stream);
- uint32_t obs_pipewire_stream_get_height(obs_pipewire_stream *obs_pw_stream);
- void obs_pipewire_stream_video_render(obs_pipewire_stream *obs_pw_stream, gs_effect_t *effect);
+-	blog(LOG_INFO, "[pipewire] Available capture sources:");
+-	if (desktop_capture_available)
+-		blog(LOG_INFO, "[pipewire]     - Monitor source");
+-	if (window_capture_available)
+-		blog(LOG_INFO, "[pipewire]     - Window source");
+-
+ 	// Desktop capture
+ 	const struct obs_source_info screencast_portal_desktop_capture_info = {
+ 		.id = "pipewire-desktop-capture-source",

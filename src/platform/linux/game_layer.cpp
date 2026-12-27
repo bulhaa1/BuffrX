@@ -164,7 +164,8 @@ using QueryClients = int (*)(ModuleGameClient*, int);
 
 std::vector<GameClient> game_layer_clients() {
   std::vector<GameClient> out;
-  obs_module_t* module = obs_get_module("linux-game-capture");
+  // The windows are listed before libobs starts too, for a chosen window's size.
+  obs_module_t* module = obs_initialized() ? obs_get_module("linux-game-capture") : nullptr;
   if (!module) return out;
   void* library = obs_get_module_lib(module);
   if (!library) return out;

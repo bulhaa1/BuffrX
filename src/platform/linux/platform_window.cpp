@@ -13,9 +13,11 @@
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
 #include "desktop_bus.h"
+#include "gamescope.h"
 #include "graphics_display.h"
 #include "hotkeys.h"
 #include "idle_watch.h"
+#include "kwin_windows.h"
 #include "tray.h"
 
 namespace bx {
@@ -88,6 +90,7 @@ void on_window_thread(std::function<void()> work) {
 
 PlatformWindow::~PlatformWindow() {
   remove_tray_icon();
+  end_kwin_windows();
   g_keys.reset();
   g_listener = Listener();
 }
@@ -99,6 +102,7 @@ bool PlatformWindow::create(const std::string&, ActionHandler on_action, Command
   g_listener.on_power = [this](bool resumed) {
     if (power_handler_) power_handler_(resumed);
   };
+  start_kwin_windows();
   g_unix_signal_add(SIGTERM, on_end, nullptr);
   g_unix_signal_add(SIGINT, on_end, nullptr);
   g_unix_signal_add(SIGHUP, on_end, nullptr);
@@ -132,7 +136,8 @@ void PlatformWindow::apply_hotkeys(const std::vector<HotkeyBinding>& bindings) {
   on_window_thread([this] {
     if (suspended_) return;
     if (!g_keys) {
-      g_keys = open_global_keys(std::string(graphics_display_kind()) == "wayland", on_action_, [this](std::vector<HotkeyBinding> settled) {
+      // Game Mode's hotkeys come through its XWayland display: there is no shortcuts portal to ask.
+      g_keys = open_global_keys(std::string(graphics_display_kind()) == "wayland" && !gamescope_session(), on_action_, [this](std::vector<HotkeyBinding> settled) {
         std::lock_guard<std::mutex> lock(bindings_mutex_);
         bindings_ = std::move(settled);
       });
@@ -147,12 +152,12 @@ void PlatformWindow::retry_pending() {
     const std::vector<HotkeyBinding> bindings = hotkeys();
     if (std::any_of(bindings.begin(), bindings.end(), [](const HotkeyBinding& b) { return b.valid && !b.registered; })) g_keys->take(bindings);
   }
-  if (suspended_ && uptime_ms() - suspended_at_ > 120000) suspend_hotkeys(false);
+  if (suspended_ && tick_ms() - suspended_at_ > 120000) suspend_hotkeys(false);
 }
 
 void PlatformWindow::suspend_hotkeys(bool suspended) {
+  suspended_at_ = tick_ms();  // first: the window thread reads it once suspended_ says so
   suspended_ = suspended;
-  suspended_at_ = static_cast<uint32_t>(uptime_ms());
   on_window_thread([this, suspended] {
     if (!g_keys) return;
     if (suspended) g_keys->let_go();

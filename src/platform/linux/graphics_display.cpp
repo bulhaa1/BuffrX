@@ -6,14 +6,28 @@
 
 #include <cstdlib>
 
+#include "gamescope.h"
+
 namespace bx {
 
 namespace {
 const char* g_kind = "";
 }
 
+bool gamescope_session() {
+  static const bool inside = in_gamescope_session(std::getenv("XDG_CURRENT_DESKTOP"),
+                                                  std::getenv("GAMESCOPE_WAYLAND_DISPLAY"), std::getenv("WAYLAND_DISPLAY"));
+  return inside;
+}
+
 bool open_graphics_display(std::string& error) {
   if (*g_kind) return true;
+  // Game Mode names its Wayland socket in GAMESCOPE_WAYLAND_DISPLAY; SDL, libobs and the rest read WAYLAND_DISPLAY.
+  if (gamescope_session()) {
+    const char* named = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    if (named && *named && !(wayland && *wayland)) ::setenv("WAYLAND_DISPLAY", named, 1);
+  }
   // Wayland first: on a Wayland desktop X11 answers too (XWayland), but it sees only its own windows.
   if (wl_display* wayland = wl_display_connect(nullptr)) {
     obs_set_nix_platform(OBS_NIX_PLATFORM_WAYLAND);

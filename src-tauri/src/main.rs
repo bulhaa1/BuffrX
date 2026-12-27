@@ -769,11 +769,18 @@ fn main() {
             #[cfg(unix)]
             {
                 let settle = std::cell::Cell::new(Some(settle));
-                gtk::prelude::WidgetExt::connect_map(&editor.gtk_window()?, move |_| {
+                let on_screen = move || {
                     if let Some(settle) = settle.take() {
                         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(300), settle);
                     }
-                });
+                };
+                let window = editor.gtk_window()?;
+                // It can be on screen already, and then no second word of it comes.
+                if gtk::prelude::WidgetExt::is_mapped(&window) {
+                    on_screen();
+                } else {
+                    gtk::prelude::WidgetExt::connect_map(&window, move |_| on_screen());
+                }
             }
             // The editor is drawn at the page's own size (the owner asked for it larger than the panel's text). It is a
             // zoom, so pointer positions and element rectangles stay in step and the trim and crop handles still land.

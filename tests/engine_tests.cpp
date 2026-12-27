@@ -91,6 +91,7 @@ static std::string source_root() {
 #include "../src/platform/linux/idle_watch.h"
 #include "../src/platform/linux/wayland_windows.h"
 #include "../src/platform/linux/game_layer.h"
+#include "../src/platform/linux/gamescope.h"
 #include "../src/platform/linux/pad_events.h"
 #include "../src/engine/game_only.h"
 #include "../src/engine/idle_policy.h"
@@ -5128,8 +5129,42 @@ void test_capture_enum() {
 #endif
 }
 
+// Whether a session is gamescope (Game Mode), from the variables it sets (platform/linux/gamescope.h).
+void test_gamescope_session() {
+  std::printf("gamescope session\n");
+  check(bx::in_gamescope_session("gamescope", nullptr, nullptr), "XDG_CURRENT_DESKTOP=gamescope is Game Mode");
+  check(bx::in_gamescope_session("gamescope:GNOME", nullptr, nullptr), "gamescope inside a colon list is Game Mode");
+  check(bx::in_gamescope_session("KDE", "gamescope-0", nullptr),
+        "GAMESCOPE_WAYLAND_DISPLAY without WAYLAND_DISPLAY is Game Mode");
+  check(bx::in_gamescope_session("KDE", "gamescope-0", ""), "an empty WAYLAND_DISPLAY is no Wayland display");
+  check(!bx::in_gamescope_session("KDE", "gamescope-0", "wayland-0"),
+        "a Wayland desktop that mentions gamescope is not Game Mode");
+  check(!bx::in_gamescope_session("KDE", nullptr, nullptr), "a plain desktop is not Game Mode");
+  check(!bx::in_gamescope_session("KDE", "", nullptr), "an empty GAMESCOPE_WAYLAND_DISPLAY is not set");
+  check(!bx::in_gamescope_session(nullptr, nullptr, nullptr), "no variables is not Game Mode");
+  check(!bx::in_gamescope_session("", "", ""), "empty variables are not Game Mode");
+  check(!bx::in_gamescope_session("SteamOS", nullptr, "wayland-0"), "a Wayland display alone is not Game Mode");
+}
+
 void test_wayland_windows() {
   std::printf("wayland window answers\n");
+
+  const bx::WaylandSnapshot kwin = bx::parse_kwin_windows(R"([
+    {"id":"{c5d9}","pid":845,"title":"glxgears","app":"","x11":true,"fullscreen":true,"minimized":false,"front":true,"output":"DP-1"},
+    {"id":"{a6db}","pid":847,"title":"Game","app":"game.bin","x11":false,"fullscreen":true,"minimized":false,"front":true,"output":"DP-1",
+     "x":0,"y":10,"width":1920,"height":1080},
+    {"id":"{b111}","pid":-1,"title":"Text","app":"editor","x11":false,"fullscreen":false,"minimized":true,"front":false,"output":""},
+    {"id":"{d222}","pid":3,"title":"","app":"","x11":false}])");
+  check(kwin.windows.size() == 2, "XWayland's windows and one without a name are left out of KWin's list");
+  if (kwin.windows.size() == 2) {
+    const bx::WaylandWindow &game = kwin.windows[0], &text = kwin.windows[1];
+    check(game.pid == 847 && game.app_id == "game.bin" && game.fullscreen && game.width == 1920 && game.y == 10 && game.monitor == "DP-1",
+          "a KWin window is read");
+    check(bx::is_wayland_window_id(game.id) && game.id != text.id, "KWin's windows have ids of their own");
+    check(text.pid == 0 && text.minimized, "a process number KWin does not know is none");
+    check(kwin.has_front && kwin.front.id == game.id, "the window in front is the Wayland one");
+  }
+  check(!bx::parse_kwin_windows("not json").has_front, "an answer that is no list is no windows");
 
   const uintptr_t game_id = bx::wayland_window_id(0x557b0d6cb600ull);
   check(bx::is_wayland_window_id(game_id), "a Wayland window id has the high bit set");
@@ -18548,6 +18583,7 @@ test_card_title();
   test_pipe_socket_file();
 #endif
   test_capture_enum();
+  test_gamescope_session();
   test_wayland_windows();
   test_game_layer();
   test_validate_capture_target();

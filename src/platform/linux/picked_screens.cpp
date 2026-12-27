@@ -16,6 +16,7 @@
 #include "../../shared/files.h"
 #include "../../shared/json.h"
 #include "../../shared/log.h"
+#include "gamescope.h"
 
 namespace bx {
 namespace {
@@ -128,6 +129,7 @@ obs_source* picked_source(const char* type, const char* name, obs_data* settings
 }
 
 void wait_for_screen_question() {
+  if (gamescope_session()) return;  // Game Mode has no screen question portal
   using namespace std::chrono;
   const auto started = steady_clock::now();
   for (;;) {

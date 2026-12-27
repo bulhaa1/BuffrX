@@ -27,6 +27,8 @@ constexpr uint64_t kCacheMs = 250;
 constexpr int kHyprlandTimeoutMs = 200;
 constexpr uint64_t kLingerMs = 30000;
 
+std::atomic<bool (*)(WaylandSnapshot&)> g_desktop_windows{nullptr};
+
 void resolve_program(WaylandWindow& window) {
   if (window.pid != 0) {
     AutoProcessNode node;
@@ -368,6 +370,8 @@ WaylandSnapshot protocol_snapshot() {
 
 }  // namespace
 
+void set_desktop_windows(bool (*answer)(WaylandSnapshot& out)) { g_desktop_windows = answer; }
+
 WaylandSnapshot wayland_snapshot() {
   static std::mutex mutex;
   static WaylandSnapshot cached;
@@ -380,6 +384,9 @@ WaylandSnapshot wayland_snapshot() {
   WaylandSnapshot fresh;
   if (!hyprland_folder().empty()) {
     fresh = hyprland_snapshot();
+  } else if (const auto answer = g_desktop_windows.load(); answer && answer(fresh)) {
+    for (WaylandWindow& window : fresh.windows) resolve_program(window);
+    if (fresh.has_front) resolve_program(fresh.front);
   } else {
     const char* display = std::getenv("WAYLAND_DISPLAY");
     if (display && *display) fresh = protocol_snapshot();
@@ -387,7 +394,7 @@ WaylandSnapshot wayland_snapshot() {
   {
     std::lock_guard<std::mutex> lock(mutex);
     cached = fresh;
-    cached_at = now;
+    cached_at = uptime_ms();  // the asking itself may have taken longer than the answer is kept
   }
   return fresh;
 }

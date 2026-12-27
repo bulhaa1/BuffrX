@@ -1,9 +1,11 @@
 // The windows this Wayland session shows, and the one in front, for game detection and clip folders. Hyprland answers over
-// its request socket; other wlr compositors (Sway, river, Wayfire, labwc) through wlr-foreign-toplevel-management-unstable-v1.
+// its request socket; KDE Plasma through a script in KWin (kwin_windows.cpp); other wlr compositors (Sway, river, Wayfire, labwc) through wlr-foreign-toplevel-management-unstable-v1.
 // XWayland windows keep the X11 path and are left out of these answers. The reading rules are pure and checked by tests.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -169,7 +171,40 @@ inline bool parse_hyprland_active(const std::string& json, const std::vector<std
   return parse_hyprland_window(root, monitors, out);
 }
 
+// What BuffrX's script in KWin tells: every ordinary window, XWayland's too, which are left out here like everywhere.
+inline WaylandSnapshot parse_kwin_windows(const std::string& json) {
+  WaylandSnapshot snapshot;
+  Json root;
+  std::string error;
+  if (!Json::parse(json, root, error) || !root.is_array()) return snapshot;
+  for (const Json& item : root.items()) {
+    if (!item.is_object() || item["x11"].as_bool(false)) continue;
+    WaylandWindow window;
+    window.title = item["title"].as_string();
+    window.app_id = item["app"].as_string();
+    if (window.title.empty() && window.app_id.empty()) continue;
+    window.id = wayland_window_id(std::hash<std::string>{}(item["id"].as_string()));
+    window.pid = static_cast<uint32_t>(std::clamp<int64_t>(item["pid"].as_int(0), 0, 0xffffffffll));
+    window.x = static_cast<int>(item["x"].as_int(0));
+    window.y = static_cast<int>(item["y"].as_int(0));
+    window.width = static_cast<int>(item["width"].as_int(0));
+    window.height = static_cast<int>(item["height"].as_int(0));
+    window.monitor = item["output"].as_string();
+    window.fullscreen = item["fullscreen"].as_bool(false);
+    window.minimized = item["minimized"].as_bool(false);
+    if (item["front"].as_bool(false)) {
+      snapshot.has_front = true;
+      snapshot.front = window;
+    }
+    snapshot.windows.push_back(std::move(window));
+  }
+  return snapshot;
+}
+
 // The native Wayland windows and the window in front right now, cached for a moment. Empty when this is not a Wayland session.
 WaylandSnapshot wayland_snapshot();
+
+// A desktop whose windows are told some other way (kwin_windows.cpp) answers in place of the protocol.
+void set_desktop_windows(bool (*answer)(WaylandSnapshot& out));
 
 }  // namespace bx

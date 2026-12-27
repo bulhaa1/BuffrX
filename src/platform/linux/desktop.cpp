@@ -312,7 +312,7 @@ std::string systemd_quoted(const std::string& text) {
   std::string out = "\"";
   for (const char c : text) {
     if (c == '"' || c == '\\') out += '\\';
-    if (c == '%') out += '%';
+    if (c == '%' || c == '$') out += c;
     out += c;
   }
   return out + "\"";
@@ -336,7 +336,16 @@ bool set_gamemode_autostart(bool enabled, const std::string& command) {
   }
   const std::string unit = gamemode_unit();
   if (unit.empty()) return true;
-  const std::string text = "[Unit]\nDescription=BuffrX in Game Mode\nAfter=" + unit + "\nPartOf=" + unit +
+  if (!fs::make_dirs(folder)) {
+    BX_LOG_WARN("the Game Mode service folder could not be created");
+    return false;
+  }
+  // systemd applies Wants from a template's .wants to every instance, but PartOf and After only match an exact
+  // instance. List the gamescope-session-plus@ names used on ChimeraOS and Bazzite beside the template.
+  const std::string scope = unit == "gamescope-session-plus@.service"
+                                ? unit + " gamescope-session-plus@steam.service gamescope-session-plus@ogui-steam.service"
+                                : unit;
+  const std::string text = "[Unit]\nDescription=BuffrX in Game Mode\nAfter=" + scope + "\nPartOf=" + scope +
                            "\n\n[Service]\nType=simple\nExecStart=" + command +
                            "\nRestart=no\n\n[Install]\nWantedBy=" + unit + "\n";
   if (!write_file_atomic(service, text)) {

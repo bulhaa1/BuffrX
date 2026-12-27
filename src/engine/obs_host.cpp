@@ -960,7 +960,9 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   if (injected("scene")) return fail();
 
   initialized_ = true;
-  if (!speed_check_mode_ && !configure_capture(config, error)) return fail();
+  // Where the desktop itself asks the person what to record, it asks when the buffer starts, not when BuffrX does.
+  if (!captures_window_by_id() && !config.start_buffering) sources_released_ = true;
+  else if (!speed_check_mode_ && !configure_capture(config, error)) return fail();
   // Audio opens on demand, with the capture sources (ensure_capture_sources): a WASAPI client holds the
   // sound card open and Windows lists it in the user's mixer, which an engine nobody is buffering should
   // not do. An audio setting changed while the engine sleeps is remembered and applied when it wakes.

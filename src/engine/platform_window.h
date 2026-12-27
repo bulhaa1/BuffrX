@@ -8,6 +8,7 @@
 #include <windows.h>
 #endif
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -142,8 +143,8 @@ private:
   std::vector<HotkeyBinding> bindings_;
   bool tray_added_ = false;
   int tray_level_ = 0;
-  bool suspended_ = false;
-  uint32_t suspended_at_ = 0;  // a suspension the interface never ended (it closed) lapses after 2 min
+  std::atomic<bool> suspended_{false};
+  std::atomic<uint32_t> suspended_at_{0};  // a suspension the interface never ended (it closed) lapses after 2 min
   mutable std::mutex bindings_mutex_;  // bindings_ is read by pipe threads
   std::string tooltip_;
 };

@@ -193,8 +193,12 @@ void AudioSessionWatcher::Impl::sample(pa_context* context, const std::vector<Pl
       pa_buffer_attr small{};
       small.maxlength = static_cast<uint32_t>(-1);
       small.fragsize = sizeof(float);
-      hear_stream(meter->recording, stream, &small,
-                  static_cast<pa_stream_flags_t>(PA_STREAM_DONT_MOVE | PA_STREAM_PEAK_DETECT | PA_STREAM_ADJUST_LATENCY));
+      if (!hear_stream(meter->recording, stream, &small,
+                       static_cast<pa_stream_flags_t>(PA_STREAM_DONT_MOVE | PA_STREAM_PEAK_DETECT | PA_STREAM_ADJUST_LATENCY))) {
+        pa_stream_set_read_callback(meter->recording, nullptr, nullptr);
+        pa_stream_unref(meter->recording);
+        meters.erase(stream.index);  // refused: the next sample asks again
+      }
       continue;
     }
     const float peak = std::exchange(meter->peak, 0.0f);

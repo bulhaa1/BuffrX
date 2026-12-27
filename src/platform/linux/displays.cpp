@@ -13,6 +13,7 @@
 #include <mutex>
 
 #include "../../shared/fs.h"
+#include "gamescope.h"
 #include "graphics_display.h"
 #include "picked_screens.h"
 #include "pulse.h"
@@ -178,12 +179,15 @@ std::string default_audio_endpoint_id(bool input) {
   return input ? defaults.source : defaults.sink.empty() ? std::string() : defaults.sink + ".monitor";
 }
 
-bool captures_window_by_id() { return !on_wayland(); }
+bool captures_window_by_id() { return !on_wayland() && !gamescope_session(); }
 
 const char* source_type(const char* name) {
   const auto is = [name](const char* other) { return std::strcmp(name, other) == 0; };
-  if (is("monitor_capture")) return on_wayland() ? "pipewire-screen-capture-source" : "xshm_input_v2";
-  if (is("window_capture")) return on_wayland() ? "pipewire-window-capture-source" : "xcomposite_input";
+  if (is("monitor_capture") || is("window_capture")) {
+    if (gamescope_session()) return "pipewire-screen-capture-source";
+    if (is("monitor_capture")) return on_wayland() ? "pipewire-screen-capture-source" : "xshm_input_v2";
+    return on_wayland() ? "pipewire-window-capture-source" : "xcomposite_input";
+  }
   if (is("game_capture")) return "buffrx-game-capture";
   if (is("wasapi_output_capture")) return "pulse_output_capture";
   if (is("wasapi_input_capture")) return "pulse_input_capture";
@@ -205,6 +209,12 @@ obs_source* create_source(const char* type, const char* name, obs_data* settings
   }
   if (window || std::strcmp(type, "monitor_capture") == 0) {
     const bool cursor = obs_data_get_bool(settings, window ? "cursor" : "capture_cursor");
+    if (gamescope_session()) {
+      // Game Mode has no portal: gamescope publishes the whole screen as its own PipeWire node.
+      obs_data_set_string(settings, "NodeName", "gamescope");
+      obs_data_set_bool(settings, "ShowCursor", cursor);
+      return obs_source_create("pipewire-screen-capture-source", name, settings, nullptr);
+    }
     if (on_wayland()) {
       obs_data_set_bool(settings, "ShowCursor", cursor);
       return picked_source(source_type(type), name, settings);
@@ -218,7 +228,7 @@ obs_source* create_source(const char* type, const char* name, obs_data* settings
 }
 
 obs_source* create_all_screens_source(bool cursor_visible, const std::string& desk_signature) {
-  if (!on_wayland()) return nullptr;
+  if (!on_wayland() || gamescope_session()) return nullptr;
   obs_data_t* settings = obs_data_create();
   obs_data_set_bool(settings, "AllScreens", true);
   obs_data_set_bool(settings, "ShowCursor", cursor_visible);
