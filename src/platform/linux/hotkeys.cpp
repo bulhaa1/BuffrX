@@ -228,7 +228,7 @@ class PortalKeys final : public GlobalKeys {
       next_ = bindings;
       return;
     }
-    asked_ = bindings;
+    asked_ = wanted_ = bindings;
     end_session();
     asking_ = true;
     std::vector<HotkeyBinding> waiting = bindings;
@@ -268,18 +268,20 @@ class PortalKeys final : public GlobalKeys {
   // A portal that ended took the hotkeys along. They are asked for once it knows BuffrX again (desktop_bus.cpp).
   static void on_portal_gone(GDBusConnection*, const gchar*, gpointer data) {
     auto& self = *static_cast<PortalKeys*>(data);
-    self.lost_ = !self.session_.empty();
+    self.lost_ = self.lost_ || self.asking_ || !self.session_.empty();
     self.session_.clear();
   }
   static void on_portal(GDBusConnection*, const gchar*, const gchar*, gpointer data) {
     auto& self = *static_cast<PortalKeys*>(data);
     if (!std::exchange(self.lost_, false)) return;
+    if (self.again_) g_source_remove(self.again_);
     self.again_ = g_timeout_add(2000, [](gpointer keys) -> gboolean {
       auto& gone = *static_cast<PortalKeys*>(keys);
+      if (gone.asking_) return G_SOURCE_CONTINUE;  // a question the old portal took along runs out first
       gone.again_ = 0;
       const bool held = gone.held_;
-      if (gone.asking_) return G_SOURCE_REMOVE;
-      gone.take(std::exchange(gone.asked_, {}));
+      gone.asked_.clear();
+      gone.take(std::vector<HotkeyBinding>(gone.wanted_));
       gone.held_ = held;
       return G_SOURCE_REMOVE;
     }, &self);
@@ -380,7 +382,7 @@ class PortalKeys final : public GlobalKeys {
   Settled settled_;
   guint heard_ = 0, watch_ = 0, again_ = 0;
   std::string session_;
-  std::vector<HotkeyBinding> asked_, next_;
+  std::vector<HotkeyBinding> asked_, next_, wanted_;
   std::unique_ptr<HyprlandKeys> hyprland_;
   bool held_ = true, asking_ = false, lost_ = false;
   const std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);

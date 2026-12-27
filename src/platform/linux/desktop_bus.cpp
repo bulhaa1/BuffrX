@@ -38,7 +38,7 @@ void on_response(GDBusConnection*, const gchar*, const gchar*, const gchar*, con
 // Each portal is told once: one that ended forgot the name with everything else.
 void tell_our_name(GDBusConnection* bus) {
   static std::mutex one_at_a_time;
-  static std::string knows;  // the portal that was told, by its name on the bus
+  static std::string& knows = *new std::string;  // the portal that was told, by its name on the bus; never freed: a thread may still ask at exit
   std::lock_guard<std::mutex> lock(one_at_a_time);
   const auto portal = [bus] {
     std::string owner;
@@ -52,7 +52,8 @@ void tell_our_name(GDBusConnection* bus) {
     g_variant_unref(found);
     return owner;
   };
-  if (!knows.empty() && portal() == knows) return;
+  const std::string asked = portal();  // empty: the question below starts it
+  if (!knows.empty() && asked == knows) return;
   GError* refused = nullptr;
   GVariant* told = nullptr;
   // A desktop entry written a moment ago is not always seen at once.
@@ -68,7 +69,7 @@ void tell_our_name(GDBusConnection* bus) {
   g_clear_error(&refused);
   if (!told) return;
   g_variant_unref(told);
-  knows = portal();
+  knows = asked.empty() ? portal() : asked;
 }
 
 void tell_again(GDBusConnection* bus) { std::thread([bus] { tell_our_name(bus); }).detach(); }

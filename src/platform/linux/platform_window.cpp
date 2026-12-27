@@ -173,7 +173,7 @@ void PlatformWindow::retry_pending() {
     returns = now;
     returned_at = tick_ms() | 1;
   }
-  if (returned_at && tick_ms() - returned_at > 4000) {
+  if (returned_at && !suspended_ && tick_ms() - returned_at > 4000) {
     returned_at = 0;
     on_window_thread([this] { g_keys.reset(); });
     apply_hotkeys(hotkeys());

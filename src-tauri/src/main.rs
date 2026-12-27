@@ -23,6 +23,7 @@ mod loopback;
 mod media;
 mod pipe;
 mod pool;
+#[cfg_attr(not(windows), allow(dead_code))]  // the window over the game is placed by Wayland there
 mod timeline_window;
 
 fn data_root() -> PathBuf {

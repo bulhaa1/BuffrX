@@ -226,7 +226,7 @@ PickedScreens picked_screens_now() {
   // One that is kept for another mode is nobody's loss.
   const bool in_use = std::any_of(dropped.begin(), dropped.end(), [](const Picked& picked) { return obs_source_active(picked.source); });
   for (Picked& picked : dropped) let_go(picked);
-  return !over ? PickedScreens::lost : in_use ? PickedScreens::ended : PickedScreens::fine;
+  return !in_use ? PickedScreens::fine : over ? PickedScreens::ended : PickedScreens::lost;
 }
 
 void end_picked_screens() {
