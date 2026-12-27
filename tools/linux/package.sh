@@ -10,8 +10,19 @@ set -euo pipefail
 runtime=$(realpath "${1:?runtime folder}")
 out=$(realpath -m "${2:?output folder}")
 root=$(realpath "$(dirname "$0")/../..")
-version=$(sed -n 's/^#define BUFFRX_VERSION "\([0-9.]*\)".*/\1/p' "$root/src/version.h")
+version="${BUFFRX_PACKAGE_VERSION:-$(sed -n 's/^#define BUFFRX_VERSION "\([^"]*\)".*/\1/p' "$root/src/version.h")}"
 [ -n "$version" ] || { echo "no version in src/version.h" >&2; exit 1; }
+# Pre-release versions (e.g. 0.8.0-beta.1) need native sorting tokens so each package manager upgrades cleanly to 0.8.0:
+# Debian and RPM use '~' (0.8.0~beta.1 < 0.8.0); Arch forbids '-' and sorts 0.8.0beta1 < 0.8.0beta2 < 0.8.0.
+deb_version="${version/-/\~}"
+rpm_version="${version/-/\~}"
+if [[ "$version" == *-* ]]; then
+  arch_base="${version%%-*}"
+  arch_pre="${version#*-}"
+  arch_version="${arch_base}${arch_pre//[.-]/}"
+else
+  arch_version="$version"
+fi
 name="BuffrX-$version-linux-x86_64"
 stage="$out/$name"
 work="$out/build"
@@ -104,7 +115,7 @@ cp "$pkgroot/usr/lib/buffrx/licenses/BuffrX-GPL-2.0.txt" "$pkgroot/usr/share/doc
 deb_size=$(du -sk "$pkgroot/usr" | cut -f1)
 cat > "$pkgroot/DEBIAN/control" <<EOF
 Package: buffrx
-Version: $version
+Version: $deb_version
 Section: video
 Priority: optional
 Architecture: amd64
@@ -122,7 +133,7 @@ Description: game clip recorder
  BuffrX keeps the last moments of your game and saves them as a clip.
 EOF
 chmod 644 "$pkgroot/DEBIAN/control"
-dpkg-deb --root-owner-group -Zxz --build "$pkgroot" "$out/buffrx_${version}_amd64.deb"
+dpkg-deb --root-owner-group -Zxz --build "$pkgroot" "$out/buffrx_${deb_version}_amd64.deb"
 rm -rf "$pkgroot/DEBIAN" "$pkgroot/usr/share/doc"
 chmod 755 "$pkgroot" "$pkgroot/usr" "$pkgroot/usr/lib" "$pkgroot/usr/lib/buffrx"
 
@@ -133,9 +144,9 @@ cp -a "$pkgroot/usr/lib/buffrx/licenses/." "$pkgroot/usr/share/licenses/buffrx/"
 rpmtop="$work/rpm"
 mkdir -p "$rpmtop/SOURCES" "$rpmtop/SPECS" "$rpmtop/BUILD" "$rpmtop/RPMS" "$rpmtop/SRPMS"
 tar -C "$pkgroot" --owner=root --group=root -cf "$rpmtop/SOURCES/buffrx-root.tar" .
-sed "s/@VERSION@/$version/g" "$root/src/platform/linux/package/buffrx.spec.in" > "$rpmtop/SPECS/buffrx.spec"
+sed "s/@VERSION@/$rpm_version/g" "$root/src/platform/linux/package/buffrx.spec.in" > "$rpmtop/SPECS/buffrx.spec"
 rpmbuild --define "_topdir $rpmtop" -bb "$rpmtop/SPECS/buffrx.spec" > "$work/rpmbuild.log" 2>&1 || { tail -40 "$work/rpmbuild.log"; exit 1; }
-cp "$rpmtop/RPMS/x86_64/buffrx-${version}-1.x86_64.rpm" "$out/"
+cp "$rpmtop/RPMS/x86_64/buffrx-${rpm_version}-1.x86_64.rpm" "$out/"
 
 # Arch Linux package and the PKGBUILD that builds the same layout from the released archive.
 printf 'arch\n' > "$pkgroot/usr/lib/buffrx/package"
@@ -143,7 +154,7 @@ arch_size=$(du -sb "$pkgroot/usr" | cut -f1)
 cat > "$pkgroot/.PKGINFO" <<EOF
 pkgname = buffrx-bin
 pkgbase = buffrx-bin
-pkgver = $version-1
+pkgver = $arch_version-1
 pkgdesc = Keeps the last moments of your game and saves them as a clip
 url = https://buffrx.app
 builddate = $(date -u +%s)
@@ -178,13 +189,13 @@ optdepend = pipewire-pulse: audio from PipeWire
 provides = buffrx
 conflict = buffrx
 EOF
-tar -C "$pkgroot" --sort=name --owner=0 --group=0 --numeric-owner -caf "$out/buffrx-bin-${version}-1-x86_64.pkg.tar.zst" .PKGINFO usr
+tar -C "$pkgroot" --sort=name --owner=0 --group=0 --numeric-owner -caf "$out/buffrx-bin-${arch_version}-1-x86_64.pkg.tar.zst" .PKGINFO usr
 rm -f "$pkgroot/.PKGINFO"
-sed -e "s/@VERSION@/$version/g" -e "s/@TAR_SHA256@/$tar_sha256/g" "$root/src/platform/linux/package/PKGBUILD.in" > "$out/PKGBUILD"
+sed -e "s/@ARCH_VERSION@/$arch_version/g" -e "s/@VERSION@/$version/g" -e "s/@TAR_SHA256@/$tar_sha256/g" "$root/src/platform/linux/package/PKGBUILD.in" > "$out/PKGBUILD"
 cat > "$out/.SRCINFO" <<EOF
 pkgbase = buffrx-bin
 	pkgdesc = Keeps the last moments of your game and saves them as a clip
-	pkgver = $version
+	pkgver = $arch_version
 	pkgrel = 1
 	url = https://buffrx.app
 	arch = x86_64
@@ -224,6 +235,6 @@ pkgname = buffrx-bin
 EOF
 
 rm -rf "$work" "$stage"
-files=("$name.tar.zst" "$name.AppImage" "buffrx_${version}_amd64.deb" "buffrx-${version}-1.x86_64.rpm"
-       "buffrx-bin-${version}-1-x86_64.pkg.tar.zst" "PKGBUILD" ".SRCINFO")
+files=("$name.tar.zst" "$name.AppImage" "buffrx_${deb_version}_amd64.deb" "buffrx-${rpm_version}-1.x86_64.rpm"
+       "buffrx-bin-${arch_version}-1-x86_64.pkg.tar.zst" "PKGBUILD" ".SRCINFO")
 (cd "$out" && sha256sum "${files[@]}" > SHA256SUMS && ls -l && cat SHA256SUMS)

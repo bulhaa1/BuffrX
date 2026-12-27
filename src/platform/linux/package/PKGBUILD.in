@@ -1,6 +1,7 @@
 # Maintainer: BuffrX <noreply@buffrx.app>
 pkgname=buffrx-bin
-pkgver=@VERSION@
+pkgver=@ARCH_VERSION@
+_ver=@VERSION@
 pkgrel=1
 pkgdesc="Keeps the last moments of your game and saves them as a clip"
 arch=('x86_64')
@@ -12,11 +13,11 @@ optdepends=('xdg-desktop-portal: screen capture on Wayland' 'pipewire-pulse: aud
 provides=('buffrx')
 conflicts=('buffrx')
 options=('!strip' '!debug')
-source=("https://github.com/bulhaa1/BuffrX/releases/download/v${pkgver}/BuffrX-${pkgver}-linux-x86_64.tar.zst")
+source=("https://github.com/bulhaa1/BuffrX/releases/download/v${_ver}/BuffrX-${_ver}-linux-x86_64.tar.zst")
 sha256sums=('@TAR_SHA256@')
 
 package() {
-  local src="$srcdir/BuffrX-${pkgver}-linux-x86_64"
+  local src="$srcdir/BuffrX-${_ver}-linux-x86_64"
   install -d "$pkgdir/usr/lib/buffrx" "$pkgdir/usr/bin" "$pkgdir/usr/share/applications" \
     "$pkgdir/usr/share/icons/hicolor/256x256/apps" "$pkgdir/usr/share/metainfo" "$pkgdir/usr/share/licenses/buffrx"
   cp -a "$src"/{bin,lib,share,data,licenses} "$pkgdir/usr/lib/buffrx/"
