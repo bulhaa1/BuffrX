@@ -71,6 +71,7 @@
 #include "work_queue.h"
 #include "library.h"
 #include "media.h"
+#include "media_card.h"
 #include "media_math.h"
 #include "memory_policy.h"
 #include "platform.h"
@@ -4809,6 +4810,13 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
                   where >> 8, (where >> 3) & 31u, where & 7u);
     apply_encoder_setting(settings, properties, {"vaapi_device", Json(std::string(card))});
   }
+#ifndef _WIN32
+  if (family == EncoderFamily::Vaapi && !*obs_data_get_string(settings, "ffmpeg_opts") &&
+      bx::card_low_power_encoder(obs_data_get_string(settings, "vaapi_device"), config.codec, hdr_lane)) {
+    obs_data_set_string(settings, "ffmpeg_opts", "low_power=1");
+    BX_LOG_INFO("encoder %s uses the card's fixed-function encoder", encoder_id.c_str());
+  }
+#endif
   // The HDR contract wins over any stale custom profile option (the Advanced page does not expose profile).
   if (hdr_lane) obs_data_set_string(settings, "profile", hdr_profile.c_str());
 

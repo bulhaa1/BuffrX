@@ -1,9 +1,17 @@
 #include "../../engine/media_card.h"
 
+#include <drm/drm.h>
+#include <drm/i915_drm.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 #include <va/va.h>
 
 #include <algorithm>
+#include <cstring>
 #include <initializer_list>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -33,9 +41,32 @@ const std::vector<AVBufferRef*>& cards() {
   return found;
 }
 
+VADisplay display_of(const AVBufferRef* card) {
+  return static_cast<const AVVAAPIDeviceContext*>(reinterpret_cast<const AVHWDeviceContext*>(card->data)->hwctx)->display;
+}
+
+// Intel's fixed-function encoder keeps to a bit rate with the help of firmware (HuC), which the kernel does not load on every card.
+bool rate_firmware_runs(const std::string& card) {
+  const int node = ::open(card.c_str(), O_RDWR | O_CLOEXEC);
+  if (node < 0) return false;
+  char name[16] = "";
+  drm_version version{};
+  version.name = name;
+  version.name_len = sizeof(name) - 1;
+  int running = 0;
+  if (::ioctl(node, DRM_IOCTL_VERSION, &version) == 0) {
+    if (std::strcmp(name, "xe") == 0) running = 1;  // always loads it
+    drm_i915_getparam_t ask{};
+    ask.param = I915_PARAM_HUC_STATUS;
+    ask.value = &running;
+    if (std::strcmp(name, "i915") == 0 && ::ioctl(node, DRM_IOCTL_I915_GETPARAM, &ask) != 0) running = 0;
+  }
+  ::close(node);
+  return running == 1;
+}
+
 bool has_entry(const AVBufferRef* card, VAProfile profile, std::initializer_list<VAEntrypoint> wanted) {
-  const auto* context = reinterpret_cast<const AVHWDeviceContext*>(card->data);
-  VADisplay display = static_cast<const AVVAAPIDeviceContext*>(context->hwctx)->display;
+  VADisplay display = display_of(card);
   std::vector<VAEntrypoint> entries(static_cast<size_t>(std::max(1, vaMaxNumEntrypoints(display))));
   int count = 0;
   if (vaQueryConfigEntrypoints(display, profile, entries.data(), &count) != VA_STATUS_SUCCESS) return false;
@@ -71,6 +102,29 @@ AVPixelFormat card_encode_format() { return AV_PIX_FMT_VAAPI; }
 AVBufferRef* card_encode_device() {
   static AVBufferRef* const device = card_with(VAProfileH264High, {VAEntrypointEncSlice, VAEntrypointEncSliceLP});
   return device;
+}
+
+bool card_low_power_encoder(const std::string& card, const std::string& codec, bool deep) {
+  static std::mutex one_at_a_time;
+  static std::map<std::string, bool> known;
+  std::lock_guard<std::mutex> lock(one_at_a_time);
+  const VAProfile profile = codec == "av1"    ? VAProfileAV1Profile0
+                            : codec == "hevc" ? (deep ? VAProfileHEVCMain10 : VAProfileHEVCMain)
+                                              : VAProfileH264High;
+  const std::string key = card + "|" + std::to_string(static_cast<int>(profile));
+  if (const auto found = known.find(key); found != known.end()) return found->second;
+  bool& use = known[key];
+  AVBufferRef* device = nullptr;
+  if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, card.c_str(), nullptr, 0) < 0) return use;
+  if (has_entry(device, profile, {VAEntrypointEncSliceLP})) {
+    VAConfigAttrib rates{VAConfigAttribRateControl, 0};
+    constexpr unsigned needed = VA_RC_CBR | VA_RC_VBR | VA_RC_CQP;
+    use = !has_entry(device, profile, {VAEntrypointEncSlice}) ||
+          (vaGetConfigAttributes(display_of(device), profile, VAEntrypointEncSliceLP, &rates, 1) == VA_STATUS_SUCCESS &&
+           rates.value != VA_ATTRIB_NOT_SUPPORTED && (rates.value & needed) == needed && rate_firmware_runs(card));
+  }
+  av_buffer_unref(&device);
+  return use;
 }
 
 // Newer Intel cards have only the fixed-function ("low power") encoder, and FFmpeg looks for the other one unless told.

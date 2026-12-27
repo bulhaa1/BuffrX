@@ -8,6 +8,8 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
+#include <string>
+
 namespace bx {
 
 const char* card_decode_name();      // "d3d11va", "vaapi": for the log, and for BUFFRX_TEST_REFUSE names
@@ -20,5 +22,11 @@ const char* card_encoder_suffix();   // "_d3d12va", "_vaapi": how FFmpeg's encod
 AVPixelFormat card_encode_format();  // what those encoders take
 AVBufferRef* card_encode_device();   // the same rules as card_decode_device
 void card_encoder_options(AVCodecContext* encoder);  // what this card's driver needs set before the encoder opens
+
+#ifndef _WIN32
+// Whether a VA-API card is to encode with its fixed-function block: the other way, which FFmpeg and OBS take by themselves, runs on the
+// shader units the game needs. `card` is the render node's path. Asked of each card once.
+bool card_low_power_encoder(const std::string& card, const std::string& codec, bool deep);
+#endif
 
 }  // namespace bx
