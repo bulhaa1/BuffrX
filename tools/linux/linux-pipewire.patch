@@ -1,0 +1,525 @@
+diff --git a/plugins/linux-pipewire/screencast-portal.c b/plugins/linux-pipewire/screencast-portal.c
+--- a/plugins/linux-pipewire/screencast-portal.c
++++ b/plugins/linux-pipewire/screencast-portal.c
+@@ -41,8 +41,93 @@
+ 	OBS_PORTAL_CAPTURE_TYPE_UNIFIED = PORTAL_CAPTURE_TYPE_MONITOR | PORTAL_CAPTURE_TYPE_WINDOW,
+ };
+ 
++struct screen_layout {
++	int x, y;
++	int width, height;
++	bool has_position;
++	uint32_t pixel_width, pixel_height;
++	int draw_x, draw_y, draw_width, draw_height;
++};
++
++/* Arranges every stream in the box around them. Positions and sizes from the portal are in logical units; scaled
++ * displays have more pixels than logical units, so the largest pixel-to-logical ratio scales the whole desk.
++ * Streams without a position stand left to right in the order given. Shared edges are rounded from the same
++ * scaled coordinate, so neighbouring screens neither overlap nor leave a gap. */
++static bool all_screens_arrange(struct screen_layout *screens, size_t count, uint32_t *out_width,
++				uint32_t *out_height)
++{
++	double scale = 0.0;
++	int cursor_x = 0;
++	int min_x = 0, min_y = 0, max_x = 0, max_y = 0;
++
++	if (!count)
++		return false;
++
++	for (size_t i = 0; i < count; i++) {
++		struct screen_layout *s = &screens[i];
++		double factor;
++
++		if (!s->pixel_width || !s->pixel_height)
++			return false;
++		if (s->width <= 0)
++			s->width = (int)s->pixel_width;
++		if (s->height <= 0)
++			s->height = (int)s->pixel_height;
++
++		factor = (double)s->pixel_width / (double)s->width;
++		if ((double)s->pixel_height / (double)s->height > factor)
++			factor = (double)s->pixel_height / (double)s->height;
++		if (factor > scale)
++			scale = factor;
++
++		if (!s->has_position) {
++			s->x = cursor_x;
++			s->y = 0;
++		}
++		if (s->x + s->width > cursor_x)
++			cursor_x = s->x + s->width;
++
++		if (i == 0) {
++			min_x = s->x;
++			min_y = s->y;
++			max_x = s->x + s->width;
++			max_y = s->y + s->height;
++		} else {
++			if (s->x < min_x)
++				min_x = s->x;
++			if (s->y < min_y)
++				min_y = s->y;
++			if (s->x + s->width > max_x)
++				max_x = s->x + s->width;
++			if (s->y + s->height > max_y)
++				max_y = s->y + s->height;
++		}
++	}
++
++	if (scale <= 0.0 || max_x <= min_x || max_y <= min_y)
++		return false;
++
++	for (size_t i = 0; i < count; i++) {
++		struct screen_layout *s = &screens[i];
++		int left = (int)((double)(s->x - min_x) * scale + 0.5);
++		int top = (int)((double)(s->y - min_y) * scale + 0.5);
++		int right = (int)((double)(s->x + s->width - min_x) * scale + 0.5);
++		int bottom = (int)((double)(s->y + s->height - min_y) * scale + 0.5);
++
++		s->draw_x = left;
++		s->draw_y = top;
++		s->draw_width = right - left;
++		s->draw_height = bottom - top;
++	}
++
++	*out_width = (uint32_t)((double)(max_x - min_x) * scale + 0.5);
++	*out_height = (uint32_t)((double)(max_y - min_y) * scale + 0.5);
++	return *out_width > 0 && *out_height > 0;
++}
++
+ struct screencast_portal_capture {
+ 	enum obs_portal_capture_type capture_type;
++	bool all_screens;
+ 
+ 	GCancellable *cancellable;
+ 
+@@ -57,7 +142,67 @@
+ 
+ 	obs_pipewire *obs_pw;
+ 	obs_pipewire_stream *obs_pw_stream;
++
++	struct screen_layout *screen_layouts;
++	obs_pipewire_stream **screen_streams;
++	uint32_t *screen_nodes;
++	size_t screen_count;
++	bool layout_ready;
++	uint32_t layout_width;
++	uint32_t layout_height;
+ };
++
++static void clear_all_screens(struct screencast_portal_capture *capture)
++{
++	if (capture->screen_streams) {
++		for (size_t i = 0; i < capture->screen_count; i++)
++			g_clear_pointer(&capture->screen_streams[i], obs_pipewire_stream_destroy);
++		g_clear_pointer(&capture->screen_streams, g_free);
++	}
++	g_clear_pointer(&capture->screen_layouts, g_free);
++	g_clear_pointer(&capture->screen_nodes, g_free);
++	capture->screen_count = 0;
++	capture->layout_ready = false;
++	capture->layout_width = 0;
++	capture->layout_height = 0;
++}
++
++static void clear_streams(struct screencast_portal_capture *capture)
++{
++	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
++	clear_all_screens(capture);
++}
++
++static bool update_all_screens_layout(struct screencast_portal_capture *capture)
++{
++	if (!capture->all_screens)
++		return false;
++	if (capture->layout_ready)
++		return true;
++	if (!capture->screen_count || !capture->screen_layouts || !capture->screen_streams)
++		return false;
++
++	for (size_t i = 0; i < capture->screen_count; i++) {
++		obs_pipewire_stream *stream = capture->screen_streams[i];
++		uint32_t width;
++		uint32_t height;
++
++		if (!stream)
++			return false;
++		width = obs_pipewire_stream_get_width(stream);
++		height = obs_pipewire_stream_get_height(stream);
++		if (!width || !height)
++			return false;
++		capture->screen_layouts[i].pixel_width = width;
++		capture->screen_layouts[i].pixel_height = height;
++	}
++
++	if (!all_screens_arrange(capture->screen_layouts, capture->screen_count, &capture->layout_width,
++				 &capture->layout_height))
++		return false;
++	capture->layout_ready = true;
++	return true;
++}
+ 
+ /* ------------------------------------------------- */
+ 
+@@ -183,18 +328,36 @@
+ 	if (!capture->obs_pw)
+ 		return;
+ 
+-	connect_info = (struct obs_pipewire_connect_stream_info){
+-		.stream_name = "OBS Studio",
+-		.stream_properties = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
+-						       PW_KEY_MEDIA_ROLE, "Screen", NULL),
+-		.screencast =
+-			{
+-				.cursor_visible = capture->cursor_visible,
+-			},
+-	};
+-
+-	capture->obs_pw_stream =
+-		obs_pipewire_connect_stream(capture->obs_pw, capture->source, capture->pipewire_node, &connect_info);
++	if (capture->all_screens) {
++		for (size_t i = 0; i < capture->screen_count; i++) {
++			connect_info = (struct obs_pipewire_connect_stream_info){
++				.stream_name = "OBS Studio",
++				.stream_properties =
++					pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY,
++							  "Capture", PW_KEY_MEDIA_ROLE, "Screen", NULL),
++				.screencast =
++					{
++						.cursor_visible = capture->cursor_visible,
++					},
++			};
++
++			capture->screen_streams[i] = obs_pipewire_connect_stream(
++				capture->obs_pw, capture->source, capture->screen_nodes[i], &connect_info);
++		}
++	} else {
++		connect_info = (struct obs_pipewire_connect_stream_info){
++			.stream_name = "OBS Studio",
++			.stream_properties = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
++							       PW_KEY_MEDIA_ROLE, "Screen", NULL),
++			.screencast =
++				{
++					.cursor_visible = capture->cursor_visible,
++				},
++		};
++
++		capture->obs_pw_stream =
++			obs_pipewire_connect_stream(capture->obs_pw, capture->source, capture->pipewire_node, &connect_info);
++	}
+ }
+ 
+ static void open_pipewire_remote(struct screencast_portal_capture *capture)
+@@ -229,28 +392,70 @@
+ 	}
+ 
+ 	streams = g_variant_lookup_value(result, "streams", G_VARIANT_TYPE_ARRAY);
++	if (!streams) {
++		blog(LOG_WARNING, "[pipewire] Screencast answer held no streams");
++		return;
++	}
+ 
+ 	g_variant_iter_init(&iter, streams);
+ 
+ 	n_streams = g_variant_iter_n_children(&iter);
+-	if (n_streams != 1) {
+-		blog(LOG_WARNING, "[pipewire] Received more than one stream when only one was expected. "
+-				  "This is probably a bug in the desktop portal implementation you are "
+-				  "using.");
+-
+-		// The KDE Desktop portal implementation sometimes sends an invalid
+-		// response where more than one stream is attached, and only the
+-		// last one is the one we're looking for. This is the only known
+-		// buggy implementation, so let's at least try to make it work here.
+-		for (size_t i = 0; i < n_streams - 1; i++) {
+-			g_autoptr(GVariant) throwaway_properties = NULL;
+-			uint32_t throwaway_pipewire_node;
+-
+-			g_variant_iter_loop(&iter, "(u@a{sv})", &throwaway_pipewire_node, &throwaway_properties);
++	if (capture->all_screens) {
++		clear_all_screens(capture);
++		if (n_streams == 0) {
++			blog(LOG_WARNING, "[pipewire] Received no streams for all screens");
++			return;
+ 		}
+-	}
+-
+-	g_variant_iter_loop(&iter, "(u@a{sv})", &capture->pipewire_node, &stream_properties);
++		capture->screen_count = n_streams;
++		capture->screen_layouts = g_new0(struct screen_layout, n_streams);
++		capture->screen_streams = g_new0(obs_pipewire_stream *, n_streams);
++		capture->screen_nodes = g_new0(uint32_t, n_streams);
++		for (size_t i = 0; i < n_streams; i++) {
++			g_autoptr(GVariant) properties = NULL;
++			g_autoptr(GVariant) position = NULL;
++			g_autoptr(GVariant) size = NULL;
++			struct screen_layout *layout = &capture->screen_layouts[i];
++			uint32_t node = 0;
++
++			if (!g_variant_iter_next(&iter, "(u@a{sv})", &node, &properties))
++				break;
++			capture->screen_nodes[i] = node;
++			if (!properties)
++				continue;
++			position = g_variant_lookup_value(properties, "position", G_VARIANT_TYPE("(ii)"));
++			if (position) {
++				g_variant_get(position, "(ii)", &layout->x, &layout->y);
++				layout->has_position = true;
++			}
++			size = g_variant_lookup_value(properties, "size", G_VARIANT_TYPE("(ii)"));
++			if (size) {
++				g_variant_get(size, "(ii)", &layout->width, &layout->height);
++				if (layout->width < 0)
++					layout->width = 0;
++				if (layout->height < 0)
++					layout->height = 0;
++			}
++		}
++	} else {
++		if (n_streams != 1) {
++			blog(LOG_WARNING, "[pipewire] Received more than one stream when only one was expected. "
++					  "This is probably a bug in the desktop portal implementation you are "
++					  "using.");
++
++			// The KDE Desktop portal implementation sometimes sends an invalid
++			// response where more than one stream is attached, and only the
++			// last one is the one we're looking for. This is the only known
++			// buggy implementation, so let's at least try to make it work here.
++			for (size_t i = 0; i < n_streams - 1; i++) {
++				g_autoptr(GVariant) throwaway_properties = NULL;
++				uint32_t throwaway_pipewire_node;
++
++				g_variant_iter_loop(&iter, "(u@a{sv})", &throwaway_pipewire_node, &throwaway_properties);
++			}
++		}
++
++		g_variant_iter_loop(&iter, "(u@a{sv})", &capture->pipewire_node, &stream_properties);
++	}
+ 
+ 	if (get_screencast_version() >= 4) {
+ 		g_autoptr(GVariant) restore_token = NULL;
+@@ -354,8 +559,9 @@
+ 	portal_signal_subscribe(request_path, capture->cancellable, on_select_source_response_received_cb, capture);
+ 
+ 	g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
+-	g_variant_builder_add(&builder, "{sv}", "types", g_variant_new_uint32(capture->capture_type));
+-	g_variant_builder_add(&builder, "{sv}", "multiple", g_variant_new_boolean(FALSE));
++	g_variant_builder_add(&builder, "{sv}", "types",
++			      g_variant_new_uint32(capture->all_screens ? PORTAL_CAPTURE_TYPE_MONITOR : capture->capture_type));
++	g_variant_builder_add(&builder, "{sv}", "multiple", g_variant_new_boolean(capture->all_screens));
+ 	g_variant_builder_add(&builder, "{sv}", "handle_token", g_variant_new_string(request_token));
+ 
+ 	available_cursor_modes = get_available_cursor_modes();
+@@ -478,7 +684,7 @@
+ 	struct screencast_portal_capture *capture = data;
+ 
+ 	g_clear_pointer(&capture->restore_token, bfree);
+-	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
++	clear_streams(capture);
+ 	g_clear_pointer(&capture->obs_pw, obs_pipewire_destroy);
+ 
+ 	if (capture->session_handle) {
+@@ -515,6 +721,7 @@
+ 
+ 	capture = bzalloc(sizeof(struct screencast_portal_capture));
+ 	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_MONITOR;
++	capture->all_screens = obs_data_get_bool(settings, "AllScreens");
+ 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
+ 	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
+ 	capture->source = source;
+@@ -529,6 +736,7 @@
+ 
+ 	capture = bzalloc(sizeof(struct screencast_portal_capture));
+ 	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_WINDOW;
++	capture->all_screens = obs_data_get_bool(settings, "AllScreens");
+ 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
+ 	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
+ 	capture->source = source;
+@@ -544,6 +752,7 @@
+ 
+ 	capture = bzalloc(sizeof(struct screencast_portal_capture));
+ 	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_UNIFIED;
++	capture->all_screens = obs_data_get_bool(settings, "AllScreens");
+ 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
+ 	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
+ 	capture->source = source;
+@@ -570,7 +779,7 @@
+ 
+ 	g_clear_pointer(&capture->restore_token, bfree);
+ 
+-	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
++	clear_streams(capture);
+ 	obs_pipewire_destroy(capture->obs_pw);
+ 	g_cancellable_cancel(capture->cancellable);
+ 	g_clear_object(&capture->cancellable);
+@@ -587,6 +796,7 @@
+ static void screencast_portal_capture_get_defaults(obs_data_t *settings)
+ {
+ 	obs_data_set_default_bool(settings, "ShowCursor", true);
++	obs_data_set_default_bool(settings, "AllScreens", false);
+ 	obs_data_set_default_string(settings, "RestoreToken", NULL);
+ }
+ 
+@@ -620,32 +830,66 @@
+ static void screencast_portal_capture_update(void *data, obs_data_t *settings)
+ {
+ 	struct screencast_portal_capture *capture = data;
++	bool all_screens = obs_data_get_bool(settings, "AllScreens");
+ 
+ 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
+ 
+-	if (capture->obs_pw_stream)
++	if (all_screens != capture->all_screens) {
++		capture->all_screens = all_screens;
++		g_clear_pointer(&capture->restore_token, bfree);
++		clear_streams(capture);
++		g_clear_pointer(&capture->obs_pw, obs_pipewire_destroy);
++		if (capture->session_handle) {
++			g_dbus_connection_call(portal_get_dbus_connection(), "org.freedesktop.portal.Desktop",
++					       capture->session_handle, "org.freedesktop.portal.Session", "Close", NULL,
++					       NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++			g_clear_pointer(&capture->session_handle, g_free);
++		}
++		init_screencast_capture(capture);
++		return;
++	}
++
++	if (capture->all_screens) {
++		for (size_t i = 0; i < capture->screen_count; i++)
++			if (capture->screen_streams && capture->screen_streams[i])
++				obs_pipewire_stream_set_cursor_visible(capture->screen_streams[i], capture->cursor_visible);
++	} else if (capture->obs_pw_stream) {
+ 		obs_pipewire_stream_set_cursor_visible(capture->obs_pw_stream, capture->cursor_visible);
++	}
+ }
+ 
+ static void screencast_portal_capture_show(void *data)
+ {
+ 	struct screencast_portal_capture *capture = data;
+ 
+-	if (capture->obs_pw_stream)
++	if (capture->all_screens) {
++		for (size_t i = 0; i < capture->screen_count; i++)
++			if (capture->screen_streams && capture->screen_streams[i])
++				obs_pipewire_stream_show(capture->screen_streams[i]);
++	} else if (capture->obs_pw_stream) {
+ 		obs_pipewire_stream_show(capture->obs_pw_stream);
++	}
+ }
+ 
+ static void screencast_portal_capture_hide(void *data)
+ {
+ 	struct screencast_portal_capture *capture = data;
+ 
+-	if (capture->obs_pw_stream)
++	if (capture->all_screens) {
++		for (size_t i = 0; i < capture->screen_count; i++)
++			if (capture->screen_streams && capture->screen_streams[i])
++				obs_pipewire_stream_hide(capture->screen_streams[i]);
++	} else if (capture->obs_pw_stream) {
+ 		obs_pipewire_stream_hide(capture->obs_pw_stream);
++	}
+ }
+ 
+ static uint32_t screencast_portal_capture_get_width(void *data)
+ {
+ 	struct screencast_portal_capture *capture = data;
++
++	if (capture->all_screens)
++		return update_all_screens_layout(capture) ? capture->layout_width : 0;
+ 
+ 	if (capture->obs_pw_stream)
+ 		return obs_pipewire_stream_get_width(capture->obs_pw_stream);
+@@ -657,6 +901,9 @@
+ {
+ 	struct screencast_portal_capture *capture = data;
+ 
++	if (capture->all_screens)
++		return update_all_screens_layout(capture) ? capture->layout_height : 0;
++
+ 	if (capture->obs_pw_stream)
+ 		return obs_pipewire_stream_get_height(capture->obs_pw_stream);
+ 	else
+@@ -666,6 +913,34 @@
+ static void screencast_portal_capture_video_render(void *data, gs_effect_t *effect)
+ {
+ 	struct screencast_portal_capture *capture = data;
++
++	if (capture->all_screens) {
++		if (!update_all_screens_layout(capture))
++			return;
++		for (size_t i = 0; i < capture->screen_count; i++) {
++			obs_pipewire_stream *stream = capture->screen_streams[i];
++			struct screen_layout *layout = &capture->screen_layouts[i];
++			uint32_t pixel_width;
++			uint32_t pixel_height;
++
++			if (!stream)
++				continue;
++			if (obs_pipewire_stream_ended(stream))
++				continue;
++			pixel_width = obs_pipewire_stream_get_width(stream);
++			pixel_height = obs_pipewire_stream_get_height(stream);
++			if (!pixel_width || !pixel_height || layout->draw_width <= 0 || layout->draw_height <= 0)
++				continue;
++
++			gs_matrix_push();
++			gs_matrix_translate3f((float)layout->draw_x, (float)layout->draw_y, 0.0f);
++			gs_matrix_scale3f((float)layout->draw_width / (float)pixel_width,
++					  (float)layout->draw_height / (float)pixel_height, 1.0f);
++			obs_pipewire_stream_video_render(stream, effect);
++			gs_matrix_pop();
++		}
++		return;
++	}
+ 
+ 	if (capture->obs_pw_stream)
+ 		obs_pipewire_stream_video_render(capture->obs_pw_stream, effect);
+diff --git a/plugins/linux-pipewire/pipewire.c b/plugins/linux-pipewire/pipewire.c
+--- a/plugins/linux-pipewire/pipewire.c
++++ b/plugins/linux-pipewire/pipewire.c
+@@ -126,6 +126,7 @@
+ 
+ 	struct obs_video_info video_info;
+ 	bool negotiated;
++	bool ended;
+ 
+ 	DARRAY(struct format_info) format_info;
+ 
+@@ -1071,6 +1072,11 @@
+ 
+ 	blog(LOG_INFO, "[pipewire] Stream %p state: \"%s\" (error: %s)", obs_pw_stream->stream,
+ 	     pw_stream_state_as_string(state), error ? error : "none");
++
++	if (state == PW_STREAM_STATE_ERROR ||
++	    (state == PW_STREAM_STATE_UNCONNECTED &&
++	     (old == PW_STREAM_STATE_PAUSED || old == PW_STREAM_STATE_STREAMING)))
++		obs_pw_stream->ended = true;
+ }
+ 
+ static const struct pw_stream_events stream_events = {
+@@ -1269,6 +1275,11 @@
+ 		pw_stream_set_active(obs_pw_stream->stream, false);
+ 		pw_thread_loop_unlock(obs_pw_stream->obs_pw->thread_loop);
+ 	}
++}
++
++bool obs_pipewire_stream_ended(obs_pipewire_stream *obs_pw_stream)
++{
++	return obs_pw_stream && obs_pw_stream->ended;
+ }
+ 
+ uint32_t obs_pipewire_stream_get_width(obs_pipewire_stream *obs_pw_stream)
+diff --git a/plugins/linux-pipewire/pipewire.h b/plugins/linux-pipewire/pipewire.h
+--- a/plugins/linux-pipewire/pipewire.h
++++ b/plugins/linux-pipewire/pipewire.h
+@@ -52,6 +52,7 @@
+ 
+ void obs_pipewire_stream_show(obs_pipewire_stream *obs_pw_stream);
+ void obs_pipewire_stream_hide(obs_pipewire_stream *obs_pw_stream);
++bool obs_pipewire_stream_ended(obs_pipewire_stream *obs_pw_stream);
+ uint32_t obs_pipewire_stream_get_width(obs_pipewire_stream *obs_pw_stream);
+ uint32_t obs_pipewire_stream_get_height(obs_pipewire_stream *obs_pw_stream);
+ void obs_pipewire_stream_video_render(obs_pipewire_stream *obs_pw_stream, gs_effect_t *effect);

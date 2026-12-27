@@ -522,6 +522,26 @@ fn offer_own_decoders() {
     }
 }
 
+/// On NVIDIA's own driver WebKitGTK's quick path to the screen can end the window ("Error 71") or leave it blank
+/// (tauri.app, "Linux graphics issues"). Its other path costs a copy of each picture and draws everywhere. Only where that
+/// card draws the desktop: a laptop whose screen hangs on its Intel or AMD card keeps the quick path. A value a person
+/// already set stays.
+#[cfg(target_os = "linux")]
+fn settle_nvidia() {
+    let cards = || fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().map(|card| card.path().join("device"));
+    let nvidia = |device: &std::path::Path| fs::read_link(device.join("driver")).is_ok_and(|driver| driver.ends_with("nvidia"));
+    let first = |device: &std::path::Path| fs::read_to_string(device.join("boot_vga")).is_ok_and(|flag| flag.trim() == "1");
+    let draws = cards().any(|device| nvidia(&device) && first(&device)) || (cards().any(|d| nvidia(&d)) && !cards().any(|d| first(&d)));
+    if !draws {
+        return;
+    }
+    for name in ["WEBKIT_DISABLE_DMABUF_RENDERER", "__NV_DISABLE_EXPLICIT_SYNC"] {
+        if env::var_os(name).is_none() {
+            env::set_var(name, "1");
+        }
+    }
+}
+
 fn main() {
     // The release profile aborts on a panic: without this the window went and no log said why.
     let panic_root = data_root();
@@ -545,7 +565,10 @@ fn main() {
         };
     }
     #[cfg(target_os = "linux")]
-    offer_own_decoders();
+    {
+        offer_own_decoders();
+        settle_nvidia();
+    }
     if args.iter().any(|a| a == "--self-test") {
         run_self_test();
         return;

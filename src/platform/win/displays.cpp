@@ -99,6 +99,8 @@ obs_source* create_source(const char* type, const char* name, obs_data* settings
   return obs_source_create(type, name, settings, nullptr);
 }
 
+obs_source* create_all_screens_source(bool, const std::string&) { return nullptr; }
+
 bool captures_window_by_id() { return true; }
 void begin_picked_screens(const std::string&) {}
 void pick_screens_again(bool) {}

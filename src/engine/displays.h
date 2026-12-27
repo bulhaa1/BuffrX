@@ -38,6 +38,10 @@ const char* source_type(const char* name);
 // obs_source_create with those names and with settings written the Windows way: what this system's source needs is added to them.
 obs_source* create_source(const char* type, const char* name, obs_data* settings);
 
+// One source that captures every screen after the desktop asks once for them (Wayland). Null where the engine tiles
+// the screens itself (Windows, X11). The signature names the desk its kept answer belongs to.
+obs_source* create_all_screens_source(bool cursor_visible, const std::string& desk_signature);
+
 // Whether a window can be captured by its id. False on Wayland, where the person picks what is shown in the desktop's own dialog:
 // there a game is captured with the screen it is on.
 bool captures_window_by_id();

@@ -383,7 +383,23 @@ obs_source_t* create_multi_monitor_source(const Config& config, int method, int 
                                           size_t& left_out) {
   const auto desk = multi_monitor_rects();
   std::vector<buffrx::mm::MonitorRect> fakes;
+  const bool fake = test_fake_displays(fakes);
   signature = buffrx::mm::layout_signature(desk);
+  if (!fake) {
+    if (obs_source_t* whole = create_all_screens_source(config.capture_cursor, signature)) {
+      const auto layout = buffrx::mm::compute_layout(desk, buffrx::mm::options_for_codec(config.codec, config.encoder));
+      if (layout.empty()) {
+        obs_source_release(whole);
+        error = "No displays are available to capture.";
+        return nullptr;
+      }
+      monitor_count = layout.tiles.size();
+      left_out = 0;
+      BX_LOG_NOTE("combined display scene: %zu displays, canvas %ux%u%s", monitor_count, layout.canvas_width,
+                  layout.canvas_height, layout.shrunk_to_fit ? " (scaled to encoder limits)" : "");
+      return whole;
+    }
+  }
   // A screen that cannot be captured (unplugged a moment ago, still waking) is left out and the rest laid out again.
   // The capture fails only when no screen is left.
   auto usable = desk;
@@ -417,7 +433,7 @@ obs_source_t* create_multi_monitor_source(const Config& config, int method, int 
       const std::string name = "BuffrX display " + std::to_string(monitor.enum_index + 1);
 #endif
       obs_source_t* source = nullptr;
-      if (test_fake_displays(fakes)) {
+      if (fake) {
         // A solid colour per screen (red, green, blue, yellow, then grey), the screen's own size.
         static const long long kColours[] = {0xFF0000FFll, 0xFF00FF00ll, 0xFFFF0000ll, 0xFF00FFFFll, 0xFF808080ll};
         obs_data_set_int(settings, "color", kColours[static_cast<size_t>(monitor.enum_index) % 5]);

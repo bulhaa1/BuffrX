@@ -217,4 +217,14 @@ obs_source* create_source(const char* type, const char* name, obs_data* settings
   return obs_source_create(source_type(type), name, settings, nullptr);
 }
 
+obs_source* create_all_screens_source(bool cursor_visible, const std::string& desk_signature) {
+  if (!on_wayland()) return nullptr;
+  obs_data_t* settings = obs_data_create();
+  obs_data_set_bool(settings, "AllScreens", true);
+  obs_data_set_bool(settings, "ShowCursor", cursor_visible);
+  obs_source* source = picked_source("pipewire-screen-capture-source", "BuffrX all displays", settings, desk_signature);
+  obs_data_release(settings);
+  return source;
+}
+
 }  // namespace bx

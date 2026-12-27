@@ -23,12 +23,18 @@ namespace {
 struct Picked {
   obs_source_t* source = nullptr;
   std::string type;
+  std::string signature;
 };
 std::mutex g_picked_mutex;
 std::map<std::string, Picked> g_picked;  // by the source's name: the capture, and one for each tile of "all displays"
 std::string g_tokens_file;
 
 std::string token_key(const std::string& type, const std::string& name) { return type + "/" + name; }
+
+struct Saved {
+  std::string token;
+  std::string signature;
+};
 
 Json saved_tokens() {
   std::string error;
@@ -37,10 +43,25 @@ Json saved_tokens() {
   if (file) Json::parse(std::string(std::istreambuf_iterator<char>(file), {}), tokens, error);
   return tokens.is_object() ? tokens : Json::object();
 }
-void save_token(const std::string& key, const std::string& token) {
+Saved saved_entry(const Json& tokens, const std::string& key) {
+  const Json& entry = tokens[key];
+  if (entry.is_object()) return {entry["token"].as_string(), entry["signature"].as_string()};
+  return {entry.as_string(), std::string()};
+}
+void save_token(const std::string& key, const std::string& token, const std::string& signature) {
   Json tokens = saved_tokens();
-  if (tokens[key].as_string() == token) return;
-  tokens.set(key, Json(token));
+  const Json& current = tokens[key];
+  if (signature.empty()) {
+    if (current.as_string() == token) return;
+    tokens.set(key, Json(token));
+  } else {
+    if (current.is_object() && current["token"].as_string() == token && current["signature"].as_string() == signature)
+      return;
+    Json entry = Json::object();
+    entry.set("token", Json(token));
+    entry.set("signature", Json(signature));
+    tokens.set(key, entry);
+  }
   if (!g_tokens_file.empty() && !write_file_atomic(g_tokens_file, tokens.dump(2)))
     BX_LOG_WARN("the screen that was picked could not be kept for the next start");
 }
@@ -55,9 +76,13 @@ void read_token(void* data) {
   obs_data_t* settings = obs_source_get_settings(source);
   const std::string token = obs_data_get_string(settings, "RestoreToken");
   obs_data_release(settings);
+  const std::string name = obs_source_get_name(source);
+  const std::string key = token_key(obs_source_get_unversioned_id(source), name);
   {
     std::lock_guard<std::mutex> lock(g_picked_mutex);
-    save_token(token_key(obs_source_get_unversioned_id(source), obs_source_get_name(source)), token);
+    const auto kept = g_picked.find(name);
+    const std::string signature = kept != g_picked.end() ? kept->second.signature : std::string();
+    save_token(key, token, signature);
   }
   obs_source_release(source);
 }
@@ -76,12 +101,12 @@ void let_go(Picked& picked) {
 
 }  // namespace
 
-obs_source* picked_source(const char* type, const char* name, obs_data* settings) {
+obs_source* picked_source(const char* type, const char* name, obs_data* settings, const std::string& signature) {
   Picked old;
   {
     std::lock_guard<std::mutex> lock(g_picked_mutex);
     const auto kept = g_picked.find(name);
-    if (kept != g_picked.end() && kept->second.type == type) {
+    if (kept != g_picked.end() && kept->second.type == type && kept->second.signature == signature) {
       obs_source_update(kept->second.source, settings);
       return obs_source_get_ref(kept->second.source);
     }
@@ -89,15 +114,16 @@ obs_source* picked_source(const char* type, const char* name, obs_data* settings
       old = kept->second;
       g_picked.erase(kept);
     }
-    const std::string token = saved_tokens()[token_key(type, name)].as_string();
-    if (!token.empty()) obs_data_set_string(settings, "RestoreToken", token.c_str());
+    const Saved saved = saved_entry(saved_tokens(), token_key(type, name));
+    if (!saved.token.empty() && (signature.empty() || saved.signature == signature))
+      obs_data_set_string(settings, "RestoreToken", saved.token.c_str());
   }
   if (old.source) let_go(old);
   obs_source_t* source = obs_source_create(type, name, settings, nullptr);
   if (!source) return nullptr;
   signal_handler_connect(obs_source_get_signal_handler(source), "save", picked_saved, nullptr);
   std::lock_guard<std::mutex> lock(g_picked_mutex);
-  g_picked[name] = Picked{obs_source_get_ref(source), type};
+  g_picked[name] = Picked{obs_source_get_ref(source), type, signature};
   return source;
 }
 
@@ -109,7 +135,7 @@ void wait_for_screen_question() {
       std::lock_guard<std::mutex> lock(g_picked_mutex);
       const Json tokens = saved_tokens();
       for (const auto& entry : tokens.fields())
-        if (!entry.second.as_string().empty()) return;
+        if (!saved_entry(tokens, entry.first).token.empty()) return;
       for (const auto& [name, picked] : g_picked)
         if (obs_source_get_width(picked.source) > 0) return;
       // The capture is made a moment after the hotkeys, and not at all where nothing is recorded from the screen.
@@ -133,7 +159,7 @@ void pick_screens_again(bool only_failed) {
         ++entry;
         continue;
       }
-      if (!only_failed) save_token(token_key(entry->second.type, entry->first), std::string());
+      if (!only_failed) save_token(token_key(entry->second.type, entry->first), std::string(), entry->second.signature);
       dropped.push_back(entry->second);
       entry = g_picked.erase(entry);
     }
