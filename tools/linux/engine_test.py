@@ -131,7 +131,7 @@ def main():
         print(text[-9000:])
 
     log = open(out / "engine.out", "wb")
-    process = subprocess.Popen([engine], env=env, cwd=prefix / "bin", stdout=log, stderr=log)
+    process = subprocess.Popen([engine], env=env, cwd=prefix / "bin", stdout=log, stderr=log, start_new_session=True)
     players = []
     desktop = None
     if own_desktop:
@@ -372,11 +372,19 @@ def main():
             ended("Quit in the tray ends it")
             if with_editor:
                 check(wait(10, lambda: not editors()), "and the editor goes with it")
-            process = subprocess.Popen([engine], env=env, cwd=prefix / "bin", stdout=log, stderr=log)
+            process = subprocess.Popen([engine], env=env, cwd=prefix / "bin", stdout=log, stderr=log, start_new_session=True)
             wait(30, connect)
+            ask = client.ask
             time.sleep(3)
-        process.send_signal(signal.SIGTERM)
-        ended("it ends by itself when asked")
+        # A log-out tells every process of the session at once, the one that writes the recording too.
+        known = set(clips.rglob("*"))
+        ask("recording.start")
+        time.sleep(5)
+        os.killpg(process.pid, signal.SIGTERM)
+        ended("it ends by itself when the session does")
+        film = wait(5, lambda: new_file(clips, known, ".mp4"))
+        broken = subprocess.run([ffmpeg, "-v", "error", "-i", str(film), "-f", "null", "-"], capture_output=True, text=True).stderr.strip() if film else "no file"
+        check(not broken and streams(film)[1] > 2, "and the recording it was making is whole", broken[:200])
     except Exception:
         check(False, "the test runs to its end", f"the engine: {process.poll()}")
         traceback.print_exc(file=sys.stdout)

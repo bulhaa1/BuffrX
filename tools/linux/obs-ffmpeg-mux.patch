@@ -1,0 +1,26 @@
+diff --git a/plugins/obs-ffmpeg/ffmpeg-mux/ffmpeg-mux.c b/plugins/obs-ffmpeg/ffmpeg-mux/ffmpeg-mux.c
+--- a/plugins/obs-ffmpeg/ffmpeg-mux/ffmpeg-mux.c
++++ b/plugins/obs-ffmpeg/ffmpeg-mux/ffmpeg-mux.c
+@@ -20,6 +20,8 @@
+ #include <windows.h>
+ #define inline __inline
+ 
++#else
++#include <signal.h>
+ #endif
+ 
+ #include <stdio.h>
+@@ -1144,6 +1146,13 @@
+ 	bool fail = false;
+ 	int ret;
+ 
++#ifndef _WIN32
++	/* A session that ends tells every process at once. The file is over when the recorder says so: at the end of the pipe. */
++	signal(SIGHUP, SIG_IGN);
++	signal(SIGINT, SIG_IGN);
++	signal(SIGTERM, SIG_IGN);
++#endif
++
+ #ifdef _WIN32
+ 	char **argv;
+ 

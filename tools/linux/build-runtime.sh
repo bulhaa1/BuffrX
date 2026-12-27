@@ -31,6 +31,8 @@ cp "$root/tools/linux/obs-modules.cmake" "$work/obs/plugins/CMakeLists.txt"
 patch -p1 --batch -d "$work/obs" < "$root/tools/linux/linux-pipewire.patch"
 # Without hotkeys of its own to watch, libobs asks nobody for the keys: on X11 that was four questions, 40 times a second.
 patch -p1 --batch -d "$work/obs" < "$root/tools/linux/libobs-hotkeys.patch"
+# The helper that writes a recording outlives a log-out long enough to finish the file.
+patch -p1 --batch -d "$work/obs" < "$root/tools/linux/obs-ffmpeg-mux.patch"
 with_cmake obs -DOBS_VERSION_OVERRIDE="$obs_version" -DENABLE_FRONTEND=OFF -DENABLE_SCRIPTING=OFF -DENABLE_WAYLAND=ON \
   -DENABLE_PULSEAUDIO=ON -DENABLE_NEW_MPEGTS_OUTPUT=OFF -DENABLE_RELOCATABLE=ON
 cmake --install "$work/obs-build" --component Development
