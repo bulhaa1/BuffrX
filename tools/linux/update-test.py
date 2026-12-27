@@ -372,7 +372,7 @@ def run_wrong_hash(root, engine, runtime):
         start_engine(case, base)
         client = connect_engine(case)
         assert client.ask("update.check", {"force": True}).get("ok")
-        state = wait_update(client, "failed")
+        state = wait_update(client, "failed", 330)  # three tries, two minutes apart
         assert state["state"] == "failed" and state.get("error"), state
         assert case["image"].read_bytes() == old, "the old image changed after a wrong hash"
         assert not (case["data"] / "update" / "pending.json").exists()
@@ -396,7 +396,7 @@ def run_cut_download(root, engine, runtime):
         start_engine(case, base)
         client = connect_engine(case)
         assert client.ask("update.check", {"force": True}).get("ok")
-        state = wait_update(client, "failed")
+        state = wait_update(client, "failed", 330)  # three tries, two minutes apart
         assert state["state"] == "failed" and state.get("error"), state
         assert case["image"].read_bytes() == old, "the old image changed after a cut download"
         assert server_requests(server).count("/asset") >= 1, server_requests(server)

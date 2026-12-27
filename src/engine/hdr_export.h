@@ -66,10 +66,10 @@ inline HdrExportDecision hdr_export_decide(const HdrExportInput& input) {
 }
 
 // Encoders that can keep HDR, in the order tried, for a target codec. Both HDR codecs end at
-// libsvtav1: a machine without a working HEVC 10-bit encoder keeps HDR as AV1, never SDR.
+// libsvtav1 (a name this system's FFmpeg does not have is passed over): a machine without a working HEVC 10-bit encoder keeps HDR as AV1, never SDR.
 inline std::vector<std::string> hdr_video_encoder_candidates(const std::string& target_codec) {
-  if (target_codec == "hevc") return {"hevc_nvenc", "hevc_amf", "hevc_d3d12va", "libsvtav1"};
-  if (target_codec == "av1") return {"av1_nvenc", "av1_amf", "av1_d3d12va", "libsvtav1"};
+  if (target_codec == "hevc") return {"hevc_nvenc", "hevc_amf", "hevc_d3d12va", "hevc_vaapi", "libsvtav1"};
+  if (target_codec == "av1") return {"av1_nvenc", "av1_amf", "av1_d3d12va", "av1_vaapi", "libsvtav1"};
   return {};
 }
 

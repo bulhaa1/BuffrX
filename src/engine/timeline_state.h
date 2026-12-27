@@ -96,9 +96,11 @@ inline const char* timeline_gap_label(uint32_t gap_ms, uint32_t threshold_ms, bo
 
 // Whether nobody has used the keyboard or mouse for `minutes`. Unsigned arithmetic like every tick comparison here,
 // so the tick clock's wrap gives the time that really passed. 0 minutes is off. A controller does not count as input
-// to Windows, which is why this is only ever asked of desktop footage and never while a game runs.
+// to Windows, which is why this is only ever asked of desktop footage and never while a game runs. Input can be a moment
+// newer than the pass's own clock: that is a wrap to nearly 2^32, and means now, not 49 days.
 inline bool timeline_idle_due(uint32_t last_input_ms, uint32_t now_ms, int minutes) {
-  return minutes > 0 && static_cast<uint32_t>(now_ms - last_input_ms) >= static_cast<uint32_t>(minutes) * 60000u;
+  const uint32_t quiet_ms = now_ms - last_input_ms;
+  return minutes > 0 && quiet_ms >= static_cast<uint32_t>(minutes) * 60000u && quiet_ms < UINT32_MAX - 60000u;
 }
 
 // Test-only (BUFFRX_TEST_TIMELINE_PAUSE_MS): true through the pause half of each period, so a probe can drop the

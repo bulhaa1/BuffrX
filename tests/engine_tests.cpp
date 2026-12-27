@@ -7347,6 +7347,7 @@ void test_timeline_state() {
   check(bx::timeline_idle_due(1000, 1000 + 5 * 60000, 5), "five minutes without input is idle at five");
   check(!bx::timeline_idle_due(1000, 1000 + 5 * 60000 - 1, 5), "a moment short of it is not");
   check(!bx::timeline_idle_due(0, 4000000000u, 0), "0 minutes never idles");
+  check(!bx::timeline_idle_due(1007, 1000, 5), "a key pressed after the pass read its clock is not idle");
   check(bx::timeline_idle_due(4294967000u, 300000u - 296u, 5), "the tick clock wrapping gives the time that passed");
   check(bx::timeline_state_id(TimelineState::Writing) == std::string("writing"), "the state the status reports");
 

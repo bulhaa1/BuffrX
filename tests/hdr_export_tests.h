@@ -88,10 +88,10 @@ inline void test_hdr_export() {
   }
   {
     const std::vector<std::string> hevc = hdr_video_encoder_candidates("hevc");
-    check(hevc == std::vector<std::string>{"hevc_nvenc", "hevc_amf", "hevc_d3d12va", "libsvtav1"},
+    check(hevc == std::vector<std::string>{"hevc_nvenc", "hevc_amf", "hevc_d3d12va", "hevc_vaapi", "libsvtav1"},
           "HDR export: HEVC tries the vendors' encoders and then software AV1 instead of SDR");
     const std::vector<std::string> av1 = hdr_video_encoder_candidates("av1");
-    check(av1 == std::vector<std::string>{"av1_nvenc", "av1_amf", "av1_d3d12va", "libsvtav1"},
+    check(av1 == std::vector<std::string>{"av1_nvenc", "av1_amf", "av1_d3d12va", "av1_vaapi", "libsvtav1"},
           "HDR export: AV1 keeps the same order and software floor");
     check(hdr_video_encoder_candidates("h264").empty(), "HDR export: no HDR encoder is offered for H.264");
   }
