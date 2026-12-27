@@ -52,6 +52,7 @@ licence() { curl -fL --retry 3 --silent --show-error "$2" -o "$stage/licenses/$1
 licence OBS-GPL-2.0 https://raw.githubusercontent.com/obsproject/obs-studio/33.0.1/COPYING
 licence FFmpeg-GPL-2.0 https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.1.2/COPYING.GPLv2
 licence FFmpeg-LGPL-2.1 https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.1.2/COPYING.LGPLv2.1
+licence x264-GPL-2.0 https://raw.githubusercontent.com/mirror/x264/eaa68fad9e5d201d42fde51665f2d137ae96baf0/COPYING
 licence gst-libav-LGPL-2.1 https://raw.githubusercontent.com/GStreamer/gst-libav/1.19.2/COPYING
 licence SDL-Zlib https://raw.githubusercontent.com/libsdl-org/SDL/release-3.4.22/LICENSE.txt
 licence libvpl-MIT https://raw.githubusercontent.com/intel/libvpl/v2.14.0/LICENSE
@@ -61,6 +62,10 @@ cp /usr/share/doc/libspeexdsp1/copyright "$stage/licenses/SpeexDSP-BSD-3.txt"
 licence obs-vkcapture-GPL-2.0 https://raw.githubusercontent.com/nowrep/obs-vkcapture/4e3cc672e54aebf5e6c23af00bb58c3b5aa7a0b6/LICENSE
 licence SVT-AV1-BSD-3 https://gitlab.com/AOMediaCodec/SVT-AV1/-/raw/v2.3.0/LICENSE.md
 python3 "$root/tools/linux/third-party-notices.py" "$stage/licenses"
+
+# Confirm the packaged FFmpeg matches the GPL-2.0-or-later package licence.
+grep -aFq 'libavcodec license: GPL version 2 or later' "$stage/lib/libavcodec.so."* || { echo "packaged libavcodec is not GPL-2.0-or-later" >&2; exit 1; }
+! grep -aFq 'GPL version 3' "$stage/lib/libavcodec.so."* || { echo "packaged libavcodec reports GPL version 3" >&2; exit 1; }
 
 # Built on this system, so this is the oldest C library the result runs on: said out loud, because it decides who can use it.
 objdump -T "$stage"/bin/* "$stage"/lib/*.so* 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1

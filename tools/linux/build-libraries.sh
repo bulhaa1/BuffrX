@@ -26,9 +26,18 @@ echo "== FFmpeg"
 fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 38b88335f99e76ed89ff3c93f877fdefce736c13
 # No network: nothing here streams, and a media library that cannot open a connection cannot be talked into one.
 (cd "$work/ffmpeg" && ./configure --prefix="$prefix" --pkg-config-flags=--static --enable-shared --disable-static --disable-doc --disable-debug --disable-autodetect \
-  --disable-network --disable-ffplay --enable-gpl --enable-version3 --enable-zlib --enable-pthreads --enable-libx264 \
+  --disable-network --disable-ffplay --enable-gpl --enable-zlib --enable-pthreads --enable-libx264 \
   --enable-libsvtav1 --enable-libaom --enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuvid --enable-libdrm \
   --enable-vaapi || { tail -40 ffbuild/config.log; exit 1; }
   # It names itself after the nearest tag, and libobs refuses one that is named after a commit.
   git tag -f n8.1.2 > /dev/null
   make -j "$jobs" && make install)
+
+# Verify FFmpeg stayed GPL 2 or later (never version 3) and kept every required encoder.
+LD_LIBRARY_PATH="$prefix/lib" "$prefix/bin/ffmpeg" -L | grep -Fq "version 2 of the License" || { echo "FFmpeg license is not GPLv2+" >&2; exit 1; }
+! LD_LIBRARY_PATH="$prefix/lib" "$prefix/bin/ffmpeg" -L | grep -Fq "version 3 of the License" || { echo "FFmpeg license escalated to GPLv3" >&2; exit 1; }
+grep -aFq 'libavcodec license: GPL version 2 or later' "$prefix/lib/libavcodec.so."* || { echo "libavcodec license string is not GPLv2+" >&2; exit 1; }
+encoders=$(LD_LIBRARY_PATH="$prefix/lib" "$prefix/bin/ffmpeg" -hide_banner -encoders)
+for enc in libx264 libsvtav1 libaom-av1 h264_nvenc hevc_nvenc av1_nvenc h264_vaapi hevc_vaapi av1_vaapi aac; do
+  grep -Fq " $enc " <<< "$encoders" || { echo "FFmpeg encoder missing: $enc" >&2; exit 1; }
+done
