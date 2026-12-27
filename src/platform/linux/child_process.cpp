@@ -140,6 +140,119 @@ void PipedChild::cancel_read() {
   if (::write(impl_->cancel, &one, sizeof(one)) < 0) return;  // already set: the read ends anyway
 }
 
+struct MuxPipe::Impl {
+  pid_t pid = -1;
+  int in = -1;
+  bool timed_out = false;
+  bool finished = false;
+};
+
+MuxPipe::MuxPipe() : impl_(new Impl) {}
+
+std::unique_ptr<MuxPipe> MuxPipe::start(const std::vector<std::string>& command) {
+  if (command.empty()) return nullptr;
+  int in[2] = {-1, -1};
+  // A Unix stream socket with CLOEXEC and NONBLOCK: a dead muxer gives EPIPE instead of SIGPIPE, and writes can be timed with poll().
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, in) != 0) return nullptr;
+  const int flags = fcntl(in[1], F_GETFL, 0);
+  if (flags < 0 || fcntl(in[1], F_SETFL, flags | O_NONBLOCK) != 0) {
+    close(in[0]);
+    close(in[1]);
+    return nullptr;
+  }
+  posix_spawn_file_actions_t files;
+  posix_spawn_file_actions_init(&files);
+  posix_spawn_file_actions_adddup2(&files, in[0], 0);
+  posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0);
+  std::vector<char*> arguments;
+  for (const std::string& argument : command) arguments.push_back(const_cast<char*>(argument.c_str()));
+  arguments.push_back(nullptr);
+  pid_t pid = -1;
+  const int failed = posix_spawn(&pid, arguments[0], &files, nullptr, arguments.data(), environ);
+  posix_spawn_file_actions_destroy(&files);
+  close(in[0]);
+  if (failed) {
+    close(in[1]);
+    return nullptr;
+  }
+  std::unique_ptr<MuxPipe> pipe(new MuxPipe());
+  pipe->impl_->pid = pid;
+  pipe->impl_->in = in[1];
+  return pipe;
+}
+
+MuxPipe::~MuxPipe() {
+  if (!impl_->finished) finish(0);
+  close_fd(impl_->in);
+}
+
+bool MuxPipe::write(const void* data, size_t size, unsigned timeout_ms) {
+  if (impl_->in < 0 || impl_->pid <= 0) return false;
+  if (size == 0) return true;
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  const uint64_t deadline = uptime_ms() + timeout_ms;
+  size_t sent = 0;
+  while (sent < size) {
+    const uint64_t now = uptime_ms();
+    if (now >= deadline) {
+      impl_->timed_out = true;
+      kill(impl_->pid, SIGKILL);
+      return false;
+    }
+    const int wait_ms = static_cast<int>(deadline - now);
+    pollfd ready{impl_->in, POLLOUT, 0};
+    const int polled = poll(&ready, 1, wait_ms);
+    if (polled < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (polled == 0) {
+      impl_->timed_out = true;
+      kill(impl_->pid, SIGKILL);
+      return false;
+    }
+    const ssize_t part = send(impl_->in, bytes + sent, size - sent, MSG_NOSIGNAL);
+    if (part < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      return false;
+    }
+    if (part == 0) return false;
+    sent += static_cast<size_t>(part);
+  }
+  return true;
+}
+
+int MuxPipe::finish(unsigned timeout_ms) {
+  impl_->finished = true;
+  close_fd(impl_->in);
+  if (impl_->pid <= 0) return -1;
+  const uint64_t deadline = uptime_ms() + timeout_ms;
+  int status = 0;
+  for (;;) {
+    const pid_t left = waitpid(impl_->pid, &status, WNOHANG);
+    if (left == impl_->pid) {
+      impl_->pid = -1;
+      return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+    if (left < 0 && errno != EINTR) {
+      impl_->pid = -1;
+      return -1;
+    }
+    if (uptime_ms() >= deadline) {
+      impl_->timed_out = true;
+      kill(impl_->pid, SIGKILL);
+      while (waitpid(impl_->pid, &status, 0) < 0 && errno == EINTR) {
+      }
+      impl_->pid = -1;
+      return -1;
+    }
+    sleep_ms(5);
+  }
+}
+
+bool MuxPipe::timed_out() const { return impl_->timed_out; }
+
 // posix_spawn, never fork: the engine holds gigabytes of clip in memory, and a fork makes every page of it copy on its next write.
 ChildResult run_child(const std::vector<std::string>& command, unsigned timeout_ms, bool low_priority,
                       const std::function<bool()>& keep_going) {

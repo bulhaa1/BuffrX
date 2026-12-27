@@ -1,7 +1,6 @@
 #include "ring_output.h"
 
 #include <obs.h>
-#include <util/pipe.h>
 #include <util/platform.h>
 
 #include <algorithm>
@@ -21,6 +20,7 @@
 
 #include "../shared/files.h"
 #include "../shared/log.h"
+#include "child_process.h"
 #include "process_tuning.h"
 #include "audio_leak.h"
 #include "library.h"
@@ -151,7 +151,7 @@ struct Ring {
   std::mutex result_mutex;
   SaveOutcome last_result;
   std::atomic<uint64_t> save_seq{0};
-  os_process_pipe_t* pipe = nullptr;
+  std::unique_ptr<MuxPipe> pipe;
   std::atomic<int> last_skipped{0};  // packets the last save left out because the disk part could not be read
 
   // Encoder swaps (plan 008). `keep_store` is set by the host just before it stops the output for a swap: the stop then leaves the footage, the
@@ -448,29 +448,29 @@ void log_epoch_start(Ring& ring, const encoder_packet& packet) {
               static_cast<long long>(join.prev_last_dts_us), static_cast<long long>(join.shift_us), static_cast<long long>(join.gap_us));
 }
 
-void add_video_params(os_process_args_t* args, const EpochInfo& epoch) {
-  os_process_args_add_arg(args, epoch.codec.c_str());
-  os_process_args_add_argf(args, "%d", epoch.bitrate);
-  os_process_args_add_argf(args, "%d", epoch.width);
-  os_process_args_add_argf(args, "%d", epoch.height);
-  os_process_args_add_argf(args, "%d", epoch.pri);
-  os_process_args_add_argf(args, "%d", epoch.trc);
-  os_process_args_add_argf(args, "%d", epoch.spc);
-  os_process_args_add_argf(args, "%d", epoch.range);
-  os_process_args_add_argf(args, "%d", epoch.chroma);
-  os_process_args_add_argf(args, "%d", epoch.max_luminance);
-  os_process_args_add_argf(args, "%d", epoch.fps_num);
-  os_process_args_add_argf(args, "%d", epoch.fps_den);
-  os_process_args_add_argf(args, "%d", epoch.codec_tag);
+void add_video_params(std::vector<std::string>& args, const EpochInfo& epoch) {
+  args.push_back(epoch.codec);
+  args.push_back(std::to_string(epoch.bitrate));
+  args.push_back(std::to_string(epoch.width));
+  args.push_back(std::to_string(epoch.height));
+  args.push_back(std::to_string(epoch.pri));
+  args.push_back(std::to_string(epoch.trc));
+  args.push_back(std::to_string(epoch.spc));
+  args.push_back(std::to_string(epoch.range));
+  args.push_back(std::to_string(epoch.chroma));
+  args.push_back(std::to_string(epoch.max_luminance));
+  args.push_back(std::to_string(epoch.fps_num));
+  args.push_back(std::to_string(epoch.fps_den));
+  args.push_back(std::to_string(epoch.codec_tag));
 }
 
-void add_audio_params(os_process_args_t* args, const AudioEpoch& audio) {
-  os_process_args_add_arg(args, audio.name.c_str());
-  os_process_args_add_argf(args, "%d", audio.bitrate);
-  os_process_args_add_argf(args, "%d", audio.sample_rate);
-  os_process_args_add_argf(args, "%d", audio.frame_size);
-  os_process_args_add_argf(args, "%d", audio.priming);
-  os_process_args_add_argf(args, "%d", audio.channels);
+void add_audio_params(std::vector<std::string>& args, const AudioEpoch& audio) {
+  args.push_back(audio.name);
+  args.push_back(std::to_string(audio.bitrate));
+  args.push_back(std::to_string(audio.sample_rate));
+  args.push_back(std::to_string(audio.frame_size));
+  args.push_back(std::to_string(audio.priming));
+  args.push_back(std::to_string(audio.channels));
 }
 
 EpochInfo mapped_epoch(const EpochInfo& epoch, const std::vector<int>& track_out) {
@@ -486,31 +486,35 @@ EpochInfo mapped_epoch(const EpochInfo& epoch, const std::vector<int>& track_out
   return mapped;
 }
 
+// Bounds on one muxer save: a stalled disk or hung muxer process must not block every later clip save for good.
+constexpr unsigned kMuxWriteTimeoutMs = 15000;
+constexpr unsigned kMuxFinishTimeoutMs = 30000;
+
 // The muxer process for one save: its command line is what OBS's own muxer builds (path, which streams, the codec parameters, the
 // muxer settings), and the packets follow on its stdin. The codec parameters are the epoch's own (see EpochInfo). `packets`
 // is at least how many will follow: the clip's index is given room for that many.
-os_process_pipe_t* start_muxer(Ring& ring, const std::string& path, const EpochInfo& mapped, size_t packets) {
+std::unique_ptr<MuxPipe> start_muxer(Ring& ring, const std::string& path, const EpochInfo& mapped, size_t packets) {
   char* exe = os_get_executable_path_ptr(kMuxerName);
-  os_process_args_t* args = os_process_args_create(exe);
+  if (!exe) return nullptr;
+  std::vector<std::string> args;
+  args.emplace_back(exe);
   bfree(exe);
-  os_process_args_add_arg(args, path.c_str());
-  os_process_args_add_argf(args, "%d", mapped.ok ? 1 : 0);
-  os_process_args_add_argf(args, "%d", static_cast<int>(mapped.audio.size()));
+  args.push_back(path);
+  args.push_back(mapped.ok ? "1" : "0");
+  args.push_back(std::to_string(static_cast<int>(mapped.audio.size())));
   if (mapped.ok) add_video_params(args, mapped);
   if (!mapped.audio.empty()) {
-    os_process_args_add_arg(args, mapped.audio_codec.c_str());
+    args.push_back(mapped.audio_codec);
     for (const AudioEpoch& audio : mapped.audio) add_audio_params(args, audio);
   }
-  os_process_args_add_arg(args, "");  // the stream key: none for a file
+  args.emplace_back("");  // the stream key: none for a file
   obs_data_t* settings = obs_output_get_settings(ring.output);
   const char* container = obs_data_get_string(settings, "extension");
   const char* muxer_settings = obs_data_get_string(settings, "muxer_settings");
   const std::string resolved = save_muxer_settings(container ? container : "", muxer_settings ? muxer_settings : "", packets);
-  os_process_args_add_arg(args, resolved.c_str());
+  args.push_back(resolved);
   obs_data_release(settings);
-  os_process_pipe_t* pipe = os_process_pipe_create2(args, "w");
-  os_process_args_destroy(args);
-  return pipe;
+  return MuxPipe::start(args);
 }
 
 bool write_packet_index(Ring& ring, const PacketFields& packet, uint32_t index) {
@@ -521,8 +525,8 @@ bool write_packet_index(Ring& ring, const PacketFields& packet, uint32_t index) 
   info.index = index;
   info.type = packet.video ? kPacketVideo : kPacketAudio;
   info.keyframe = packet.keyframe;
-  if (os_process_pipe_write(ring.pipe, reinterpret_cast<const uint8_t*>(&info), sizeof(info)) != sizeof(info)) return false;
-  if (os_process_pipe_write(ring.pipe, packet.data, packet.size) != packet.size) return false;
+  if (!ring.pipe->write(&info, sizeof(info), kMuxWriteTimeoutMs)) return false;
+  if (!ring.pipe->write(packet.data, packet.size, kMuxWriteTimeoutMs)) return false;
   return true;
 }
 
@@ -729,11 +733,16 @@ bool write_packet_part(Ring& ring, Store::SaveJob& job, const std::vector<uint32
     outcome.unreadable = outcome.unreadable || report.unreadable;
     ok = report.ok;
   }
-  // Waits for the muxer to finish the file. Its exit code is its verdict on the file: a disk that filled as the
-  // last fragment was written took every packet and still left a file that is not a clip.
-  outcome.muxer_exit = os_process_pipe_destroy(ring.pipe);
-  ring.pipe = nullptr;
-  if (outcome.muxer_exit != 0) {
+  // Waits for the muxer to finish the file, with a hard ceiling so one stuck process cannot block later saves.
+  // Its exit code is its verdict on the file: a disk that filled as the last fragment was written took every
+  // packet and still left a file that is not a clip.
+  outcome.muxer_exit = ring.pipe->finish(kMuxFinishTimeoutMs);
+  const bool timed_out = ring.pipe->timed_out();
+  ring.pipe.reset();
+  if (timed_out) {
+    BX_LOG_ERROR("the muxer timed out writing %s and was ended so later saves can continue", path.c_str());
+    ok = false;
+  } else if (outcome.muxer_exit != 0) {
     BX_LOG_WARN("the muxer ended with code %d writing %s", outcome.muxer_exit, path.c_str());
     ok = false;
   }
@@ -1171,11 +1180,16 @@ void mux_thread_main(Ring* ring, const SaveName& name, int seconds, int late_ms,
                      report.skipped, staged.c_str());
       }
     }
-    // Waits for the muxer to finish the file. Its exit code is its verdict on the file: a disk that filled as the
-    // last fragment was written took every packet and still left a file that is not a clip.
-    muxer_exit = os_process_pipe_destroy(ring->pipe);
+    // Waits for the muxer to finish the file, with a hard ceiling so one stuck process cannot block later saves.
+    // Its exit code is its verdict on the file: a disk that filled as the last fragment was written took every
+    // packet and still left a file that is not a clip.
+    muxer_exit = ring->pipe->finish(kMuxFinishTimeoutMs);
+    if (ring->pipe->timed_out()) {
+      BX_LOG_ERROR("the muxer timed out writing %s and was ended so later saves can continue", staged.c_str());
+      wrote_every_packet = false;
+    }
   }
-  ring->pipe = nullptr;
+  ring->pipe.reset();
   // The writer's verdict: every write reached it and its process ended cleanly. Only then may the file take the name the
   // person sees. A failed writer's bytes stay at the staging name (hidden from the listing and owned by this save) and the
   // verdict's path names them, so a truncated clip is never published or announced while a failure is reported.

@@ -35,10 +35,12 @@ inline int64_t free_memory_reading(int64_t real_mb, const char* text) {
 // crash in engine.log has a reason beside it. Read every 5 s, said once per episode, never shown to the person (a game is in front).
 struct MemoryWatch {
   uint32_t next_ms = 0;
+  bool started = false;
   bool low = false;
   // True when the warn line is due now.
   bool observe(int64_t free_mb, bool buffering, uint32_t now_ms) {
-    if (static_cast<int32_t>(now_ms - next_ms) < 0) return false;
+    if (started && static_cast<int32_t>(now_ms - next_ms) < 0) return false;
+    started = true;
     next_ms = now_ms + 5000;
     const bool is_low = buffering && !capture_memory_ok(free_mb);
     const bool say = is_low && !low;

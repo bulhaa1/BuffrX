@@ -17,6 +17,7 @@
 #include <fstream>
 #include <future>
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #endif
 #include <iterator>
@@ -36,6 +37,7 @@
 #ifndef _WIN32
 #include <signal.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -2604,6 +2606,23 @@ void test_library_guards() {
   check(bx::media_folder_name("CON") == "Unknown", "a reserved device name files under Unknown");
   check(bx::media_folder_name("a:b*c?") == "abc", "colons and wildcards go");
   check(bx::media_folder_name(std::string(150, 'x')).size() == 100, "a long title is cut at 100");
+  {
+    // Long multibyte UTF-8 titles (CJK, Cyrillic, emoji) are cut on a character boundary, never mid-codepoint.
+    std::string cjk;
+    for (int i = 0; i < 40; ++i) cjk += "\xE6\x97\xA5";  // U+65E5 (3 bytes each)
+    const std::string cjk_out = bx::media_folder_name(cjk);
+    check(cjk_out.size() == 99 && cjk_out == cjk.substr(0, 99), "a long CJK title cuts on a UTF-8 character boundary");
+
+    std::string cyrillic = "a";
+    for (int i = 0; i < 60; ++i) cyrillic += "\xD0\x96";  // U+0416 (2 bytes each)
+    const std::string cyr_out = bx::media_folder_name(cyrillic);
+    check(cyr_out.size() == 99 && cyr_out == cyrillic.substr(0, 99), "a long Cyrillic title cuts on a UTF-8 character boundary");
+
+    std::string emoji = "a";
+    for (int i = 0; i < 30; ++i) emoji += "\xF0\x9F\x8E\xAE";  // U+1F3AE (4 bytes each)
+    const std::string emoji_out = bx::media_folder_name(emoji);
+    check(emoji_out.size() == 97 && emoji_out == emoji.substr(0, 97), "a long 4-byte UTF-8 title cuts on a character boundary");
+  }
   check(bx::timestamped_stem("Replay", 2026, 10, 9, 7, 5, 3) == "Replay 2026-10-09 07-05-03",
         "the stem is the prefix and a zero-padded local time");
 
@@ -13952,6 +13971,10 @@ void test_memory_policy() {
   check(!watch.observe(300, true, 7000) && !watch.observe(300, true, 12000), "the same episode is not said again, and not sooner than 5 s");
   check(!watch.observe(4000, true, 17000), "memory coming back says nothing");
   check(watch.observe(200, true, 22000), "a second episode is said again");
+
+  bx::MemoryWatch high_uptime;
+  check(high_uptime.observe(300, true, 0x90000000u), "a low-memory warning still fires after 25+ days of uptime");
+  check(!high_uptime.observe(300, true, 0x90000000u + 1000u), "and respects the 5 s interval at high uptime");
 }
 
 // ---------------------------------------------------------------- the ring's disk tier (ring_spill.h, ring_store.h)
@@ -18335,7 +18358,124 @@ void test_support_fixes() {
   check(!bad.ok && bad.line == "Failed: hevc_nvenc.", "an encoder of this card that cannot be read back is named");
 }
 
+static int run_mux_test_helper(const std::string& mode, const char* arg) {
+#ifdef _WIN32
+  _setmode(_fileno(stdin), _O_BINARY);
+#endif
+  if (mode == "--test-mux-hang-write") {
+    sleep_ms(10000);
+    return 0;
+  }
+  size_t total = 0;
+  char buf[4096];
+  size_t got = 0;
+  if (mode == "--test-mux-stderr") {
+    std::string noise(65536, 'E');
+    for (int i = 0; i < 4; ++i) {
+      std::fwrite(noise.data(), 1, noise.size(), stderr);
+      std::fwrite(noise.data(), 1, noise.size(), stdout);
+    }
+    std::fflush(stderr);
+    std::fflush(stdout);
+  }
+  while ((got = std::fread(buf, 1, sizeof(buf), stdin)) > 0) total += got;
+  if (mode == "--test-mux-hang-exit") {
+    sleep_ms(10000);
+    return 0;
+  }
+  if (mode == "--test-mux-exit7") return 7;
+  if (mode == "--test-mux-ok" && arg) {
+    if (FILE* out = std::fopen(arg, "wb")) {
+      std::fprintf(out, "%zu", total);
+      std::fclose(out);
+    }
+  }
+  return 0;
+}
+
+static void test_mux_pipe() {
+  const std::string exe = fs::executable_path();
+  check(!exe.empty(), "mux pipe tests know the test binary path");
+  if (exe.empty()) return;
+
+  // Normal binary stream (including NUL and 0x1A bytes) reaches the child intact and exits 0.
+  {
+    const std::string out_file = temp_directory() + fs::kSep + "mux-ok.txt";
+    fs::make_dirs(temp_directory());
+    fs::remove_file(out_file);
+    auto pipe = bx::MuxPipe::start({exe, "--test-mux-ok", out_file});
+    check(pipe != nullptr, "mux pipe starts a child process");
+    if (pipe) {
+      std::vector<uint8_t> payload(131072);
+      for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i & 0xFF);
+      check(pipe->write(payload.data(), payload.size(), 5000), "mux pipe writes binary data cleanly");
+      const int code = pipe->finish(5000);
+      check(code == 0 && !pipe->timed_out(), "mux pipe finishes cleanly with exit 0");
+      check(file_text(out_file) == "131072", "mux pipe delivers every byte to the child's stdin");
+    }
+    fs::remove_file(out_file);
+  }
+
+  // Non-zero exit code is reported.
+  {
+    auto pipe = bx::MuxPipe::start({exe, "--test-mux-exit7"});
+    check(pipe != nullptr, "mux pipe starts exit-code child");
+    if (pipe) {
+      const char sample[] = "abc";
+      check(pipe->write(sample, sizeof(sample), 5000), "mux pipe writes to exit-code child");
+      const int code = pipe->finish(5000);
+      check(code == 7 && !pipe->timed_out(), "mux pipe returns the child's exit code");
+    }
+  }
+
+  // Heavy stdout/stderr output from the child never deadlocks the writer.
+  {
+    auto pipe = bx::MuxPipe::start({exe, "--test-mux-stderr"});
+    check(pipe != nullptr, "mux pipe starts noisy child");
+    if (pipe) {
+      std::vector<uint8_t> payload(65536, 0x42);
+      check(pipe->write(payload.data(), payload.size(), 5000), "mux pipe writes while child floods stdout/stderr");
+      const int code = pipe->finish(5000);
+      check(code == 0 && !pipe->timed_out(), "mux pipe ignores child stdout/stderr without blocking");
+    }
+  }
+
+  // A hung child that stops reading stdin times out on write and is terminated instead of hanging forever.
+  {
+    auto pipe = bx::MuxPipe::start({exe, "--test-mux-hang-write"});
+    check(pipe != nullptr, "mux pipe starts write-hang child");
+    if (pipe) {
+      std::vector<uint8_t> big(2 * 1024 * 1024, 0x55);
+      const uint64_t began = uptime_ms();
+      const bool ok = pipe->write(big.data(), big.size(), 250);
+      const uint64_t elapsed = uptime_ms() - began;
+      check(!ok && pipe->timed_out(), "a child that stops reading stdin times out on write");
+      check(elapsed < 4000, "the write timeout bounds the stall");
+      const int code = pipe->finish(1000);
+      check(code != 0, "the timed-out writer does not report exit 0");
+    }
+  }
+
+  // A hung child that reads stdin then stalls before exit times out in finish() and is terminated.
+  {
+    auto pipe = bx::MuxPipe::start({exe, "--test-mux-hang-exit"});
+    check(pipe != nullptr, "mux pipe starts finish-hang child");
+    if (pipe) {
+      const char sample[] = "packet";
+      check(pipe->write(sample, sizeof(sample), 5000), "mux pipe writes before finish-hang");
+      const uint64_t began = uptime_ms();
+      const int code = pipe->finish(250);
+      const uint64_t elapsed = uptime_ms() - began;
+      check(code != 0 && pipe->timed_out(), "a child that hangs after EOF times out in finish()");
+      check(elapsed < 4000, "the finish timeout bounds the stall");
+    }
+  }
+}
+
 int main(int argc, char** argv) {
+  if (argc > 1 && std::strncmp(argv[1], "--test-mux-", 11) == 0) {
+    return run_mux_test_helper(argv[1], argc > 2 ? argv[2] : nullptr);
+  }
   test_media_gate();
   test_support_fixes();
   test_audit_fixes();
@@ -18575,6 +18715,7 @@ test_card_title();
   g_failures += test_ring_save_result();
   g_failures += test_ring_save_parts();
   g_failures += test_save_publish();
+  test_mux_pipe();
   test_pipe_server();
   test_pipe_queue_bounded();
   test_pipe_long_lane();

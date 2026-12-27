@@ -142,15 +142,28 @@ std::string media_folder_name(const std::string& title) {
     if (std::strchr("<>:\"/\\|?*", static_cast<char>(c)) != nullptr) continue;
     kept.push_back(static_cast<char>(c));
   }
-  // Collapse whitespace runs and trim, then the 100-character cut, then no trailing dot or space
-  // (Windows silently strips them, so the folder would not be the one asked for).
+  // Collapse whitespace runs and trim, then the 100-byte cut on a UTF-8 character boundary (never splitting
+  // a multibyte Cyrillic, CJK or emoji character), then no trailing dot or space (Windows silently strips them,
+  // so the folder would not be the one asked for).
   std::string collapsed;
   for (char c : kept) {
     const bool space = c == ' ' || c == '\t';
     if (space && (collapsed.empty() || collapsed.back() == ' ')) continue;
     collapsed.push_back(space ? ' ' : c);
   }
-  if (collapsed.size() > 100) collapsed.resize(100);
+  if (collapsed.size() > 100) {
+    size_t cut = 0;
+    while (cut < collapsed.size()) {
+      const unsigned char lead = static_cast<unsigned char>(collapsed[cut]);
+      size_t step = 1;
+      if ((lead & 0xE0) == 0xC0) step = 2;
+      else if ((lead & 0xF0) == 0xE0) step = 3;
+      else if ((lead & 0xF8) == 0xF0) step = 4;
+      if (cut + step > 100 || cut + step > collapsed.size()) break;
+      cut += step;
+    }
+    collapsed.resize(cut);
+  }
   while (!collapsed.empty() && (collapsed.back() == ' ' || collapsed.back() == '.')) collapsed.pop_back();
   // A leading dot would make a hidden folder, which the library never lists: the clip would look lost.
   while (!collapsed.empty() && (collapsed.front() == '.' || collapsed.front() == ' ')) collapsed.erase(0, 1);

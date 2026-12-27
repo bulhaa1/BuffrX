@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <winhttp.h>
 
 #include "../../engine/link_math.h"
@@ -108,6 +109,149 @@ void PipedChild::end() {
 }
 
 void PipedChild::cancel_read() { CancelIoEx(impl_->out, nullptr); }
+
+struct MuxPipe::Impl {
+  HANDLE process = nullptr;
+  HANDLE job = nullptr;
+  HANDLE in = nullptr;
+  HANDLE write_event = nullptr;
+  bool timed_out = false;
+  bool finished = false;
+};
+
+MuxPipe::MuxPipe() : impl_(new Impl) {}
+
+std::unique_ptr<MuxPipe> MuxPipe::start(const std::vector<std::string>& command) {
+  if (command.empty()) return nullptr;
+  static std::atomic<uint64_t> seq{0};
+  const std::wstring pipe_name = L"\\\\.\\pipe\\buffrx-mux-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                 std::to_wstring(++seq);
+  HANDLE in_write = CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
+                                     PIPE_TYPE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, nullptr);
+  if (in_write == INVALID_HANDLE_VALUE) return nullptr;
+  SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+  HANDLE in_read = CreateFileW(pipe_name.c_str(), GENERIC_READ, 0, &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (in_read == INVALID_HANDLE_VALUE) {
+    CloseHandle(in_write);
+    return nullptr;
+  }
+  HANDLE write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!write_event) {
+    CloseHandle(in_read);
+    CloseHandle(in_write);
+    return nullptr;
+  }
+  HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = in_read;
+  startup.hStdOutput = nul;
+  startup.hStdError = nul;
+  std::wstring line = utf8_to_wide(child_command_line(command));
+  PROCESS_INFORMATION info{};
+  const BOOL started = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE,
+                                      CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &info);
+  CloseHandle(in_read);
+  if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+  if (!started) {
+    CloseHandle(write_event);
+    CloseHandle(in_write);
+    return nullptr;
+  }
+  HANDLE job = CreateJobObjectW(nullptr, nullptr);
+  if (job) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(job, info.hProcess)) {
+      CloseHandle(job);
+      job = nullptr;
+    }
+  }
+  ResumeThread(info.hThread);
+  CloseHandle(info.hThread);
+  std::unique_ptr<MuxPipe> pipe(new MuxPipe());
+  pipe->impl_->process = info.hProcess;
+  pipe->impl_->job = job;
+  pipe->impl_->in = in_write;
+  pipe->impl_->write_event = write_event;
+  return pipe;
+}
+
+MuxPipe::~MuxPipe() {
+  if (!impl_->finished) finish(0);
+  if (impl_->write_event) CloseHandle(impl_->write_event);
+  if (impl_->in) CloseHandle(impl_->in);
+  if (impl_->process) CloseHandle(impl_->process);
+  if (impl_->job) CloseHandle(impl_->job);
+}
+
+bool MuxPipe::write(const void* data, size_t size, unsigned timeout_ms) {
+  if (!impl_->in || !impl_->process) return false;
+  if (size == 0) return true;
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+  size_t sent = 0;
+  while (sent < size) {
+    const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size - sent, 1u << 20));
+    ResetEvent(impl_->write_event);
+    OVERLAPPED ov{};
+    ov.hEvent = impl_->write_event;
+    DWORD written = 0;
+    if (WriteFile(impl_->in, bytes + sent, chunk, &written, &ov)) {
+      if (written == 0) return false;
+      sent += written;
+      continue;
+    }
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+    const ULONGLONG now = GetTickCount64();
+    const DWORD wait_ms = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
+    HANDLE handles[2] = {impl_->write_event, impl_->process};
+    const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, wait_ms);
+    if (wait == WAIT_OBJECT_0) {
+      if (!GetOverlappedResult(impl_->in, &ov, &written, FALSE) || written == 0) return false;
+      sent += written;
+      continue;
+    }
+    if (wait == WAIT_TIMEOUT) {
+      impl_->timed_out = true;
+      TerminateProcess(impl_->process, 1);
+    }
+    CancelIoEx(impl_->in, &ov);
+    DWORD ignored = 0;
+    GetOverlappedResult(impl_->in, &ov, &ignored, TRUE);
+    return false;
+  }
+  return true;
+}
+
+int MuxPipe::finish(unsigned timeout_ms) {
+  impl_->finished = true;
+  if (impl_->in) {
+    CloseHandle(impl_->in);
+    impl_->in = nullptr;
+  }
+  if (!impl_->process) return -1;
+  int exit_code = -1;
+  if (WaitForSingleObject(impl_->process, timeout_ms) == WAIT_OBJECT_0) {
+    DWORD code = 0;
+    if (GetExitCodeProcess(impl_->process, &code)) exit_code = static_cast<int>(code);
+  } else {
+    impl_->timed_out = true;
+    TerminateProcess(impl_->process, 1);
+    WaitForSingleObject(impl_->process, 5000);
+  }
+  CloseHandle(impl_->process);
+  impl_->process = nullptr;
+  if (impl_->job) {
+    CloseHandle(impl_->job);
+    impl_->job = nullptr;
+  }
+  return exit_code;
+}
+
+bool MuxPipe::timed_out() const { return impl_->timed_out; }
 
 std::string child_command_line(const std::vector<std::string>& command) {
   std::string line;

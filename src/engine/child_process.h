@@ -35,6 +35,26 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+// A child process that takes a binary stream on stdin with bounded write and finish times (obs-ffmpeg-mux).
+// Stdout and stderr go to NUL / /dev/null so an unread output pipe can never stall the writer; a hung child is killed on timeout.
+class MuxPipe {
+public:
+  static std::unique_ptr<MuxPipe> start(const std::vector<std::string>& command);
+  ~MuxPipe();
+  MuxPipe(const MuxPipe&) = delete;
+  MuxPipe& operator=(const MuxPipe&) = delete;
+
+  bool write(const void* data, size_t size, unsigned timeout_ms);
+  // Closes stdin and waits up to `timeout_ms` for the child to exit cleanly. Kills it on timeout and returns -1.
+  int finish(unsigned timeout_ms);
+  bool timed_out() const;
+
+private:
+  MuxPipe();
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 struct ChildResult {
   bool started = false;
   bool timed_out = false;  // it outlived its time and was ended

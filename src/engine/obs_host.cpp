@@ -8526,7 +8526,7 @@ void ObsHost::watchdog() {
   // A game capture is on a shorter leash: its hook can hold the game's own present while it waits for us to take a
   // frame, so a stall that lasts seconds there is the game freezing, not just the buffer. Two and a half seconds is
   // long enough to tell a stall from a loading screen and short enough that the game is not left hanging.
-  const bool game_hook = capture_mode_now() == "game" && !follow_display_;
+  const bool game_hook = capture_mode_now() == "game" && !follow_display_ && capture_method_ == "hook";
   const bool cpu_encoder = buffrx::encoder_vendor_of(encoder_id_) == "software";
   const buffrx::WatchdogAction action = buffrx::watchdog_action(buffer_intent_, active, (!rendering || cpu_encoder) && stall_ticks_ > (game_hook ? 6 : 12));
   if (action == buffrx::WatchdogAction::stop) {
