@@ -285,9 +285,10 @@ struct Config {
   bool notification_sound = true;   // a chime with every notice, unless it is turned off
   // The sound set (sound_sets.h), per-event set picks and per-event custom files imported into
   // <data root>\sounds\. All are machine-wide: game profiles never carry or apply them.
-  std::string sound_set = "wood";
+  std::string sound_set = "wood";                      // a set, or "custom": the person's own mix, kept in the two maps below
   std::map<std::string, std::string> sound_event_set;  // event key -> sound set id
   std::map<std::string, std::string> sound_custom;
+  int sound_volume = 100;  // percent, 0 to 200
   // Opt-in sound-only mode while notifications are on: no desktop card is drawn, and requested chimes still follow
   // notification_sound and notify_sound_while_recording. Off by default; never inferred from a suppressed card.
   bool hide_notification_cards = false;
@@ -338,7 +339,7 @@ struct Config {
 
   int active_profile = -1;  // the profile applied last (index into profiles.json), -1 none
   int config_version = kConfigVersion;
-  static constexpr int kConfigVersion = 15;
+  static constexpr int kConfigVersion = 16;
 };
 
 // True when the universal mixer carries the Desktop group source (the redesigned group layout).

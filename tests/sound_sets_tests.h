@@ -187,9 +187,23 @@ void test_sound_sets() {
     std::map<std::string, std::string> picks;
     check(sound_set_for(SoundEvent::saved, "wood", picks) == "wood", "with no pick an event uses the base set");
     picks["saved"] = "glass";
-    check(sound_set_for(SoundEvent::saved, "wood", picks) == "glass", "an event's own pick overrides the base set");
+    check(sound_set_for(SoundEvent::saved, "wood", picks) == "wood", "a built-in set plays its own sounds, whatever the mix holds");
+    check(sound_set_for(SoundEvent::saved, kSoundMix, picks) == "glass", "the person's mix plays its pick");
+    check(sound_set_for(SoundEvent::quick, kSoundMix, picks) == "wood", "and wood for a sound without one");
+    const std::map<std::string, std::string> files = {{"shot", "shot-a-123abc.wav"}};
+    check(sound_file_for(SoundEvent::shot, kSoundMix, files) == "shot-a-123abc.wav" && sound_file_for(SoundEvent::shot, "air", files).empty() &&
+              sound_file_for(SoundEvent::saved, kSoundMix, files).empty(),
+          "a file belongs to the mix and to its own sound");
+    std::string base = "glass";
+    std::map<std::string, std::string> mix;
+    sound_mix_begin(base, mix, {});
+    check(base == kSoundMix && mix.size() == kSoundEventCount && mix["alert"] == "glass", "a first mix starts as the set in use");
+    mix["saved"] = "tick";
+    base = "air";
+    sound_mix_begin(base, mix, {});
+    check(base == kSoundMix && mix["saved"] == "tick" && mix["alert"] == "glass", "a kept mix comes back as it was after another set was tried");
     picks["saved"] = "bogus";
-    check(sound_set_for(SoundEvent::saved, "wood", picks) == "wood", "an unknown pick falls back to the base set");
+    check(sound_set_for(SoundEvent::saved, kSoundMix, picks) == "wood", "an unknown pick reads as wood");
     picks.clear();
     check(sound_set_for(SoundEvent::saved, "bogus", picks) == "wood", "an unknown base with no pick reads as wood");
   }
@@ -327,6 +341,40 @@ void test_sound_sets() {
     std::string error;
     check(sound_prepare(quiet, error), "a quiet tone prepares");
     check(std::fabs(sound_peak(quiet) - 0.01f * 7.943f) <= 1e-3f, "the boost is capped at +18 dB");
+  }
+
+  // The piece of a long file, and the volume.
+  {
+    std::vector<float> song(10 * 48000);
+    for (size_t i = 0; i < song.size(); ++i) song[i] = i < 5 * 48000 ? 0.1f : 0.2f;
+    std::vector<float> piece = sound_piece(song, 5.0, 1.5);
+    check(piece.size() == 72000 && piece[0] == 0.2f && std::fabs(piece.back()) < 1e-6f, "the chosen piece, faded where it is cut off");
+    check(sound_piece(song, 9.0, 3.0).size() == 48000 && sound_piece(song, 9.0, 3.0).back() == 0.2f, "a piece at the end is not faded");
+    check(sound_piece(song, 0.0, 60.0).size() == 3 * 48000 && sound_piece(song, 0.0, 0.0).size() == 9600, "a piece is 0.2 to 3 s");
+    check(sound_piece(song, 99.0, 1.0).empty(), "a start past the end is an empty piece, not a crash");
+    const std::vector<uint8_t> wav = wav_from_samples({0.5f, -0.5f, 0.9f}, 48000);
+    const auto at = [](const std::vector<uint8_t>& w, int n) { return static_cast<int16_t>(w[44 + n * 2] | (w[45 + n * 2] << 8)); };
+    const std::vector<uint8_t> half = wav_at_volume(wav, 50), loud = wav_at_volume(wav, 200);
+    check(at(half, 0) == 8000 && at(half, 1) == -8000 && wav_playable(half.data(), half.size()), "half volume");
+    check(at(loud, 0) == 32000 && at(loud, 1) == -32000 && at(loud, 2) == 32000, "double volume stops at full scale");
+    check(wav_at_volume(wav, 100) == wav, "100% is the sound as made");
+  }
+  {
+    // 0.7.0's picks and files lay over the chosen set: the first start keeps every sound as it was.
+    Config old;
+    old.config_version = 15;
+    old.sound_set = "air";
+    old.sound_event_set["shot"] = "tick";
+    old.sound_custom["saved"] = "saved-a-123abc.wav";
+    migrate_config(old);
+    check(old.sound_set == kSoundMix && old.sound_event_set["shot"] == "tick" && old.sound_event_set["alert"] == "air" &&
+              old.sound_custom.size() == 1,
+          "an older mix becomes the person's own mix");
+    Config plain;
+    plain.config_version = 15;
+    plain.sound_set = "glass";
+    migrate_config(plain);
+    check(plain.sound_set == "glass" && plain.sound_event_set.empty(), "a plain set stays a plain set");
   }
 
   // Config fields: defaults, round trip and validation.

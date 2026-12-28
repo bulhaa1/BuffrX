@@ -7147,9 +7147,12 @@ void ObsHost::finish_saves_without_device() {
 
 long ObsHost::capture_device_removed_reason() {
   long removed = 0;
-  if (!deep_idle_ && obs_get_video()) {
+  // obs_get_video() reads through the canvas mix, which a failed wake leaves null: asleep, only the device is asked. It outlives
+  // every video reset, so an idle engine whose device was reset is found here too. No device at all is the video backoff's to handle.
+  if (deep_idle_ || obs_get_video()) {
     obs_enter_graphics();
-    removed = gpu_device_removed_reason(gs_get_device_obj());
+    void* device = gs_get_device_obj();
+    if (device || !deep_idle_) removed = gpu_device_removed_reason(device);
     obs_leave_graphics();
   }
   if (const char* test = std::getenv("BUFFRX_TEST_AMF_DEVICE_LOSS");
@@ -7158,6 +7161,12 @@ long ObsHost::capture_device_removed_reason() {
     removed = static_cast<long>(static_cast<int32_t>(0x887A0007u));  // DXGI_ERROR_DEVICE_RESET
   }
   return removed;
+}
+
+void ObsHost::release_lost_capture() {
+  if (!capture_device_invalid_ || sources_released_ || recording_busy() || save_busy()) return;
+  release_idle_sources();
+  BX_LOG_NOTE("the capture was let go: its graphics device is lost and BuffrX could not restart itself");
 }
 
 bool ObsHost::take_device_probe_due() {

@@ -300,6 +300,19 @@ Json auto_lane_json(const AutoAudioLane& lane) {
   return entry;
 }
 
+// The settings change that makes the person's own mix the sounds in use (sound_mix_begin). It always carries the picks.
+Json sound_mix_patch(const Config& config) {
+  std::string base = config.sound_set;
+  std::map<std::string, std::string> picks = config.sound_event_set;
+  sound_mix_begin(base, picks, config.sound_custom);
+  Json stored = Json::object();
+  for (const auto& [key, id] : picks) stored.set(key, Json(id));
+  Json patch = Json::object();
+  patch.set("sound_set", Json(base));
+  patch.set("sound_event_set", stored);
+  return patch;
+}
+
 // A watcher that was never started (a quiet engine) says "not running"; that is not an error to show. A
 // watcher that tried and failed has a real reason, and it rides on the status even while watching is false.
 std::string auto_watch_error(const AudioSessionWatcher& watcher) {
@@ -2364,6 +2377,8 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     }
     return;
   }
+  // A lost device takes no capture source: the hook would attach to the game again and again for frames that cannot be opened.
+  if (host_.capture_device_recovering()) return;
   const bool was_capturing = game_capture_.capturing;
   const bool active_in_front = !exe.empty() && normalized_exe_name(exe) == normalized_exe_name(game_capture_.active_exe);
   // The Timeline's own follow moves the picture to the display already, and Games only never shows the desktop.
@@ -5173,11 +5188,46 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
   if (command == "app.pick_file") {
     Json data = Json::object();
     const std::string kind = args["kind"].as_string("program");
-    if (kind == "sound") {
+    char chosen[1024];
+    if (read_env("BUFFRX_TEST_PICK_FILE", chosen, sizeof(chosen)) > 0 && read_env("BUFFRX_DATA_ROOT", nullptr, 0) > 0) {
+      data.set("path", Json(chosen));  // a probe has nobody to press the system's window
+    } else if (kind == "sound") {
       data.set("path", Json(pick_sound(args["title"].as_string("Choose a sound"), args["start"].as_string())));
     } else {
       data.set("path", Json(pick_executable(args["title"].as_string("Choose a program"), args["start"].as_string())));
     }
+    return data;
+  }
+  // A sound file as the person picked it, up to its first ten minutes.
+  const auto open_sound = [&](std::vector<float>& samples, double seconds) {
+    const std::string path = args["path"].as_string();
+    fs::Info file;
+    if (path.empty() || !fs::info(path, file) || file.dir) error = "The file was not found.";
+    else if (file.size > 64ll * 1024 * 1024) error = "The file is too large.";
+    else return media_decode_sound(path, seconds, samples, error);
+    return false;
+  };
+  // The piece named by `start` and `seconds`, ready to play. Without them: the start of the file, as short files are used.
+  const auto cut_sound = [&](std::vector<float>& samples) {
+    const bool piece = args.has("start");
+    const double start = std::clamp(args["start"].as_double(0.0), 0.0, kSoundOpenSeconds);
+    if (!open_sound(samples, piece ? start + kSoundMaxSeconds + 1.0 : 5.0)) return false;
+    if (piece) samples = sound_piece(samples, start, args["seconds"].as_double(kSoundMaxSeconds));
+    return sound_prepare(samples, error);
+  };
+  if (command == "sounds.open") {
+    std::vector<float> samples;
+    if (!open_sound(samples, kSoundOpenSeconds)) return Json::object();
+    if (sound_peak(samples) < 0.003f) {
+      error = "The file has no sound.";
+      return Json::object();
+    }
+    Json data = Json::object();
+    data.set("seconds", Json(static_cast<double>(samples.size()) / 48000.0));
+    Json envelope = Json::array();
+    const std::vector<uint8_t> wav = wav_from_samples(samples, 48000);
+    for (float value : wav_envelope(wav.data(), wav.size(), 120)) envelope.push(Json(static_cast<double>(value)));
+    data.set("envelope", envelope);
     return data;
   }
   if (command == "sounds.import") {
@@ -5187,18 +5237,8 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       return Json::object();
     }
     const std::string path = args["path"].as_string();
-    fs::Info file;
-    if (path.empty() || !fs::info(path, file) || file.dir) {
-      error = "The file was not found.";
-      return Json::object();
-    }
-    if (file.size > 64ll * 1024 * 1024) {
-      error = "The file is too large.";
-      return Json::object();
-    }
     std::vector<float> samples;
-    if (!media_decode_sound(path, 5.0, samples, error)) return Json::object();
-    if (!sound_prepare(samples, error)) return Json::object();
+    if (!cut_sound(samples)) return Json::object();
     const std::vector<uint8_t> wav = wav_from_samples(samples, 48000);
     const std::string key = sound_event_key(event);
     const std::string stem = sound_leaf_stem(path);
@@ -5246,7 +5286,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       Json custom = Json::object();
       for (const auto& [name, existing] : config_.sound_custom) custom.set(name, Json(existing));
       custom.set(key, Json(leaf));
-      Json patch = Json::object();
+      Json patch = sound_mix_patch(config_);
       patch.set("sound_custom", custom);
       applied = apply_patch(patch, error);
     }
@@ -5257,7 +5297,13 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     if (!previous.empty() && previous != leaf && sound_leaf_valid(previous)) delete_sound_leaf(data_root_, previous);
     return applied;
   }
-  if (command == "sounds.clear") {
+  // One sound of the person's own mix: a set's sound in place of what it had. `sounds.clear` only takes its file away.
+  if (command == "sounds.clear" || command == "sounds.choose") {
+    const std::string chosen = args["set"].as_string();
+    if (command == "sounds.choose" && !sound_set_known(chosen)) {
+      error = "Unknown sound set.";
+      return Json::object();
+    }
     SoundEvent event = SoundEvent::saved;
     if (!sound_event_from_key(args["event"].as_string(), event)) {
       error = "Unknown sound event.";
@@ -5274,7 +5320,12 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       for (const auto& [name, existing] : config_.sound_custom) {
         if (name != key) custom.set(name, Json(existing));
       }
-      Json patch = Json::object();
+      Json patch = command == "sounds.choose" ? sound_mix_patch(config_) : Json::object();
+      if (command == "sounds.choose") {
+        Json picks = patch["sound_event_set"];
+        picks.set(key, Json(chosen));
+        patch.set("sound_event_set", picks);
+      }
       patch.set("sound_custom", custom);
       applied = apply_patch(patch, error);
     }
@@ -5292,20 +5343,30 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     const bool known_set = sound_set_known(requested_set);
     const bool play = args["play"].as_bool(true);
     SoundBytes wav;
-    if (known_set) {
+    int volume = 100;
+    {
+      std::lock_guard<std::mutex> lock(engine_mutex_);
+      volume = config_.sound_volume;
+    }
+    if (args.has("path")) {
+      std::vector<float> samples;
+      if (!cut_sound(samples)) return Json::object();
+      wav = std::make_shared<const std::vector<uint8_t>>(wav_from_samples(samples, 48000));
+    } else if (known_set) {
       wav = set_sound(requested_set, event);
     } else {
       std::string set;
       std::string leaf;
       {
         std::lock_guard<std::mutex> lock(engine_mutex_);
-        set = sound_set_for(event, config_.sound_set, config_.sound_event_set);
-        const auto found = config_.sound_custom.find(sound_event_key(event));
-        if (found != config_.sound_custom.end()) leaf = found->second;
+        const std::string base = requested_set == kSoundMix ? kSoundMix : config_.sound_set;
+        set = sound_set_for(event, base, config_.sound_event_set);
+        leaf = sound_file_for(event, base, config_.sound_custom);
       }
       wav = notice_sound(event, set, leaf, data_root_);
     }
-    if (play) play_sound(wav);
+    if (play && wav && volume > 0)
+      play_sound(volume == 100 ? wav : std::make_shared<const std::vector<uint8_t>>(wav_at_volume(*wav, volume)));
     Json data = Json::object();
     data.set("seconds", Json(wav ? wav_seconds(*wav) : 0.0));
     Json envelope = Json::array();

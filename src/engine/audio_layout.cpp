@@ -291,7 +291,10 @@ bool write_layout(const std::string& media_path, const AudioLayout& layout, bool
     return false;
   }
   const Json json = sidecar_json(layout, bind ? &identity : nullptr);
-  if (write_file_atomic(sidecar, json.dump(2))) return true;
+  if (write_file_atomic(sidecar, json.dump(2))) {
+    fs::hide_file(sidecar);
+    return true;
+  }
   BX_LOG_WARN("the audio track labels for %s were not written", media_path.c_str());
   return false;
 }

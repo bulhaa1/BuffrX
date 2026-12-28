@@ -50,7 +50,7 @@ const char* const kExcluded[] = {
     "buffrx-editor", "obs64", "obs32", "streamlabs",
     // Shell and system
     "explorer", "dwm", "shellexperiencehost", "searchhost", "systemsettings", "applicationframehost",
-    "textinputhost", "lockapp", "startmenuexperiencehost", "searchui", "cortana", "taskmgr", "snippingtool",
+    "textinputhost", "lockapp", "startmenuexperiencehost", "searchui", "cortana", "taskmgr", "snippingtool", "greenshot",
     "widgets", "lightshot",
     // Office and documents
     "powerpnt", "excel", "winword", "acrobat", "acrord32", "mstsc", "onenote", "outlook", "notepad",

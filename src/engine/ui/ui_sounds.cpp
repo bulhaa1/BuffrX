@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <string>
@@ -35,6 +36,7 @@ struct SoundPreviewState {
   uint32_t started_ms = 0;
   double seconds = 0.0;
   bool from_row = false;
+  bool piece = false;  // the piece of a long file being chosen
 };
 
 SoundPreviewState& preview_state() {
@@ -43,6 +45,22 @@ SoundPreviewState& preview_state() {
 }
 
 bool g_import_busy[kSoundEventCount] = {};
+
+// A file longer than a notice may be: the piece of it to use, chosen under its row.
+struct SoundCut {
+  bool open = false;
+  SoundEvent event = SoundEvent::saved;
+  std::string path;
+  double seconds = 0.0;  // of the file
+  double start = 0.0;
+  double length = kSoundMaxSeconds;
+  std::vector<float> envelope;
+};
+
+SoundCut& sound_cut() {
+  static SoundCut cut;
+  return cut;
+}
 
 bool ends_with_wav(std::string name) {
   if (name.size() < 4) return false;
@@ -167,15 +185,23 @@ const std::array<float, kRowBars>& custom_envelope(UiStore* store, SoundEvent ev
   return zeros;
 }
 
+void add_piece(Json& args, const SoundCut& cut) {
+  args.set("path", Json(cut.path));
+  args.set("start", Json(cut.start));
+  args.set("seconds", Json(cut.length));
+}
+
 void request_preview(UiStore* store, SoundEvent event, const std::string& set_id, uint32_t start_ms,
-                     bool from_row = false) {
+                     bool from_row = false, const SoundCut* cut = nullptr) {
   Json args = Json::object();
   args.set("event", Json(sound_event_key(event)));
   if (!set_id.empty()) args.set("set", Json(set_id));
+  if (cut) add_piece(args, *cut);
+  const bool piece = cut != nullptr;
   const int event_index = static_cast<int>(event);
   store->bridge_call("sounds.preview", std::move(args),
-                     [store, set_id, event_index, start_ms, from_row](bool ok, const Json& data,
-                                                                      const std::string& error) {
+                     [store, set_id, event_index, start_ms, from_row, piece](bool ok, const Json& data,
+                                                                             const std::string& error) {
                        if (!ok) {
                          store->toast(UiToast::error, "The sound did not play", error);
                          return;
@@ -187,10 +213,25 @@ void request_preview(UiStore* store, SoundEvent event, const std::string& set_id
                        state.event = static_cast<SoundEvent>(event_index);
                        state.started_ms = start_ms;
                        state.from_row = from_row;
+                       state.piece = piece;
                        store->dirty = true;
                      });
 }
 
+void import_sound(UiStore* store, Json args, bool* busy) {
+  *busy = true;
+  store->bridge_call("sounds.import", std::move(args), [store, busy](bool ok, const Json& config, const std::string& error) {
+    *busy = false;
+    if (!ok) {
+      store->toast(UiToast::error, "The sound was not added", error);
+      return;
+    }
+    store->config = config;
+    store->dirty = true;
+  });
+}
+
+// A short file is used as it is. A longer one opens the choice of a piece under its row.
 void choose_sound(UiStore* store, SoundEvent event, bool* busy, const std::string& label) {
   *busy = true;
   const std::string key = sound_event_key(event);
@@ -198,7 +239,7 @@ void choose_sound(UiStore* store, SoundEvent event, bool* busy, const std::strin
   pick.set("kind", Json("sound"));
   pick.set("title", Json("Choose a sound for " + label));
   store->bridge_call("app.pick_file", std::move(pick),
-                     [store, key, busy](bool ok, const Json& data, const std::string& error) {
+                     [store, event, key, busy](bool ok, const Json& data, const std::string& error) {
                        if (!ok) {
                          *busy = false;
                          store->toast(UiToast::error, "The file picker did not open", error);
@@ -210,33 +251,109 @@ void choose_sound(UiStore* store, SoundEvent event, bool* busy, const std::strin
                          return;
                        }
                        Json args = Json::object();
-                       args.set("event", Json(key));
                        args.set("path", Json(path));
-                       store->bridge_call("sounds.import", std::move(args),
-                                          [store, busy](bool imported, const Json& config, const std::string& import_error) {
+                       store->bridge_call("sounds.open", std::move(args),
+                                          [store, event, key, path, busy](bool opened, const Json& file, const std::string& open_error) {
                                             *busy = false;
-                                            if (!imported) {
-                                              store->toast(UiToast::error, "The sound was not added", import_error);
+                                            if (!opened) {
+                                              store->toast(UiToast::error, "The sound was not added", open_error);
                                               return;
                                             }
-                                            store->config = config;
+                                            const double seconds = file["seconds"].as_double(0.0);
+                                            if (seconds <= kSoundMaxSeconds + 0.1) {
+                                              Json whole = Json::object();
+                                              whole.set("event", Json(key));
+                                              whole.set("path", Json(path));
+                                              import_sound(store, std::move(whole), busy);
+                                              return;
+                                            }
+                                            SoundCut& cut = sound_cut();
+                                            cut = SoundCut();
+                                            cut.open = true;
+                                            cut.event = event;
+                                            cut.path = path;
+                                            cut.seconds = seconds;
+                                            for (const Json& value : file["envelope"].items())
+                                              cut.envelope.push_back(static_cast<float>(std::clamp(value.as_double(0.0), 0.0, 1.0)));
                                             store->dirty = true;
                                           });
                      });
 }
 
-void clear_sound(UiStore* store, const std::string& key) {
+void pick_set(UiStore* store, const std::string& key, const std::string& set_id) {
   Json args = Json::object();
   args.set("event", Json(key));
-  store->bridge_call("sounds.clear", std::move(args),
+  args.set("set", Json(set_id));
+  store->bridge_call("sounds.choose", std::move(args),
                      [store](bool ok, const Json& config, const std::string& error) {
                        if (!ok) {
-                         store->toast(UiToast::error, "The sound was not cleared", error);
+                         store->toast(UiToast::error, "The sound was not changed", error);
                          return;
                        }
                        store->config = config;
                        store->dirty = true;
                      });
+}
+
+// The chosen piece of a long file: press or drag on the waveform to move it, then its length, play and use.
+void cut_block(UiStore* store, ImVec2 min, float width, uint32_t now_ms, bool playing, double progress, bool* busy) {
+  SoundCut& cut = sound_cut();
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  const float wave_h = px(48);
+  const ImVec2 max(min.x + width, min.y + wave_h);
+  const auto clamp_start = [&] { cut.start = std::clamp(cut.start, 0.0, std::max(0.0, cut.seconds - cut.length)); };
+  ImGui::SetCursorScreenPos(min);
+  ImGui::InvisibleButton("##piece", ImVec2(width, wave_h), ImGuiButtonFlags_EnableNav);
+  if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    const double at = (ImGui::GetIO().MousePos.x - min.x) / width * cut.seconds;
+    cut.start = std::round((at - cut.length / 2) * 10.0) / 10.0;
+    clamp_start();
+  }
+  const float piece_a = min.x + width * static_cast<float>(cut.start / cut.seconds);
+  const float piece_b = std::max(piece_a + px(3), min.x + width * static_cast<float>((cut.start + cut.length) / cut.seconds));
+  draw->AddRectFilled(min, max, pal().canvas);
+  draw->AddRectFilled(ImVec2(piece_a, min.y), ImVec2(piece_b, max.y), with_alpha(pal().accent, 0.18f));
+  const int bars = static_cast<int>(cut.envelope.size());
+  for (int b = 0; b < bars; ++b) {
+    const float x = min.x + px(2) + (width - px(6)) * static_cast<float>(b) / static_cast<float>(std::max(1, bars - 1));
+    const float bar_h = std::max(px(1), cut.envelope[static_cast<size_t>(b)] * (wave_h - px(12)));
+    draw->AddRectFilled(ImVec2(x, max.y - px(6) - bar_h), ImVec2(x + px(2), max.y - px(6)),
+                        x >= piece_a - px(2) && x <= piece_b ? pal().accent : pal().line_strong);
+  }
+  draw->AddRect(ImVec2(piece_a, min.y), ImVec2(piece_b, max.y), pal().accent);
+  if (playing) {
+    const float x = piece_a + (piece_b - piece_a) * static_cast<float>(progress);
+    draw->AddLine(ImVec2(x, min.y), ImVec2(x, max.y), pal().ink, px(1));
+  }
+
+  ImGui::SetCursorScreenPos(ImVec2(min.x, max.y + px(8)));
+  if (icon_button("##play_piece", "play", "Play this piece", playing, 28, 12)) request_preview(store, cut.event, {}, now_ms, false, &cut);
+  ImGui::SameLine(0, px(8));
+  if (icon_button("##earlier", "minus", "0.1 s earlier", false, 28, 12)) cut.start -= 0.1, clamp_start();
+  ImGui::SameLine(0, px(4));
+  if (icon_button("##later", "plus", "0.1 s later", false, 28, 12)) cut.start += 0.1, clamp_start();
+  ImGui::SameLine(0, px(10));
+  char at[48];
+  std::snprintf(at, sizeof at, "%d:%04.1f", static_cast<int>(cut.start) / 60, std::fmod(cut.start, 60.0));
+  ImGui::AlignTextToFramePadding();
+  text(fonts().small, pal().muted, at);
+  ImGui::SameLine(0, px(14));
+  static const std::vector<std::string> kLengths = {"0.5 s", "1 s", "1.5 s", "2 s", "2.5 s", "3 s"};
+  int length = std::clamp(static_cast<int>(std::lround(cut.length * 2.0)) - 1, 0, static_cast<int>(kLengths.size()) - 1);
+  if (slider_steps("##length", length, kLengths, 230)) {
+    cut.length = (length + 1) * 0.5;
+    clamp_start();
+  }
+  ImGui::SetCursorScreenPos(ImVec2(min.x + width - px(160), max.y + px(8)));
+  if (button("Cancel##cut", Variant::ghost, nullptr, false, 72, 28)) cut.open = false;
+  ImGui::SameLine(0, px(8));
+  if (button("Use##cut", Variant::primary, nullptr, *busy, 80, 28)) {
+    Json args = Json::object();
+    args.set("event", Json(sound_event_key(cut.event)));
+    add_piece(args, cut);
+    cut.open = false;
+    import_sound(store, std::move(args), busy);
+  }
 }
 
 }  // namespace
@@ -261,6 +378,16 @@ void sounds_section(ViewEnv& env) {
   const std::string base = sound_set_or_default(config["sound_set"].as_string());
   const std::map<std::string, std::string> picks = sound_picks(config);
   const std::vector<SoundSetInfo>& sets = sound_sets();
+  const bool has_mix = base == kSoundMix || !picks.empty() || (config["sound_custom"].is_object() && !config["sound_custom"].fields().empty());
+
+  begin_row("Volume", "", 0);
+  int volume = static_cast<int>(config["sound_volume"].as_int(100));
+  if (slider_commit("##sound_volume", volume, 0, 200, "%d%%")) {
+    set(env, "sound_volume", Json(volume));
+    request_preview(store, SoundEvent::saved, {}, env.now_ms, false);
+  }
+  end_row();
+  ImGui::Dummy(ImVec2(0, px(8)));
 
   SoundPreviewState& playing = preview_state();
   double progress = 0.0;
@@ -276,8 +403,7 @@ void sounds_section(ViewEnv& env) {
 
   ImDrawList* draw = ImGui::GetWindowDrawList();
 
-  // Start from a set: clicking a card uses it for every sound; the play button only previews it.
-  text(fonts().small, pal().muted, "Start from a set");
+  // Clicking a card uses it for every sound; the play button only previews it. The person's own mix is the last card.
   const float avail = ImGui::GetContentRegionAvail().x;
   const float gap = px(8);
   const int columns = avail > px(600) ? 3 : 2;
@@ -285,8 +411,11 @@ void sounds_section(ViewEnv& env) {
   const float h = px(72);
   const ImVec2 origin = ImGui::GetCursorScreenPos();
 
-  for (size_t i = 0; i < sets.size(); ++i) {
-    const SoundSetInfo& info = sets[i];
+  static const SoundSetInfo kMixCard{kSoundMix, "Your mix"};
+  const size_t cards = sets.size() + (has_mix ? 1 : 0);
+  for (size_t i = 0; i < cards; ++i) {
+    const bool mix = i == sets.size();
+    const SoundSetInfo& info = mix ? kMixCard : sets[i];
     const ImVec2 min(origin.x + static_cast<float>(i % static_cast<size_t>(columns)) * (w + gap),
                      origin.y + static_cast<float>(i / static_cast<size_t>(columns)) * (h + gap));
     const ImVec2 max(min.x + w, min.y + h);
@@ -309,23 +438,26 @@ void sounds_section(ViewEnv& env) {
     draw->PushClipRect(ImVec2(min.x + px(10), min.y), ImVec2(play_min.x - px(6), max.y), true);
     draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(min.x + px(10), min.y + px(8)), pal().ink,
                   info.name);
-    if (sound_set_is_default(info)) {
+    if (!mix && sound_set_is_default(info)) {
       const float name_w = text_width(fonts().strong, info.name);
       draw->AddText(fonts().label, fonts().label->LegacySize,
                     ImVec2(min.x + px(10) + name_w + px(6), min.y + px(9)), pal().muted, "(default)");
     }
     draw->PopClipRect();
 
-    const std::array<float, kWaveBars>& envelope = card_waveform(info.id);
+    const std::string mix_file = mix ? sound_leaf_for(config, "saved") : std::string();
+    const std::array<float, kRowBars>* own = mix_file.empty() ? nullptr : &custom_envelope(store, SoundEvent::saved, mix_file);
+    const std::array<float, kWaveBars>& envelope = card_waveform(mix ? sound_set_for(SoundEvent::saved, kSoundMix, picks) : info.id);
     const float bar_w = px(2);
     const float left = min.x + px(10);
     const float span = std::max(0.0f, (max.x - px(10)) - left - bar_w);
     const float bottom = max.y - px(8);
     const bool playing_this =
-        playing.playing && !playing.from_row && playing.set == info.id && playing.event == SoundEvent::saved;
+        playing.playing && !playing.from_row && !playing.piece && playing.set == info.id && playing.event == SoundEvent::saved;
     for (int b = 0; b < kWaveBars; ++b) {
       const float x = left + (kWaveBars > 1 ? span * static_cast<float>(b) / static_cast<float>(kWaveBars - 1) : 0.0f);
-      const float bar_h = std::max(px(1), envelope[static_cast<size_t>(b)] * px(18));
+      const float level = own ? (*own)[static_cast<size_t>(b * kRowBars / kWaveBars)] : envelope[static_cast<size_t>(b)];
+      const float bar_h = std::max(px(1), level * px(18));
       ImU32 color = on ? pal().accent : pal().line_strong;
       if (playing_this && static_cast<float>(b + 1) / static_cast<float>(kWaveBars) <= static_cast<float>(progress)) {
         color = on ? pal().ink : pal().accent;
@@ -345,7 +477,8 @@ void sounds_section(ViewEnv& env) {
     }
 
     if (!over_play) {
-      tooltip_rect(min, max, std::string("Use ") + sound_set_label(info) + " for every sound. Your own files stay.");
+      tooltip_rect(min, max, mix ? std::string("Use the sounds you chose yourself.")
+                                 : std::string("Use ") + sound_set_label(info) + " for every sound." + (has_mix ? " Your mix is kept." : ""));
     }
 
     ImGui::SetCursorScreenPos(play_min);
@@ -356,13 +489,12 @@ void sounds_section(ViewEnv& env) {
     } else if (tile_pressed && !over_play) {
       Json patch = Json::object();
       patch.set("sound_set", Json(info.id));
-      patch.set("sound_event_set", Json::object());
       store->set_config(patch);
       request_preview(store, SoundEvent::saved, info.id, env.now_ms, false);
     }
     ImGui::PopID();
   }
-  const int card_rows = static_cast<int>((sets.size() + static_cast<size_t>(columns) - 1) / static_cast<size_t>(columns));
+  const int card_rows = static_cast<int>((cards + static_cast<size_t>(columns) - 1) / static_cast<size_t>(columns));
   ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + static_cast<float>(card_rows) * (h + gap)));
   ImGui::Dummy(ImVec2(avail, 0));
 
@@ -372,13 +504,17 @@ void sounds_section(ViewEnv& env) {
   const ImVec2 rows_origin = ImGui::GetCursorScreenPos();
   const float row_w = ImGui::GetContentRegionAvail().x;
   const float row_h = px(52);
+  SoundCut& cut = sound_cut();
+  const float cut_h = px(100);
+  float row_y = rows_origin.y;
   for (int index = 0; index < kSoundEventCount; ++index) {
     const SoundEvent event = static_cast<SoundEvent>(index);
     const std::string key = sound_event_key(event);
     const std::string label = sound_event_label(event);
-    const std::string leaf = sound_leaf_for(config, key);
+    const std::string leaf = base == kSoundMix ? sound_leaf_for(config, key) : std::string();
     bool* busy = &g_import_busy[index];
-    const ImVec2 row_min(rows_origin.x, rows_origin.y + static_cast<float>(index) * row_h);
+    const ImVec2 row_min(rows_origin.x, row_y);
+    row_y += row_h;
     const ImVec2 row_max(row_min.x + row_w, row_min.y + row_h);
     const bool row_hovered =
         ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseHoveringRect(row_min, row_max) &&
@@ -488,25 +624,18 @@ void sounds_section(ViewEnv& env) {
         choose_sound(store, event, busy, label);
       } else if (selected >= 0 && selected < static_cast<int>(sets.size())) {
         const std::string id = sets[static_cast<size_t>(selected)].id;
-        Json obj = Json::object();
-        const Json& existing = config["sound_event_set"];
-        if (existing.is_object()) {
-          for (const auto& [name, value] : existing.fields()) obj.set(name, value);
-        }
-        if (id == base) {
-          obj.erase(key);
-        } else {
-          obj.set(key, Json(id));
-        }
-        if (has_file) clear_sound(store, key);
-        set(env, "sound_event_set", obj);
+        pick_set(store, key, id);
         request_preview(store, event, id, env.now_ms, true);
       }
     }
     if (wave_pressed) request_preview(store, event, std::string(), env.now_ms, true);
+    if (cut.open && cut.event == event) {
+      cut_block(store, ImVec2(row_min.x, row_y + px(4)), row_w, env.now_ms, playing.playing && playing.piece, progress, busy);
+      row_y += cut_h;
+    }
     ImGui::PopID();
   }
-  ImGui::SetCursorScreenPos(ImVec2(rows_origin.x, rows_origin.y + static_cast<float>(kSoundEventCount) * row_h));
+  ImGui::SetCursorScreenPos(ImVec2(rows_origin.x, row_y));
   ImGui::Dummy(ImVec2(row_w, 0));
   end_section();
 }

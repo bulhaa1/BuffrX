@@ -67,6 +67,12 @@ bool info(const std::string& path, Info& out) {
   return true;
 }
 
+void hide_file(const std::string& path) {
+  const DWORD attributes = GetFileAttributesA(path.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_HIDDEN)) return;
+  SetFileAttributesA(path.c_str(), attributes | FILE_ATTRIBUTE_HIDDEN);
+}
+
 bool list(const std::string& directory, std::vector<Entry>& out) {
   WIN32_FIND_DATAA data{};
   HANDLE find = FindFirstFileExA((directory + "\\*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr,

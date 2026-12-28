@@ -72,6 +72,7 @@ bool is_dir(const std::string& path) {
 }
 
 bool make_dir(const std::string& path) { return ::mkdir(path.c_str(), 0777) == 0; }
+void hide_file(const std::string&) {}
 bool remove_file(const std::string& path) { return ::unlink(path.c_str()) == 0; }
 bool remove_dir(const std::string& path) { return ::rmdir(path.c_str()) == 0; }
 

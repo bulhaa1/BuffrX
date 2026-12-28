@@ -1666,6 +1666,20 @@ void test_audio_layout() {
   const std::string mirrored = root + fs::kSep + "mirrored.mp4";
   bx::write_file_atomic(mirrored, "an exported clip");
   check(bx::write_audio_layout(mirrored, layout), "the editor writer writes a layout");
+#ifdef _WIN32
+  {
+    const std::string note = mirrored + bx::kAudioLayoutSuffix;
+    fs::Info seen;
+    check(fs::info(note, seen) && seen.hidden, "the audio notes beside a clip are hidden in Explorer");
+    check(bx::write_audio_layout(mirrored, layout) && fs::info(note, seen) && seen.hidden, "hidden notes are still replaced, and stay hidden");
+    check(fs::move_file(note, note + ".moved", fs::Move::keep) && fs::move_file(note + ".moved", note, fs::Move::keep) &&
+              fs::info(note, seen) && seen.hidden,
+          "and still moved");
+    SetFileAttributesA(note.c_str(), FILE_ATTRIBUTE_NORMAL);
+    bx::fs::hide_file(note);
+    check(fs::info(note, seen) && seen.hidden, "notes an older version left in sight can be hidden");
+  }
+#endif
   check(bx::same_audio_layout(bx::read_audio_layout(mirrored, 3), layout), "the export's round trip is the same layout");
 
   check(bx::audio_mix_plan(layout, flat, error) == bx::AudioMixPlan::keep && error.empty(),

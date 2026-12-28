@@ -991,6 +991,7 @@ Json config_to_json(const Config& input) {
     for (const auto& [key, leaf] : c.sound_custom) custom.set(key, Json(leaf));
     json.set("sound_custom", custom);
   }
+  json.set("sound_volume", Json(c.sound_volume));
   json.set("hide_notification_cards", Json(c.hide_notification_cards));
   json.set("notify_over_fullscreen", Json(c.notify_over_fullscreen));
   json.set("performance_when", Json(performance_when_name(c.performance_when)));
@@ -1260,6 +1261,7 @@ void config_from_json(const Json& j, Config& c) {
   if (j.has("notification_sound")) c.notification_sound = j["notification_sound"].as_bool(c.notification_sound);
   if (j.has("notify_sound_while_recording")) c.notify_sound_while_recording = j["notify_sound_while_recording"].as_bool(c.notify_sound_while_recording);
   if (j.has("sound_set")) c.sound_set = sound_set_or_default(j["sound_set"].as_string(c.sound_set));
+  if (j.has("sound_volume")) c.sound_volume = std::clamp(static_cast<int>(j["sound_volume"].as_int(c.sound_volume)), 0, 200);
   if (j.has("sound_event_set")) {
     c.sound_event_set.clear();
     if (j["sound_event_set"].is_object()) {
@@ -1470,6 +1472,12 @@ void migrate_config(Config& config, bool mode_stored) {
   // and saved app routes become preferences.
   if (config.config_version < 15) {
     normalize_group_sources(config);
+  }
+  if (config.config_version < 16 && (!config.sound_event_set.empty() || !config.sound_custom.empty())) {
+    // Picks and files used to lie over whichever set was chosen. They are the person's own mix now, and it sounds as it did.
+    const std::string base = sound_set_or_default(config.sound_set);
+    for (int i = 0; i < kSoundEventCount; ++i) config.sound_event_set.emplace(sound_event_key(static_cast<SoundEvent>(i)), base);
+    config.sound_set = kSoundMix;
   }
   config.config_version = Config::kConfigVersion;
 }

@@ -586,6 +586,8 @@ public:
 
   // Something wants frames: the buffer (running or waiting for its first frame) or a recording. The game
   // detection asks this every tick, so it is a flag read and not a stats() build.
+  bool capture_device_recovering() const;  // the graphics device is lost, or being checked
+  void release_lost_capture();             // it is lost and no restart is coming
   bool capture_wanted() const { return buffer_intent_ || recording_active_ || manual_active_ || recording_pending_; }
 
   // True while a pipeline rebuild (ObsHost::apply) is running. The buffer is empty for that moment by
@@ -1503,7 +1505,6 @@ private:
   void finish_saves_without_device();
   std::atomic<bool> device_probe_pending_{false};
   std::atomic<bool> device_probe_queued_{false};
-  bool capture_device_recovering() const;
   long capture_device_removed_reason();  // gpu_device_removed_reason
   void note_output_stop_code(long long code);
   uint32_t last_fault_ms() const;

@@ -48,6 +48,8 @@ struct Entry : Info {
   std::string name;
 };
 bool info(const std::string& path, Info& out);
+// Windows' hidden attribute, for a file that only BuffrX reads. Nothing on Linux: only a new name could hide it there.
+void hide_file(const std::string& path);
 // The folder's entries without "." and "..", in the system's order. False when the folder cannot be read;
 // `out` then holds what was read before the failure.
 bool list(const std::string& directory, std::vector<Entry>& out);

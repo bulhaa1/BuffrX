@@ -1281,6 +1281,7 @@ int main(int argc, char** argv) {
       }
       if (outcome == RestartOutcome::launch_failed) {
         BX_LOG_WARN("graphics device recovery stopped: %s", action_error.c_str());
+        host.release_lost_capture();
         notify(ToastKind::warning, "Graphics device unavailable", action_error, ToastChime::none);
       }
       return;
@@ -1647,9 +1648,12 @@ int main(int argc, char** argv) {
     bx::SoundEvent event = bx::SoundEvent::saved;
     if (!bx::sound_event_of(chime, event)) return nullptr;
     const Config settings = ui_config->get();
-    const auto found = settings.sound_custom.find(bx::sound_event_key(event));
-    return bx::notice_sound(event, bx::sound_set_for(event, settings.sound_set, settings.sound_event_set),
-                            found == settings.sound_custom.end() ? std::string() : found->second, data_root);
+    if (settings.sound_volume <= 0) return nullptr;
+    const bx::SoundBytes wav =
+        bx::notice_sound(event, bx::sound_set_for(event, settings.sound_set, settings.sound_event_set),
+                         bx::sound_file_for(event, settings.sound_set, settings.sound_custom), data_root);
+    if (!wav || settings.sound_volume == 100) return wav;
+    return std::make_shared<const std::vector<uint8_t>>(bx::wav_at_volume(*wav, settings.sound_volume));
   });
   // What the start found wrong, now that a card can draw it.
   for (const auto& note : startup_notes) notify(ToastKind::warning, note.first, note.second);

@@ -371,6 +371,14 @@ std::vector<MediaItem> list_directory(const std::string& directory, const std::v
   for (const fs::Entry& entry : entries) {
     if (entry.dir) continue;
     const std::string& name = entry.name;
+#ifdef _WIN32
+    // Older versions left their audio notes in plain sight beside the clips.
+    if (!entry.hidden && has_extension(name, {kAudioLayoutSuffix})) {
+      const std::string note = directory + fs::kSep + name;
+      if (audio_sidecar_is_ours(note.substr(0, note.size() - std::strlen(kAudioLayoutSuffix)))) fs::hide_file(note);
+      continue;
+    }
+#endif
     if (!has_extension(name, extensions)) continue;
     // A save's trim writes beside the clip before it replaces it; never list the half-made copy.
     if (lower(name).find(".trim.") != std::string::npos || lower(name).find(".part") != std::string::npos) continue;

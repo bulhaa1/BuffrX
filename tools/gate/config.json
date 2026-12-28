@@ -17,7 +17,7 @@
  "codec": "h264",
  "codec_auto_picked": true,
  "codec_h264_default_migrated": true,
- "config_version": 15,
+ "config_version": 16,
  "container": "mp4",
  "crash_recovery": true,
  "custom_kbps": 0,

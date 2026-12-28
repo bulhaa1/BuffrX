@@ -114,6 +114,8 @@ inline constexpr CommandSpec kProtocolCommands[] = {
     {"app.pick_file", true},
     {"sounds.import", true},
     {"sounds.clear", true},
+    {"sounds.choose", true},
+    {"sounds.open", true},
     {"sounds.preview", true},
     {"library.notify", true},
     {"hotkeys.suspend", false},

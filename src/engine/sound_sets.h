@@ -78,16 +78,54 @@ inline bool sound_set_known(const std::string& id) {
   return false;
 }
 
+// The person's own mix, as a set of its own: a pick or a file for each sound. It is kept while a built-in set is in use, so
+// trying one never costs the mix.
+constexpr const char* kSoundMix = "custom";
+
 inline std::string sound_set_or_default(const std::string& id) {
-  return sound_set_known(id) ? id : "wood";
+  return sound_set_known(id) || id == kSoundMix ? id : "wood";
 }
 
-// The set one event uses: its own pick when that names a known set, else the base set (defaulted to wood).
+// The built-in set one event uses: the set itself, or in the person's own mix that event's pick (wood without one).
 inline std::string sound_set_for(SoundEvent e, const std::string& base,
                                  const std::map<std::string, std::string>& picks) {
+  if (base != kSoundMix) return sound_set_known(base) ? base : "wood";
   const auto found = picks.find(sound_event_key(e));
-  if (found != picks.end() && sound_set_known(found->second)) return found->second;
-  return sound_set_or_default(base);
+  return found != picks.end() && sound_set_known(found->second) ? found->second : "wood";
+}
+
+// The person's own file for one event: only their mix plays it.
+inline std::string sound_file_for(SoundEvent e, const std::string& base, const std::map<std::string, std::string>& files) {
+  const auto found = files.find(sound_event_key(e));
+  return base == kSoundMix && found != files.end() ? found->second : std::string();
+}
+
+// Changing one sound works on the mix. The first time there is none, and it starts as the set in use.
+inline void sound_mix_begin(std::string& base, std::map<std::string, std::string>& picks,
+                            const std::map<std::string, std::string>& files) {
+  if (base == kSoundMix) return;
+  if (picks.empty() && files.empty()) {
+    for (int i = 0; i < kSoundEventCount; ++i) picks[sound_event_key(static_cast<SoundEvent>(i))] = sound_set_or_default(base);
+  }
+  base = kSoundMix;
+}
+
+// Louder or quieter by a whole percentage, 100 as made. Held inside full scale.
+inline std::vector<uint8_t> wav_at_volume(std::vector<uint8_t> wav, int percent) {
+  if (percent == 100 || wav.size() < 44) return wav;
+  size_t at = 12;
+  while (at + 8 <= wav.size() && std::memcmp(wav.data() + at, "data", 4) != 0) {
+    const uint32_t bytes = wav[at + 4] | (wav[at + 5] << 8) | (wav[at + 6] << 16) | (static_cast<uint32_t>(wav[at + 7]) << 24);
+    if (bytes > wav.size() - at - 8) return wav;
+    at += 8 + bytes + (bytes & 1u);
+  }
+  for (size_t i = at + 8; i + 1 < wav.size(); i += 2) {
+    const int sample = static_cast<int16_t>(wav[i] | (wav[i + 1] << 8));
+    const int scaled = std::clamp(sample * percent / 100, -32000, 32000);
+    wav[i] = static_cast<uint8_t>(scaled & 0xff);
+    wav[i + 1] = static_cast<uint8_t>((scaled >> 8) & 0xff);
+  }
+  return wav;
 }
 
 inline void put16(std::vector<uint8_t>& out, uint16_t value) {
@@ -418,6 +456,24 @@ inline float sound_peak(const std::vector<float>& mono) {
   float peak = 0.0f;
   for (float value : mono) peak = std::max(peak, std::fabs(value));
   return peak;
+}
+
+constexpr double kSoundMaxSeconds = 3.0;    // the longest notice
+constexpr double kSoundMinSeconds = 0.2;    // the shortest piece of a longer file
+constexpr double kSoundOpenSeconds = 600.0;  // how much of a file the piece can be chosen from
+
+// The chosen piece of a longer file, with a short fade where it is cut off.
+inline std::vector<float> sound_piece(const std::vector<float>& mono48k, double start_s, double length_s) {
+  const auto samples = [](double seconds) { return static_cast<size_t>(std::llround(std::max(0.0, seconds) * 48000.0)); };
+  const size_t length = samples(std::clamp(length_s, kSoundMinSeconds, kSoundMaxSeconds));
+  const size_t start = std::min(samples(start_s), mono48k.size());
+  const size_t end = std::min(mono48k.size(), start + length);
+  std::vector<float> piece(mono48k.begin() + static_cast<std::ptrdiff_t>(start), mono48k.begin() + static_cast<std::ptrdiff_t>(end));
+  if (end < mono48k.size()) {
+    const size_t fade = std::min(piece.size(), samples(0.08));
+    for (size_t k = 0; k < fade; ++k) piece[piece.size() - 1 - k] *= static_cast<float>(k) / static_cast<float>(fade);
+  }
+  return piece;
 }
 
 inline bool sound_prepare(std::vector<float>& mono48k, std::string& error) {
