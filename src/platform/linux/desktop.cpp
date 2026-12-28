@@ -8,6 +8,7 @@
 #include <gio/gdesktopappinfo.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
@@ -56,24 +57,55 @@ guint32 say_on_desktop(GDBusConnection* bus, const std::string& body, bool stays
 
 // A portal whose picker is still open for a program that has ended answers nobody (Hyprland's, 1.5.0). libobs asks it once, when it
 // starts, and without an answer has no screen to record: BuffrX waits here, and says what it waits for.
+bool portal_retryable(const GError* failed) {
+  if (!failed) return false;
+  if (g_error_matches(failed, G_IO_ERROR, G_IO_ERROR_TIMED_OUT)) return true;
+  if (failed->domain != G_DBUS_ERROR) return false;
+  switch (failed->code) {
+    case G_DBUS_ERROR_SERVICE_UNKNOWN:
+    case G_DBUS_ERROR_NAME_HAS_NO_OWNER:
+    case G_DBUS_ERROR_NO_REPLY:
+    case G_DBUS_ERROR_TIMEOUT:
+    case G_DBUS_ERROR_TIMED_OUT:
+      return true;
+    default:
+      break;
+  }
+  return failed->code >= G_DBUS_ERROR_SPAWN_EXEC_FAILED && failed->code <= G_DBUS_ERROR_SPAWN_NO_MEMORY;
+}
+
 void wait_for_portal() {
   if (!std::getenv("WAYLAND_DISPLAY")) return;  // X11 records its screens without one
   GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
   if (!bus) return;
   guint32 notice = 0;
-  for (const gint64 started = g_get_monotonic_time(); g_get_monotonic_time() - started < 600 * G_TIME_SPAN_SECOND;) {
+  bool warned = false;
+  const gint64 started = g_get_monotonic_time();
+  constexpr gint64 kPortalWaitUs = 20 * G_TIME_SPAN_SECOND;
+  for (;;) {
+    const gint64 elapsed_before = g_get_monotonic_time() - started;
+    if (elapsed_before >= kPortalWaitUs) break;
+    const gint timeout_ms = static_cast<gint>(std::min<gint64>(5000, std::max<gint64>(1, (kPortalWaitUs - elapsed_before) / 1000)));
     GError* failed = nullptr;
     GVariant* answer = g_dbus_connection_call_sync(bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
                                                    "org.freedesktop.DBus.Properties", "GetAll", g_variant_new("(s)", "org.freedesktop.portal.ScreenCast"),
-                                                   nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &failed);
-    const bool busy = failed && g_error_matches(failed, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+                                                   nullptr, G_DBUS_CALL_FLAGS_NONE, timeout_ms, nullptr, &failed);
+    const bool retry = portal_retryable(failed);
+    const bool timed_out = failed && g_error_matches(failed, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
     if (answer) g_variant_unref(answer);
     g_clear_error(&failed);
-    if (!busy) break;
-    if (!notice) {
-      BX_LOG_WARN("the desktop's portal does not answer: waiting for it");
+    if (!retry) break;
+    const gint64 elapsed = g_get_monotonic_time() - started;
+    if (elapsed >= kPortalWaitUs) break;
+    if (!warned) {
+      BX_LOG_WARN("the desktop's portal is not ready: waiting for it");
+      warned = true;
+    }
+    if (timed_out && !notice) {
       notice = say_on_desktop(bus, "Your desktop still asks what to share. Choose or close it, then BuffrX starts.", false);
     }
+    const gint64 pause_ms = std::min<gint64>(250, std::max<gint64>(1, (kPortalWaitUs - elapsed) / 1000));
+    sleep_ms(static_cast<unsigned>(pause_ms));
   }
   if (notice)
     g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
@@ -210,6 +242,25 @@ pid_t start(const std::vector<std::string>& command) {
   return posix_spawn(&pid, arguments[0], nullptr, nullptr, arguments.data(), environ) == 0 ? pid : -1;
 }
 
+GDesktopAppInfo* link_desktop_info() {
+  const std::string name = std::string(kDesktopId) + ".link.desktop";
+  if (GDesktopAppInfo* info = g_desktop_app_info_new(name.c_str())) return info;
+  const std::string user_file = std::string(g_get_user_data_dir()) + "/applications/" + name;
+  if (fs::exists(user_file)) return g_desktop_app_info_new_from_filename(user_file.c_str());
+  for (const gchar* const* folder = g_get_system_data_dirs(); *folder; ++folder) {
+    const std::string file = std::string(*folder) + "/applications/" + name;
+    if (fs::exists(file)) return g_desktop_app_info_new_from_filename(file.c_str());
+  }
+  return nullptr;
+}
+
+bool set_link_scheme_default() {
+  GDesktopAppInfo* const link = link_desktop_info();
+  if (!link) return false;
+  const gboolean ok = g_app_info_set_as_default_for_type(G_APP_INFO(link), "x-scheme-handler/buffrx", nullptr);
+  g_object_unref(link);
+  return ok == TRUE;
+}
 
 }  // namespace
 
@@ -315,7 +366,7 @@ void release_helper(void* process) {
 }
 
 // The desktop entries bring buffrx:// links: join_desktop below.
-bool register_link_scheme(const std::string&) { return true; }
+bool register_link_scheme(const std::string&) { return set_link_scheme_default(); }
 
 // A desktop knows a program by its .desktop file: the menu shows it, the portals give hotkeys and remember what may be recorded under
 // its name, and buffrx:// links find it. A system package brings the files; an archive or an AppImage puts them in the person's own
@@ -364,13 +415,8 @@ void join_desktop(bool own_files) {
     for (const std::string& name : {id + ".desktop", id + ".link.desktop"})
       if (const std::string text = read(from + name); !text.empty()) added |= put(menu, name, desktop_entry_for(text, fs::launch_path()));
     if (added) BX_LOG_NOTE("BuffrX was added to the desktop's menu");
-    if (GAppInfo* const has = g_app_info_get_default_for_uri_scheme("buffrx")) {
-      g_object_unref(has);
-    } else if (GDesktopAppInfo* const link = g_desktop_app_info_new((id + ".link.desktop").c_str())) {
-      g_app_info_set_as_default_for_type(G_APP_INFO(link), "x-scheme-handler/buffrx", nullptr);
-      g_object_unref(link);
-    }
   }
+  if (own_files) set_link_scheme_default();
   wait_for_portal();
   session_bus();
 }

@@ -7,6 +7,7 @@ import { keptLength } from './segments.ts'
 import { audioDefaults, audioIsEdited, audioLayout, backupPlaysAsRecorded, exportGains, mixIsDerived, type AudioTrack } from './audio.ts'
 import { unknownVideoColor, type VideoColor } from './convert.ts'
 import { base64Url, buildLut, hasColor, isPlain, PLAIN, type Look } from './look.ts'
+import { pathKey } from './platform.ts'
 
 export interface Crop {
   x: number
@@ -27,7 +28,7 @@ export interface SequenceClip {
   timelineSession?: string
   /** A Timeline range removed whole chunks, even if this chunk itself is unchanged. */
   timelineTrimmed?: boolean
-  /** The file's path, lower case; a second piece of the same file (moved elsewhere) adds a number. */
+  /** The file's path key; a second piece of the same file (moved elsewhere) adds a number. */
   id: string
   path: string
   name: string
@@ -110,7 +111,7 @@ export interface ClipSource {
 export function newClip(source: ClipSource): SequenceClip {
   const sound = audioDefaults(source.audio)
   return {
-    id: source.path.toLowerCase(),
+    id: pathKey(source.path),
     path: source.path,
     name: source.name,
     duration: source.duration,
@@ -400,7 +401,7 @@ export function moveBlock(clips: SequenceClip[], from: number, to: number): { cl
       last.parts.push(piece.parts[0])
       members[members.length - 1].push(piece)
     } else {
-      const base = piece.path.toLowerCase()
+      const base = pathKey(piece.path)
       let id = base
       for (let n = 2; ids.has(id); n++) id = `${base}#${n}`
       ids.add(id)

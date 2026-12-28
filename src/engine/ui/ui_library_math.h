@@ -129,10 +129,11 @@ inline LibrarySort parse_library_sort(const std::string& id) {
 }
 
 // ---------------------------------------------------------------- favorites
-// Favorites are stored in ui.json as path keys: lower-case, backslashes, no trailing separator. The file's own
-// spelling is never changed, so a rename updates the key and an external move simply lets the old key go.
+// Favorites are stored in ui.json as path keys: Windows ignores case and separator direction; Linux keeps both.
+// The file's own spelling is never changed, so a rename updates the key and an external move simply lets the old key go.
 
 inline std::string library_path_key(const std::string& path) {
+#ifdef _WIN32
   std::string key;
   key.reserve(path.size());
   for (char raw : path) {
@@ -141,44 +142,77 @@ inline std::string library_path_key(const std::string& path) {
   }
   while (key.size() > 3 && key.back() == '\\') key.pop_back();
   return key;
+#else
+  std::string key = path;
+  while (key.size() > 1 && key.back() == '/') key.pop_back();
+  return key;
+#endif
 }
+
+#ifndef _WIN32
+// The old key format, kept only to find and remove favorites saved by an earlier Linux build.
+inline std::string legacy_backslash_key(const std::string& path) {
+  std::string key;
+  key.reserve(path.size());
+  for (char raw : path) {
+    char c = raw == '/' ? '\\' : library_lower(raw);
+    key.push_back(c);
+  }
+  while (key.size() > 3 && key.back() == '\\') key.pop_back();
+  return key;
+}
+#endif
 
 inline bool favorite_has(const std::set<std::string>& favorites, const std::string& file) {
-  return !file.empty() && favorites.count(library_path_key(file)) != 0;
-}
-
-// Returns true when the file is now a favorite, false when it was removed. An empty path changes nothing.
-inline bool favorite_toggle(std::set<std::string>& favorites, const std::string& file) {
   if (file.empty()) return false;
-  const std::string key = library_path_key(file);
-  const auto found = favorites.find(key);
-  if (found != favorites.end()) {
-    favorites.erase(found);
-    return false;
-  }
-  favorites.insert(key);
-  return true;
+#ifdef _WIN32
+  return favorites.count(library_path_key(file)) != 0;
+#else
+  return favorites.count(library_path_key(file)) != 0 || favorites.count(legacy_backslash_key(file)) != 0;
+#endif
 }
 
 // The state is asked for by name (the Timeline's star), so a repeated request changes nothing.
 inline void favorite_set(std::set<std::string>& favorites, const std::string& file, bool on) {
   if (file.empty()) return;
+#ifdef _WIN32
   if (on) favorites.insert(library_path_key(file));
   else favorites.erase(library_path_key(file));
+#else
+  favorites.erase(legacy_backslash_key(file));
+  if (on) favorites.insert(library_path_key(file));
+  else favorites.erase(library_path_key(file));
+#endif
+}
+
+// Returns true when the file is now a favorite, false when it was removed. An empty path changes nothing.
+inline bool favorite_toggle(std::set<std::string>& favorites, const std::string& file) {
+  if (file.empty()) return false;
+  if (favorite_has(favorites, file)) {
+    favorite_set(favorites, file, false);
+    return false;
+  }
+  favorite_set(favorites, file, true);
+  return true;
 }
 
 inline void favorite_rename(std::set<std::string>& favorites, const std::string& from, const std::string& to) {
   if (from.empty() || to.empty()) return;
   const std::string old_key = library_path_key(from);
-  const auto found = favorites.find(old_key);
-  if (found == favorites.end()) return;
-  favorites.erase(found);
+  bool matched = favorites.erase(old_key) != 0;
+#ifndef _WIN32
+  if (favorites.erase(legacy_backslash_key(from)) != 0) matched = true;
+#endif
+  if (!matched) return;
   favorites.insert(library_path_key(to));
 }
 
 inline void favorite_remove(std::set<std::string>& favorites, const std::string& file) {
   if (file.empty()) return;
   favorites.erase(library_path_key(file));
+#ifndef _WIN32
+  favorites.erase(legacy_backslash_key(file));
+#endif
 }
 
 }  // namespace bx::ui

@@ -90,6 +90,7 @@ struct ClipUi {
   int tex_w = 0, tex_h = 0;
   ClipPixelFormat tex_format = ClipPixelFormat::nv12;
   bool tex_full = false;
+  int tex_rotation = 0;
   uint64_t uploaded_version = 0;
   bool ready = false;
   bool failed = false;
@@ -105,6 +106,7 @@ struct ClipUi {
     if (texture) SDL_DestroyTexture(texture);
     texture = nullptr;
     tex_w = tex_h = 0;
+    tex_rotation = 0;
     uploaded_version = 0;
   }
 
@@ -166,6 +168,7 @@ struct ClipUi {
       BX_LOG_WARN("the clip picture could not be uploaded: %s", SDL_GetError());
       return false;
     }
+    tex_rotation = view.rotation_deg;
     uploaded_version = player.frame_version();
     return true;
   }
@@ -211,7 +214,12 @@ void ClipUi::draw(UiHost& host, const PixelRect& place, bool fullscreen) {
   if (picture.w > 0.0 && picture.h > 0.0) {
     const ImVec2 picture_min(static_cast<float>(picture.x), static_cast<float>(picture.y));
     const ImVec2 picture_max(static_cast<float>(picture.x + picture.w), static_cast<float>(picture.y + picture.h));
-    draw_list->AddImage(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(texture)), picture_min, picture_max);
+    const ClipUvQuad uv = clip_rotation_uvs(tex_rotation);
+    draw_list->AddImageQuad(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(texture)), picture_min,
+                            ImVec2(picture_max.x, picture_min.y), picture_max,
+                            ImVec2(picture_min.x, picture_max.y), ImVec2(uv.top_left.u, uv.top_left.v),
+                            ImVec2(uv.top_right.u, uv.top_right.v), ImVec2(uv.bottom_right.u, uv.bottom_right.v),
+                            ImVec2(uv.bottom_left.u, uv.bottom_left.v));
   }
   if (width < px(400) || height < px(140)) return;
   const ImGuiIO& io = ImGui::GetIO();

@@ -1,6 +1,7 @@
 import type { TimelineChunk } from './timeline/model'
 import type { SequenceClip } from './sequence'
 import type { Part } from './segments'
+import { pathKey } from './platform.ts'
 
 /** Only a session's media directory is a Timeline launch, never a video inside that directory. */
 export function timelineFolderSession(path: string): string {
@@ -18,7 +19,7 @@ export function timelineEditorChunks(chunks: TimelineChunk[]): { chunks: Timelin
   let changed = false
   for (let i = 0; i < ordered.length; i++) {
     const chunk = ordered[i]
-    const key = chunk.file.toLowerCase()
+    const key = pathKey(chunk.file)
     if (!chunk.published || !chunk.file || !Number.isFinite(chunk.startMs) ||
         !Number.isFinite(chunk.endMs) || chunk.endMs <= chunk.startMs || seen.has(key)) {
       throw new Error('The Timeline footage has an invalid chunk.')

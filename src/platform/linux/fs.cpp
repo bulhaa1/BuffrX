@@ -88,7 +88,12 @@ bool move_file(const std::string& from, const std::string& to, Move how) {
     if (::rename(from.c_str(), to.c_str()) == 0) return true;
   }
   if (errno != EXDEV || how != Move::anywhere) return false;
-  return copy_into(from, to, Move::keep) && ::unlink(from.c_str()) == 0;
+  if (!copy_into(from, to, Move::keep)) return false;
+  if (::unlink(from.c_str()) == 0) return true;
+  const int saved = errno;
+  ::unlink(to.c_str());
+  errno = saved;
+  return false;
 }
 
 bool copy_file(const std::string& from, const std::string& to, bool replace) {
@@ -409,7 +414,11 @@ bool trash_file(const std::string& path) {
     if (info_file < 0) break;
     const bool written = ::write(info_file, note.data(), note.size()) == static_cast<ssize_t>(note.size());
     ::close(info_file);
-    if (written && move_file(full, trash + "/files/" + kept, move_mode)) return true;
+    bool moved = written && move_file(full, trash + "/files/" + kept, move_mode);
+    // A bind mount or Btrfs subvolume can share st_dev with home yet refuse a rename with EXDEV: copy into the home trash instead.
+    if (!moved && written && move_mode == Move::keep && trash == home_trash && last_error() == static_cast<unsigned long>(EXDEV))
+      moved = move_file(full, trash + "/files/" + kept, Move::anywhere);
+    if (moved) return true;
     const unsigned long error = last_error();
     ::unlink(info_path.c_str());
     if (written && error_is_exists(error)) continue;

@@ -11,6 +11,7 @@ import { engine, type MediaItem } from '../lib/api'
 import { onEngine } from '../lib/bridge'
 import { simpleTitle, stampOf, stampText } from '../lib/clip_label'
 import { duration, stem } from '../lib/format'
+import { pathKey, trashName } from '../lib/platform'
 import { attempt, toast } from '../lib/store'
 
 /** What BuffrX has saved of one kind, newest first, kept current while the editor is open. */
@@ -182,7 +183,7 @@ function LibraryRow({ item, state, returnable = false, fresh = false, onPress, o
 /** The BuffrX library as two bins: the clips, and under them the screenshots. A clip joins the sequence, a screenshot
  *  opens in the screenshot editor. */
 export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn, onRemove, onBrowse, onDragChange }: {
-  /** Paths already in the sequence, lower case: shown, not draggable. */
+  /** Paths already in the sequence, by pathKey: shown, not draggable. */
   taken: Set<string>
   /** Files being read: a spinner on their row until they are clips. */
   loading: string[]
@@ -202,13 +203,13 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
   const clips = useLibrary('clip')
   const shots = useLibrary('screenshot')
   const drag = useDragSource(onAdd, onDragChange)
-  const reading = new Set(loading.map((path) => path.toLowerCase()))
-  const open = openShot?.toLowerCase()
+  const reading = new Set(loading.map((path) => pathKey(path)))
+  const open = openShot ? pathKey(openShot) : undefined
   // A right click on a row: what can be done with that file without opening anything.
   const [menu, setMenu] = useState<{ item: MediaItem; x: number; y: number } | null>(null)
   const [renaming, setRenaming] = useState<{ item: MediaItem; value: string } | null>(null)
   const [deleting, setDeleting] = useState<MediaItem | null>(null)
-  const inUse = (item: MediaItem) => taken.has(item.file.toLowerCase()) || item.file.toLowerCase() === open
+  const inUse = (item: MediaItem) => taken.has(pathKey(item.file)) || pathKey(item.file) === open
   // G2: the files the first lists held are known; any file after that is new until the rail has drawn it once.
   const known = useRef<Set<string> | null>(null)
   const isFresh = (file: string) => known.current !== null && !known.current.has(file)
@@ -224,7 +225,7 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
     if (!menu) return []
     const { item } = menu
     const locked = inUse(item)
-    const added = taken.has(item.file.toLowerCase())
+    const added = taken.has(pathKey(item.file))
     return [
       { id: 'use', label: item.kind === 'clip' ? (added ? 'Open the sequence' : 'Add to the sequence') : 'Open in the editor', onAction: () => (added ? onReturn() : onAdd([item.file])) },
       ...(added ? [{ id: 'unuse', label: 'Remove from the sequence', onAction: () => onRemove(item.file) }] : []),
@@ -248,7 +249,7 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
     if (!item) return
     const done = await attempt('The file was not deleted', () => engine.trash(item))
     if (done !== undefined) {
-      toast('success', 'Moved to the Recycle Bin', simpleTitle(item.name))
+      toast('success', `Moved to the ${trashName()}`, simpleTitle(item.name))
       void engine.notifyLibrary().catch(() => undefined)
     }
   }
@@ -263,7 +264,7 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
           {clips === null && <div className="grid h-[80px] place-items-center"><Spinner size={16} /></div>}
           {clips?.length === 0 && <p className="px-1 pt-2 text-[13px] leading-relaxed text-faint">No clips yet.</p>}
           {clips?.map((item) => {
-            const key = item.file.toLowerCase()
+            const key = pathKey(item.file)
             const state: RowState = taken.has(key) ? 'added' : reading.has(key) ? 'reading' : 'idle'
             return <LibraryRow key={item.file} item={item} state={state} onRemove={() => onRemove(item.file)} fresh={isFresh(item.file)} returnable={openShot !== null} onDown={(event) => drag.down(event, item)} onMenu={(x, y) => setMenu({ item, x, y })} onPress={() => (state === 'added' ? onReturn() : drag.pressed() && onAdd([item.file]))} />
           })}
@@ -286,7 +287,7 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
                 key={item.file}
                 title={item.name}
                 aria-label={item.name}
-                aria-pressed={item.file.toLowerCase() === open}
+                aria-pressed={pathKey(item.file) === open}
                 onPointerDown={(event) => drag.down(event, item)}
                 onClick={() => drag.pressed() && onAdd([item.file])}
                 onContextMenu={(event) => {
@@ -294,7 +295,7 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
                   setMenu({ item, x: event.clientX, y: event.clientY })
                 }}
                 onDragStart={(event) => event.preventDefault()}
-                className={clsx('relative cursor-pointer border-2 aria-pressed:border-accent', isFresh(item.file) && 'bx-tab-enter', item.file.toLowerCase() === open ? 'border-accent' : 'border-transparent hover:border-line')}
+                className={clsx('relative cursor-pointer border-2 aria-pressed:border-accent', isFresh(item.file) && 'bx-tab-enter', pathKey(item.file) === open ? 'border-accent' : 'border-transparent hover:border-line')}
               >
                 <Thumb item={item} className="aspect-video w-full" />
               </button>
@@ -337,7 +338,7 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
           </>
         }
       >
-        {deleting ? `${deleting.name} goes to the Recycle Bin.` : ''}
+        {deleting ? `${deleting.name} goes to the ${trashName()}.` : ''}
       </DialogBox>
       {drag.ghost && (
         <div className="pointer-events-none fixed z-[70] max-w-[240px] truncate border-2 border-accent bg-surface px-2 py-1 text-[13px] font-bold" style={{ left: drag.ghost.x + 12, top: drag.ghost.y + 12 }}>

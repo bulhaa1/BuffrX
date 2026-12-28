@@ -163,8 +163,23 @@ bool game_layer_install() {
       any_changed = any_changed || copied_vk32 || copied_gl32 || manifest32_changed || link_changed;
     }
   }
-  if (!has_32 && ::unlink(paths.manifest32_path.c_str()) != 0 && errno != ENOENT) {
-    BX_LOG_WARN("game layer could not remove a stale 32-bit Vulkan manifest");
+  if (!has_32) {
+    const std::string stale32[] = {
+        paths.manifest32_path,
+        paths.game_dir + "/32/libbuffrx_game_vk.so",
+        paths.game_dir + "/32/libbuffrx_game_gl.so",
+        paths.game_dir + "/lib32/libbuffrx_game_gl.so",
+        paths.game_dir + "/lib/i386-linux-gnu/libbuffrx_game_gl.so",
+    };
+    for (const std::string& path : stale32) {
+      if (::unlink(path.c_str()) != 0 && errno != ENOENT)
+        BX_LOG_WARN("game layer could not remove a stale 32-bit file: %s", path.c_str());
+    }
+    if (!host_lib_is_64bit()) {
+      const std::string lib_link = paths.game_dir + "/lib/libbuffrx_game_gl.so";
+      if (::unlink(lib_link.c_str()) != 0 && errno != ENOENT)
+        BX_LOG_WARN("game layer could not remove a stale 32-bit link: %s", lib_link.c_str());
+    }
   }
 
   bool manifest_changed = false, script_changed = false;

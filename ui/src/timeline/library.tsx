@@ -8,7 +8,7 @@ import { call, onEngine, thumbnailUrl, mediaUrl } from '../lib/bridge'
 import { runEngine } from '../lib/media'
 import { bytes, day, duration, stem } from '../lib/format'
 import { ClipView, type Control, type Info } from '../views/Preview'
-import { favoriteKey, shownName } from './names'
+import { favoriteHas, favoriteKey, shownName } from './names'
 import './library.css'
 
 type Tab = 'clip' | 'screenshot'
@@ -101,7 +101,7 @@ function Library({ share, back, done }: Host) {
   }, [])
   useEffect(() => {
     void load()
-    void call<{ files?: string[] }>('ui.favorites').then((reply) => setFavorites(new Set((reply.files ?? []).map(favoriteKey)))).catch(() => {})
+    void call<{ files?: string[] }>('ui.favorites').then((reply) => setFavorites(new Set((reply.files ?? []).map((file) => favoriteKey(file))))).catch(() => {})
     return onEngine('library.changed', () => void load())
   }, [load])
 
@@ -127,7 +127,7 @@ function Library({ share, back, done }: Host) {
   const selected = all?.find((item) => item.file === picked)
   const file = selected?.file
   const index = items.findIndex((item) => item.file === picked)
-  const starred = Boolean(file && favorites.has(favoriteKey(file)))
+  const starred = Boolean(file && favoriteHas(favorites, file))
 
   const choose = (next: string) => { setPicked(next); setRenaming(null); setDeleting(false); setNotice(''); setError('') }
   const step = (delta: number) => {
@@ -182,6 +182,7 @@ function Library({ share, back, done }: Host) {
   const setFavorite = async (path: string, on: boolean) => {
     setFavorites((old) => {
       const next = new Set(old)
+      next.delete(favoriteKey(path, false))
       if (on) next.add(favoriteKey(path))
       else next.delete(favoriteKey(path))
       return next

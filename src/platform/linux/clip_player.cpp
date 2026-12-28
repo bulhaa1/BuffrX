@@ -32,6 +32,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
@@ -104,6 +105,8 @@ struct Core {
   SDL_AudioFormat audio_format = SDL_AUDIO_S16;
   int audio_channels = 0, audio_freq = 0;
   int width = 0, height = 0;
+  int rotation_deg = 0;
+  bool has_audio = false;
   double aspect = 16.0 / 9.0;
   double duration_ms = 0.0;
   double frame_interval_ms = 16.667;
@@ -368,8 +371,20 @@ class Worker {
     }
     const int width = std::max(1, video->codecpar->width);
     const int height = std::max(1, video->codecpar->height);
+    int rotation_deg = 0;
+    if (video->codecpar->coded_side_data && video->codecpar->nb_coded_side_data > 0) {
+      const AVPacketSideData* matrix_data =
+          av_packet_side_data_get(video->codecpar->coded_side_data, video->codecpar->nb_coded_side_data,
+                                  AV_PKT_DATA_DISPLAYMATRIX);
+      if (matrix_data && matrix_data->data && matrix_data->size >= 9 * sizeof(int32_t)) {
+        int32_t matrix[9] = {};
+        std::memcpy(matrix, matrix_data->data, sizeof(matrix));
+        rotation_deg = normalize_rotation_deg(av_display_rotation_get(matrix));
+      }
+    }
     double aspect = width * sar / height;
     if (!(aspect > 0.0) || !std::isfinite(aspect)) aspect = static_cast<double>(width) / height;
+    if (rotation_deg == 90 || rotation_deg == 270) aspect = 1.0 / aspect;
     {
       std::lock_guard<std::mutex> core_lock(core_->mutex);
       core_->opened = true;
@@ -378,6 +393,8 @@ class Worker {
       core_->aspect = aspect;
       core_->width = width;
       core_->height = height;
+      core_->rotation_deg = rotation_deg;
+      core_->has_audio = audio_index_ >= 0;
       core_->audio_spec_set = false;
     }
     return true;
@@ -1504,6 +1521,8 @@ struct ClipPlayer::Impl {
   float volume_ = 1.0f;
   bool muted_ = false;
   bool hdr_ = false;
+  int rotation_deg_ = 0;
+  bool has_audio_ = false;
   double aspect_ = 16.0 / 9.0;
 
   SDL_AudioStream* audio_stream_ = nullptr;
@@ -1613,6 +1632,8 @@ struct ClipPlayer::Impl {
     volume_ = 1.0f;
     muted_ = false;
     hdr_ = false;
+    rotation_deg_ = 0;
+    has_audio_ = false;
     aspect_ = 16.0 / 9.0;
     frame_interval_ms_ = 16.667;
   }
@@ -1810,6 +1831,8 @@ struct ClipPlayer::Impl {
       if (core_->opened) {
         aspect_ = core_->aspect;
         frame_interval_ms_ = core_->frame_interval_ms;
+        rotation_deg_ = core_->rotation_deg;
+        has_audio_ = core_->has_audio;
       }
       has_audio_spec = core_->audio_spec_set;
       spec_format = core_->audio_format;
@@ -2016,6 +2039,7 @@ struct ClipPlayer::Impl {
     out.height = slot.height;
     out.format = slot.format;
     out.full_range = slot.full_range;
+    out.rotation_deg = rotation_deg_;
     out.y = slot.bytes.data();
     out.y_pitch = slot.y_pitch;
     out.u = slot.bytes.data() + slot.u_offset;
@@ -2047,7 +2071,8 @@ struct ClipPlayer::Impl {
     double wait = next_pts - position_ms_;
     if (wait < 0.0) wait = 0.0;
     if (wait > 1000.0) wait = 1000.0;
-    return static_cast<uint32_t>(std::max(1.0, std::ceil(wait)));
+    const int capped = clip_wait_cap_ms(static_cast<int>(std::max(1.0, std::ceil(wait))), playing_, has_audio_);
+    return static_cast<uint32_t>(std::max(1, capped));
   }
 };
 

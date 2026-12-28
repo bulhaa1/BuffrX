@@ -13,6 +13,7 @@
 #include <sstream>
 
 #include "../../shared/fs.h"
+#include "platform_math.h"
 
 namespace bx {
 namespace {
@@ -128,7 +129,8 @@ GpuLuid gpu_device_luid(void*) {
   if (!node) return {};
   const std::string path = node;
   const GpuLuid card = pci_luid("/sys/class/drm/" + path.substr(path.find_last_of('/') + 1) + "/device/uevent");
-  const auto get_string = reinterpret_cast<const unsigned char* (*)(unsigned)>(address("glGetString"));
+  auto get_string = reinterpret_cast<const unsigned char* (*)(unsigned)>(address ? address("glGetString") : nullptr);
+  if (!get_string) get_string = reinterpret_cast<const unsigned char* (*)(unsigned)>(dlsym(RTLD_DEFAULT, "glGetString"));
   if (const unsigned char* version = get_string ? get_string(0x1F02) : nullptr) {  // GL_VERSION
     std::lock_guard<std::mutex> lock(g_opengl_mutex);
     g_opengl = reinterpret_cast<const char*>(version);
@@ -143,7 +145,7 @@ std::vector<GpuAdapterInfo> gpu_adapters() {
   const std::string root = "/sys/class/drm";
   std::vector<fs::Entry> entries;
   if (!fs::list(root, entries)) return list;
-  std::sort(entries.begin(), entries.end(), [](const fs::Entry& a, const fs::Entry& b) { return a.name < b.name; });
+  std::sort(entries.begin(), entries.end(), [](const fs::Entry& a, const fs::Entry& b) { return drm_card_name_less(a.name, b.name); });
   for (const fs::Entry& entry : entries) {
     if (entry.name.compare(0, 4, "card") != 0 || entry.name.find('-') != std::string::npos) continue;
     const std::string device = root + "/" + entry.name + "/device";

@@ -14321,6 +14321,9 @@ void test_crash_report() {
 #include "linux_ux_test_cases.h"
 #include "linux_wave2a_test_cases.h"
 #include "linux_wave2b_test_cases.h"
+#include "linux_r2a_test_cases.h"
+#include "linux_r2b_test_cases.h"
+#include "linux_r3_test_cases.h"
 
 // A save cut short of the whole ring while part of the ring is in Timeline chunks: the job's references must be exactly the RAM
 // packets of the snapshot it was cut to, and every picture it writes must be the one the ring received at that place. The cut used
@@ -18708,6 +18711,9 @@ int main(int argc, char** argv) {
   test_linux_ux_wave1b();
   test_linux_wave2a();
   test_linux_wave2b();
+  test_linux_r2a();
+  test_linux_r2b();
+  test_linux_r3();
   test_media_color();
   test_hdr_tonemap();
   test_hdr_status();

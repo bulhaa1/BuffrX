@@ -1,6 +1,8 @@
 // The name a saved copy is given in the export tab: one Windows file name, always .mp4, never a path.
 // Pure, so every rule is tested without a window.
 
+import { isLinux, pathKey } from './platform.ts'
+
 export const EXPORT_EXTENSION = '.mp4'
 
 // Windows refuses these anywhere in a name, and a path separator would move the save out of the folder.
@@ -47,13 +49,24 @@ export function exportFileName(value: string): ExportName {
  * The folder a saved copy goes in: beside the file it was made from, so a game's clips, recordings and edits stay together.
  * The Timeline's footage is temporary and its own, so a copy of it goes to the clips folder instead.
  */
-export function copyFolder(sourcePath: string, clipsDir: string, roots: string[] = [clipsDir]): string {
-  const folder = sourcePath.split(/[\\/]/).slice(0, -1).join(sourcePath.startsWith('/') ? '/' : '\\')
-  const key = (path: string) => path.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+export function copyFolder(sourcePath: string, clipsDir: string, roots: string[] = [clipsDir], linux = isLinux()): string {
+  const folder = linux
+    ? sourcePath.split('/').slice(0, -1).join('/')
+    : sourcePath.split(/[\\/]/).slice(0, -1).join(sourcePath.startsWith('/') ? '/' : '\\')
+  const key = (path: string) => pathKey(path, linux)
+  const separator = linux ? '/' : '\\'
+  const folderKey = key(folder)
   // A file dropped on the editor from anywhere else (Downloads) is not in the library, and exports only go into the library's
   // folders: its copy goes to the clips folder.
-  const inLibrary = roots.some((root) => !!root && (key(folder) === key(root) || key(folder).startsWith(`${key(root)}\\`)))
-  const inTimeline = /[\\/](timeline|sessions)[\\/][^\\/]+([\\/]media)?$/i.test(folder)
+  const inLibrary = roots.some((root) => {
+    if (!root) return false
+    const rootKey = key(root)
+    const prefix = rootKey.endsWith(separator) ? rootKey : `${rootKey}${separator}`
+    return folderKey === rootKey || folderKey.startsWith(prefix)
+  })
+  const inTimeline = linux
+    ? /\/(Timeline|sessions)\/[^/]+(\/media)?$/.test(folder)
+    : /[\\/](timeline|sessions)[\\/][^\\/]+([\\/]media)?$/i.test(folder)
   return !folder || inTimeline || !inLibrary ? clipsDir : folder
 }
 

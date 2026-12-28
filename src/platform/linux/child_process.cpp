@@ -12,6 +12,7 @@
 
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 
@@ -67,8 +68,14 @@ std::unique_ptr<PipedChild> PipedChild::start(const std::vector<std::string>& co
   std::vector<char*> arguments;
   for (const std::string& argument : command) arguments.push_back(const_cast<char*>(argument.c_str()));
   arguments.push_back(nullptr);
+  // A helper left behind by a crashed engine is work nobody is waiting for: end it with this process.
+  const std::string engine = "BUFFRX_END_WITH=" + std::to_string(getpid());
+  std::vector<char*> variables;
+  for (char** variable = environ; *variable; ++variable) variables.push_back(*variable);
+  variables.push_back(const_cast<char*>(engine.c_str()));
+  variables.push_back(nullptr);
   pid_t pid = -1;
-  const int failed = posix_spawn(&pid, arguments[0], &files, nullptr, arguments.data(), environ);
+  const int failed = posix_spawn(&pid, arguments[0], &files, nullptr, arguments.data(), variables.data());
   posix_spawn_file_actions_destroy(&files);
   close(in[0]);
   close(out[1]);
@@ -343,7 +350,33 @@ bool wait_process_exit(uint32_t pid, unsigned timeout_ms) {
   return woke > 0;
 }
 
-// The desktop's proxy setting reaches programs as http_proxy, which the helper reads itself.
-std::string system_proxy() { return std::string(); }
+// The desktop's proxy setting reaches programs as *_proxy environment variables, which the helper reads itself.
+std::string system_proxy() {
+  const auto normalize = [](const char* raw) {
+    if (!raw) return std::string();
+    std::string value(raw);
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t first = 0, last = value.size();
+    while (first < last && space(value[first])) ++first;
+    while (last > first && space(value[last - 1])) --last;
+    value = value.substr(first, last - first);
+    if (value.empty()) return std::string();
+    const size_t scheme_end = value.find("://");
+    if (scheme_end == std::string::npos) return "http://" + value;
+    if (scheme_end == 0 || scheme_end + 3 == value.size()) return std::string();
+    std::string scheme;
+    for (size_t i = 0; i < scheme_end; ++i) {
+      const char c = value[i];
+      scheme.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    if (scheme != "http" && scheme != "https") return std::string();
+    return value;
+  };
+  for (const char* name : {"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"}) {
+    const std::string proxy = normalize(std::getenv(name));
+    if (!proxy.empty()) return proxy;
+  }
+  return std::string();
+}
 
 }  // namespace bx

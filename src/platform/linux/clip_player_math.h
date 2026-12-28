@@ -65,4 +65,46 @@ inline double wrap_loop_ms(double position_ms, double duration_ms) {
   return wrapped;
 }
 
+// FFmpeg's av_display_rotation_get returns the display matrix angle counterclockwise; the player needs the
+// clockwise rotation (0, 90, 180 or 270 degrees) that turns the decoded picture upright.
+inline int normalize_rotation_deg(double deg) {
+  if (!std::isfinite(deg)) return 0;
+  double turned = std::fmod(deg, 360.0);
+  if (turned < 0.0) turned += 360.0;
+  const int quarter = static_cast<int>(std::lround(turned / 90.0)) % 4;
+  return ((4 - quarter) % 4) * 90;
+}
+
+struct ClipUvPoint {
+  float u = 0.0f;
+  float v = 0.0f;
+};
+
+struct ClipUvQuad {
+  ClipUvPoint top_left;
+  ClipUvPoint top_right;
+  ClipUvPoint bottom_right;
+  ClipUvPoint bottom_left;
+};
+
+// Texture coordinates for the four screen corners: rotating the UVs rotates the picture clockwise.
+inline ClipUvQuad clip_rotation_uvs(int rotation_deg) {
+  switch (((rotation_deg % 360) + 360) % 360) {
+    case 90:
+      return {{0.0f, 1.0f}, {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}};
+    case 180:
+      return {{1.0f, 1.0f}, {0.0f, 1.0f}, {0.0f, 0.0f}, {1.0f, 0.0f}};
+    case 270:
+      return {{1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}, {0.0f, 0.0f}};
+    default:
+      return {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+  }
+}
+
+// A low-frame-rate clip still needs the panel tick often enough to keep the audio queue fed.
+inline int clip_wait_cap_ms(int video_wait_ms, bool playing, bool has_audio) {
+  if (!playing || !has_audio) return video_wait_ms;
+  return std::min(video_wait_ms, 40);
+}
+
 }  // namespace bx::ui

@@ -22,6 +22,7 @@ import { duration, stem } from '../lib/format'
 import { isHdrClassification } from '../lib/hdr-export'
 import { runEngine } from '../lib/media'
 import { ambientDue, chromeShouldHide, clampSeek, previewCommand, proxyStep, wheelSeek, type PreviewCommand } from '../lib/preview'
+import { isLinux } from '../lib/platform'
 import { attempt, toast } from '../lib/store'
 import { CLIP_DEFAULT_MS, sessionIdOf, type TimelineSession } from '../lib/timeline/model'
 import { close, isFullscreen, setFullscreen, titlebarMouseDown } from '../lib/window'
@@ -891,7 +892,7 @@ function SessionView({ id, fullscreen, onFullscreen }: { id: string; fullscreen:
   const status = sdr.converting ? 'Preparing preview…'
     : sdr.sdr ? 'SDR preview'
     : state === 'buffering' ? 'Loading…'
-    : state === 'codec' ? ((globalThis as { __BUFFRX_FILES?: string }).__BUFFRX_FILES ? 'This system cannot decode this here' : 'Windows cannot decode this here')
+    : state === 'codec' ? (isLinux() || (globalThis as { __BUFFRX_FILES?: string }).__BUFFRX_FILES ? 'This system cannot decode this here' : 'Windows cannot decode this here')
     : state === 'error' ? 'The footage stopped playing' : ''
 
   return (

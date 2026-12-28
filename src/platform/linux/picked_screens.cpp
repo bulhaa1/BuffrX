@@ -32,6 +32,7 @@ struct Picked {
   bool lost = false;  // which ended without anybody ending it
   bool refused = false;  // the desktop's question was closed without a choice
   uint64_t ended_at = 0;
+  std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now();
 };
 std::mutex g_picked_mutex;
 std::map<std::string, Picked> g_picked;  // by the source's name: the capture, and one for each tile of "all displays"
@@ -168,9 +169,24 @@ void pick_screens_again(bool only_failed) {
     // Every kept answer goes, the one of the mode that is not in use too: it could bring back a screen the person just left.
     if (!only_failed && !g_tokens_file.empty()) write_file_atomic(g_tokens_file, "{}");
     for (auto entry = g_picked.begin(); entry != g_picked.end();) {
-      if (only_failed && obs_source_get_width(entry->second.source) > 0) {
-        ++entry;
-        continue;
+      if (only_failed) {
+        if (obs_source_get_width(entry->second.source) > 0) {
+          entry->second.lost = false;
+          entry->second.ended_at = 0;
+          entry->second.refused = false;
+          ++entry;
+          continue;
+        }
+        obs_data_t* facts = obs_source_get_private_settings(entry->second.source);
+        const bool ended = obs_data_get_bool(facts, "SessionClosed");
+        obs_data_release(facts);
+        const bool first_frame_overdue =
+            !entry->second.seen &&
+            std::chrono::steady_clock::now() - entry->second.started_at > std::chrono::seconds(20);
+        if (!first_frame_overdue && obs_source_active(entry->second.source) && !entry->second.refused && !ended) {
+          ++entry;
+          continue;
+        }
       }
       dropped.push_back(entry->second);
       entry = g_picked.erase(entry);
@@ -200,6 +216,9 @@ PickedScreens picked_screens_now() {
     bool lost = false;
     for (auto& [name, picked] : g_picked) {
       if (obs_source_get_width(picked.source) > 0) {
+        picked.lost = false;
+        picked.ended_at = 0;
+        picked.refused = false;
         picked.seen = showing = true;
       } else if (!picked.lost && !again_at) {
         obs_data_t* facts = obs_source_get_private_settings(picked.source);

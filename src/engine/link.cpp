@@ -8,6 +8,9 @@
 #include <cctype>
 #include <cstdio>
 #include <ctime>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include "../shared/files.h"
 #include "../shared/fs.h"
@@ -67,6 +70,12 @@ std::string read_text(const std::string& path) {
     std::fclose(file);
   }
   return text;
+}
+
+void drop_thumbnail(std::string& thumbnail) {
+  if (thumbnail.empty()) return;
+  fs::remove_file(thumbnail);
+  thumbnail.clear();
 }
 
 bool is_video(const std::string& name) {
@@ -745,10 +754,7 @@ void LinkService::on_event(const Json& event) {
         receive.bytes = event["bytes"].as_int(0);
         // The frame came from the sender's clip and has done its job: the clip itself is here now, so
         // nothing of the preview stays on this disk.
-        if (!receive.thumbnail.empty()) {
-          fs::remove_file(receive.thumbnail);
-          receive.thumbnail.clear();
-        }
+        drop_thumbnail(receive.thumbnail);
         done_id = receive.id;
         done_via = event["path"].as_string();
       } else if (kind == "failed") {
@@ -758,6 +764,7 @@ void LinkService::on_event(const Json& event) {
             receive.state = "cancelled";
             receive.retry_at = 0;
           }
+          drop_thumbnail(receive.thumbnail);
           fs::remove_file(receive.part);
         } else {
           receive_failed_locked(receive, reason);
@@ -773,10 +780,7 @@ void LinkService::on_event(const Json& event) {
 void LinkService::receive_failed_locked(Receive& receive, const std::string& reason) {
   if (receive.state == "failed" || receive.state == "cancelled" || receive.state == "done") return;
   // The poster came from the sender's clip: a receive that ends without it ends without that too.
-  if (!receive.thumbnail.empty()) {
-    fs::remove_file(receive.thumbnail);
-    receive.thumbnail.clear();
-  }
+  drop_thumbnail(receive.thumbnail);
   // Whatever the helper was doing with this one stops here, and its half file goes with it: nothing
   // partial is ever left in incoming, and the original (a file already in the library) is never touched.
   if (receive.state != "retrying") {
@@ -818,6 +822,7 @@ void LinkService::trim_finished_locked() {
   for (auto it = receives_.begin(); it != receives_.end() && finished > kMaxFinishedReceives;) {
     const std::string& state = it->second.state;
     if (state == "done" || state == "failed" || state == "cancelled") {
+      drop_thumbnail(it->second.thumbnail);
       it = receives_.erase(it);
       --finished;
     } else {
@@ -836,6 +841,7 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
     const auto found = receives_.find(id);
     if (found == receives_.end()) return;
     if (found->second.state == "cancelled") {
+      drop_thumbnail(found->second.thumbnail);
       fs::remove_file(found->second.part);
       return;
     }
@@ -843,6 +849,7 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
     // stale: filing it would take a file the receive no longer owns. A download nobody asked to keep
     // (still asking or connecting) leaves its part behind unless it is removed here.
     if (found->second.state == "asking" || found->second.state == "connecting") {
+      drop_thumbnail(found->second.thumbnail);
       fs::remove_file(found->second.part);
       return;
     }
@@ -909,6 +916,9 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
   const auto found = receives_.find(id);
   if (found == receives_.end() || found->second.state != "receiving" || found->second.part != part) {
     // Cancelled while the file was being moved: it is not kept.
+    if (found != receives_.end() &&
+        (found->second.state == "done" || found->second.state == "failed" || found->second.state == "cancelled"))
+      drop_thumbnail(found->second.thumbnail);
     if (!target.empty()) fs::remove_file(target);
     fs::remove_file(part);
     return;
@@ -917,6 +927,7 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
     if (!failure.empty()) {
       receive_failed_locked(found->second, failure);
     } else {
+      drop_thumbnail(found->second.thumbnail);
       found->second.state = "done";
       found->second.error.clear();
       found->second.path = target;
@@ -1275,6 +1286,9 @@ bool LinkService::open_link(const std::string& url, const std::string& clips_dir
     id = "r" + std::to_string(uptime_ms()) + "-" + std::to_string(++next_id_);
     const std::string incoming = data_root_ + fs::kSep + "incoming";
     fs::make_dir(incoming);
+#ifndef _WIN32
+    ::chmod(incoming.c_str(), 0700);
+#endif
     Receive receive;
     receive.id = id;
     receive.state = "connecting";
@@ -1342,7 +1356,10 @@ bool LinkService::answer(const std::string& id, bool accept, std::string& error)
     receive.state = accept ? "receiving" : "cancelled";
     receive.accepted = accept;
     receive.progress = uptime_ms();
-    if (!accept) fs::remove_file(receive.part);
+    if (!accept) {
+      drop_thumbnail(receive.thumbnail);
+      fs::remove_file(receive.part);
+    }
     Json command = Json::object();
     command.set("op", Json("answer"));
     command.set("id", Json(receive.helper_id));
@@ -1362,11 +1379,13 @@ bool LinkService::cancel(const std::string& id, std::string& error) {
     if (found == receives_.end()) return true;
     Receive& receive = found->second;
     if (receive.state == "done" || receive.state == "failed" || receive.state == "cancelled") {
+      drop_thumbnail(receive.thumbnail);
       receives_.erase(found);  // dismissing a finished one
     } else {
       receive.state = "cancelled";
       receive.retry_at = 0;
       receive.url.clear();
+      drop_thumbnail(receive.thumbnail);
       fs::remove_file(receive.part);
       Json command = Json::object();
       command.set("op", Json("cancel"));

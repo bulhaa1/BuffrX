@@ -127,13 +127,28 @@ Depends: libc6 (>= 2.39), libcurl4t64 | libcurl4, libgnutls30t64 | libgnutls30, 
  libxcb-dri3-0, libxcb-randr0, libxcb-res0, libxcb-shm0, libxcb-xfixes0, libxcb-xinerama0, libxcb-xinput0,
  libwayland-client0, libwayland-egl1, libdrm2, libegl1, libgl1, libopengl0, libgl1-mesa-dri, libpci3,
  libjansson4, libxkbcommon0, libwebkit2gtk-4.1-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good,
- gstreamer1.0-plugins-bad, gstreamer1.0-libav
+ gstreamer1.0-plugins-bad, gstreamer1.0-libav, xdg-utils
 Recommends: pipewire, xdg-desktop-portal, mesa-va-drivers, intel-media-va-driver-non-free | intel-media-va-driver
 Homepage: https://buffrx.app
 Description: game clip recorder
  BuffrX keeps the last moments of your game and saves them as a clip.
 EOF
 chmod 644 "$pkgroot/DEBIAN/control"
+cat > "$pkgroot/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+exit 0
+EOF
+cat > "$pkgroot/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+exit 0
+EOF
+chmod 755 "$pkgroot/DEBIAN/postinst" "$pkgroot/DEBIAN/postrm"
 dpkg-deb --root-owner-group -Zxz --build "$pkgroot" "$out/buffrx_${deb_version}_amd64.deb"
 rm -rf "$pkgroot/DEBIAN" "$pkgroot/usr/share/doc"
 chmod 755 "$pkgroot" "$pkgroot/usr" "$pkgroot/usr/lib" "$pkgroot/usr/lib/buffrx"
@@ -185,6 +200,7 @@ depend = libglvnd
 depend = pciutils
 depend = jansson
 depend = libxkbcommon
+depend = xdg-utils
 optdepend = xdg-desktop-portal: screen capture on Wayland
 optdepend = pipewire-pulse: audio from PipeWire
 optdepend = lib32-vulkan-icd-loader: 32-bit Vulkan game capture
@@ -225,6 +241,7 @@ pkgbase = buffrx-bin
 	depends = pciutils
 	depends = jansson
 	depends = libxkbcommon
+	depends = xdg-utils
 	optdepends = xdg-desktop-portal: screen capture on Wayland
 	optdepends = pipewire-pulse: audio from PipeWire
 	optdepends = lib32-vulkan-icd-loader: 32-bit Vulkan game capture

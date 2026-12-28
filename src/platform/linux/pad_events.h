@@ -11,9 +11,8 @@ namespace bx {
 
 class PadEvents {
  public:
-  // Sony's and Nintendo's drivers name the two upper buttons by where they are; the Xbox ones, and all that behave like them, by the
-  // letter on an Xbox pad, which the kernel then gives the other's number.
-  explicit PadEvents(uint16_t vendor = 0) : by_place_(vendor == 0x054c || vendor == 0x057e) {}
+  // Sony swaps the upper buttons; Nintendo swaps both pairs, keeping each label where its pad has it.
+  explicit PadEvents(uint16_t vendor = 0) : sony_(vendor == 0x054c), nintendo_(vendor == 0x057e) {}
 
   void set_range(uint16_t axis, int least, int most) {
     if (axis < 32 && most > least) {
@@ -52,10 +51,10 @@ class PadEvents {
  private:
   uint16_t bit_of(uint16_t code) const {
     switch (code) {
-      case 0x130: return 0x1000;                      // BTN_SOUTH: A
-      case 0x131: return 0x2000;                      // BTN_EAST: B
-      case 0x133: return by_place_ ? 0x8000 : 0x4000;  // BTN_NORTH: Y by its place, X by its letter
-      case 0x134: return by_place_ ? 0x4000 : 0x8000;  // BTN_WEST
+      case 0x130: return nintendo_ ? 0x2000 : 0x1000;  // BTN_SOUTH: A, or B on Nintendo
+      case 0x131: return nintendo_ ? 0x1000 : 0x2000;  // BTN_EAST: B, or A on Nintendo
+      case 0x133: return sony_ ? 0x8000 : 0x4000;      // BTN_NORTH: Y by its place on Sony, X elsewhere
+      case 0x134: return sony_ ? 0x4000 : 0x8000;      // BTN_WEST: X by its place on Sony, Y elsewhere
       case 0x136: return 0x0100;                      // BTN_TL
       case 0x137: return 0x0200;                      // BTN_TR
       case 0x13a: return 0x0020;                      // BTN_SELECT
@@ -89,7 +88,7 @@ class PadEvents {
     ++reading_.packet;
   }
 
-  bool by_place_;
+  bool sony_, nintendo_;
   uint16_t left_axis_ = 0x02, right_axis_ = 0x05;  // ABS_Z, ABS_RZ
   int least_[32] = {}, most_[32] = {};
   uint8_t left_ = 0, right_ = 0;

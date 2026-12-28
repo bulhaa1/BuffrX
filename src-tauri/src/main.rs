@@ -199,9 +199,21 @@ fn open_engine() -> std::io::Result<std::os::unix::net::UnixStream> {
 /// Sends one command to the engine and waits for its answer: how a second launch hands its request to
 /// the first instance.
 fn engine_once(cmd: &str, args: serde_json::Value) -> bool {
+    engine_once_with_timeout(cmd, args, std::time::Duration::from_secs(5))
+}
+
+/// Sends one command to the engine and waits at most `timeout` for its answer. A closing Timeline uses a
+/// short one, so releasing its lease never holds the process open on a hung engine.
+fn engine_once_with_timeout(cmd: &str, args: serde_json::Value, timeout: std::time::Duration) -> bool {
     use std::io::{Read, Write};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let Ok(mut pipe) = open_engine() else { return false };
+    let deadline = Instant::now() + timeout;
+    #[cfg(unix)]
+    {
+        let _ = pipe.set_read_timeout(Some(timeout));
+        let _ = pipe.set_write_timeout(Some(timeout));
+    }
     let mut send = |frame: String| -> bool {
         let bytes = frame.into_bytes();
         pipe.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok() && pipe.write_all(&bytes).is_ok()
@@ -218,10 +230,10 @@ fn engine_once(cmd: &str, args: serde_json::Value) -> bool {
         fn PeekNamedPipe(handle: *mut std::ffi::c_void, buffer: *mut std::ffi::c_void, size: u32,
                         read: *mut u32, available: *mut u32, left: *mut u32) -> i32;
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
     #[cfg(windows)]
-    fn ready(pipe: &std::fs::File, needed: usize, deadline: Instant) -> bool {
+    fn read_by_deadline(pipe: &mut std::fs::File, buf: &mut [u8], deadline: Instant) -> bool {
         use std::os::windows::io::AsRawHandle;
+        let needed = buf.len();
         loop {
             let mut available = 0u32;
             let ok = unsafe {
@@ -231,33 +243,44 @@ fn engine_once(cmd: &str, args: serde_json::Value) -> bool {
                 return false;
             }
             if available as usize >= needed {
-                return true;
+                return pipe.read_exact(buf).is_ok();
             }
             if Instant::now() >= deadline {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     #[cfg(unix)]
-    fn ready(_pipe: &std::os::unix::net::UnixStream, _needed: usize, deadline: Instant) -> bool {
-        Instant::now() < deadline  // open_engine gave the socket its own time limit for a read
+    fn read_by_deadline(pipe: &mut std::os::unix::net::UnixStream, buf: &mut [u8], deadline: Instant) -> bool {
+        let mut got = 0usize;
+        while got < buf.len() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { return false };
+            if rem.is_zero() {
+                return false;
+            }
+            let _ = pipe.set_read_timeout(Some(rem));
+            match pipe.read(&mut buf[got..]) {
+                Ok(0) => return false,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
     }
     // Read until the second answer (events may come first).
     for _ in 0..16 {
-        if !ready(&pipe, 4, deadline) {
-            return false;
-        }
         let mut header = [0u8; 4];
-        if pipe.read_exact(&mut header).is_err() {
+        if !read_by_deadline(&mut pipe, &mut header, deadline) {
             return false;
         }
         let length = u32::from_le_bytes(header) as usize;
-        if !ready(&pipe, length, deadline) {
+        if length > 4 * 1024 * 1024 {
             return false;
         }
         let mut body = vec![0u8; length];
-        if pipe.read_exact(&mut body).is_err() {
+        if !read_by_deadline(&mut pipe, &mut body, deadline) {
             return false;
         }
         if String::from_utf8_lossy(&body).contains("\"id\":2") {
@@ -265,6 +288,16 @@ fn engine_once(cmd: &str, args: serde_json::Value) -> bool {
         }
     }
     false
+}
+
+/// Releases the Timeline preview's lease before its process leaves, so the footage is not retained for
+/// the rest of the ten-minute lease.
+fn release_timeline_lease() {
+    engine_once_with_timeout(
+        "timeline.unpin",
+        serde_json::json!({"owner": "timeline-preview"}),
+        std::time::Duration::from_millis(500),
+    );
 }
 
 fn run_self_test() {
@@ -362,7 +395,18 @@ pub fn handle_engine_event(app: &AppHandle, name: &str, data: &serde_json::Value
                 let _ = window.emit(if preview { "preview-files" } else { "editor-files" }, files);
             }
         }
-        "app.quit" | "timeline.close" => {
+        "timeline.close" => {
+            // Only the Timeline preview acts on this: an open Editor shares the engine broadcast stream and stays open.
+            let is_timeline = app.try_state::<Arc<Shared>>().map(|shared| shared.launch.timeline).unwrap_or(false);
+            if !is_timeline {
+                return;
+            }
+            pipe::write_log(&data_root(), "shell: the engine sent timeline.close; the Timeline window goes with it");
+            release_timeline_lease();
+            if let Some(shared) = app.try_state::<Arc<Shared>>() { media::cancel_all(&shared.exports); }
+            app.exit(0)
+        }
+        "app.quit" => {
             pipe::write_log(&data_root(), &format!("shell: the engine sent {name}; the window goes with it"));
             if let Some(shared) = app.try_state::<Arc<Shared>>() { media::cancel_all(&shared.exports); }
             app.exit(0)
@@ -699,8 +743,10 @@ fn main() {
                 pipe::write_log(&data_root(), &format!("shell: window {} was destroyed; the process ends", window.label()));
                 if let Some(shared) = window.app_handle().try_state::<Arc<Shared>>() {
                     media::cancel_all(&shared.exports);
-                    // Opening the editor stepped the panel aside: closing it brings the panel back, in its full form.
+                    // On Windows opening the editor stepped the panel aside: closing it brings the panel back, in its full form.
+                    // On Linux the panel was never hidden, so closing the editor must not raise it over the desktop.
                     // A clip preview never hid the panel, and the Timeline preview is not an editor.
+                    #[cfg(windows)]
                     if window.label() == "editor" && shared.launch.view == "editor" && shared.launch.parent == 0 {
                         engine_once("ui.show", serde_json::json!({"view": "main"}));
                     }
@@ -727,8 +773,10 @@ fn main() {
                 .or_else(|| app.available_monitors().ok()?.into_iter().min_by_key(|monitor| monitor.size().width as u64 * monitor.size().height as u64))
                 .map(|monitor| editor_sizes((monitor.work_area().size.width, monitor.work_area().size.height), monitor.scale_factor()))
                 .unwrap_or((EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
-            #[allow(unused_mut)]
-            let mut zoom = 1.0;
+            #[cfg(windows)]
+            let zoom = 1.0;
+            #[cfg(unix)]
+            let zoom;
             let mut editor = WebviewWindowBuilder::new(app, "editor", WebviewUrl::App("index.html".into()))
                 .title(if launch.view == "preview" { "BuffrX Preview" } else { "BuffrX Editor" })
                 .inner_size(start.0, start.1)
@@ -866,6 +914,7 @@ fn run_timeline(launch: Launch) {
             // The process ends with its window, and takes the player with it.
             if let tauri::WindowEvent::Destroyed = event {
                 pipe::write_log(&data_root(), &format!("shell: window {} was destroyed; the process ends", window.label()));
+                release_timeline_lease();
                 if let Some(shared) = window.app_handle().try_state::<Arc<Shared>>() { media::cancel_all(&shared.exports); }
                 window.app_handle().exit(0);
             }
@@ -1042,6 +1091,7 @@ fn timeline_hide(window: tauri::WebviewWindow) {
 fn timeline_exit(app: AppHandle) {
     pipe::write_log(&data_root(), "shell: the page asked the Timeline to exit; the process ends");
     if let Some(shared) = app.try_state::<Arc<Shared>>() { media::cancel_all(&shared.exports); }
+    release_timeline_lease();
     #[cfg(windows)]
     timeline_window::finish_leave();
     app.exit(0);

@@ -15,6 +15,7 @@ import { trimTimelineAt } from '../lib/editor_timeline'
 import { canShareSaved, shareThenLeave } from '../lib/editor-share'
 import { duration, fileName, stem } from '../lib/format'
 import { copyFolder, exportFileName, inFolder } from '../lib/filename'
+import { pathKey, trashName } from '../lib/platform'
 import { setFullscreen as setWindowFullscreen } from '../lib/window'
 import { mediaWork } from '../lib/media'
 import type { MediaProbe } from '../lib/media_queue'
@@ -174,7 +175,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   const focusedSerial = useRef(0)
   useEffect(() => {
     if (!focusClip || focusedSerial.current === focusClip.serial) return
-    const found = clips.findIndex((entry) => entry.path.toLowerCase() === focusClip.id)
+    const found = clips.findIndex((entry) => pathKey(entry.path) === focusClip.id)
     if (found < 0) return
     focusedSerial.current = focusClip.serial
     setSelectedClip(null)
@@ -1422,7 +1423,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       <DialogBox isOpen={confirmReplace} onClose={() => setConfirmReplace(false)} title="Replace the original?"
         actions={<><Button variant="ghost" onPress={() => setConfirmReplace(false)}>Cancel</Button>
           <Button variant="danger" onPress={() => { setConfirmReplace(false); void runExport(false, true) }}>Replace</Button></>}>
-        This replaces the original video with your edit. The old file is sent to the Recycle Bin when possible. Replace works only inside BuffrX folders.
+        This replaces the original video with your edit. The old file is sent to the {trashName()} when possible. Replace works only inside BuffrX folders.
       </DialogBox>
       <ContextMenu at={menu ? { x: menu.x, y: menu.y } : null} label="Clip" items={menuItems} onClose={() => setMenu(null)} />
       <ShortcutsDialog isOpen={help} onClose={() => setHelp(false)} />

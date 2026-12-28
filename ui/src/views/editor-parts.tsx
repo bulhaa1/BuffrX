@@ -9,6 +9,7 @@ import { videoColorFromEngine, type VideoColor } from '../lib/convert'
 
 import { inFolder } from '../lib/filename'
 import { cancelEngine, runEngine } from '../lib/media'
+import { pathKey } from '../lib/platform'
 import clsx from 'clsx'
 import { dragCrop, type Crop } from '../lib/sequence'
 
@@ -283,7 +284,7 @@ export const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2]
  *  write time is part of it because a replaced clip keeps its path and may keep its size. */
 function trackCacheKey(path: string, size: number, modified: number): string {
   let hash = 0x811c9dc5
-  for (const c of `${path.toLowerCase()}|${size}|${modified}`) {
+  for (const c of `${pathKey(path)}|${size}|${modified}`) {
     hash ^= c.charCodeAt(0)
     hash = Math.imul(hash, 0x01000193) >>> 0
   }

@@ -66,6 +66,11 @@
 #include "platform.h"
 #include "process_tuning.h"
 #include "platform_window.h"
+#ifndef _WIN32
+namespace bx {
+void restore_shutdown_signals();
+}
+#endif
 #include "runtime_layout.h"
 #include "recovery_policy.h"
 #include "speed_check.h"
@@ -1113,7 +1118,7 @@ int main(int argc, char** argv) {
   protocol.set_links(&links);
   // buffrx:// opens this engine. Pointed at this exe on every start, so a moved install still works;
   // never from a test run, which must not take over the user's links.
-  if (environment("BUFFRX_DATA_ROOT").empty() && !register_link_scheme(executable_path())) {
+  if (!utility && environment("BUFFRX_DATA_ROOT").empty() && !register_link_scheme(executable_path())) {
     BX_LOG_WARN("buffrx:// links could not be registered");
   }
 
@@ -2513,12 +2518,13 @@ int main(int argc, char** argv) {
   }
 
   watch_display_power({});
+#ifndef _WIN32
+  bx::restore_shutdown_signals();
+#endif
   BX_LOG_INFO("engine shutting down");
   crash_log_mark_clean_exit();
   BX_LOGT_NOTE("run", "clean exit after %llu s", static_cast<unsigned long long>((uptime_ms() - engine_started_ms) / 1000));
   protocol.stop_update_download();  // The worker's notifier refers to UI objects that are about to be stopped.
-  // A clean exit says so: the next start has nothing to warn about and shows no card.
-  fs::remove_file(running_marker);
   Log::instance().set_recent_sink(nullptr);
   CrashRing::instance().finish(ring_path);
   actions.stop();  // what was pressed is finished first: a save the user asked for is still filed
@@ -2546,6 +2552,9 @@ int main(int argc, char** argv) {
   links.shutdown();
   window.remove_tray_icon();
   host.shutdown();
+  // A clean exit says so: the next start has nothing to warn about and shows no card. Kept until every drain is done so a
+  // kill during shutdown still leaves the marker behind.
+  fs::remove_file(running_marker);
   release_single_instance();
   Log::instance().flush_repeats();
   return 0;

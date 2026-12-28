@@ -8,11 +8,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <string>
 #include <vector>
 
 #include "../../shared/fs.h"
+#include "../../shared/log.h"
 #include "pad_events.h"
 
 namespace bx {
@@ -20,6 +22,7 @@ namespace {
 
 constexpr uint64_t kScanMs = 2000;
 constexpr size_t kLongBits = sizeof(unsigned long) * 8;
+std::atomic<bool> g_permission_hint{false};
 
 template <size_t N>
 bool has(const unsigned long (&bits)[N], size_t bit) {
@@ -87,7 +90,12 @@ class EventReader final : public PadReader {
 
   static void open_pad(const std::string& path, Pad& pad) {
     const int file = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);  // refused for everything that is not ours to read
-    if (file < 0) return;
+    if (file < 0) {
+      if ((errno == EACCES || errno == EPERM) && !g_permission_hint.exchange(true))
+        BX_LOG_WARN("controller devices in /dev/input/event* are not readable; add this user to the input group or install a udev "
+                    "rule granting uaccess");
+      return;
+    }
     unsigned long keys[KEY_CNT / kLongBits + 1] = {}, axes[ABS_CNT / kLongBits + 1] = {};
     input_id id{};
     if (::ioctl(file, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0 || !has(keys, BTN_GAMEPAD)) {

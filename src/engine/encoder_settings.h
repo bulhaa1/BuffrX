@@ -118,6 +118,8 @@ int bitrate_plan(const std::string& codec, int width, int height, int fps, const
 // in under it; it only bites on the scenes that would otherwise blow the ring.
 bool quality_is_preset(const std::string& level);
 int quality_target(const std::string& level);
+// CQP-only VA-API drivers have no video-quality dial, only a fixed QP.
+int vaapi_cqp_for_quality(const std::string& quality);
 // The encoder speed a level runs at, as the tier encoder_tier_defaults understands.
 const char* quality_speed_tier(const std::string& level);
 // The peak rate a preset puts on the slider for what is being encoded: the ladder's balanced rate

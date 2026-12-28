@@ -12,6 +12,7 @@
 // Frames stay exactly as the engine sends them here; lib/api.ts is the single place their field
 // names are translated.
 
+import { isLinux, pathKey } from './platform.ts'
 import { schemeUrl } from './scheme.ts'
 
 export type Transport = 'tauri' | 'dev' | 'mock' | 'webview'
@@ -207,10 +208,13 @@ export function setMediaRoots(roots: MediaRoot[]) {
 
 /** A file under one of the mapped folders, as the page's own URL for it (the browser serves the byte ranges). */
 function webviewMediaUrl(path: string): string {
-  const same = (text: string) => text.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+  const separator = isLinux() ? '/' : '\\'
+  const pathKeyValue = pathKey(path)
   for (const root of mediaRoots) {
     const folder = root.folder.replace(/[\\/]+$/, '')
-    if (!same(path).startsWith(same(folder) + '\\')) continue
+    const folderKey = pathKey(folder)
+    const prefix = folderKey.endsWith(separator) ? folderKey : `${folderKey}${separator}`
+    if (!pathKeyValue.startsWith(prefix)) continue
     const relative = path.slice(folder.length + 1).split(/[\\/]/).map(encodeURIComponent).join('/')
     return `https://${root.host}/${relative}`
   }

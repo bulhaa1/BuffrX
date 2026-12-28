@@ -1,4 +1,58 @@
+diff --git a/libobs-opengl/gl-egl-common.c b/libobs-opengl/gl-egl-common.c
+index 021efc1..1e1c539 100644
+--- a/libobs-opengl/gl-egl-common.c
++++ b/libobs-opengl/gl-egl-common.c
+@@ -20,6 +20,7 @@
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <xf86drm.h>
+ 
+@@ -438,13 +439,34 @@ gs_sync_t *gl_egl_create_sync_from_syncobj_timeline_point(EGLDisplay egl_display
+ 	int syncfile_fd = -1;
+ 	uint32_t syncobj_handle = 0;
+ 	uint32_t temp_handle = 0;
++	struct timespec now;
++	int64_t deadline;
+ 
+-	drmSyncobjFDToHandle(drm_fd, syncobj_fd, &syncobj_handle);
+-	drmSyncobjTimelineWait(drm_fd, &syncobj_handle, &timeline_point, 1, INT64_MAX,
+-			       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
+-	drmSyncobjCreate(drm_fd, 0, &temp_handle);
+-	drmSyncobjTransfer(drm_fd, temp_handle, 0, syncobj_handle, timeline_point, 0);
+-	drmSyncobjExportSyncFile(drm_fd, temp_handle, &syncfile_fd);
++	if (drmSyncobjFDToHandle(drm_fd, syncobj_fd, &syncobj_handle) != 0)
++		return NULL;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	deadline = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec + 500000000LL;
++	if (drmSyncobjTimelineWait(drm_fd, &syncobj_handle, &timeline_point, 1, deadline,
++				   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL) != 0) {
++		drmSyncobjDestroy(drm_fd, syncobj_handle);
++		return NULL;
++	}
++	if (drmSyncobjCreate(drm_fd, 0, &temp_handle) != 0) {
++		drmSyncobjDestroy(drm_fd, syncobj_handle);
++		return NULL;
++	}
++	if (drmSyncobjTransfer(drm_fd, temp_handle, 0, syncobj_handle, timeline_point, 0) != 0) {
++		drmSyncobjDestroy(drm_fd, temp_handle);
++		drmSyncobjDestroy(drm_fd, syncobj_handle);
++		return NULL;
++	}
++	if (drmSyncobjExportSyncFile(drm_fd, temp_handle, &syncfile_fd) != 0 || syncfile_fd < 0) {
++		if (syncfile_fd >= 0)
++			close(syncfile_fd);
++		drmSyncobjDestroy(drm_fd, temp_handle);
++		drmSyncobjDestroy(drm_fd, syncobj_handle);
++		return NULL;
++	}
+ 	drmSyncobjDestroy(drm_fd, temp_handle);
+ 	drmSyncobjDestroy(drm_fd, syncobj_handle);
+ 
 diff --git a/libobs/obs-source.c b/libobs/obs-source.c
+index 6785d68..e01e232 100644
 --- a/libobs/obs-source.c
 +++ b/libobs/obs-source.c
 @@ -2458,6 +2458,8 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
@@ -11,6 +65,7 @@ diff --git a/libobs/obs-source.c b/libobs/obs-source.c
  
  		gs_technique_end_pass(tech);
 diff --git a/libobs/obs-video.c b/libobs/obs-video.c
+index 77e4b8e..13c22cb 100644
 --- a/libobs/obs-video.c
 +++ b/libobs/obs-video.c
 @@ -331,6 +331,9 @@ static void render_convert_plane(gs_effect_t *effect, gs_texture_t *target, cons

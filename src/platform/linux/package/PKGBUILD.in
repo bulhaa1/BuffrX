@@ -8,7 +8,8 @@ arch=('x86_64')
 url="https://buffrx.app"
 license=('GPL-2.0-or-later')
 depends=('webkit2gtk-4.1' 'gst-plugins-base' 'gst-plugins-good' 'gst-plugins-bad' 'gst-libav' 'gst-plugin-va' 'curl' 'gnutls' 'glib2' 'libpulse'
-         'libpipewire' 'libva' 'libx11' 'libxrandr' 'libxcb' 'wayland' 'libdrm' 'mesa' 'libglvnd' 'pciutils' 'jansson' 'libxkbcommon')
+         'libpipewire' 'libva' 'libx11' 'libxrandr' 'libxcb' 'wayland' 'libdrm' 'mesa' 'libglvnd' 'pciutils' 'jansson' 'libxkbcommon'
+         'xdg-utils')
 optdepends=('xdg-desktop-portal: screen capture on Wayland'
             'pipewire-pulse: audio from PipeWire'
             'lib32-vulkan-icd-loader: 32-bit Vulkan game capture'

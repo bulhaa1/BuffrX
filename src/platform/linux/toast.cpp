@@ -5,6 +5,8 @@
 #include <gio/gio.h>
 
 #include <atomic>
+#include <cstdint>
+#include <memory>
 
 #include "../../engine/play_sound.h"
 #include "../../shared/log.h"
@@ -15,30 +17,43 @@ namespace {
 
 // The card on screen, which the next one replaces.
 std::atomic<uint32_t> g_shown{0};
+std::atomic<uint64_t> g_sequence{0};
 guint g_closing = 0;  // the window thread's timer that takes it away
+
+struct ShownReply {
+  uint64_t sequence;
+  guint hold_ms;
+};
+
+void close_notification(uint32_t id) {
+  if (GDBusConnection* bus = session_bus()) {
+    g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                           "CloseNotification", g_variant_new("(u)", id), nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr, nullptr);
+  }
+}
 
 // A desktop leaves a "critical" card up until someone clicks it away, so BuffrX takes its own card back.
 gboolean on_time_up(gpointer) {
   g_closing = 0;
   const uint32_t id = g_shown.exchange(0);
-  if (id != 0) {
-    if (GDBusConnection* bus = session_bus()) {
-      g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
-                             "CloseNotification", g_variant_new("(u)", id), nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr, nullptr);
-    }
-  }
+  if (id != 0) close_notification(id);
   return G_SOURCE_REMOVE;
 }
 
-void on_shown(GObject* bus, GAsyncResult* result, gpointer hold_ms) {
+void on_shown(GObject* bus, GAsyncResult* result, gpointer data) {
+  std::unique_ptr<ShownReply> reply(static_cast<ShownReply*>(data));
   GVariant* answer = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, nullptr);
   if (!answer) return;
   guint32 id = 0;
   g_variant_get(answer, "(u)", &id);
+  g_variant_unref(answer);
+  if (reply->sequence != g_sequence.load()) {
+    if (id != 0) close_notification(id);
+    return;
+  }
   g_shown = id;
   if (g_closing) g_source_remove(g_closing);
-  g_closing = g_timeout_add(GPOINTER_TO_UINT(hold_ms), on_time_up, nullptr);
-  g_variant_unref(answer);
+  g_closing = g_timeout_add(reply->hold_ms, on_time_up, nullptr);
 }
 
 void on_pressed(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*, GVariant* parameters, gpointer data) {
@@ -64,10 +79,13 @@ bool Toast::create(std::function<void()> on_click, const std::string&) {
 }
 
 void Toast::destroy() {
+  g_sequence.fetch_add(1);
   if (g_closing) {
     g_source_remove(g_closing);
     g_closing = 0;
   }
+  const uint32_t shown = g_shown.exchange(0);
+  if (shown != 0) close_notification(shown);
   if (subscription_) {
     if (GDBusConnection* bus = session_bus()) g_dbus_connection_signal_unsubscribe(bus, subscription_);
   }
@@ -109,10 +127,12 @@ void Toast::show(ToastKind kind, const std::string& title, const std::string& de
   g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string(kDesktopId));
   // Longer than on Windows: a desktop slides its cards in and out, and a warning is whole sentences.
   const gint32 hold_ms = compact ? 2500 : kind == ToastKind::update ? 8000 : kind == ToastKind::warning ? 10000 : 3500;
+  const uint64_t sequence = g_sequence.fetch_add(1) + 1;
   g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
                          g_variant_new("(susssasa{sv}i)", "BuffrX", g_shown.load(), kDesktopId, title.c_str(), detail.c_str(), &actions,
                                        &hints, hold_ms),
-                         G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, on_shown, GUINT_TO_POINTER(hold_ms));
+                         G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, on_shown,
+                         new ShownReply{sequence, static_cast<guint>(hold_ms)});
 }
 
 }  // namespace bx

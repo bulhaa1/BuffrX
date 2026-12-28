@@ -28,6 +28,7 @@
 #else
 #include "../platform/linux/game_layer.h"
 #include "../platform/linux/graphics_display.h"
+#include "../platform/linux/pulse.h"
 #endif
 
 #include <obs.h>
@@ -41,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -108,6 +110,7 @@ constexpr uint32_t kAutoLaneMax = kMaxAudioTracks - 2;
 constexpr uint32_t kAutoAudioViewChannelBase =
     std::max<uint32_t>(24, kAppAudioViewChannelBase + static_cast<uint32_t>(kAudioAppMax));
 constexpr uint32_t kSpareViewChannel = kAutoAudioViewChannelBase + kAutoLaneMax;  // group layout: the hidden spare copy
+constexpr uint32_t kPulseFallbackMs = 10000;
 static_assert(kSpareViewChannel < MAX_CHANNELS, "the audio view channels do not fit libobs");
 static_assert(kMaxAudioTracks <= MAX_AUDIO_MIXES && kMaxAudioTracks <= MAX_OUTPUT_AUDIO_ENCODERS,
               "libobs was built with fewer audio tracks than BuffrX offers");
@@ -115,6 +118,26 @@ static_assert(kScaleDisable == OBS_SCALE_DISABLE && kScaleBilinear == OBS_SCALE_
 
 // Automatic audio or the redesigned Desktop group layout, the two modes that carry automatic lanes.
 bool auto_pipeline(const Config& c) { return mixer_group_audio(c) || c.audio_capture_mode == "auto"; }
+
+#ifndef _WIN32
+// obs-nvenc's own probe logs a missing libnvidia-encode.so.1 on every AMD or Intel machine. Look for the
+// driver's kernel facts instead of probing a library path, so packages with custom library paths still load it.
+bool linux_nvidia_present() {
+  std::error_code ec;
+  if (std::filesystem::exists("/sys/module/nvidia", ec)) return true;
+  ec.clear();
+  if (std::filesystem::exists("/proc/driver/nvidia/version", ec)) return true;
+  std::error_code iter_ec;
+  for (std::filesystem::directory_iterator it("/sys/class/drm", iter_ec), end; !iter_ec && it != end; it.increment(iter_ec)) {
+    const std::string name = it->path().filename().string();
+    if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
+    std::ifstream vendor(it->path() / "device" / "vendor");
+    std::string value;
+    if (vendor >> value && (value == "0x10de" || value == "0x10DE")) return true;
+  }
+  return false;
+}
+#endif
 
 // Defined further down; a recording that wrote no byte at all leaves nothing to keep.
 int64_t file_size_now(const std::string& file);
@@ -867,7 +890,7 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
     gpu_adapter(vendor_id, gpu_name);
     config_ = config;  // before the ladder: what was asked for is part of its key
 #ifndef _WIN32
-    if (config.game_layer) game_layer_sync(true);
+    game_layer_sync(config.game_layer);
 #endif
     read_ladder(gpu_name + " " + gpu_driver_version());  // the first card, until the video says which one draws
     read_encoder_crashes();
@@ -908,6 +931,9 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   };
   auto fail = [&]() { shutdown(); return false; };
   if (!start_obs(error) || injected("startup")) return fail();
+#ifndef _WIN32
+  pulse_watch_start();
+#endif
   // Video before modules, as OBS's own frontend does it: win-capture asks for the graphics device type
   // while it loads, and with no device yet it registers the GDI BitBlt monitor capture instead of DXGI
   // duplication and turns WGC off — which is what cost ~18 ms per frame on display capture.
@@ -1184,6 +1210,10 @@ bool ObsHost::load_modules(std::string& error) {
   for (const RuntimeModule& module : runtime_modules()) {
     // The test encoders stand for a PC with an AMD card alone.
     if (test_encoders_active() && std::strcmp(module.name, "obs-nvenc") == 0) continue;
+#ifndef _WIN32
+    // No NVIDIA driver: skip the module instead of logging its failed libnvidia-encode probe on every start.
+    if (std::strcmp(module.name, "obs-nvenc") == 0 && !linux_nvidia_present()) continue;
+#endif
     // Its start asks the desktop's portal, and an X11 desktop without one keeps it waiting 25 s for a capture nothing there uses.
     if (captures_window_by_id() && std::strcmp(module.name, "linux-pipewire") == 0) continue;
     const std::string binary = slashify(runtime_module_file(runtime_root_, module.name));
@@ -2619,7 +2649,12 @@ bool ObsHost::mic_recovery_due() {
   const uint32_t now = tick_ms();
 #ifndef _WIN32
   // The question itself is asked on the action worker (recover_mic): this runs on the window thread.
-  if (holds_device_audio() && now - pulse_check_at_ms_ >= kPulseCheckMs) return true;
+  if (holds_device_audio() &&
+      (pulse_watch_generation() != pulse_watch_gen_ || pulse_watch_restarts() != pulse_watch_restarts_))
+    return true;
+  if (holds_device_audio() && (!pulse_watch_running() || !pulse_watch_has_defaults()) &&
+      (pulse_fallback_at_ms_ == 0 || now - pulse_fallback_at_ms_ >= kPulseFallbackMs))
+    return true;
 #endif
   if (config_.mic_enabled) {
     if (!mic_) {
@@ -2672,12 +2707,15 @@ void ObsHost::recover_mic() {
   const uint32_t now = tick_ms();
 #ifndef _WIN32
   // Before any reopen of one stalled input: a dead server connection is only cured by letting go of every capture.
-  if (now - pulse_check_at_ms_ >= kPulseCheckMs) {
-    pulse_check_at_ms_ = now;
-    if (refresh_pulse_sources()) {
-      configure_audio(effective_config());
-      return;
-    }
+  bool force_pulse_refresh = false;
+  if (holds_device_audio() && (!pulse_watch_running() || !pulse_watch_has_defaults()) &&
+      (pulse_fallback_at_ms_ == 0 || now - pulse_fallback_at_ms_ >= kPulseFallbackMs)) {
+    pulse_fallback_at_ms_ = now;
+    force_pulse_refresh = true;
+  }
+  if (refresh_pulse_sources(force_pulse_refresh)) {
+    configure_audio(effective_config());
+    return;
   }
 #endif
   bool legacy_due = false;
@@ -2853,19 +2891,52 @@ bool ObsHost::holds_device_audio() const {
 // made, so a capture bound to it stays on the old device after the person switches; and all of them share one server
 // connection that is only made again once the last of them is gone, so after a PipeWire or PulseAudio restart every
 // one of them is silent for good. True when a source was let go or marked for it: the caller configures the audio again.
-bool ObsHost::refresh_pulse_sources() {
-  // Asked on a connection of BuffrX's own. Empty: the server is away, or has no device; nothing to compare with.
-  const std::string output = default_audio_endpoint_id(false);
-  if (output.empty()) return false;
-  const std::string input = default_audio_endpoint_id(true);
-  const bool output_moved = !default_output_endpoint_.empty() && output != default_output_endpoint_;
+bool ObsHost::refresh_pulse_sources(bool force) {
+  const uint64_t generation = pulse_watch_generation();
+  const uint64_t restarts = pulse_watch_restarts();
+  const bool changed = generation != pulse_watch_gen_ || restarts != pulse_watch_restarts_;
+  if (!force && !changed) return false;
+  const bool watcher_restarted = restarts > pulse_watch_restarts_;
+  // The watcher keeps the current defaults; only a fallback when it has not heard the server yet opens a connection.
+  std::string sink, source;
+  std::string output, input;
+  if (pulse_watch_defaults(sink, source)) {
+    if (!sink.empty()) output = sink + ".monitor";
+    input = source;
+  } else {
+    output = default_audio_endpoint_id(false);
+    if (output.empty() && !watcher_restarted) return false;
+    input = default_audio_endpoint_id(true);
+  }
+  if (output.empty() && !watcher_restarted) return false;
+  const bool output_moved = !output.empty() && !default_output_endpoint_.empty() && output != default_output_endpoint_;
   const bool input_moved = !input.empty() && !default_input_endpoint_.empty() && input != default_input_endpoint_;
-  default_output_endpoint_ = output;
+  if (!output.empty()) default_output_endpoint_ = output;
   if (!input.empty()) default_input_endpoint_ = input;
-  if (!holds_device_audio()) return false;
-  // The server answers, and the captures' own connection lists nothing: it died with the old server. A device
-  // plugged in or out never empties the list, so nothing else gets here. Every capture goes before one is made.
+  if (!holds_device_audio()) {
+    // No capture holds the dead connection; leave a restart pending until defaults resolve.
+    if (watcher_restarted && output.empty()) return false;
+    pulse_watch_gen_ = generation;
+    pulse_watch_restarts_ = restarts;
+    return false;
+  }
   invalidate_audio_device_cache();
+  if (watcher_restarted) {
+    BX_LOG_WARN("the sound server was restarted; every device capture is made again");
+    release_device_audio();
+    desktop_device_.clear();
+    mic_device_.clear();
+    obs_wait_for_destroy_queue();  // libobs destroys sources on its own thread, and the connection goes with the last
+    invalidate_audio_device_cache();
+    pulse_watch_gen_ = generation;
+    pulse_watch_restarts_ = restarts;
+    return true;
+  }
+  pulse_watch_gen_ = generation;
+  pulse_watch_restarts_ = restarts;
+  // The watcher saw the server go away and come back, or its captures list nothing after all of them shared one
+  // dead connection. A device plugged in or out never empties the list, so nothing else gets here. Every capture
+  // goes before one is made.
   if (audio_devices(false).empty()) {
     BX_LOG_WARN("the sound server was restarted; every device capture is made again");
     release_device_audio();
@@ -4921,6 +4992,10 @@ bool ObsHost::build_video_encoder(const std::string& encoder_id, const Config& c
       set_if_supported(settings, properties, "target_quality", OBS_DATA_NUMBER, target, nullptr);
       set_if_supported(settings, properties, "max_bitrate", OBS_DATA_NUMBER, cap_kbps, nullptr);
       set_if_supported(settings, properties, "bitrate", OBS_DATA_NUMBER, cap_kbps, nullptr);
+    } else if (family == EncoderFamily::Vaapi && mode.empty() && !listed_rate_control(properties, {"CQP"}).empty()) {
+      // Older AMD/Intel VA-API drivers only offer CQP; drive its QP from the chosen quality instead of the QP 20 default.
+      set_if_supported(settings, properties, "rate_control", OBS_DATA_STRING, 0, "CQP");
+      set_if_supported(settings, properties, "qp", OBS_DATA_NUMBER, vaapi_cqp_for_quality(quality), nullptr);
     } else {
       if (!mode.empty()) set_if_supported(settings, properties, "rate_control", OBS_DATA_STRING, 0, mode.c_str());
       set_if_supported(settings, properties, "bitrate", OBS_DATA_NUMBER, cap_kbps * 2 / 3, nullptr);
@@ -10148,6 +10223,9 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
 
 void ObsHost::shutdown() {
   if (!owns_obs_) return;
+#ifndef _WIN32
+  pulse_watch_stop();
+#endif
   // A save that has already finished is filed before its worker stops; the queue then drains, so a
   // save the user was told about is still trimmed and filed.
   if (replay_ && replay_saved_) process_saved_replay();

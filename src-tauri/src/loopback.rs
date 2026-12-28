@@ -97,6 +97,9 @@ fn answer(root: &Path, secret: &str, head: &str, out: &mut impl Write) -> std::i
             write!(out, "{name}: {}\r\n", value.to_str().unwrap_or(""))?;
         }
         write!(out, "Content-Length: {}\r\n\r\n", answer.body().len())?;
+        if method == "HEAD" {
+            return Ok(());
+        }
         return out.write_all(answer.body());
     }
     let (mut file, path) = match media::open_for_page(root, named) {
@@ -136,16 +139,20 @@ fn refuse(out: &mut impl Write, status: u16) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    fn ask(base: &str, path: &str, more: &str) -> (String, Vec<u8>) {
+    fn ask_with(base: &str, method: &str, path: &str, more: &str) -> (String, Vec<u8>) {
         let address = base.trim_start_matches("http://").split('/').next().unwrap();
         let mut stream = TcpStream::connect(address).unwrap();
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\n{more}\r\n").unwrap();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: x\r\n{more}\r\n").unwrap();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
         let mut all = Vec::new();
         stream.read_to_end(&mut all).unwrap();
         let cut = all.windows(4).position(|four| four == b"\r\n\r\n").unwrap() + 4;
         let body = all.split_off(cut);
         (String::from_utf8(all).unwrap(), body)
+    }
+
+    fn ask(base: &str, path: &str, more: &str) -> (String, Vec<u8>) {
+        ask_with(base, "GET", path, more)
     }
 
     #[test]
@@ -169,6 +176,13 @@ mod tests {
         let (head, body) = ask(&base, &named, "Range: bytes=bogus\r\n");
         assert!(head.starts_with("HTTP/1.1 200") && !head.contains("Content-Range:") && body.len() == 256, "{head}");
         assert_eq!(ask(&base, &format!("{named}?piece=200"), "").1.len(), 56);
+        // A HEAD request keeps the headers, Content-Length included, and sends no body in either branch.
+        let (head, body) = ask_with(&base, "HEAD", &format!("{named}?piece=200"), "");
+        assert!(head.starts_with("HTTP/1.1 206") && head.contains("Content-Length: 56"), "{head}");
+        assert!(body.is_empty(), "a HEAD reply has no body: {body:?}");
+        let (head, body) = ask_with(&base, "HEAD", &named, "");
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("Content-Length: 256"), "{head}");
+        assert!(body.is_empty(), "a HEAD reply has no body: {body:?}");
         assert!(ask(&base, &format!("{secret}%2Fetc%2Fpasswd"), "").0.starts_with("HTTP/1.1 403"));
         assert!(ask(&base, &named.replacen(&secret, "/0123456789abcdef0123456789abcdef/", 1), "").0.starts_with("HTTP/1.1 404"));
         assert!(ask(&base, "/", "").0.starts_with("HTTP/1.1 404"));

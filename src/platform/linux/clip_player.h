@@ -17,6 +17,7 @@ struct ClipFrameView {
   int height = 0;
   ClipPixelFormat format = ClipPixelFormat::nv12;
   bool full_range = false;
+  int rotation_deg = 0;
   const uint8_t* y = nullptr;
   int y_pitch = 0;
   const uint8_t* u = nullptr;

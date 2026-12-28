@@ -69,4 +69,25 @@ inline double upload_progress_share(int64_t sent, int64_t head_size, int64_t fil
   return static_cast<double>(std::clamp<int64_t>(sent - head_size, 0, file_size)) / static_cast<double>(file_size);
 }
 
+// Orders DRM names numerically: "card2" comes before "card10". Other names keep lexical order.
+inline bool drm_card_name_less(const std::string& a, const std::string& b) {
+  if (a.rfind("card", 0) == 0 && b.rfind("card", 0) == 0) {
+    size_t ai = 4, bi = 4;
+    uint64_t an = 0, bn = 0;
+    bool ad = false, bd = false;
+    while (ai < a.size() && a[ai] >= '0' && a[ai] <= '9') {
+      an = an * 10 + static_cast<uint64_t>(a[ai] - '0');
+      ad = true;
+      ++ai;
+    }
+    while (bi < b.size() && b[bi] >= '0' && b[bi] <= '9') {
+      bn = bn * 10 + static_cast<uint64_t>(b[bi] - '0');
+      bd = true;
+      ++bi;
+    }
+    if (ad && bd && an != bn) return an < bn;
+  }
+  return a < b;
+}
+
 }  // namespace bx

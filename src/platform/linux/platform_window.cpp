@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -39,6 +40,18 @@ Listener g_listener;  // one PlatformWindow in a process
 std::unique_ptr<GlobalKeys> g_keys;
 std::unique_ptr<TrayIcon> g_tray;
 SessionLock g_lock;  // window thread
+guint g_signal_sources[3] = {0, 0, 0};
+
+void stop_shutdown_signals() {
+  for (guint& source : g_signal_sources) {
+    if (!source) continue;
+    g_source_remove(source);
+    source = 0;
+  }
+  std::signal(SIGTERM, SIG_DFL);
+  std::signal(SIGINT, SIG_DFL);
+  std::signal(SIGHUP, SIG_DFL);
+}
 
 void tell_lock() {
   if (g_lock.changed() && g_listener.on_command) g_listener.on_command(session_lock_command(g_lock.locked ? kWtsSessionLock : kWtsSessionUnlock));
@@ -118,7 +131,10 @@ void on_window_thread(std::function<void()> work) {
 
 }  // namespace
 
+void restore_shutdown_signals() { stop_shutdown_signals(); }
+
 PlatformWindow::~PlatformWindow() {
+  restore_shutdown_signals();
   remove_tray_icon();
   end_kwin_windows();
   g_keys.reset();
@@ -133,9 +149,9 @@ bool PlatformWindow::create(const std::string&, ActionHandler on_action, Command
     if (power_handler_) power_handler_(resumed);
   };
   start_kwin_windows();
-  g_unix_signal_add(SIGTERM, on_end, nullptr);
-  g_unix_signal_add(SIGINT, on_end, nullptr);
-  g_unix_signal_add(SIGHUP, on_end, nullptr);
+  g_signal_sources[0] = g_unix_signal_add(SIGTERM, on_end, nullptr);
+  g_signal_sources[1] = g_unix_signal_add(SIGINT, on_end, nullptr);
+  g_signal_sources[2] = g_unix_signal_add(SIGHUP, on_end, nullptr);
   if (GDBusConnection* bus = system_bus()) {
     g_dbus_connection_signal_subscribe(bus, kLogin, "org.freedesktop.login1.Manager", "PrepareForSleep", "/org/freedesktop/login1", nullptr,
                                        G_DBUS_SIGNAL_FLAGS_NONE, on_sleep, nullptr, nullptr);

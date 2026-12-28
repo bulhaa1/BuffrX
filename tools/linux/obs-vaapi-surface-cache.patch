@@ -1,7 +1,8 @@
 diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c
+index 32d5f4f..0cf4756 100644
 --- a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c
 +++ b/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c
-@@ -67,6 +67,16 @@ struct vaapi_surface {
+@@ -67,6 +67,18 @@ struct vaapi_surface {
  	uint32_t num_textures;
  };
  
@@ -11,6 +12,8 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
 +/* A pool surface already imported into OpenGL. The pool keeps its surfaces until the frames context goes. */
 +struct vaapi_tex_entry {
 +	uintptr_t va_surface;
++	uint32_t width, height;
++	int pix_fmt;
 +	uint32_t num_textures;
 +	gs_texture_t *textures[4];
 +};
@@ -18,7 +21,7 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
  struct vaapi_encoder {
  	obs_encoder_t *encoder;
  	enum codec_type codec;
-@@ -82,6 +92,9 @@ struct vaapi_encoder {
+@@ -82,6 +94,9 @@ struct vaapi_encoder {
  
  	AVFrame *vframe;
  
@@ -28,7 +31,7 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
  	DARRAY(uint8_t) buffer;
  
  	uint8_t *header;
-@@ -398,22 +411,13 @@ static void vaapi_destroy_surface(struct vaapi_surface *out)
+@@ -398,22 +413,13 @@ static void vaapi_destroy_surface(struct vaapi_surface *out)
  	av_frame_free(&out->frame);
  }
  
@@ -53,7 +56,7 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
  	out->frame = av_frame_alloc();
  	if (!out->frame) {
  		warn("Failed to allocate hw frame");
-@@ -423,14 +427,32 @@ static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface
+@@ -423,14 +429,32 @@ static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface
  	ret = av_hwframe_get_buffer(enc->vaframes_ref, out->frame, 0);
  	if (ret < 0) {
  		warn("Failed to get hw frame buffer: %s", av_err2str(ret));
@@ -88,7 +91,7 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
  	}
  
  	for (uint32_t i = 0; i < desc.num_layers; ++i) {
-@@ -457,14 +479,34 @@ static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface
+@@ -457,14 +481,34 @@ static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface
  	for (uint32_t i = 0; i < desc.num_objects; ++i)
  		close(desc.objects[i].fd);
  
@@ -125,7 +128,7 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
  static inline void flush_remaining_packets(struct vaapi_encoder *enc)
  {
  	int r_pkt = 1;
-@@ -489,6 +531,8 @@ static void vaapi_destroy(void *data)
+@@ -489,6 +533,8 @@ static void vaapi_destroy(void *data)
  	avcodec_free_context(&enc->context);
  	av_frame_unref(enc->vframe);
  	av_frame_free(&enc->vframe);
@@ -134,7 +137,7 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
  	av_buffer_unref(&enc->vaframes_ref);
  	av_buffer_unref(&enc->vadevice_ref);
  	da_free(enc->buffer);
-@@ -771,29 +815,60 @@ static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_
+@@ -771,29 +817,85 @@ static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_
  
  	*received_packet = false;
  
@@ -144,10 +147,18 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
 +	}
 +
 +	const uintptr_t va_surface = (uintptr_t)surface.frame->data[3];
++	const uint32_t width = enc->context->width;
++	const uint32_t height = enc->context->height;
++	const int pix_fmt = enc->context->pix_fmt;
 +	struct vaapi_tex_entry *entry = NULL;
++	struct vaapi_tex_entry *stale = NULL;
 +	for (uint32_t i = 0; i < enc->tex_cache_count; ++i) {
 +		if (enc->tex_cache[i].va_surface == va_surface) {
-+			entry = &enc->tex_cache[i];
++			if (enc->tex_cache[i].width == width && enc->tex_cache[i].height == height &&
++			    enc->tex_cache[i].pix_fmt == pix_fmt)
++				entry = &enc->tex_cache[i];
++			else
++				stale = &enc->tex_cache[i];
 +			break;
 +		}
 +	}
@@ -156,6 +167,12 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
  
 -	// Destroyed piecemeal to avoid taking the graphics lock again.
 -	if (!vaapi_create_surface(enc, &surface)) {
++	if (stale) {
++		for (uint32_t i = 0; i < stale->num_textures; ++i)
++			gs_texture_destroy(stale->textures[i]);
++		memset(stale, 0, sizeof(*stale));
++	}
++
 +	if (!entry && !vaapi_import_surface(enc, &surface)) {
  		warn("vaapi_encode_tex: failed to create texture hw frame");
 +		vaapi_destroy_surface(&surface);
@@ -182,9 +199,20 @@ diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-vaapi.c b/plugins/obs-ffmpeg/obs-ffmp
 +	}
 +
 +	/* A new import is kept for the surface's next turn, or destroyed when there is no room. */
-+	if (!entry && enc->tex_cache_count < VAAPI_TEX_CACHE_SIZE) {
++	if (!entry && stale) {
++		entry = stale;
++		entry->va_surface = va_surface;
++		entry->width = width;
++		entry->height = height;
++		entry->pix_fmt = pix_fmt;
++		entry->num_textures = surface.num_textures;
++		memcpy(entry->textures, surface.textures, sizeof(entry->textures));
++	} else if (!entry && enc->tex_cache_count < VAAPI_TEX_CACHE_SIZE) {
 +		entry = &enc->tex_cache[enc->tex_cache_count++];
 +		entry->va_surface = va_surface;
++		entry->width = width;
++		entry->height = height;
++		entry->pix_fmt = pix_fmt;
 +		entry->num_textures = surface.num_textures;
 +		memcpy(entry->textures, surface.textures, sizeof(entry->textures));
 +	} else if (!entry) {

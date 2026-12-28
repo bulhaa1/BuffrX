@@ -1,8 +1,15 @@
-/** The engine's `library_path_key`: the form a favorite is stored in (C `tolower`, so ASCII only). */
-export function favoriteKey(file: string): string {
-  let key = file.replaceAll('/', '\\').replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-  while (key.length > 3 && key.endsWith('\\')) key = key.slice(0, -1)
-  return key
+import { isLinux, pathKey } from '../lib/platform.ts'
+
+/** The engine's `library_path_key`: case-insensitive ASCII on Windows, case-sensitive on Linux. */
+export function favoriteKey(file: string, linux = isLinux()): string {
+  return pathKey(file, linux, !linux)
+}
+
+/** Matches both current Linux case-sensitive keys and pre-upgrade lowercased-backslash keys from ui.json. */
+export function favoriteHas(favorites: ReadonlySet<string>, file: string, linux = isLinux()): boolean {
+  if (!file) return false
+  if (favorites.has(favoriteKey(file, linux))) return true
+  return linux && favorites.has(pathKey(file, false, true))
 }
 
 /** A file's name as the library shows it: an automatic "Replay 2026-12-21 23-08-12" reads as "Replay · 11:08 PM". */

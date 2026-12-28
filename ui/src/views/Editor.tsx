@@ -10,6 +10,7 @@ import { engine } from '../lib/api'
 import { onEngine, onShell, shell, transport } from '../lib/bridge'
 import { timelineEditorChunks, timelineFolderSession } from '../lib/editor_timeline'
 import { fileName } from '../lib/format'
+import { pathKey } from '../lib/platform'
 import { inheritLook, newClip, type SequenceClip } from '../lib/sequence'
 import { refreshConfig, toast, useApp } from '../lib/store'
 import { dropSession, leaseSession, releaseLeases, renewLeases, setConnection, syncSession, type LeaseBook, type LeasePorts } from '../lib/timeline_leases'
@@ -108,7 +109,7 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
   }, [config])
 
   const loadVideos = useCallback(async (videos: string[]) => {
-    for (const path of videos) pending.current.add(path.toLowerCase())
+    for (const path of videos) pending.current.add(pathKey(path))
     // The files of one drop are one step of undo.
     const step = { added: true, key: `add-${++batch.current}` }
     setLoading((list) => [...list, ...videos])
@@ -130,11 +131,11 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
           audio: details.audio,
         })
         // A file new to the editor takes the first clip's look.
-        commit((list) => (list.some((entry) => entry.path.toLowerCase() === clip.id) ? list : [...list, inheritLook(clip, list[0])]), step)
+        commit((list) => (list.some((entry) => pathKey(entry.path) === clip.id) ? list : [...list, inheritLook(clip, list[0])]), step)
       } catch (error) {
         toast('error', 'Not opened', `${fileName(path)}: ${error instanceof Error ? error.message : String(error)}`)
       } finally {
-        pending.current.delete(path.toLowerCase())
+        pending.current.delete(pathKey(path))
         setLoading((list) => list.filter((entry) => entry !== path))
       }
     }
@@ -158,9 +159,9 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
       const path = sessionSources.current.get(id) ?? await shell<string>('timeline_merge', { files: plan.chunks.map((chunk) => chunk.file) })
       if (stopped()) return
       sessionSources.current.set(id, path)
-      const key = path.toLowerCase()
+      const key = pathKey(path)
       let entry: SequenceClip | undefined
-      if (!clipsRef.current.some((clip) => clip.path.toLowerCase() === key)) {
+      if (!clipsRef.current.some((clip) => pathKey(clip.path) === key)) {
         const details = await loadDetails(path)
         if (stopped()) return
         if (!details.ok || details.duration <= 0) throw new Error(details.error ?? 'The Timeline footage could not be read')
@@ -169,7 +170,7 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
           videoColor: details.videoColor, audio: details.audio }), timelineSession: id }
       }
       loadedSessions.current.add(id)
-      leases.current.files.set(id, plan.chunks.map((chunk) => chunk.file.toLowerCase()))
+      leases.current.files.set(id, plan.chunks.map((chunk) => pathKey(chunk.file)))
       if (entry) commit((list) => [...list, inheritLook(entry!, list[0])], { added: true })
       setFocusClip((old) => ({ id: key, serial: (old?.serial ?? 0) + 1 }))
       if (plan.hasGap || plan.changed) toast('info', 'Timeline footage opened',
@@ -191,8 +192,8 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
 
   /** Every piece of a file leaves the sequence (its file is not touched). */
   const forgetClip = useCallback((file: string) => {
-    const key = file.toLowerCase()
-    commit((list) => (list.some((entry) => entry.path.toLowerCase() === key) ? list.filter((entry) => entry.path.toLowerCase() !== key) : list))
+    const key = pathKey(file)
+    commit((list) => (list.some((entry) => pathKey(entry.path) === key) ? list.filter((entry) => pathKey(entry.path) !== key) : list))
   }, [commit])
 
   // A Timeline session with no clip left no longer needs its lease: leaving it pinned keeps the session's
@@ -225,7 +226,7 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
   }, [])
 
   const add = useCallback(async (paths: string[]) => {
-    const key = paths.join('|').toLowerCase()
+    const key = paths.map((path) => pathKey(path)).join('|')
     const now = Date.now()
     if (recent.current.key === key && now - recent.current.at < 1500) return
     recent.current = { key, at: now }
@@ -241,7 +242,7 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
     const fresh = paths.filter((path) => VIDEO.test(path) || IMAGE.test(path))
     if (fresh.length < paths.length) toast('info', 'Some files were skipped', 'The editor opens MP4, MKV, MOV, WebM, PNG and JPEG.')
     const images = fresh.filter((path) => IMAGE.test(path))
-    const taken = (path: string) => pending.current.has(path.toLowerCase()) || clipsRef.current.some((clip) => clip.path.toLowerCase() === path.toLowerCase())
+    const taken = (path: string) => pending.current.has(pathKey(path)) || clipsRef.current.some((clip) => pathKey(clip.path) === pathKey(path))
     const videos = fresh.filter((path) => VIDEO.test(path) && !taken(path))
     if (!videos.length) {
       // Pictures only: the first opens in the screenshot editor, beside the sequence.
@@ -353,7 +354,7 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
       </Titlebar>
       <div className="editor-body min-h-0 flex-1 px-2 pb-2 pt-2">
         <LibraryRail
-          taken={new Set(clips.map((entry) => entry.path.toLowerCase()))}
+          taken={new Set(clips.map((entry) => pathKey(entry.path)))}
           loading={loading}
           warning={timelineProblem || timelineLoading || null}
           openShot={shot}

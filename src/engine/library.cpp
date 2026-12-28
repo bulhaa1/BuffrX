@@ -438,19 +438,19 @@ std::vector<MediaItem> list_clips() {
   const LibraryPaths paths = paths_now();
   std::vector<MediaItem> items = clip_directory(paths.clips_dir, std::string());
   if (paths.clips_dir.empty()) return items;
-  const std::string sessions = lower(session_store_root());
-  const std::string screenshots = lower(paths.screenshots_dir);
-  const std::string thumbnails = lower(paths.thumbnails_dir);
+  const std::string sessions = fs::path_key(session_store_root());
+  const std::string screenshots = fs::path_key(paths.screenshots_dir);
+  const std::string thumbnails = fs::path_key(paths.thumbnails_dir);
   std::vector<fs::Entry> entries;
   fs::list(paths.clips_dir, entries);
   for (const fs::Entry& entry : entries) {
     const std::string& name = entry.name;
     if (!entry.dir || name[0] == '.') continue;
     const std::string folder_path = paths.clips_dir + fs::kSep + name;
-    const std::string lower_path = lower(folder_path);
+    const std::string folder_key = fs::path_key(folder_path);
     if (lower(name) == lower(kRecordingsFolder) || lower(name) == lower(kScreenshotsFolder) ||
-        lower(name) == lower(kLegacySessionsFolder) || lower(name) == lower(kTimelineFolder) || lower_path == sessions ||
-        lower_path == screenshots || lower_path == thumbnails) {
+        lower(name) == lower(kLegacySessionsFolder) || lower(name) == lower(kTimelineFolder) || folder_key == sessions ||
+        folder_key == screenshots || folder_key == thumbnails) {
       continue;
     }
     const std::vector<MediaItem> inside = clip_directory(folder_path, name);
@@ -482,7 +482,7 @@ std::vector<MediaItem> list_recordings() {
   // from Received/Shared with me (a friend's own file keeps the clip tab).
   if (!paths.clips_dir.empty()) {
     std::vector<MediaItem> legacy = list_directory(paths.clips_dir, extensions, std::string());
-    const std::string recordings_lower = held_key(paths.recordings_dir + fs::kSep + kRecordingsFolder);
+    const std::string recordings_key = held_key(paths.recordings_dir + fs::kSep + kRecordingsFolder);
     std::vector<fs::Entry> entries;
     fs::list(paths.clips_dir, entries);
     for (const fs::Entry& entry : entries) {
@@ -498,7 +498,7 @@ std::vector<MediaItem> list_recordings() {
     }
     for (MediaItem& item : legacy) {
       if (!recording_file_name(item.name)) continue;
-      if (held_key(item.file).rfind(recordings_lower + fs::kSep, 0) == 0) continue;
+      if (held_key(item.file).rfind(recordings_key + fs::kSep, 0) == 0) continue;
       add({std::move(item)});
     }
   }

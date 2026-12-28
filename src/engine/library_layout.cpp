@@ -22,6 +22,17 @@ namespace {
 
 bool is_directory(const std::string& path) { return fs::is_dir(path); }
 
+// Full-path identity follows the system's rules: Windows ignores case and separator direction, Linux neither.
+std::string layout_path_key(std::string path) {
+  path = fs::path_key(path);
+#ifdef _WIN32
+  while (path.size() > 3 && path.back() == fs::kSep) path.pop_back();
+#else
+  while (path.size() > 1 && path.back() == fs::kSep) path.pop_back();
+#endif
+  return path;
+}
+
 std::string join(const std::string& directory, const std::string& name) {
   return name.empty() ? directory : directory + fs::kSep + name;
 }
@@ -77,9 +88,10 @@ std::string free_name(const std::string& directory, const std::string& name) {
   return std::string();
 }
 
-bool inside(const std::string& path_lower, const std::string& folder) {
-  const std::string prefix = layout_lower(folder) + fs::kSep;
-  return path_lower.compare(0, prefix.size(), prefix) == 0;
+bool inside(const std::string& path, const std::string& folder) {
+  const std::string key = layout_path_key(folder);
+  const std::string prefix = key.empty() || key.back() == fs::kSep ? key : key + fs::kSep;
+  return !prefix.empty() && layout_path_key(path).compare(0, prefix.size(), prefix) == 0;
 }
 
 // One file to its new place, with the track labels that belong to it. False when the file stayed.
@@ -212,7 +224,7 @@ LayoutReport layout_apply(const LayoutRoots& roots, const LayoutPlan& plan, cons
     bool all = folders.empty();
     for (const std::string& name : files) {
       std::string landed;
-      if (keep.count(layout_lower(join(from, name))) != 0) {
+      if (keep.count(layout_path_key(join(from, name))) != 0) {
         all = false;
         continue;
       }
@@ -232,7 +244,7 @@ LayoutReport layout_apply(const LayoutRoots& roots, const LayoutPlan& plan, cons
   for (const LayoutMove& move : plan.moves) {
     const std::string from = join(join(root_of(roots, move.from_root), move.from_folder), move.name);
     if (!fs::exists(from)) continue;
-    if (keep.count(layout_lower(from)) != 0) {
+    if (keep.count(layout_path_key(from)) != 0) {
       BX_LOG_NOTE("layout: %s stays: a share link points at it", from.c_str());
       ++report.left;
       continue;
@@ -299,21 +311,13 @@ bool layout_timeline_root(const std::string& base_dir, LayoutReport& report) {
   return ok;
 }
 
-namespace {
-std::string folder_key(std::string path) {
-  path = fs::path_key(path);
-  while (path.size() > 3 && path.back() == fs::kSep) path.pop_back();
-  return path;
-}
-}  // namespace
-
 bool layout_current(const std::string& data_root, const std::string& clips_dir) {
   if (data_root.empty()) return true;
   Json json;
   if (!capacity_parse_file(join(data_root, "layout.json"), json) || json["layout"].as_int(0) < kLayoutVersion) return false;
-  const std::string wanted = folder_key(clips_dir);
+  const std::string wanted = layout_path_key(clips_dir);
   for (const Json& root : json["roots"].items()) {
-    if (folder_key(root.as_string()) == wanted) return true;
+    if (layout_path_key(root.as_string()) == wanted) return true;
   }
   return false;
 }
@@ -327,7 +331,7 @@ LayoutReport layout_tidy(const LayoutRoots& roots, const std::string& base_dir, 
   if (!data_root.empty() && capacity_parse_file(join(data_root, "links.json"), links)) {
     for (const Json& link : links["links"].items()) {
       const std::string file = link["file"].as_string();
-      if (!file.empty()) keep.insert(layout_lower(file));
+      if (!file.empty()) keep.insert(layout_path_key(file));
     }
   }
   const bool timeline_ok = layout_timeline_root(base_dir, report);

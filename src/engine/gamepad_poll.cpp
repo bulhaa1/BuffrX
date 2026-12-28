@@ -66,8 +66,11 @@ void PadPoller::set_capturing(bool capturing) {
 }
 
 void PadPoller::set_paused(bool paused) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  paused_ = paused;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    paused_ = paused;
+  }
+  wake_.notify_all();
 }
 
 void PadPoller::shutdown() {
@@ -88,7 +91,8 @@ void PadPoller::end_thread() {
 
 void PadPoller::rest(uint32_t ms) {
   std::unique_lock<std::mutex> lock(mutex_);
-  wake_.wait_for(lock, std::chrono::milliseconds(ms), [this] { return quit_.load(); });
+  const bool paused = paused_;
+  wake_.wait_for(lock, std::chrono::milliseconds(ms), [this, paused] { return quit_.load() || paused_ != paused; });
 }
 
 void PadPoller::ensure_started() {
@@ -114,7 +118,11 @@ void PadPoller::stop_if_idle() {
 void PadPoller::run() {
   const std::unique_ptr<PadReader> reader = open_pad_reader();
   available_ = reader != nullptr;
+#ifdef _WIN32
   if (!reader) BX_LOG_WARN("controller hotkeys are unavailable: XInput could not be loaded");
+#else
+  if (!reader) BX_LOG_WARN("controller hotkeys are unavailable: no controller reader could be opened");
+#endif
 
   PadRouter router;
   bool pad_connected[kPads] = {};

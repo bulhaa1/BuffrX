@@ -3,10 +3,17 @@ import { test } from 'node:test'
 import { favoriteKey, shownName } from './names.ts'
 
 test('favoriteKey matches the engine path key: backslashes, ASCII lower case, no trailing separator', () => {
-  assert.equal(favoriteKey('C:/Clips/Game/Ace.MP4'), 'c:\\clips\\game\\ace.mp4')
-  assert.equal(favoriteKey('C:\\Clips\\'), 'c:\\clips')
-  assert.equal(favoriteKey('C:\\'), 'c:\\')
-  assert.equal(favoriteKey('C:\\Ä.mp4'), 'c:\\Ä.mp4')
+  assert.equal(favoriteKey('C:/Clips/Game/Ace.MP4', false), 'c:\\clips\\game\\ace.mp4')
+  assert.equal(favoriteKey('C:\\Clips\\', false), 'c:\\clips')
+  assert.equal(favoriteKey('C:\\', false), 'c:\\')
+  assert.equal(favoriteKey('C:\\Ä.mp4', false), 'c:\\Ä.mp4')
+})
+
+test('favoriteKey keeps case and slash separators on Linux', () => {
+  assert.equal(favoriteKey('/clips/A.mp4', true), '/clips/A.mp4')
+  assert.notEqual(favoriteKey('/clips/A.mp4', true), favoriteKey('/clips/a.mp4', true))
+  assert.equal(favoriteKey('/clips/A.mp4/', true), '/clips/A.mp4')
+  assert.equal(favoriteKey('/', true), '/')
 })
 
 test('shownName shortens automatic names and leaves chosen ones alone', () => {

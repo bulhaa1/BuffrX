@@ -450,18 +450,8 @@ impl PipeClient {
             }
         }
 
-        // Listing a large library probes every file once; everything else answers in milliseconds.
-        // A folder picker waits for the person choosing. A Timeline save at the live edge closes the
-        // chunk and copies through the 180 s media lock, and a Timeline read can walk a whole session.
-        let timeout_s = match cmd.as_str() {
-            "clips.list" | "screenshots.list" | "timeline.get" | "timeline.edit_source" | "timeline.loudness" => 60,
-            // Saves run one after another on their own engine worker: giving up early reported "failed" for a save that
-            // still finished, and the retry made the clip twice.
-            "timeline.save" => 900,
-            "app.pick_folder" => 900,
-            _ => 10,
-        };
-        match tokio::time::timeout(std::time::Duration::from_secs(timeout_s), rx).await {
+        let timeout = command_timeout(&cmd);
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(resp)) => {
                 let mut v: Value = serde_json::from_str(&resp).unwrap_or(Value::Null);
                 if let Some(o) = v.as_object_mut() {
@@ -478,9 +468,28 @@ impl PipeClient {
                 let mut pending = self.pending.lock().await;
                 pending.remove(&engine_id);
                 self.log("request timed out");
-                Err(format!("{cmd} timed out after {timeout_s} seconds"))
+                Err(format!("{cmd} timed out after {} seconds", timeout.as_secs()))
             }
         }
+    }
+}
+
+/// How long one engine command may wait before the page is told it timed out.
+fn command_timeout(cmd: &str) -> std::time::Duration {
+    use std::time::Duration;
+    match cmd {
+        // Listing a large library probes every file once; everything else answers in milliseconds.
+        // A folder picker waits for the person choosing. A Timeline save at the live edge closes the
+        // chunk and copies through the 180 s media lock, and a Timeline read can walk a whole session.
+        "clips.list" | "screenshots.list" | "timeline.get" | "timeline.edit_source" | "timeline.loudness" => Duration::from_secs(60),
+        // Saves run one after another on their own engine worker: giving up early reported "failed" for a save that
+        // still finished, and the retry made the clip twice.
+        "timeline.save" => Duration::from_secs(900),
+        "app.pick_folder" => Duration::from_secs(900),
+        // Slow helper startup and Discord video uploads keep working in the engine after the old 10 s limit.
+        "link.share" => Duration::from_secs(45),
+        "share.discord" => Duration::from_secs(120),
+        _ => Duration::from_secs(10),
     }
 }
 
@@ -537,5 +546,20 @@ mod log_tests {
         assert!(read(&logs.join("ui.log")).contains("shell: after"));
         assert!(!logs.join("timeline.log.1").exists(), "the engine owns timeline.log's rotation");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::command_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn share_commands_get_time_for_slow_helpers_and_uploads() {
+        assert_eq!(command_timeout("link.share"), Duration::from_secs(45));
+        assert_eq!(command_timeout("share.discord"), Duration::from_secs(120));
+        assert_eq!(command_timeout("timeline.save"), Duration::from_secs(900));
+        assert_eq!(command_timeout("clips.list"), Duration::from_secs(60));
+        assert_eq!(command_timeout("hello"), Duration::from_secs(10));
     }
 }

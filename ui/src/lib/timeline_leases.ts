@@ -6,6 +6,8 @@
 // or stalled source read can never hold back a release, and a closing window can go without waiting for it.
 // Two proofs can be outstanding at once, so each carries the attempt and the link it was sent for.
 
+import { pathKey } from './platform.ts'
+
 /**
  * How long a closing window waits for its releases. A pin still on its way keeps the release queued behind
  * it for as long as that request lives (the pipe's own timeout is a minute), and a person who closed the
@@ -18,7 +20,7 @@ export const CLOSE_RELEASE_MS = 1000
 export interface LeaseBook {
   /** Sessions this window wants pinned. */
   leases: Set<string>
-  /** The chunk files each opened session was built from, lower-case. */
+  /** The chunk files each opened session was built from, by pathKey. */
   files: Map<string, string[]>
   /** Sessions whose last renewal failed: their footage is not protected until one succeeds. */
   failures: Set<string>
@@ -129,7 +131,7 @@ async function verifyLease(book: LeaseBook, id: string, ports: LeasePorts, proof
     && book.connection === proof.connection
   try {
     const source = await ports.source(id)
-    const present = new Set(source.chunks.map((chunk) => chunk.file.toLowerCase()))
+    const present = new Set(source.chunks.map((chunk) => pathKey(chunk.file)))
     if (source.session !== id || files.some((file) => !present.has(file)))
       throw new Error('Timeline footage is no longer available')
     if (live() && !book.offline) book.failures.delete(id)

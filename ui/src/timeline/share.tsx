@@ -4,6 +4,7 @@ import { ClipThumb } from '../components/thumb'
 import { call, mediaUrl, onEngine } from '../lib/bridge'
 import { fromEngine } from '../lib/convert'
 import { bytes, duration, stem } from '../lib/format'
+import { pathKey } from '../lib/platform'
 import './share.css'
 
 interface Job {
@@ -51,7 +52,7 @@ function ShareSheet({ file, close, pending }: { file: string; close: () => void;
     }).catch(() => {})
     const links = (data: unknown) => {
       const result = data as { links?: Link[] }
-      if (mounted.current) setLink(result.links?.find((entry) => entry.file.toLowerCase() === file.toLowerCase() && entry.expires * 1000 > Date.now()) ?? null)
+      if (mounted.current) setLink(result.links?.find((entry) => pathKey(entry.file) === pathKey(file) && entry.expires * 1000 > Date.now()) ?? null)
     }
     void call('link.list').then(links).catch(() => {})
     const offLinks = onEngine('link.changed', links)

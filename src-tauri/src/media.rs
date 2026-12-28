@@ -676,6 +676,23 @@ struct LiveCopy {
     output: String,
 }
 
+impl Drop for LiveCopy {
+    fn drop(&mut self) {
+        // Closing stdin asks the child to drop its copies and leave; a child that does not go is killed.
+        // Either way it is reaped, so Linux leaves no zombie when the copy is replaced or cancelled.
+        self.child.stdin.take();
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// No page needs more reads at once than it has places for (two keyframe reads and one peaks read).
 /// The bound is what keeps a page that never cancels from leaving a process per name behind.
 const MAX_READS: usize = 8;
@@ -885,12 +902,17 @@ fn wait_managed(exports: &Exports, id: u64, stall: Option<&Path>, quiet: std::ti
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = running.remove(&id);
+                    if let Some((mut child, _)) = running.remove(&id) {
+                        drop(running);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     return Err(error.to_string());
                 }
             }
             if std::time::Instant::now() >= deadline {
                 if let Some((mut child, _)) = running.remove(&id) {
+                    drop(running);
                     let _ = child.kill();
                     let _ = child.wait();
                 }
@@ -1075,7 +1097,15 @@ pub fn start_export(app: AppHandle, data_root: &Path, exports: Arc<Exports>, job
                 }
             }
         }
-        let cancelled = exports_done.running.lock().unwrap().remove(&id).is_none();
+        let finished = exports_done.running.lock().unwrap().remove(&id);
+        let cancelled = match finished {
+            Some((mut child, _)) => {
+                // Reap the finished export so Linux leaves no zombie behind.
+                let _ = child.wait();
+                false
+            }
+            None => true,
+        };
         let _ = std::fs::remove_file(&job_path);
         let ok = last.starts_with("EXPORT_OK");
         let encoder = last.split_whitespace().find_map(|w| w.strip_prefix("encoder=")).unwrap_or("").to_string();
@@ -1233,13 +1263,15 @@ pub fn timeline_live_copy(data_root: &Path, exports: &Exports, input: &str) -> R
         return Err("that file is outside the BuffrX folders".into());
     }
     let closing = || exports.closing.load(std::sync::atomic::Ordering::Acquire);
+    // Declared before `slot`: on every return the lock guard drops before any retired child does.
+    let mut retired: Vec<LiveCopy> = Vec::new();
     let mut slot = exports.live_copy.lock().unwrap();
     if let Some(live) = slot.as_mut().filter(|live| live.input == input) {
         let heard = live.child.stdin.as_mut().map_or(false, |stdin| stdin.write_all(b"\n").and_then(|_| stdin.flush()).is_ok());
         if heard && matches!(live.child.try_wait(), Ok(None)) {
             return Ok(live.output.clone());
         }
-        *slot = None;
+        retired.extend(slot.take());
     }
     let directory = data_root.join("preview");
     std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
@@ -1269,9 +1301,12 @@ pub fn timeline_live_copy(data_root: &Path, exports: &Exports, input: &str) -> R
                 }
             }
         });
+        if let Some(old) = slot.take() {
+            retired.push(old);
+        }
         let live = slot.insert(LiveCopy { child, answers, input: String::new(), output: String::new() });
         if !asked(live) {
-            *slot = None;
+            retired.extend(slot.take());
             return Err("the live copy did not start".into());
         }
     }
@@ -1290,13 +1325,12 @@ pub fn timeline_live_copy(data_root: &Path, exports: &Exports, input: &str) -> R
             Err(RecvTimeoutError::Disconnected) => break "the live copy stopped".to_string(),
             Err(RecvTimeoutError::Timeout) if closing() => break "cancelled".to_string(),
             Err(RecvTimeoutError::Timeout) if started.elapsed() > Duration::from_secs(10) => {
-                let _ = live.child.kill();
                 break "the live copy took too long".to_string()
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
     };
-    *slot = None;
+    retired.extend(slot.take());
     Err(failure)
 }
 
@@ -1409,7 +1443,8 @@ fn remove_export_leftovers(output: &str, engine_pid: u32) {
 
 /// Stops an export and removes what it had written.
 pub fn cancel_export(exports: &Exports, id: u64) {
-    if let Some((mut child, output)) = exports.running.lock().unwrap().remove(&id) {
+    let stopped = { exports.running.lock().unwrap().remove(&id) };
+    if let Some((mut child, output)) = stopped {
         let engine_pid = child.id();
         let _ = child.kill();
         let _ = child.wait();
@@ -1428,7 +1463,8 @@ pub fn cancel_all(exports: &Exports) {
         cancel_export(exports, id);
     }
     cancel_reads(exports);
-    *exports.live_copy.lock().unwrap() = None;
+    let retired = { exports.live_copy.lock().unwrap().take() };
+    drop(retired);
     for path in exports.timeline_files.lock().unwrap().drain(..) {
         let _ = std::fs::remove_file(&path);
         // The session's track labels went beside the merged copy: they go with it.

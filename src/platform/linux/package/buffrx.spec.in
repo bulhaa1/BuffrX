@@ -50,6 +50,7 @@ Requires: libpci.so.3()(64bit)
 Requires: libjansson.so.4()(64bit)
 Requires: libxkbcommon.so.0()(64bit)
 Requires: libwebkit2gtk-4.1.so.0()(64bit)
+Requires: xdg-utils
 Requires: (gstreamer1-plugins-base or gstreamer-plugins-base)
 Requires: (gstreamer1-plugins-good or gstreamer-plugins-good)
 Requires: (gstreamer1-plugins-bad-free or gstreamer-plugins-bad)
@@ -75,3 +76,9 @@ tar -C %{buildroot} -xpf %{SOURCE0}
 /usr/share/icons/hicolor/256x256/apps/app.buffrx.BuffrX.png
 /usr/share/metainfo/app.buffrx.BuffrX.metainfo.xml
 /usr/share/licenses/buffrx
+
+%post
+update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
+
+%postun
+update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :

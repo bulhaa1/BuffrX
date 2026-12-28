@@ -852,13 +852,14 @@ private:
   void release_device_audio();
 #ifndef _WIN32
   // PipeWire and PulseAudio (obs_host.cpp): captures bound to "default" follow a new default, and every capture is
-  // let go when their shared server connection died. Looked at while capturing, on the action worker.
-  static constexpr uint32_t kPulseCheckMs = 5000;
+  // let go when their shared server connection died. The persistent watcher wakes this on the action worker.
   bool holds_device_audio() const;
-  bool refresh_pulse_sources();
+  bool refresh_pulse_sources(bool force = false);
   std::string default_output_endpoint_;  // what "default" meant when last looked at
   std::string default_input_endpoint_;
-  uint32_t pulse_check_at_ms_ = 0;
+  uint64_t pulse_watch_gen_ = ~uint64_t{0};
+  uint64_t pulse_watch_restarts_ = ~uint64_t{0};
+  uint32_t pulse_fallback_at_ms_ = 0;
 #endif
   struct MixerDeviceChannel;
   // Independent WASAPI input/output channels for mixer entries beyond the first projected input and

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
@@ -40,6 +41,8 @@ void tell_our_name(GDBusConnection* bus) {
   static std::mutex one_at_a_time;
   static std::string& knows = *new std::string;  // the portal that was told, by its name on the bus; never freed: a thread may still ask at exit
   std::lock_guard<std::mutex> lock(one_at_a_time);
+  const gchar* unique = g_dbus_connection_get_unique_name(bus);
+  const std::string peer = unique ? unique : "";
   const auto portal = [bus] {
     std::string owner;
     GVariant* found = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
@@ -53,7 +56,8 @@ void tell_our_name(GDBusConnection* bus) {
     return owner;
   };
   const std::string asked = portal();  // empty: the question below starts it
-  if (!knows.empty() && asked == knows) return;
+  const std::string key = asked + "|" + peer;
+  if (!knows.empty() && key == knows) return;
   GError* refused = nullptr;
   GVariant* told = nullptr;
   // A desktop entry written a moment ago is not always seen at once.
@@ -69,10 +73,17 @@ void tell_our_name(GDBusConnection* bus) {
   g_clear_error(&refused);
   if (!told) return;
   g_variant_unref(told);
-  knows = asked.empty() ? portal() : asked;
+  knows = (asked.empty() ? portal() : asked) + "|" + peer;
 }
 
-void tell_again(GDBusConnection* bus) { std::thread([bus] { tell_our_name(bus); }).detach(); }
+void tell_again(GDBusConnection* bus) {
+  if (!bus) return;
+  g_object_ref(bus);
+  std::thread([bus] {
+    tell_our_name(bus);
+    g_object_unref(bus);
+  }).detach();
+}
 std::atomic<bool> g_portal_there{false};
 std::atomic<unsigned> g_portals_gone{0};  // each took the questions it was asked along
 void on_portal(GDBusConnection* bus, const gchar*, const gchar*, gpointer) {
@@ -84,24 +95,56 @@ void on_portal_gone(GDBusConnection* bus, const gchar*, gpointer) {
   if (bus) tell_again(bus);  // the question starts it again
 }
 
+struct BusCache {
+  std::mutex mutex;
+  GDBusConnection* bus = nullptr;
+  guint portal_watch = 0;
+  bool logged_failure = false;
+  // Callers borrow the returned pointer without refcounting; keep closed handles alive for process lifetime so a
+  // reconnect can never free a bus another thread is still calling.
+  std::vector<GDBusConnection*> retired;
+};
+
+GDBusConnection* cached_bus(BusCache& cache, GBusType type, bool session) {
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  if (cache.bus && g_dbus_connection_is_closed(cache.bus)) {
+    if (cache.portal_watch) {
+      g_bus_unwatch_name(cache.portal_watch);
+      cache.portal_watch = 0;
+    }
+    cache.retired.push_back(cache.bus);
+    cache.bus = nullptr;
+  }
+  if (!cache.bus) {
+    cache.bus = connect(type);
+    if (!cache.bus) {
+      if (!cache.logged_failure) {
+        cache.logged_failure = true;
+        BX_LOG_NOTE("could not connect to the %s bus", session ? "session" : "system");
+      }
+      return nullptr;
+    }
+    cache.logged_failure = false;
+    if (session) {
+      tell_our_name(cache.bus);
+      cache.portal_watch = g_bus_watch_name_on_connection(cache.bus, "org.freedesktop.portal.Desktop",
+                                                          G_BUS_NAME_WATCHER_FLAGS_NONE, on_portal, on_portal_gone,
+                                                          nullptr, nullptr);
+    }
+  }
+  return cache.bus;
+}
+
 }  // namespace
 
 GDBusConnection* session_bus() {
-  static GDBusConnection* const bus = [] {
-    GDBusConnection* made = connect(G_BUS_TYPE_SESSION);
-    if (made) {
-      tell_our_name(made);
-      g_bus_watch_name_on_connection(made, "org.freedesktop.portal.Desktop", G_BUS_NAME_WATCHER_FLAGS_NONE, on_portal, on_portal_gone, nullptr,
-                                     nullptr);
-    }
-    return made;
-  }();
-  return bus;
+  static BusCache cache;
+  return cached_bus(cache, G_BUS_TYPE_SESSION, true);
 }
 
 GDBusConnection* system_bus() {
-  static GDBusConnection* const bus = connect(G_BUS_TYPE_SYSTEM);
-  return bus;
+  static BusCache cache;
+  return cached_bus(cache, G_BUS_TYPE_SYSTEM, false);
 }
 
 GVariant* portal_ask(const char* interface, const char* method, const std::function<GVariant*(const char* token)>& arguments,

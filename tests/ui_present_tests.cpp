@@ -373,12 +373,26 @@ int main() {
   {
     std::set<std::string> favorites;
     const std::string path = "C:\\Clips\\Game\\Replay One.mp4";
+#ifdef _WIN32
     check(library_path_key(path) == library_path_key("c:/clips/game/replay one.mp4") &&
               library_path_key(path) == library_path_key(path + "\\"),
           "a path key ignores case, slash direction and a trailing separator");
+#else
+    const std::string unix_path = "/Clips/Game/Replay One.mp4";
+    check(library_path_key(unix_path) == unix_path &&
+              library_path_key(unix_path) != library_path_key("/clips/game/replay one.mp4"),
+          "on Linux a path key keeps case and slash direction");
+    check(library_path_key(unix_path + "/") == unix_path && library_path_key("/") == "/",
+          "on Linux a path key trims trailing slashes but keeps the root");
+#endif
     check(!favorite_has(favorites, path), "nothing is favorited at first");
     check(favorite_toggle(favorites, path) && favorite_has(favorites, path), "toggling adds a favorite");
+#ifdef _WIN32
     check(favorite_has(favorites, "C:/CLIPS/game/REPLAY ONE.MP4"), "a favorite matches the path written another way");
+#else
+    check(favorite_has(favorites, path + "/"), "on Linux a trailing slash still matches the favorite");
+    check(!favorite_has(favorites, "c:/clips/game/replay one.mp4"), "on Linux a different case is a different path");
+#endif
     check(!favorite_toggle(favorites, path) && favorites.empty(), "toggling again removes it");
     favorites.insert(library_path_key(path));
     favorite_rename(favorites, path, "C:\\Clips\\Game\\Renamed.mp4");
@@ -388,9 +402,19 @@ int main() {
     favorite_set(favorites, path, true);
     favorite_set(favorites, path, true);
     check(favorites.size() == 1 && favorite_has(favorites, path), "setting a favorite twice keeps one");
+#ifdef _WIN32
     favorite_set(favorites, "C:/CLIPS/game/REPLAY ONE.MP4", false);
+#else
+    favorite_set(favorites, "c:/clips/game/replay one.mp4", false);
+    check(favorites.size() == 1, "on Linux clearing another case leaves the favorite alone");
+    favorite_set(favorites, path, false);
+#endif
     check(favorites.empty(), "clearing a favorite written another way removes it");
+#ifdef _WIN32
     favorite_remove(favorites, "c:/clips/game/renamed.mp4");
+#else
+    favorite_remove(favorites, "C:\\Clips\\Game\\Renamed.mp4");
+#endif
     check(favorites.empty(), "removing a file removes its favorite");
     check(favorite_toggle(favorites, "") == false && favorites.empty(), "an empty path is never a favorite");
   }

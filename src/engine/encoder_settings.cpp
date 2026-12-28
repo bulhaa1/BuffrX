@@ -383,6 +383,13 @@ int quality_target(const std::string& level) {
   return 20;
 }
 
+int vaapi_cqp_for_quality(const std::string& quality) {
+  if (quality == "high") return 18;
+  if (quality == "highest") return 16;
+  if (quality == "compact" || quality == "low") return 26;
+  return 22;
+}
+
 const char* quality_speed_tier(const std::string& level) {
   if (level == "low") return "performance";
   if (level == "standard") return "standard";

@@ -55,10 +55,25 @@ test('a copy is saved beside the file it came from', () => {
 })
 
 test('a Linux path keeps its own separator', () => {
-  assert.equal(copyFolder('/home/x/Videos/BuffrX/Hades/a.mp4', '/home/x/Videos/BuffrX'), '/home/x/Videos/BuffrX/Hades')
-  assert.equal(copyFolder('/home/x/Videos/BuffrX/Timeline/s 1/media/a.mp4', '/home/x/Videos/BuffrX'), '/home/x/Videos/BuffrX')
+  assert.equal(copyFolder('/home/x/Videos/BuffrX/Hades/a.mp4', '/home/x/Videos/BuffrX', undefined, true), '/home/x/Videos/BuffrX/Hades')
+  assert.equal(copyFolder('/home/x/Videos/BuffrX/Timeline/s 1/media/a.mp4', '/home/x/Videos/BuffrX', undefined, true), '/home/x/Videos/BuffrX')
   assert.equal(inFolder('/home/x/data', 'cache', 'a.m4a'), '/home/x/data/cache/a.m4a')
   assert.equal(inFolder('C:\\data', 'cache', 'a.m4a'), 'C:\\data\\cache\\a.m4a')
+})
+
+test('library containment matches Windows paths without case or separator sensitivity', () => {
+  assert.equal(copyFolder('C:/Clips/Sub/a.mp4', 'C:\\clips', ['C:\\clips'], false), 'C:\\Clips\\Sub')
+  assert.equal(copyFolder('c:\\clips\\sub\\a.mp4', 'C:\\CLIPS\\', ['C:\\CLIPS\\'], false), 'c:\\clips\\sub')
+  assert.equal(copyFolder('C:\\clips-old\\a.mp4', 'C:\\clips', ['C:\\clips'], false), 'C:\\clips')
+  assert.equal(copyFolder('C:\\clips\\a.mp4', 'C:\\', ['C:\\'], false), 'C:\\clips')
+})
+
+test('library containment matches Linux paths with case and separator boundaries', () => {
+  assert.equal(copyFolder('/clips/Sub/a.mp4', '/clips', ['/clips'], true), '/clips/Sub')
+  assert.equal(copyFolder('/clips/a.mp4', '/clips/', ['/clips/'], true), '/clips')
+  assert.equal(copyFolder('/Clips/Sub/a.mp4', '/clips', ['/clips'], true), '/clips')
+  assert.equal(copyFolder('/clips-old/a.mp4', '/clips', ['/clips'], true), '/clips')
+  assert.equal(copyFolder('/clips/a.mp4', '/home/x/clips', ['/'], true), '/clips')
 })
 
 test('a file dropped from outside the library is copied into the clips folder, where exports are allowed', () => {

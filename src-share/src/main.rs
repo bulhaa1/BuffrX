@@ -839,8 +839,28 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
         file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|_| "io".to_string())?;
         file
     } else {
-        tokio::fs::File::create(&request.dest).await.map_err(|_| "io".to_string())?
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true).mode(0o600);
+            tokio::fs::OpenOptions::from(options)
+                .open(&request.dest)
+                .await
+                .map_err(|_| "io".to_string())?
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::fs::File::create(&request.dest).await.map_err(|_| "io".to_string())?
+        }
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|_| "io".to_string())?;
+    }
     let mut buffer = vec![0u8; CHUNK];
     let mut received: u64 = offset;
     let mut last_report = Instant::now();
@@ -881,6 +901,17 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
 }
 
 // ---------------------------------------------------------------- main
+
+/// iroh tunnels only through HTTP(S) CONNECT proxies; bare host:port means http://, and SOCKS entries are ignored.
+fn parse_proxy(raw: &str) -> Option<url::Url> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let candidate = if text.contains("://") { text.to_string() } else { format!("http://{text}") };
+    let url = url::Url::parse(&candidate).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
 
 #[tokio::main]
 async fn main() {
@@ -949,13 +980,11 @@ async fn main() {
     // setting as the engine read it, else the usual environment variables. A proxy that is set but does
     // not work (a leftover debugging proxy, a VPN's local one that is off) must not cost the relay that
     // works without it: after 10 s through the proxy the helper tries again without.
-    let proxy = init["proxy"]
-        .as_str()
-        .filter(|p| !p.is_empty())
-        .and_then(|p| p.parse().ok())
-        .or_else(|| ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"].iter().find_map(|k| {
-            std::env::var(k).ok().filter(|v| !v.is_empty()).and_then(|v| v.parse().ok())
-        }));
+    let proxy = init["proxy"].as_str().and_then(parse_proxy).or_else(|| {
+        ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().and_then(|v| parse_proxy(&v)))
+    });
     let mut endpoint = bind(make(proxy.clone())).await;
     let mut online = timeout(Duration::from_secs(if proxy.is_some() { 10 } else { 20 }), endpoint.online()).await.is_ok();
     if !online && proxy.is_some() {
@@ -1171,6 +1200,15 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         hex::encode(hasher.finalize())
+    }
+
+    #[test]
+    fn proxy_urls_only_accept_http_schemes() {
+        assert_eq!(parse_proxy("host:8080").unwrap().as_str(), "http://host:8080/");
+        assert_eq!(parse_proxy("HTTPS://host:443").unwrap().as_str(), "https://host/");
+        assert!(parse_proxy("socks5://host:1080").is_none());
+        assert!(parse_proxy("socks5h://host:1080").is_none());
+        assert!(parse_proxy("   ").is_none());
     }
 
     #[tokio::test]
