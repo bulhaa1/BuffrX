@@ -2083,6 +2083,7 @@ void receive_sheet(ViewEnv& env) {
     if (dialog_button("Hide##receive", Variant::ghost, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       env.panel.receive_hidden = id;
     }
+    ImGui::SetItemDefaultFocus();  // Enter puts the sheet away; it must not throw away what has arrived
   };
   if (!name.empty()) text_ellipsis(fonts().strong, pal().ink, name, width);
   // What is coming, before it is here: the first frame of the file while it is still arriving.
@@ -2094,13 +2095,7 @@ void receive_sheet(ViewEnv& env) {
     ImGui::Dummy(ImVec2(width, height));
     ImGui::Dummy(ImVec2(0, px(10)));
   }
-  if (state == "connecting") {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    spinner(ImGui::GetWindowDrawList(), ImVec2(at.x + px(7), at.y + fonts().body->LegacySize / 2), px(6), pal().accent);
-    ImGui::SetCursorScreenPos(ImVec2(at.x + px(20), at.y));
-    text(fonts().body, pal().muted, "Finding the clip\xE2\x80\xA6");
-    hide_or_cancel();
-  } else if (state == "retrying") {
+  if (state == "connecting" || state == "retrying") {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     spinner(ImGui::GetWindowDrawList(), ImVec2(at.x + px(7), at.y + fonts().body->LegacySize / 2), px(6), pal().accent);
     ImGui::SetCursorScreenPos(ImVec2(at.x + px(20), at.y));

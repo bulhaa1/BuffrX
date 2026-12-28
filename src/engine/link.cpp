@@ -104,6 +104,10 @@ bool receive_retryable(const std::string& reason) {
          reason == "helper" || reason == "incomplete" || reason == "full";
 }
 
+bool link_is_over(const std::string& reason) {
+  return reason == "refused" || reason == "expired" || reason == "gone" || reason == "too_large" || reason == "not_a_clip";
+}
+
 bool receive_waits(const std::string& reason) {
   return reason == "unreachable" || reason == "stalled" || reason == "unresponsive" || reason == "busy" || reason == "full";
 }
@@ -1085,13 +1089,13 @@ Json LinkService::state_json_locked() {
     if (!receive.via.empty()) item.set("via", Json(receive.via));
     if (!receive.thumbnail.empty()) item.set("thumbnail", Json(receive.thumbnail));
     if (receive.state == "receiving" && receive.rate > 0) item.set("rate", Json(receive.rate));
-    if (receive.state == "retrying") {
+    if (receive.state == "retrying" || (receive.state == "connecting" && receive.tries > 0)) {
       item.set("attempt", Json(receive.tries + 1));
       // The quick tries are used up: the friend's PC is off, asleep or offline, and is asked again now and then.
       item.set("waiting", Json(receive.tries >= 5));
     }
     // The ticket comes back only while a retry is the user's to ask for, and never in a log line.
-    if (receive.state == "failed" && !receive.url.empty()) item.set("url", Json(receive.url));
+    if (receive.state == "failed" && !receive.url.empty() && !link_is_over(receive.error)) item.set("url", Json(receive.url));
     receives.push(item);
   }
   Json state = Json::object();

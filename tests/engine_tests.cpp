@@ -4462,6 +4462,9 @@ void test_links() {
   check(bx::receive_waits("unreachable") && bx::receive_waits("stalled") && bx::receive_waits("full") && !bx::receive_waits("helper") &&
             !bx::receive_waits("incomplete") && !bx::receive_waits("refused"),
         "a friend's PC that is off is waited for; a fault on this PC is not repeated for ever");
+  check(bx::link_is_over("refused") && bx::link_is_over("expired") && bx::link_is_over("gone"), "a link that is over is not offered again");
+  check(!bx::link_is_over("unreachable") && !bx::link_is_over("no_space") && !bx::link_is_over("corrupt"),
+        "one that can still deliver the clip is");
   check(bx::receive_retryable("full"), "a slot frees when another download ends, so a full link is asked again");
   {
     // The 0.7.0 failure: a line that broke every 5 MB used up five tries, then threw the clip away.
@@ -4484,6 +4487,10 @@ void test_links() {
           "a broken download says what is here");
     receive.set("waiting", bx::Json(true));
     check(bx::ui::receive_line(receive).find("Waiting for your friend's PC") == 0, "a friend's PC that is off is said in words");
+    receive.set("state", bx::Json("connecting"));
+    check(bx::ui::receive_line(receive).find("Finding the clip") == 0, "the first try looks for the clip");
+    receive.set("attempt", bx::Json(static_cast<int64_t>(7)));
+    check(bx::ui::receive_line(receive).find("Waiting for your friend's PC") == 0, "the next ones keep saying what is waited for");
     receive.set("state", bx::Json("receiving"));
     check(bx::ui::receive_line(receive) == "Clip arriving 45%", "a download under way says how far it is");
   }

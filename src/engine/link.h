@@ -47,6 +47,8 @@ constexpr uint64_t kStallLimitMs = 60000;        // a receive that stops arrivin
 // A failure another attempt can fix. Everything the user or the sender decided (declined, expired,
 // refused, too large, no space, not a clip) is final, and so is a disk error: trying again cannot help.
 bool receive_retryable(const std::string& reason);
+// Nothing the person does brings this clip through this link any more: it is not offered again.
+bool link_is_over(const std::string& reason);
 // How long to wait before the attempt after `attempt`: 1 s, 3 s, 8 s, 15 s, 30 s, and a minute once it is waiting.
 uint64_t receive_backoff_ms(int attempt);
 // The watchdog's verdict on a receive under way: "" while it still has time, else the reason to fail

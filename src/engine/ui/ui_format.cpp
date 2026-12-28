@@ -236,7 +236,7 @@ std::string receive_line(const Json& receive) {
   const double size = receive["size"].as_double(), bytes = receive["bytes"].as_double();
   const std::string share = size > 0 && bytes > 0 ? std::to_string(static_cast<int>(bytes * 100 / size)) + "%" : std::string();
   if (state == "receiving") return "Clip arriving" + (share.empty() ? std::string() : " " + share);
-  if (state != "retrying") return "Finding the clip\xE2\x80\xA6";
+  if (state != "retrying" && !receive.has("attempt")) return "Finding the clip\xE2\x80\xA6";
   const std::string here = share.empty() ? std::string() : " \xC2\xB7 " + share + " is here";
   return (receive["waiting"].as_bool() ? "Waiting for your friend's PC" : "Reconnecting\xE2\x80\xA6") + here;
 }
