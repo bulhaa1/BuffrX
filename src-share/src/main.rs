@@ -36,6 +36,8 @@
 //! so a clip whose bytes changed on the way is never filed. A sender older than this carries no `sha256`,
 //! and its file is taken as it always was.
 
+mod knock;
+
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -45,14 +47,14 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use iroh::{
-    Watcher as _, endpoint::{presets, ConnectOptions, ConnectionError, QuicTransportConfig, ReadError, ReadExactError, VarInt},
-    Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
+    endpoint::{presets, ConnectOptions, ConnectionError, QuicTransportConfig, ReadError, ReadExactError, VarInt},
+    Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, Watcher as _,
 };
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
@@ -67,6 +69,8 @@ const ALPN: &[u8] = b"buffrx/share/3";
 /// 0.7.0 and older: the whole file on the request's own stream. Still spoken, both ways.
 const ALPN_ONE_STREAM: &[u8] = b"buffrx/share/2";
 const MAGIC: &[u8; 4] = b"BXS2";
+/// The same request, but for help with a strict router first (`knock`). Only on `ALPN`; the real request follows it.
+const MAGIC_KNOCK: &[u8; 4] = b"BXK1";
 const CHUNK: usize = 64 * 1024;
 /// Connections being served at once, across every link.
 const MAX_CONNECTIONS: usize = 16;
@@ -109,6 +113,8 @@ const SLOT_POLL: Duration = Duration::from_millis(200);
 const READ_WAIT: Duration = Duration::from_secs(30);
 /// How long a sender gives the direct way to open before it starts over a relay.
 const DIRECT_WAIT: Duration = Duration::from_secs(6);
+/// How long the two PCs have to meet by themselves before the receiver asks for a way past a strict router.
+const MEET_WAIT: Duration = Duration::from_secs(2);
 
 /// How long a serve waits at each of its two waiting points: how long a slot is held while the
 /// receiver's user decides (`idle_hold`), and how long a download that gave its slot back waits for a
@@ -442,6 +448,8 @@ struct State {
     hashes: Mutex<HashMap<PathBuf, (u64, u128, String)>>,
     /// The serve side's waiting times: the product's, or a test's shorter ones.
     waits: Waits,
+    /// Set once the endpoint is up; the tests of the file protocol run without it.
+    net: OnceLock<Arc<knock::Net>>,
 }
 
 impl State {
@@ -579,22 +587,35 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
     if !state.guessing_allowed() {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.accept_bi())
-        .await
-        .map_err(|_| "no request".to_string())?
-        .map_err(|e| e.to_string())?;
-    let mut request = [0u8; 36];
-    timeout(Duration::from_secs(10), recv.read_exact(&mut request))
-        .await
-        .map_err(|_| "request timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    if &request[..4] != MAGIC {
-        state.strike(peer);
-        connection.close(REFUSED.into(), b"refused");
-        return Ok(());
-    }
-    let share_id: [u8; 16] = request[4..20].try_into().unwrap();
-    let token: [u8; 16] = request[20..36].try_into().unwrap();
+    let ((mut send, mut recv), share_id, token) = loop {
+        let (mut send, mut recv) = match timeout(Duration::from_secs(10), connection.accept_bi()).await {
+            Ok(Ok(streams)) => streams,
+            // It asked for a direct way, found one, and comes back over that.
+            Ok(Err(ConnectionError::ApplicationClosed(close))) if close.reason.as_ref() == b"moved" => return Ok(()),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("no request".to_string()),
+        };
+        let mut request = [0u8; 36];
+        timeout(Duration::from_secs(10), recv.read_exact(&mut request))
+            .await
+            .map_err(|_| "request timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        let share_id: [u8; 16] = request[4..20].try_into().unwrap();
+        let token: [u8; 16] = request[20..36].try_into().unwrap();
+        if &request[..4] == MAGIC {
+            break ((send, recv), share_id, token);
+        }
+        let known = state.shares.lock().unwrap().get(&share_id).is_some_and(|share| bool::from(share.token.ct_eq(&token)) && now_unix() < share.expires);
+        if &request[..4] != MAGIC_KNOCK || !known {
+            state.strike(peer);
+            connection.close(REFUSED.into(), b"refused");
+            return Ok(());
+        }
+        match state.net.get() {
+            Some(net) => knock::answer(net, send, recv).await,
+            None => drop(send.finish()),
+        }
+    };
 
     let (status, granted) = {
         let mut shares = state.shares.lock().unwrap();
@@ -898,7 +919,7 @@ fn trip(connection: &iroh::endpoint::Connection, bytes: u64, begun: Instant) -> 
 async fn fetch(state: Arc<State>, endpoint: Endpoint, request: FetchRequest, answer: oneshot::Receiver<bool>, cancel: Arc<Notify>) {
     let id = request.id.clone();
     let result = tokio::select! {
-        result = fetch_inner(&endpoint, &request, answer) => result,
+        result = fetch_inner(&endpoint, state.net.get().map(|net| &**net), &request, answer) => result,
         _ = cancel.notified() => Err("cancelled".to_string()),
     };
     match result {
@@ -909,7 +930,7 @@ async fn fetch(state: Arc<State>, endpoint: Endpoint, request: FetchRequest, ans
     state.fetches.lock().unwrap().remove(&id);
 }
 
-async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: oneshot::Receiver<bool>) -> Result<(u64, &'static str), String> {
+async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &FetchRequest, answer: oneshot::Receiver<bool>) -> Result<(u64, &'static str), String> {
     let mut addr = EndpointAddr::new(request.endpoint);
     if let Some(relay) = &request.relay {
         addr = addr.with_relay_url(relay.clone());
@@ -925,12 +946,25 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
         log(format!("the sharer could not be reached: {e}"));
         "unreachable".to_string()
     })?;
+    let hello = |magic: &[u8; 4]| [&magic[..], &request.share[..], &request.token[..]].concat();
+    // Held to the end of the download: the road under `connection` is this one's when there is one.
+    let mut _way = None;
+    let mut connection = connection;
+    if let Some(net) = net.filter(|net| connection.alpn() == ALPN && !net.hidden) {
+        let waited = Instant::now();
+        while via(&connection) == "relay" && waited.elapsed() < MEET_WAIT && connection.close_reason().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if via(&connection) == "relay" {
+            if let Some((direct, way)) = knock::ask(net, &connection, request.endpoint, &hello(MAGIC_KNOCK), ALPN, transport(SEND_WINDOW)).await {
+                std::mem::replace(&mut connection, direct).close(0u32.into(), b"moved");
+                _way = Some(way);
+            }
+        }
+    }
+    let connection = connection;
     let (mut send, mut recv) = connection.open_bi().await.map_err(|_| "unreachable".to_string())?;
-    let mut message = Vec::with_capacity(36);
-    message.extend_from_slice(MAGIC);
-    message.extend_from_slice(&request.share);
-    message.extend_from_slice(&request.token);
-    send.write_all(&message).await.map_err(|_| "unreachable".to_string())?;
+    send.write_all(&hello(MAGIC)).await.map_err(|_| "unreachable".to_string())?;
 
     let mut status = [0u8; 1];
     timeout(Duration::from_secs(180), recv.read_exact(&mut status))
@@ -1164,18 +1198,20 @@ async fn main() {
         fetches: Mutex::new(HashMap::new()),
         hashes: Mutex::new(HashMap::new()),
         waits: WAITS,
+        net: OnceLock::new(),
     });
 
     // Probe only (BUFFRX_SHARE_RELAY_ONLY=1): every byte goes through the relay, as on a network that
     // blocks UDP. The product always prefers a direct connection, so a share is never slowed by a relay
     // it does not need.
     let relay_only = std::env::var("BUFFRX_SHARE_RELAY_ONLY").is_ok_and(|v| v == "1");
-    let transport = transport(SEND_WINDOW);
-    let make = |proxy: Option<url::Url>| {
+    let secret = SecretKey::from_bytes(&secret);
+    let key = secret.clone();
+    let make = move |proxy: Option<url::Url>| {
         let mut builder = Endpoint::builder(presets::N0)
-            .secret_key(SecretKey::from_bytes(&secret))
+            .secret_key(key.clone())
             .alpns(vec![ALPN.to_vec(), ALPN_ONE_STREAM.to_vec()])
-            .transport_config(transport.clone());
+            .transport_config(transport(SEND_WINDOW));
         if relay_only {
             builder = builder.clear_ip_transports();
         }
@@ -1237,6 +1273,13 @@ async fn main() {
         });
     }
 
+    let _ = state.net.set(Arc::new(knock::Net {
+        endpoint: endpoint.clone(),
+        secret,
+        builder: Box::new(move || make(None)),
+        hidden: relay_only,
+        busy: AtomicBool::new(false),
+    }));
     let moved = Arc::new(Notify::new());
     if !relay_only {
         tokio::spawn(open_port(endpoint.clone(), moved.clone()));
@@ -1618,6 +1661,7 @@ mod tests {
             fetches: Mutex::new(HashMap::new()),
             hashes: Mutex::new(HashMap::new()),
             waits,
+            net: OnceLock::new(),
         }
     }
 
@@ -1899,7 +1943,7 @@ mod tests {
         let (answer, answer_rx) = oneshot::channel();
         let receiving = tokio::spawn({
             let client = client.clone();
-            async move { fetch_inner(&client, &request, answer_rx).await }
+            async move { fetch_inner(&client, None, &request, answer_rx).await }
         });
         // Its slot is held while its user decides, and given back before the answer comes.
         until(&state, |share| share.active == 1).await;
@@ -1975,7 +2019,7 @@ mod tests {
         let (answer, answer_rx) = oneshot::channel();
         let receiving = tokio::spawn({
             let client = client.clone();
-            async move { fetch_inner(&client, &request, answer_rx).await }
+            async move { fetch_inner(&client, None, &request, answer_rx).await }
         });
         until(&state, |share| share.active == 1).await;
         until(&state, |share| share.active == 0).await;
@@ -2041,7 +2085,7 @@ mod tests {
         for at in [0, SEGMENT as usize, SEGMENT as usize + 7, size - 1, size] {
             tokio::fs::write(&dest, &bytes[..at]).await.unwrap();
             let (_answer, answer_rx) = oneshot::channel();
-            let got = timeout(Duration::from_secs(20), fetch_inner(&client, &asked(&addr, &dest, tag.clone()), answer_rx)).await;
+            let got = timeout(Duration::from_secs(20), fetch_inner(&client, None, &asked(&addr, &dest, tag.clone()), answer_rx)).await;
             assert_eq!(got.expect("it ends"), Ok((size as u64, "direct")), "from byte {at}");
             assert!(tokio::fs::read(&dest).await.unwrap() == bytes, "the same bytes from byte {at}");
         }

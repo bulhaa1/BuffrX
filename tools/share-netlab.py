@@ -205,9 +205,9 @@ while True:
 
 
 class Helper:
-    def __init__(self, world, place, program, rate_kbps=0):
+    def __init__(self, world, place, program, rate_kbps=0, hides=False):
         self.events, self.place = queue.Queue(), place
-        env = dict(os.environ, BUFFRX_LAB_RELAYS="https://45.10.0.2,https://45.20.0.2", BUFFRX_LAB_CA=f"{WORK}/ca.der")
+        env = dict(os.environ, BUFFRX_LAB_RELAYS="https://45.10.0.2,https://45.20.0.2", BUFFRX_LAB_CA=f"{WORK}/ca.der", BUFFRX_SHARE_RELAY_ONLY=str(int(hides)))
         self.process = world.spawn(place, [program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(f"/tmp/netlab-{place}.log", "w") if os.environ.get("RUST_LOG") else subprocess.DEVNULL, env=env, text=True)
         threading.Thread(target=self.read, daemon=True).start()
         self.secret, self.rate = secrets.token_hex(32), rate_kbps
@@ -246,7 +246,7 @@ def sha(path):
 BACKOFF = (1, 3, 8, 15, 30)
 
 
-def run(name, mb=20, want="direct", within=60, at=None, act=None, first=None, limit=240, one_try=False, **network):
+def run(name, mb=20, want="direct", within=60, at=None, act=None, first=None, limit=240, one_try=False, hides="", **network):
     """at: the share of the file (0 to 1) after which `act(world, a, b)` breaks something, on its own thread."""
     say(f"{name}")
     world = World(**network)
@@ -258,7 +258,7 @@ def run(name, mb=20, want="direct", within=60, at=None, act=None, first=None, li
         os.remove(target)
     size, share, token = mb << 20, secrets.token_hex(16), secrets.token_hex(16)
     try:
-        sender, receiver = Helper(world, "a", HELPER), Helper(world, "b", RECEIVER)
+        sender, receiver = Helper(world, "a", HELPER, hides=hides == "a"), Helper(world, "b", RECEIVER, hides=hides == "b")
         sender.tell(op="serve", share=share, token=token, path=source, name="lab.mp4", size=size, expires=int(time.time()) + 3600, max_active=4, max_total=25)
         time.sleep(0.5)
         if first:
@@ -327,11 +327,13 @@ def cut(router, seconds):
 CASES = {
     # Who can reach whom
     "two homes": dict(within=20),
-    "strict router at B": dict(nat_b="hard", want="any", within=30),
-    "strict router at A": dict(nat_a="hard", want="any", within=30),
+    "strict router at B": dict(nat_b="hard", within=30),
+    "strict router at A": dict(nat_a="hard", within=30),
     "strict routers at both": dict(nat_a="hard", nat_b="hard", want="relay", within=30),
     "provider NAT at B": dict(cgnat="easy", within=20),
-    "strict provider NAT at B": dict(cgnat="hard", want="any", within=30),
+    "strict provider NAT at B": dict(cgnat="hard", within=30),
+    "strict router at B, A hides its address": dict(nat_b="hard", hides="a", want="relay", within=30),
+    "strict router at B, B hides its address": dict(nat_b="hard", hides="b", want="relay", within=30),
     "strict at both, A's router has UPnP": dict(nat_a="hard", nat_b="hard", ports="upnp", within=20),
     "strict at both, A's router has NAT-PMP": dict(nat_a="hard", nat_b="hard", ports="nat-pmp", within=20),
     "strict at both, both have IPv6": dict(nat_a="hard", nat_b="hard", v6=True, within=20),
@@ -348,6 +350,10 @@ CASES = {
     "A offline for 45 s": dict(up="20mbit", at=0.3, act=cut("ra", 45), within=110),
     "B offline for 90 s": dict(up="20mbit", at=0.3, act=cut("rb", 90), within=170),
     "B changes network": dict(up="20mbit", at=0.3, act=lambda w, *_: w.move_b(), within=60),
+    "strict router at B, B offline for 10 s": dict(nat_b="hard", up="20mbit", at=0.3, act=cut("rb", 10), within=75),
+    "strict router at A, B changes network": dict(nat_a="hard", up="20mbit", at=0.3, act=lambda w, *_: w.move_b(), within=75),
+    "strict router at A, A sleeps for 60 s": dict(nat_a="hard", up="20mbit", at=0.3, act=lambda w, s, r: s.freeze(60), within=150),
+    "strict router at B, bad Wi-Fi": dict(nat_b="hard", line="delay 30ms 15ms loss 3%", within=75),
     "the relay dies, direct": dict(up="20mbit", at=0.3, act=lambda w, *_: w.stop_relay("r1"), within=30, want="any"),
     "the relay dies, no direct way": dict(nat_a="noudp", nat_b="noudp", up="20mbit", at=0.3, want="relay",
                                           act=lambda w, *_: (w.stop_relay("r1"), time.sleep(20), w.start_relay("r1")), within=90),

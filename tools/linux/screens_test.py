@@ -36,7 +36,7 @@ def expected(screen, height, inside=False):
     if inside and w * height > h * chosen:
         return chosen, int((chosen * h / w + 1) // 2 * 2)
     rows = even(min(h, height))
-    return int((rows * w / h + 1) // 2 * 2), rows
+    return int((rows * w / h + 1) // 2 * 2) // 4 * 4, rows  # libobs cuts a width to a multiple of 4
 
 
 def pattern(size, place):
