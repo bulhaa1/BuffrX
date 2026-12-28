@@ -1241,3 +1241,13 @@ header:has(.editor-actions-bar) button[aria-label='Back'] {
 /* A dialog already wears the focused frame: its own focus ring drew a second one inside it. */
 .bx-dialog [role='dialog']:focus-visible { outline: none; }
 .bx-dialog [role='alertdialog']:focus-visible { outline: none; }
+
+/* Over the whole page while the window goes in or out of full screen (lib/window.ts). */
+.bx-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  background: var(--bx-canvas);
+  opacity: 0;
+  transition: opacity var(--bx-dur-fast) var(--bx-ease-out);
+}

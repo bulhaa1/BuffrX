@@ -19,6 +19,7 @@
   "dies_before_save": {"encoders": ["h264_texture_amf"], "notices": ["Buffer saved", "Clip saved"], "errors": ["libobs: Error encoding with encoder 'BuffrX video'", "libobs: obs_encoder_set_group: encoder 'BuffrX video' is already active"], "refused": [], "exits": [0], "clips": 2, "seconds": 14.0, "worst": 1, "unnumbered": 0, "took": 21},
   "dies_then_quit": {"encoders": ["h264_texture_amf"], "notices": ["Buffer saved", "Clip saved"], "errors": ["libobs: Error encoding with encoder 'BuffrX video'", "libobs: obs_encoder_set_group: encoder 'BuffrX video' is already active"], "refused": [], "exits": [0], "clips": 1, "seconds": 7.0, "worst": 1, "unnumbered": 0, "took": 13},
   "editor": {"encoders": [], "notices": [], "errors": [], "refused": [], "exits": [0], "clips": 3, "seconds": 0, "took": 47, "worst": 0},
+  "editor_fullscreen": {"encoders": [], "notices": [], "errors": [], "refused": [], "exits": [0], "clips": 1, "seconds": 0, "took": 20, "worst": 0},
   "healthy": {"encoders": ["h264_texture_amf"], "notices": ["Clip saved"], "errors": [], "refused": [], "exits": [0], "clips": 1, "seconds": 5.3, "worst": 1, "unnumbered": 0, "took": 14},
   "killed": {"encoders": ["h264_texture_amf"], "notices": ["Clip saved"], "errors": [], "refused": [], "exits": [0], "clips": 1, "seconds": 5.0, "worst": 1, "unnumbered": 0, "took": 25},
   "killed_saving": {"encoders": ["obs_nvenc_h264_tex"], "notices": ["Clip saved"], "errors": [], "refused": [], "exits": [0], "clips": 0, "seconds": 0, "worst": 88, "unnumbered": 0, "took": 51},

@@ -53,6 +53,7 @@ namespace {
 constexpr UINT_PTR kModalHeartbeatTimer = 0xB0F1;
 constexpr UINT kEditorLeaving = WM_APP + 0x425;
 constexpr UINT kEditorExpand = WM_APP + 0x426;  // the shell's parent_expand sends the same number
+constexpr UINT kEditorFullscreen = WM_APP + 0x427;  // the shell's preview_fullscreen sends it: wparam 1 is on
 // An editor that is alive but has not put its window inside the panel within this long is not coming: the panel would
 // stay on "LOADING EDITOR" with every control disabled, close included. It is let go of and asked to close, and ended
 // after the grace period if it still runs.
@@ -606,6 +607,7 @@ void UiHost::destroy_window(std::unique_ptr<UiWindow>& window) {
     web_clip_.release();
     panel_.preview_open = false;
     panel_.preview_fullscreen = false;
+    editor_fullscreen_ = false;
     preview_fullscreen_ = false;
     preview_normal_style_ = 0;
     preview_normal_rect_ = RECT{0, 0, 0, 0};
@@ -984,7 +986,7 @@ void UiHost::size_editor() {
   if (!editor_process_ || !main_ || !editor_mode_) return;
   RECT client{};
   GetClientRect(main_->hwnd, &client);
-  const long inset = IsZoomed(main_->hwnd) ? 0 : editor_resize_inset(main_->scale, client.right, client.bottom);
+  const long inset = IsZoomed(main_->hwnd) || preview_fullscreen_ ? 0 : editor_resize_inset(main_->scale, client.right, client.bottom);
   for (HWND child = GetWindow(main_->hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
     DWORD pid = 0;
     GetWindowThreadProcessId(child, &pid);
@@ -1016,6 +1018,7 @@ void UiHost::start_editor() {
   // Opening the editor leaves the panel's preview, full screen included: the editor takes the window in its panel form.
   panel_.preview_open = false;
   panel_.preview_fullscreen = false;
+  editor_fullscreen_ = false;
   sync_preview_fullscreen();
   show_panel();
   if (!main_) return;
@@ -1048,6 +1051,8 @@ void UiHost::request_editor_close() {
 }
 
 void UiHost::return_from_editor() {
+  editor_fullscreen_ = false;
+  sync_preview_fullscreen();  // while it is still the editor's window: its own place and limits come back first
   editor_mode_ = false;
   editor_loading_ = false;
   editor_loading_since_ = 0;
@@ -1350,14 +1355,14 @@ void UiHost::set_preview_fullscreen(bool on) {
 }
 
 void UiHost::sync_preview_fullscreen() {
-  const bool want = main_ && main_->hwnd && !editor_mode_ && panel_.preview_open && panel_.preview_fullscreen;
+  const bool want = main_ && main_->hwnd && (editor_mode_ ? editor_fullscreen_ : panel_.preview_open && panel_.preview_fullscreen);
   if (want && !preview_fullscreen_) {
     RECT current{};
     GetWindowRect(main_->hwnd, &current);
     preview_normal_rect_ = current;
     preview_normal_style_ = GetWindowLongPtrW(main_->hwnd, GWL_STYLE);
     preview_fullscreen_ = true;
-    panel_rect_ = current;
+    if (!editor_mode_) panel_rect_ = current;  // the editor's size is never the panel's
     round_corners(main_->hwnd, false);
     SetWindowLongPtrW(main_->hwnd, GWL_STYLE, (preview_normal_style_ & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
     const RECT monitor = monitor_bounds(main_->hwnd);
@@ -1373,10 +1378,13 @@ void UiHost::sync_preview_fullscreen() {
       const RECT work = work_area_for(main_->hwnd);
       const bool has_place = preview_normal_rect_.right > preview_normal_rect_.left &&
                              preview_normal_rect_.bottom > preview_normal_rect_.top;
-      const RECT placed = panel_place(work, main_->scale, has_place ? preview_normal_rect_ : panel_rect_, has_place, editor_mode_);
+      // An expanded editor goes back to the work area it filled; the editor's own limits would shrink it.
+      const RECT placed = editor_mode_ && editor_expanded_
+                              ? work
+                              : panel_place(work, main_->scale, has_place ? preview_normal_rect_ : panel_rect_, has_place, editor_mode_);
       SetWindowPos(main_->hwnd, nullptr, placed.left, placed.top, placed.right - placed.left,
                    placed.bottom - placed.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
-      panel_rect_ = placed;
+      if (!editor_mode_) panel_rect_ = placed;
       main_->dirty = true;
       main_->digest_valid = false;
     }
@@ -2118,9 +2126,15 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
       }
       return 0;
     case kEditorExpand:
-      if (editor_mode_ && !window.tray) {
+      if (editor_mode_ && !window.tray && !preview_fullscreen_) {
         editor_expanded_ = !IsZoomed(hwnd);
         ShowWindow(hwnd, editor_expanded_ ? SW_MAXIMIZE : SW_RESTORE);
+      }
+      return 0;
+    case kEditorFullscreen:
+      if (editor_mode_ && !window.tray && !editor_returning_) {
+        editor_fullscreen_ = wparam != 0;
+        sync_preview_fullscreen();
       }
       return 0;
     case WM_NCCALCSIZE:

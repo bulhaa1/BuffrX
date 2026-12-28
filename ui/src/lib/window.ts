@@ -51,6 +51,46 @@ export async function setFullscreen(on: boolean) {
   }
 }
 
+const frame = () => new Promise(requestAnimationFrame)
+/** A page that is not drawn (a minimised window) never ends a fade or gets a frame, and full screen must still work after it. */
+const atMost = (ms: number, work: Promise<unknown>) => Promise.race([work, new Promise((done) => setTimeout(done, ms))])
+let switching = Promise.resolve()
+let sameSize = false
+
+/** Goes in or out of full screen behind a short fade. The window and its page never change in the same frame: for a frame or two the
+ *  old picture is seen in the new window, small in a corner or cut off. The page is covered for those, and takes its new shape
+ *  (`show`) in the frame that has the new size. */
+export function switchFullscreen(on: boolean, show: () => void) {
+  switching = switching.then(async () => {
+    const cover = document.createElement('div')
+    cover.className = 'bx-cover'
+    document.body.append(cover)
+    const fade = (opacity: string) => {
+      void cover.offsetWidth  // the transition starts from the opacity drawn so far
+      cover.style.opacity = opacity
+      return atMost(400, Promise.all(cover.getAnimations().map((a) => a.finished)))
+    }
+    await fade('1')
+    await atMost(100, frame().then(frame))  // on the screen before the window moves
+    await new Promise<void>((done) => {
+      const once = () => {
+        window.removeEventListener('resize', once)
+        clearTimeout(late)
+        done()
+        show()
+      }
+      window.addEventListener('resize', once)
+      // An expanded window over a hidden taskbar has the screen's size already, and a browser keeps its own: no resize comes.
+      if (on) sameSize = Math.abs(innerWidth - screen.width) <= 1 && Math.abs(innerHeight - screen.height) <= 1
+      const late = setTimeout(once, transport === 'tauri' && !sameSize ? 300 : 0)
+      void setFullscreen(on)
+    })
+    await atMost(100, frame().then(frame))
+    await fade('0')
+    cover.remove()
+  })
+}
+
 export async function isFullscreen() {
   if (transport !== 'tauri') return false
   try {

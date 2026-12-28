@@ -4,7 +4,7 @@
 
 import clsx from 'clsx'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import { Icon } from '../components/icons'
 import { Button, ContextMenu, DialogBox, IconButton, Segmented, Spinner, Tabs } from '../components/ui'
 import { engine, type MediaItem } from '../lib/api'
@@ -16,7 +16,7 @@ import { canShareSaved, shareThenLeave } from '../lib/editor-share'
 import { duration, fileName, stem } from '../lib/format'
 import { copyFolder, exportFileName, inFolder } from '../lib/filename'
 import { isLinux, pathKey, trashName } from '../lib/platform'
-import { setFullscreen as setWindowFullscreen } from '../lib/window'
+import { switchFullscreen } from '../lib/window'
 import { mediaWork } from '../lib/media'
 import type { MediaProbe } from '../lib/media_queue'
 import { displaySource, holdInSpan, inSpan, lastShownSource, needsSeek, partSpan, playbackStep, playerSlot, preloadTime, previewClock, restartAt, slotClipIndex, spanAt, spanSource, stillWatch } from '../lib/playback'
@@ -166,7 +166,15 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   const [tab, setTab] = useState<'edit' | 'color' | 'effects' | 'export'>('edit')
   // Compare: the picture as the file holds it, without the grade or the crop.
   const [compare, setCompare] = useState(false)
-  const [fullscreen, setFullscreen] = useState(false)
+  // Full screen: the picture and its transport take the whole window, and the window itself the whole screen, both in one frame.
+  const [fullscreen, showFullscreen] = useState(false)
+  const wantFullscreen = useRef(false)
+  const setFullscreen = useCallback((on: boolean) => {
+    if (wantFullscreen.current === on) return  // every call resizes the window
+    wantFullscreen.current = on
+    switchFullscreen(on, () => flushSync(() => showFullscreen(on)))
+  }, [])
+  useEffect(() => () => setFullscreen(false), [setFullscreen])
   const [scope, setScope] = useState<Scope>('all')
   const [makeFor, setMakeFor] = useState<MakeFor>('original')
   const replacingRef = useRef(false)
@@ -950,13 +958,6 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   // ---------------------------------------------------------------- keyboard and wheel
 
   const [help, setHelp] = useState(false)
-  // Full screen: the picture and its transport take the whole window, and the window itself goes full screen.
-  // Only a real change reaches the window: every call resizes it, and a second one on the way in was a visible stutter.
-  useEffect(() => {
-    if (!fullscreen) return
-    void setWindowFullscreen(true)
-    return () => void setWindowFullscreen(false)
-  }, [fullscreen])
   // The frame on screen, with its crop and colour, saved beside the other screenshots.
   const snapshot = async () => {
     const element = players[activeSlot].current
@@ -1074,11 +1075,11 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   const perform = (action: EditorAction) => {
     if (action === 'help') return setHelp(true)
     if (action === 'browse') return onBrowse()
-    if (action === 'exitFullscreen' && !fullscreen) return
+    if (action === 'exitFullscreen' && !wantFullscreen.current) return
     if (empty) return
     switch (action) {
       case 'play': return togglePlay()
-      case 'fullscreen': return setFullscreen((on) => !on)
+      case 'fullscreen': return setFullscreen(!wantFullscreen.current)
       case 'compare': return setCompare((on) => !on)
       case 'snapshot': return void snapshot()
       case 'exitFullscreen': return setFullscreen(false)
@@ -1273,7 +1274,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
             onNext={goNext}
             onCompare={() => setCompare((on) => !on)}
             onSnapshot={() => void snapshot()}
-            onFullscreen={() => setFullscreen((on) => !on)}
+            onFullscreen={() => setFullscreen(!wantFullscreen.current)}
             onSeek={(t) => (span ? playFrom(span.start + t) : sequenceFrom(t))}
           />
         )}

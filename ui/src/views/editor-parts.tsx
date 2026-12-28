@@ -3,6 +3,7 @@
 // image editor use the same ones.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { mediaUrl, shell } from '../lib/bridge'
 import { audioLayout, audioRoleFromEngine, elementGain, extraGain, extraTracks, monitorMode, whenPlayable, type AudioTrack } from '../lib/audio'
 import { videoColorFromEngine, type VideoColor } from '../lib/convert'
@@ -261,7 +262,8 @@ export function useFitted(container: React.RefObject<HTMLDivElement | null>, wid
       })
     }
     measure()
-    const observer = new ResizeObserver(measure)
+    // Drawn in the frame that has the new size: left to React's own time, the picture was one frame too large or too small.
+    const observer = new ResizeObserver(() => flushSync(measure))
     observer.observe(element)
     return () => observer.disconnect()
   }, [container, width, height, cropX, cropY, cropWidth, cropHeight])

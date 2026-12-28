@@ -1186,7 +1186,18 @@ fn parent_expand(shared: tauri::State<'_, Arc<Shared>>) {
 }
 
 #[tauri::command]
-fn preview_fullscreen(window: tauri::WebviewWindow, on: bool) -> bool {
+fn preview_fullscreen(window: tauri::WebviewWindow, shared: tauri::State<'_, Arc<Shared>>, on: bool) -> bool {
+    #[cfg(not(windows))]
+    let _ = shared;
+    // Inside BuffrX's window this one is a child, and the panel gives a child its own size back at once: the panel itself
+    // goes full screen (kEditorFullscreen in ui_host.cpp).
+    #[cfg(windows)]
+    if shared.launch.parent != 0 {
+        extern "system" { fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32; }
+        PREVIEW_FULLSCREEN.store(on, Ordering::SeqCst);
+        unsafe { PostMessageW(shared.launch.parent, 0x8000 + 0x427, on as usize, 0); }
+        return on;
+    }
     if on {
         PREVIEW_FULLSCREEN.store(true, Ordering::SeqCst);
         let _ = window.set_max_size(None::<tauri::LogicalSize<f64>>);
@@ -1208,7 +1219,10 @@ fn preview_fullscreen(window: tauri::WebviewWindow, on: bool) -> bool {
 }
 
 #[tauri::command]
-fn preview_fullscreen_state(window: tauri::WebviewWindow) -> bool {
+fn preview_fullscreen_state(window: tauri::WebviewWindow, shared: tauri::State<'_, Arc<Shared>>) -> bool {
+    if shared.launch.parent != 0 {
+        return PREVIEW_FULLSCREEN.load(Ordering::SeqCst);
+    }
     window.is_fullscreen().unwrap_or(false)
 }
 

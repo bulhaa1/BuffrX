@@ -23,7 +23,28 @@ NO_WINDOW = 0x08000000
 user32 = ctypes.WinDLL("user32")
 ENUM = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [ctypes.c_uint]
+user32.GetWindowLongPtrW.restype = user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+
+def hide_from_view(handle):
+    """Fully see-through, click-through and behind every other window. It still draws, so its page keeps running."""
+    handle = wintypes.HWND(handle)
+    user32.SetWindowLongPtrW(handle, -20, user32.GetWindowLongPtrW(handle, -20) | 0x00080000 | 0x20)
+    user32.SetLayeredWindowAttributes(handle, 0, 0, 2)
+    user32.SetWindowPos(handle, wintypes.HWND(1), 0, 0, 0, 0, 0x0013)
+
+
+def monitor_size(handle):
+    info = (wintypes.DWORD * 10)(40)  # MONITORINFO: size, the monitor, its work area, flags
+    user32.GetMonitorInfoW(user32.MonitorFromWindow(wintypes.HWND(handle), 2), ctypes.byref(info))
+    left, top, right, bottom = (ctypes.c_int32(v).value for v in info[1:5])
+    return right - left, bottom - top
 
 
 def windows():
@@ -665,6 +686,41 @@ def editor(bench):
     if any(exports):
         e.problems.append("an export does not decode")
     return dict(encoders=[], notices=[], errors=[], refused=e.refused, exits=e.exits, clips=len(exports), seconds=0, problems=e.problems)
+
+
+@case
+def editor_fullscreen(bench):
+    """The editor as people use it, inside BuffrX's own window: full screen covers the monitor and comes back, with no wrong frame between."""
+    port = 9900 + os.getpid() % 100
+    e = Engine(bench, "editor_fullscreen", None, {}, {"BUFFRX_WEBVIEW_DEBUG_PORT": str(port)})
+    clip = e.clips / "Game/probe.mp4"
+    clip.parent.mkdir()
+    run(bench.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60:d=5", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip)
+    e.do("clips.list")
+    e.do("editor.open", {"file": str(clip)})
+    # Invisible and behind everything: a full screen window must not disturb the person at the PC.
+    limit, screen = time.monotonic() + 8, None
+    while time.monotonic() < limit and not screen:
+        for handle, pid in windows():
+            if pid == e.process.pid and user32.IsWindowVisible(wintypes.HWND(handle)):
+                hide_from_view(handle)
+                screen = monitor_size(handle)
+        time.sleep(0.01)
+    report = "FAIL BuffrX's window never opened"
+    if screen:
+        try:
+            out = subprocess.run(["node", str(HERE / "editor-fullscreen.mjs"), str(port), *map(str, screen)], capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=90, creationflags=NO_WINDOW)
+            report = out.stdout + out.stderr[-1500:]
+        except subprocess.TimeoutExpired:
+            report = "FAIL the full screen check took over 90 s"
+    e.trace.append(report)
+    e.problems += [l for l in report.splitlines() if l.startswith("FAIL")]
+    if "FULLSCREEN PASS" not in report:
+        e.problems.append("the full screen check did not finish clean")
+    e.quit()
+    (e.dir / "trace.txt").write_text("\n".join(e.trace), "utf-8")
+    return dict(encoders=[], notices=[], errors=[], refused=e.refused, exits=e.exits, clips=1, seconds=0, problems=e.problems)
 
 
 def timeline_page(e, port, seconds, *more):

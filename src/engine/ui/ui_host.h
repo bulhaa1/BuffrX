@@ -138,6 +138,7 @@ private:
   bool editor_mode_ = false;
   bool editor_returning_ = false;
   bool editor_expanded_ = false;  // maximised from the editor's titlebar
+  bool editor_fullscreen_ = false;  // the editor's picture asked for the whole monitor
   // An editor that is alive but has not put its window inside the panel by this time is not coming: the panel is let
   // go of it, and the process is ended after a grace period if it still runs (frame() does both, never this thread).
   uint32_t editor_loading_since_ = 0;

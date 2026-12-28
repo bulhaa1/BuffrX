@@ -34,7 +34,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 - Fixed: stopping at the wrong moment no longer leaves an empty piece at the end of the Timeline.
 
 ## Editor
-- Improved: full screen plays much smoother, and opens in one step.
+- Improved: full screen plays much smoother, and opens and closes without a flicker.
 - Improved: the editor opens in the middle of your screen.
 
 ## Library
