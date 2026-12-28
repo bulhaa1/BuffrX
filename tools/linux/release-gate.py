@@ -772,10 +772,11 @@ def step_update(runtime, out_dir):
     return {"update cases": passed}
 
 
-def step_share(runtime, out_dir):
+def step_share(runtime, out_dir, ffmpeg_bin=None):
+    ffmpeg = find_ffmpeg_tools(runtime, ffmpeg_bin)[0]  # a package has no ffmpeg program of its own
     log_path = out_dir / "share.log"
     with open(log_path, "wb") as lf:
-        proc = subprocess.run(["bash", str(ROOT / "tools/linux/headless-desktop.sh"), sys.executable, str(ROOT / "tools/share_e2e.py"), str(runtime), str(out_dir / "share")],
+        proc = subprocess.run(["bash", str(ROOT / "tools/linux/headless-desktop.sh"), sys.executable, str(ROOT / "tools/share_e2e.py"), str(runtime), str(out_dir / "share"), "--ffmpeg", ffmpeg],
                               cwd=ROOT, stdout=lf, stderr=subprocess.STDOUT, timeout=900)
     out = log_path.read_text("utf-8", "replace")
     if proc.returncode != 0:
@@ -874,7 +875,7 @@ def main():
             elif step == "update":
                 numbers.update(step_update(runtime, out_dir))
             elif step == "share":
-                numbers.update(step_share(runtime, out_dir))
+                numbers.update(step_share(runtime, out_dir, args.ffmpeg_bin))
             elif step == "cases":
                 cmd = ["bash", str(ROOT / "tools/linux/headless-desktop.sh"),
                        sys.executable, str(pathlib.Path(__file__).resolve()),
