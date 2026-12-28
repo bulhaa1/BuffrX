@@ -2731,7 +2731,7 @@ void encoder_section(ViewEnv& env) {
     if (config["output_width"].as_int(0) > 0) {
       begin_row("Scaling", lock_hint("How the picture is shrunk to a smaller size. Sharper costs a little more GPU."));
       {
-        const std::string filter = config["scale_filter"].as_string("bicubic");
+        const std::string filter = locked_by_performance ? PerformancePlan{}.scale_filter : config["scale_filter"].as_string("bicubic");
         int selected = filter == "lanczos" ? 0 : filter == "bilinear" ? 2 : 1;
         if (select("##scalefilter", {"Sharp (Lanczos)", "Balanced (Bicubic)", "Fast (Bilinear)"}, selected, 240)) {
           set(env, "scale_filter", Json(selected == 0 ? "lanczos" : selected == 2 ? "bilinear" : "bicubic"));
@@ -3607,7 +3607,7 @@ void sharing_section(ViewEnv& env) {
     if (panel.link_sender_text.empty() && !name.empty() && !ImGui::IsAnyItemActive()) panel.link_sender_text = name;
     text_field("##linksender", panel.link_sender_text, 230, "e.g. your name", 32);
     ImGui::SameLine();
-    if (button("Save##linksender", Variant::normal, nullptr, panel.link_sender_text == name)) {
+    if (button("Save##linksender", Variant::normal, nullptr, panel.link_sender_text == name, 0, webhook_field_height)) {
       std::string typed = panel.link_sender_text;
       typed.erase(0, typed.find_first_not_of(" \t"));
       typed.erase(typed.find_last_not_of(" \t") + 1);

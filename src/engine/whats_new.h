@@ -48,6 +48,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 - **New:** one volume for all BuffrX sounds, under Settings > Theme.
 - **New:** Linux packages: AppImage, deb, rpm and Arch.
 - Fixed: a frozen editor or Timeline window can no longer hold up the rest of BuffrX.
+- Fixed: lists in Settings no longer cut off their text at a larger interface size.
 )";
 
 }  // namespace bx

@@ -742,7 +742,7 @@ bool select(const char* id, const std::vector<std::string>& labels, int& selecte
     // setting never inherits the width of another control in its section.
     float longest = 0.0f;
     for (const std::string& label : labels) longest = std::max(longest, text_width(strong ? fonts().strong : fonts().body, label));
-    width = std::clamp(longest + px(44), px(80), px(320)) / px(1.0f);
+    width = unpx(std::clamp(longest + px(44), px(80), px(320)));  // px(1) is a whole pixel, not the scale
   }
   const std::string preview = selected >= 0 && selected < static_cast<int>(labels.size()) ? labels[selected] : std::string();
   const bool two_columns = right.size() == labels.size() && !right.empty();
