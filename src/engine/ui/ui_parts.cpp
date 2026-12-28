@@ -2689,7 +2689,10 @@ void media_dialogs(ViewEnv& env) {
   if (begin_dialog("##rename", panel.renaming.recording ? "Rename recording" : panel.renaming.clip ? "Rename clip" : "Rename screenshot", panel.rename_open)) {
     const std::string name = file_name(panel.renaming.file);
     const std::string extension = name.substr(file_stem(panel.renaming.file).size());
-    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    static bool was_away = false;  // coming back from another window goes on typing where it stopped
+    const bool away = ImGui::GetIO().AppFocusLost;
+    if (ImGui::IsWindowAppearing() || (was_away && !away)) ImGui::SetKeyboardFocusHere();
+    was_away = away;
     const float field = ImGui::GetContentRegionAvail().x - text_width(fonts().body, extension) - px(10);
     ImGui::PushFont(fonts().body);
     ImGui::SetNextItemWidth(field);

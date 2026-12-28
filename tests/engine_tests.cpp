@@ -10716,6 +10716,25 @@ void test_performance() {
   check(p60.peak_kbps >= 6000 && p60.peak_kbps <= 20000, "a 1080p60 bit rate that keeps the ring near 100 MB a minute");
   check(plan().peak_kbps == p60.peak_kbps, "the rate is planned for the plan's own picture");
 
+  {
+    // What the person chose is never raised: the mode is there to cost less.
+    bx::Config small;
+    small.output_width = 1280;
+    small.output_height = 720;
+    small.capture_fps = 30;
+    const bx::PerformancePlan kept = bx::performance_plan_for(small, 2560, 1440);
+    check(kept.width == 1280 && kept.height == 720 && kept.fps == 30 && kept.peak_kbps < p60.peak_kbps, "720p30 stays 720p30, with a rate for it");
+    const bx::PerformancePlan wide = bx::performance_plan_for(small, 3440, 1440);
+    check(wide.width == 1720 && wide.height == 720, "the kept size has the screen's shape too");
+    bx::Config large;
+    large.output_width = 2560;
+    large.output_height = 1440;
+    large.capture_fps = 120;
+    const bx::PerformancePlan capped = bx::performance_plan_for(large, 2560, 1440);
+    check(capped.width == 1920 && capped.height == 1080 && capped.fps == 60, "a larger picture and a higher rate come down to 1080p60");
+    check(bx::performance_plan_for(bx::Config{}, 1280, 720).width == 1280, "Native on a small screen is the screen");
+  }
+
   // The layer over the user's settings.
   bx::Config user;
   user.capture_fps = 120;

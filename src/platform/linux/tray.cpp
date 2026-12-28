@@ -128,6 +128,7 @@ class BusTray final : public TrayIcon {
     tooltip_ = text;
     say(kItemPath, kItem, "NewToolTip", nullptr);
   }
+  bool missing() const override { return missing_; }
   void activity(int level) override {
     if (level == level_) return;
     level_ = level;
@@ -145,7 +146,8 @@ class BusTray final : public TrayIcon {
     g_dbus_connection_emit_signal(bus_, nullptr, path, interface, signal, arguments, nullptr);
   }
 
-  static void on_watcher(GDBusConnection* bus, const gchar*, const gchar* owner, gpointer) {
+  static void on_watcher(GDBusConnection* bus, const gchar*, const gchar* owner, gpointer self) {
+    static_cast<BusTray*>(self)->missing_ = false;
     g_dbus_connection_call(bus, owner, "/StatusNotifierWatcher", kWatcher, "RegisterStatusNotifierItem", g_variant_new("(s)", kItemPath),
                            nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
                            [](GObject* source, GAsyncResult* result, gpointer) {
@@ -161,7 +163,8 @@ class BusTray final : public TrayIcon {
                            },
                            nullptr);
   }
-  static void on_no_watcher(GDBusConnection*, const gchar*, gpointer) {
+  static void on_no_watcher(GDBusConnection*, const gchar*, gpointer self) {
+    static_cast<BusTray*>(self)->missing_ = true;
     BX_LOG_NOTE("this desktop shows no tray icons now (GNOME needs its AppIndicator extension for them)");
   }
 
@@ -322,6 +325,7 @@ class BusTray final : public TrayIcon {
   GDBusNodeInfo* about_ = nullptr;
   guint item_ = 0, menu_ = 0, watch_ = 0;
   guint32 revision_ = 1;
+  bool missing_ = false;
   int level_ = 0;
   TrayMenuState state_;
 };

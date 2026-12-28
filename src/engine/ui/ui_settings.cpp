@@ -2427,11 +2427,11 @@ void encoder_section(ViewEnv& env) {
   ImGui::Dummy(ImVec2(0, px(6)));
   begin_section("##picture", "Picture");
   if (locked_by_performance) ImGui::BeginDisabled();
-  begin_row("Resolution", lock_hint("Native keeps every pixel; lower sizes make smaller clips. The width follows your screen. Performance mode runs 1080p."));
+  begin_row("Resolution", lock_hint("Native keeps every pixel; lower sizes make smaller clips. The width follows your screen. Performance mode records at most 1080p."));
   {
     // Performance mode owns the picture: the row shows what it runs, not the stored choice it is not using.
     const int out_height =
-        locked_by_performance ? 1080 : config["output_width"].as_int() > 0 ? static_cast<int>(config["output_height"].as_int()) : 0;
+        locked_by_performance ? (status["performance"]["height"].as_int(1080) == 720 ? 720 : 1080) : config["output_width"].as_int() > 0 ? static_cast<int>(config["output_height"].as_int()) : 0;
     const int heights[4] = {0, 1440, 1080, 720};
     int selected = 0;
     for (int i = 0; i < 4; ++i) {
@@ -2448,11 +2448,11 @@ void encoder_section(ViewEnv& env) {
     }
   }
   end_row();
-  begin_row("Frame rate", lock_hint("Higher is smoother and costs more of the encoder. Performance mode runs 60 fps."));
+  begin_row("Frame rate", lock_hint("Higher is smoother and costs more of the encoder. Performance mode runs at most 60 fps."));
   {
     // 30, 60 and 120: the rates a clip is made at. A rate set some other way (an older config, a profile) shows as a fourth choice.
-    // Performance mode runs 60 fps; the chips say so while they are locked.
-    const int shown_fps = locked_by_performance ? 60 : fps;
+    // While they are locked the chips show the rate Performance mode runs.
+    const int shown_fps = locked_by_performance ? static_cast<int>(status["performance"]["fps"].as_int(60)) : fps;
     std::vector<int> rates = {30, 60, 120};
     if (std::find(rates.begin(), rates.end(), shown_fps) == rates.end()) rates.push_back(shown_fps);
     std::vector<std::string> names;
@@ -2817,8 +2817,8 @@ void encoder_section(ViewEnv& env) {
   const float when_left = when_full - strip_w - px(24) - px(18);
   const float when_left_bottom =
       words("When to use", performance_mixes_down(config["mixer_enabled"].as_bool(), config["audio_capture_mode"].as_string("desktop"))
-                               ? "Records 1080p at 60 fps with the lightest encoder settings and one mixed audio track."
-                               : "Records 1080p at 60 fps with the lightest encoder settings. Your audio tracks stay as you set them.", when_left, state);
+                               ? "Records at most 1080p at 60 fps with the lightest encoder settings and one mixed audio track."
+                               : "Records at most 1080p at 60 fps with the lightest encoder settings. Your audio tracks stay as you set them.", when_left, state);
   // Centred on the words beside it, so a shorter strip does not hang from the row's top.
   const float strip_y = when_top + std::max(0.0f, (when_left_bottom - when_top - strip_h) * 0.5f);
   ImGui::SetCursorScreenPos(ImVec2(when_x + when_full - strip_w, strip_y));

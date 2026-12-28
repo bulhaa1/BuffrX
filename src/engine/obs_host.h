@@ -574,7 +574,7 @@ public:
   std::string capture_mode_now() const { return follow_display_ && config_.capture_mode == "game" ? std::string("display") : config_.capture_mode; }
   // What the mode records on this machine's capture target, at the user's own size and rate (what it would, when it is
   // off): for the page's one-line summary.
-  bx::PerformancePlan performance_plan_now() const { return bx::performance_plan(screen_width_, screen_height_); }
+  bx::PerformancePlan performance_plan_now() const { return bx::performance_plan_for(config_, screen_width_, screen_height_); }
   // A manual recording runs or is about to: a game-caused change of the mode waits for it to end. Timeline's own segment is
   // not one (manual_recording_flag): with Timeline writing, a game on the list never switched the mode on.
   bool recording_busy() const { return manual_recording_active() || recording_pending_; }

@@ -453,7 +453,8 @@ add_executable(buffrx-launcher src/launcher/main.cpp src/launcher/launcher.rc)
 set_target_properties(buffrx-launcher PROPERTIES WIN32_EXECUTABLE TRUE)
 target_include_directories(buffrx-launcher PRIVATE src-tauri/icons)
 # The icon is a binary the resource compiler reads through the .rc; without this a new icon.ico never reached the exes.
-set_source_files_properties(src/engine/engine.rc src/launcher/launcher.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src-tauri/icons/icon.ico;${CMAKE_SOURCE_DIR}/src/launcher/launcher.manifest")
+set_source_files_properties(src/engine/engine.rc src/launcher/launcher.rc PROPERTIES OBJECT_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src-tauri/icons/icon.ico;${CMAKE_SOURCE_DIR}/src/launcher/launcher.manifest;${CMAKE_SOURCE_DIR}/src/version.h;${CMAKE_SOURCE_DIR}/CMakeLists.txt")
 target_link_libraries(buffrx-launcher PRIVATE user32 shell32)
 # It runs from the package root, where libc++.dll and libunwind.dll are not (they sit in bin\64bit beside
 # the engine), so its C++ runtime is linked in. Only here: it links no libobs (the -static trap in

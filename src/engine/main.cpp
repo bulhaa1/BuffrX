@@ -1640,6 +1640,8 @@ int main(int argc, char** argv) {
       }))
     BX_LOG_WARN("display power notifications are unavailable: a monitor power-off will not recheck the capture");
   window.add_tray_icon("BuffrX - buffering");
+  const auto tray_added = bx::uptime_ms();
+  bool tray_checked = false;
   // A click on a notification brings BuffrX forward.
   if (!toast.create([&] { show_ui("main"); }, runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts")) {
     BX_LOG_WARN("notification window could not be created");
@@ -2496,6 +2498,16 @@ int main(int argc, char** argv) {
       }
     }
     beat_status(now);
+    // Said once: without an icon a running BuffrX looks like one that did not start. The desktop gets a while to put its tray up.
+    if (!tray_checked && bx::uptime_ms() - tray_added > 20000) {
+      tray_checked = true;
+      const std::string told = data_root + fs::kSep + "no-tray.txt";
+      if (window.tray_missing() && !fs::exists(told)) {
+        const std::string key = ui_settings().hotkey_toggle_ui;
+        notify(ToastKind::info, "BuffrX is running", "This desktop shows no tray icons. Open BuffrX again" + (key.empty() ? std::string() : " or press " + key) + " to see it.");
+        write_file_atomic(told, "This desktop shows no tray icons.");
+      }
+    }
     if (profile_seconds > 0 && now - profile_started >= static_cast<uint32_t>(profile_seconds) * 1000) {
       const std::string csv = data_root + fs::kSep + "logs" + fs::kSep + "profile.csv";
       std::string profile_error;

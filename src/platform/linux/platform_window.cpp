@@ -294,6 +294,7 @@ void PlatformWindow::add_tray_icon(const std::string& tooltip) { g_tray = open_t
 void PlatformWindow::update_tray_tooltip(const std::string& tooltip) {
   if (g_tray) g_tray->tooltip(tooltip);
 }
+bool PlatformWindow::tray_missing() const { return g_tray && g_tray->missing(); }
 void PlatformWindow::remove_tray_icon() { g_tray.reset(); }
 void PlatformWindow::show_tray_menu() {}  // the desktop opens it
 void PlatformWindow::notify(const std::string&, const std::string&, bool) {}

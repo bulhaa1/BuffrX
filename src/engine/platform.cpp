@@ -500,6 +500,8 @@ void PlatformWindow::set_tray_activity(int level) {
   tray_dot_icon_ = dotted;
 }
 
+bool PlatformWindow::tray_missing() const { return false; }
+
 void PlatformWindow::remove_tray_icon() {
   if (!tray_added_) return;
   NOTIFYICONDATAW data{};

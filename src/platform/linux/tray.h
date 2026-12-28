@@ -17,6 +17,7 @@ class TrayIcon {
   virtual void tooltip(const std::string& text) = 0;
   virtual void activity(int level) = 0;  // tray_menu.h: tray_dot_color
   virtual void state(const TrayMenuState& state) = 0;
+  virtual bool missing() const = 0;  // this desktop has no place for tray icons now
 };
 
 // Null when this session has no bus. The icon appears whenever a tray does, also one that starts later.

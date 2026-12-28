@@ -32,6 +32,10 @@ struct PerformancePlan {
 // The plan for a clip on a screen of this size; 1920x1080 when the size is not known.
 PerformancePlan performance_plan(int screen_width = 0, int screen_height = 0);
 
+// The same plan over a person's own settings: a smaller picture or a lower rate they chose is kept, so the mode never gives the
+// encoder more to do than it had.
+PerformancePlan performance_plan_for(const Config& user, int screen_width, int screen_height);
+
 // Whether the mode records one mixed track. The mixer and the automatic app lanes keep the tracks the person set up; only the
 // older desktop and app-list modes are mixed down. The interface asks this too, so it never says otherwise.
 inline bool performance_mixes_down(bool mixer_enabled, const std::string& audio_capture_mode) {

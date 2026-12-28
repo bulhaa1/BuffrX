@@ -71,6 +71,7 @@ public:
 
   void add_tray_icon(const std::string& tooltip);
   void update_tray_tooltip(const std::string& tooltip);
+  bool tray_missing() const;  // the desktop shows no tray icons (stock GNOME); false on Windows
   void remove_tray_icon();
   void show_tray_menu();
 
