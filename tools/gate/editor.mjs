@@ -80,6 +80,8 @@ const right = async (times) => {
   for (let i = 0; i < times; i++) await key('ArrowRight', 'ArrowRight', 39)
 }
 
+// Somebody who clicks another window while this runs must not take the keys away from the page.
+await send('Emulation.setFocusEmulationEnabled', { enabled: true })
 if (!(await until(`[...document.querySelectorAll('video')].some(v=>v.readyState>=2)`, 25000, 'the clip loads'))) process.exit(1)
 await sleep(1200)
 await blur()
@@ -95,6 +97,7 @@ await right(3)
 await key('c', 'KeyC', 67)
 await sleep(300)
 ok((await blocks()).length === 2, 'split makes two blocks', await layout())
+if (bad) console.log('page:', await page(`JSON.stringify({timer:document.querySelector('[role=timer]')?.getAttribute('aria-label'),focus:document.activeElement?.outerHTML.slice(0,120),has:document.hasFocus(),hidden:document.hidden,inert:document.querySelectorAll('[inert]').length,video:[...document.querySelectorAll('video')].map(v=>[v.currentTime,v.paused,v.seeking,v.readyState])})`))
 await right(2)
 await key('c', 'KeyC', 67)
 await sleep(300)
