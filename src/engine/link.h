@@ -34,17 +34,20 @@
 namespace bx {
 
 // A receive's own rules, pure so they can be checked without a network (link_receive_self_check).
-constexpr int kReceiveTries = 5;                 // fetches per receive once the sharer answered (resume makes them cheap)
+// Tries in a row that bring nothing new. A try that brought bytes is not a failure: the count starts again, so a
+// line that keeps breaking still delivers the clip, a piece at a time.
+constexpr int kReceiveTries = 8;                 // once the sharer answered: about two minutes of trying
 constexpr int kConnectTries = 3;                 // fetches per receive that never reached the sharer (it is off or asleep)
-// How many fetches a receive gets: more once it has reached the sharer, because a retry then resumes.
 int receive_tries(bool reached_sharer);
+// The tries used after one more failure with `bytes` here. `kept` is what the last failure left, and moves up.
+int receive_tries_after(int tries, int64_t bytes, int64_t& kept);
 constexpr uint64_t kConnectLimitMs = 180000;      // a receive that never gets as far as the file; a 4 GB
                                                   // clip is hashed on the sharer before the header is sent
 constexpr uint64_t kStallLimitMs = 60000;        // a receive that stops arriving part-way
 // A failure another attempt can fix. Everything the user or the sender decided (declined, expired,
 // refused, too large, no space, not a clip) is final, and so is a disk error: trying again cannot help.
 bool receive_retryable(const std::string& reason);
-// How long to wait before the attempt after `attempt`: 1 s, 3 s, 8 s, 15 s, 30 s.
+// How long to wait before the attempt after `attempt`: 1 s, 3 s, 8 s, 15 s, then 30 s.
 uint64_t receive_backoff_ms(int attempt);
 // The watchdog's verdict on a receive under way: "" while it still has time, else the reason to fail
 // with. `last_progress` is when bytes last arrived, or when the attempt started while connecting.
@@ -133,6 +136,9 @@ private:
   struct Receive {
     std::string id, state, name, error, path, part;
     int64_t size = 0, bytes = 0;
+    int64_t kept = 0;             // what the part file held at the last failure
+    uint64_t rate_at = 0;         // the speed is measured over a second or more, from here
+    int64_t rate_from = 0, rate = 0;  // bytes, and bytes per second
     std::string clips_dir;
   std::string screenshots_dir;
     std::string via;
@@ -171,7 +177,8 @@ private:
   // Sends one fetch for this receive (its first, or a retry) and starts its watchdog clock.
   void send_fetch_locked(Receive& receive);
   // A receive has stopped: another attempt if the reason is transient and the link is still valid,
-  // else "failed" with that reason. Never leaves the partial file behind.
+  // else "failed" with that reason. What arrived stays while the link could still bring the rest: opening the
+  // link again goes on from there. Dismissing the entry, the link's expiry or the next start removes it.
   void receive_failed_locked(Receive& receive, const std::string& reason);
   void trim_finished_locked();
   void load();

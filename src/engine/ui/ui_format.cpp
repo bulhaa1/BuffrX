@@ -210,7 +210,7 @@ std::string link_failure(const std::string& reason) {
   if (reason == "full") return "Too many people are watching this clip right now. Try again in a minute.";
   if (reason == "refused" || reason == "bad_link") return "This link doesn't work any more - it may have been stopped. Ask for a new one.";
   if (reason == "busy") return "Your friend's PC is busy. Try again in a minute.";
-  if (reason == "stalled" || reason == "protocol") return "The clip stopped arriving part-way. Try the link again.";
+  if (reason == "stalled" || reason == "protocol") return "The connection to your friend's PC was lost.";
   if (reason == "too_large") return "That clip is larger than BuffrX accepts (4 GB).";
   if (reason == "not_a_clip") return "What arrived is not a clip BuffrX can play, so it was not kept.";
   if (reason == "gone") return "That clip is no longer on your friend's PC. Ask them for a new link.";
@@ -221,6 +221,13 @@ std::string link_failure(const std::string& reason) {
   // A reason with no space in it is a code, not a sentence: it never reaches the person as one.
   if (reason.find_first_of(" ") == std::string::npos) return "The clip did not arrive. Try the link again.";
   return reason;  // already a sentence
+}
+
+std::string link_speed(double bytes_per_second, double left) {
+  if (bytes_per_second < 1) return std::string();
+  const int64_t seconds = static_cast<int64_t>(left / bytes_per_second) + 1;
+  return " \xC2\xB7 " + format_bytes(bytes_per_second) + "/s \xC2\xB7 " +
+         (seconds < 60 ? std::to_string(seconds) + " s left" : std::to_string((seconds + 59) / 60) + " min left");
 }
 
 std::string link_expiry(int64_t seconds_left) {
@@ -239,7 +246,7 @@ std::string link_advice(bool watching, const std::string& via, int upload_kbps) 
   if (upload_kbps > 0) {
     parts.push_back("capped at " + std::to_string((upload_kbps + 500) / 1000) + " Mbit/s - raise it in Settings");
   }
-  if (via == "relay") parts.push_back(watching ? "through a relay - slower" : "last send went through a relay");
+  if (via == "relay") parts.push_back(watching ? "slow route: your networks block a direct connection" : "last send took the slow route");
   else if (watching) parts.push_back("direct");
   else if (parts.empty()) parts.push_back("nobody has opened it yet");
   std::string out;
@@ -376,7 +383,7 @@ std::string chord_preview(bool ctrl, bool alt, bool shift, bool win) {
   if (ctrl) add("Ctrl");
   if (alt) add("Alt");
   if (shift) add("Shift");
-  if (win) add("Win");
+  if (win) add(per_system("Win", "Super"));
   return text;
 }
 

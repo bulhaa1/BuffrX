@@ -61,8 +61,10 @@ std::string share_quality(bool copy, double kept);
 // which passes through), and "expires in 52 min" / "expires in 3 h" / "expired".
 std::string link_failure(const std::string& reason);
 std::string link_expiry(int64_t seconds_left);
+// " · 3.4 MB/s · 12 s left", or nothing while the speed is not known yet.
+std::string link_speed(double bytes_per_second, double left);
 // The line under a live link: what the send is doing and the one thing that would make it faster.
-// "nobody has opened it yet", "direct", "through a relay - slower", and a cap the person set is named
+// "nobody has opened it yet", "direct", the slow route, and a cap the person set is named
 // with where to change it. Empty parts are dropped rather than shown as a blank.
 std::string link_advice(bool watching, const std::string& via, int upload_kbps);
 

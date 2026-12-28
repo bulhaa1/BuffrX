@@ -4440,8 +4440,21 @@ void test_links() {
         "retries wait 1, 3, 8, 15 and 30 seconds");
   check(bx::receive_retryable("gone") == false, "a clip deleted on the sharer's PC is not retried");
   check(!bx::receive_retryable("corrupt"), "a file that does not match the sender's hash is not retried");
-  check(bx::receive_tries(false) == 3 && bx::receive_tries(true) == 5,
-        "a sharer that never answered gets 3 tries; one that did gets 5, because a retry resumes");
+  check(bx::receive_tries(false) == 3 && bx::receive_tries(true) == 8,
+        "a sharer that never answered gets 3 tries; one that did gets 8, because a retry resumes");
+  check(bx::receive_retryable("full"), "a slot frees when another download ends, so a full link is asked again");
+  {
+    // The 0.7.0 failure: a line that broke every 5 MB used up five tries, then threw the clip away.
+    int tries = 0;
+    int64_t kept = 0;
+    for (int64_t bytes = 5; bytes <= 500; bytes += 5) tries = bx::receive_tries_after(tries, bytes, kept);
+    check(tries == 1 && kept == 500, "a line that breaks again and again but brings bytes never runs out of tries");
+    for (int i = 0; i < 7; ++i) tries = bx::receive_tries_after(tries, 500, kept);
+    check(tries == bx::receive_tries(true), "eight tries in a row without a byte are the end");
+  }
+  check(bx::ui::link_speed(0, 100).empty() && bx::ui::link_speed(1048576, 10 * 1048576).find("11 s left") != std::string::npos &&
+            bx::ui::link_speed(1048576, 90 * 1048576).find("2 min left") != std::string::npos,
+        "the receive sheet says how fast and how long");
 
   // The sharer's PC decides when a link has expired; this PC's clock only turns away what is long gone.
   check(!bx::link_expired_here(1000, 1000 + 60), "a link a minute past its end is still tried (clocks differ)");
@@ -15402,8 +15415,8 @@ void test_ui_format() {
   // The one line a person can act on while a link is live.
   check(link_advice(false, "", 0) == "nobody has opened it yet", "an untouched link says nobody has opened it");
   check(link_advice(true, "direct", 0) == "direct", "a direct send says direct and nothing else");
-  check(link_advice(true, "relay", 0) == "through a relay - slower", "a relayed send says why it is slow");
-  check(link_advice(false, "relay", 0) == "last send went through a relay", "a past relay is not called current");
+  check(link_advice(true, "relay", 0) .find("slow route: ") == 0, "a relayed send says why it is slow");
+  check(link_advice(false, "relay", 0) == "last send took the slow route", "a past relay is not called current");
   check(link_advice(true, "direct", 20000).find("capped at 20 Mbit/s") != std::string::npos &&
             link_advice(true, "direct", 20000).find("Settings") != std::string::npos &&
             link_advice(true, "direct", 20000).find("direct") != std::string::npos,

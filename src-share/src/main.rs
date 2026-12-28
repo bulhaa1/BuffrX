@@ -25,7 +25,7 @@
 //!   {"ev":"error","msg":..}  {"ev":"log","msg":..}
 //!   {"ev":"viewer","share":..,"state":"start|done|failed","bytes":N}  {"ev":"expired","share":..}
 //!   {"ev":"meta","id":..,"name":..,"size":N,"expires":unix,"tag":..,"offset":N}
-//!   {"ev":"progress","id":..,"bytes":N,"size":N}
+//!   {"ev":"progress","id":..,"bytes":N,"size":N,"via":"direct|relay"}
 //!   {"ev":"done","id":..,"bytes":N,"path":"direct|relay"}  {"ev":"failed","id":..,"reason":code}
 //!
 //! A failed fetch leaves its partial file where it is: the engine deletes it, or hands it back with the
@@ -39,7 +39,6 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    future::IntoFuture,
     io::Write,
     path::PathBuf,
     sync::{
@@ -50,7 +49,7 @@ use std::{
 };
 
 use iroh::{
-    endpoint::{presets, ConnectionError, QuicTransportConfig, ReadError, VarInt},
+    endpoint::{presets, ConnectOptions, ConnectionError, QuicTransportConfig, ReadError, ReadExactError, VarInt},
     Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
 };
 use serde_json::{json, Value};
@@ -61,7 +60,10 @@ use tokio::{
     time::timeout,
 };
 
-const ALPN: &[u8] = b"buffrx/share/2";
+/// The file as a row of short streams (`SEGMENT`), one after the other in the file's own order.
+const ALPN: &[u8] = b"buffrx/share/3";
+/// 0.7.0 and older: the whole file on the request's own stream. Still spoken, both ways.
+const ALPN_ONE_STREAM: &[u8] = b"buffrx/share/2";
 const MAGIC: &[u8; 4] = b"BXS2";
 const CHUNK: usize = 64 * 1024;
 /// Connections being served at once, across every link.
@@ -73,6 +75,18 @@ const BAN: Duration = Duration::from_secs(15 * 60);
 /// Wrong guesses from all peers together in a minute before every new request is turned away.
 const GLOBAL_STRIKES_PER_MINUTE: u32 = 120;
 const MAX_HEADER: usize = 60000;
+/// The QUIC library ends a connection when one stream holds more than 1,024 separate pieces ("too many gaps
+/// in stream buffer"), and every lost packet makes a gap. 0.7.0 let one stream run 8 MB ahead, so one burst
+/// of loss on a line slower than the sender ended the share after a few seconds, on every try. No stream may
+/// have more under way than 1,024 gaps can describe: a packet carries at least 1,160 bytes.
+const SEGMENT: u64 = 1024 * 1024;
+/// How far one stream may run ahead at the receiver: 1,808 packets, so at most 904 pieces. Only a 0.7.0
+/// sender fills it, since its whole file is one stream.
+const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+/// What may be under way to a 0.7.0 receiver, whose own window is the 8 MB that breaks: 904 packets.
+const ONE_STREAM_SEND_WINDOW: u64 = 1024 * 1024;
+/// What may be under way over all streams: 250 Mbit/s across a 500 ms line. A closer line uses less.
+const SEND_WINDOW: u64 = 16 * 1024 * 1024;
 /// A peer's guard row is remembered for this long after its last request, and for as long as its ban
 /// runs, whichever is longer. Nothing else is worth remembering about a peer.
 const GUARD_QUIET: Duration = Duration::from_secs(60);
@@ -89,6 +103,10 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// so the FULL answer arrives before the wait is read as a stalled wire.
 const SLOT_WAIT: Duration = Duration::from_secs(15);
 const SLOT_POLL: Duration = Duration::from_millis(200);
+/// How long a download waits for its next byte before it dials again.
+const READ_WAIT: Duration = Duration::from_secs(30);
+/// How long a sender gives the direct way to open before it starts over a relay.
+const DIRECT_WAIT: Duration = Duration::from_secs(6);
 
 /// How long a serve waits at each of its two waiting points: how long a slot is held while the
 /// receiver's user decides (`idle_hold`), and how long a download that gave its slot back waits for a
@@ -260,6 +278,9 @@ struct Share {
     max_total: usize,
     active: usize,
     total: usize,
+    /// What each peer has been sent. A peer that comes back for the rest of a file it began does not spend
+    /// another of the link's downloads, until it has had the file twice over.
+    sent: HashMap<EndpointId, u64>,
     /// Notified when the link stops serving (unserve, expiry, quit): a transfer already running ends
     /// with it instead of carrying the rest of the file.
     cancel: Arc<Notify>,
@@ -290,16 +311,19 @@ enum Grant {
 /// for one that gave it back while its user was deciding. The cap and the budget are read and taken
 /// under the share's own lock, so a waiter cannot take a slot another download has taken meanwhile:
 /// that is what keeps `max_active` a promise and not a hint.
-fn grant_download(share: &mut Share, held: bool) -> Grant {
-    // A resume spends the budget too: counting only fresh starts let a peer resume from byte 1 for ever.
-    // Conservative, and the cap is enforced whatever the offset.
-    if share.total >= share.max_total {
+fn grant_download(share: &mut Share, held: bool, peer: EndpointId, offset: u64) -> Grant {
+    // Counting only fresh starts would let a peer resume from byte 1 for ever, so what it was sent counts too.
+    let resumes = offset > 0 && share.sent.get(&peer).is_some_and(|sent| *sent < 2 * share.size);
+    if !resumes && share.total >= share.max_total {
         return Grant::Spent;
     }
     if !held && share.active >= share.max_active {
         return Grant::Full;
     }
-    share.total += 1;
+    if !resumes {
+        share.total += 1;
+    }
+    share.sent.entry(peer).or_insert(0);
     if !held {
         share.active += 1;
     }
@@ -370,6 +394,14 @@ impl Guards {
         guard.last = now;
         guard.attempts += 1;
         guard.attempts <= ATTEMPTS_PER_MINUTE
+    }
+
+    /// The request named a real link with its real token, so it was no guess: a download that keeps coming back
+    /// after a broken line must not run out of tries.
+    fn forgive(&mut self, peer: EndpointId) {
+        if let Some(guard) = self.rows.get_mut(&peer) {
+            guard.attempts = guard.attempts.saturating_sub(1);
+        }
     }
 
     /// A wrong guess. Enough of them and the peer is banned.
@@ -472,13 +504,69 @@ impl Drop for Slot {
     }
 }
 
+/// The transport's own default is sized for a 100 Mbit line at 100 ms, which is a hard 40 Mbit ceiling over an
+/// intercontinental 250 ms. A faster or closer link buffers no more than what actually arrives, so the room
+/// costs nothing until it is used.
+///
+/// BBR, not the default CUBIC, because CUBIC halves its speed at every loss it sees and fills every queue on
+/// the way. Measured 2026-12-28 on an emulated line of 50 Mbit/s, 80 ms and 0.5% loss: 60 MB in 14 s, where
+/// CUBIC had not finished after 40 s; and the line's delay stayed at 81 ms, which is what a game being played
+/// beside a share feels.
+fn transport(send_window: u64) -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+        .receive_window(VarInt::from_u32(2 * SEND_WINDOW as u32))
+        .send_window(send_window)
+        .build()
+}
+
+/// Windows wakes a timer every 15.6 ms unless a process asks for better, and QUIC paces what it sends in
+/// slices of about 2 ms: a share left at a fraction of the line's speed. Held only while bytes move.
+struct FineTimer;
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
+
+impl FineTimer {
+    fn hold() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        FineTimer
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- serving
 
-async fn serve(state: Arc<State>, incoming: iroh::endpoint::Incoming) -> Result<(), String> {
-    let connection = timeout(Duration::from_secs(15), incoming.into_future())
-        .await
-        .map_err(|_| "handshake timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+/// Takes a connection with the send window its receiver can stand. `None`: nobody came through, which is not
+/// a transfer and not worth a line in the log (late handshake packets of a finished download end up here too).
+async fn accept(endpoint: &Endpoint, incoming: iroh::endpoint::Incoming) -> Option<iroh::endpoint::Connection> {
+    let segments = incoming.decrypt().and_then(|hello| hello.alpns()).is_some_and(|alpns| alpns.flatten().any(|alpn| alpn == ALPN));
+    let window = if segments { SEND_WINDOW } else { ONE_STREAM_SEND_WINDOW };
+    let config = endpoint
+        .create_server_config_builder(vec![ALPN.to_vec(), ALPN_ONE_STREAM.to_vec()])
+        .set_transport_config(transport(window))
+        .build();
+    let accepting = incoming.accept_with(Arc::new(config)).ok()?;
+    timeout(Duration::from_secs(15), accepting).await.ok()?.ok()
+}
+
+async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Result<(), String> {
     let peer = connection.remote_id();
     if !state.allow(peer) {
         connection.close(SLOW_DOWN.into(), b"slow down");
@@ -512,7 +600,7 @@ async fn serve(state: Arc<State>, incoming: iroh::endpoint::Incoming) -> Result<
             Some(share) if bool::from(share.token.ct_eq(&token)) => {
                 if now_unix() >= share.expires {
                     (EXPIRED, None)
-                } else if share.active >= share.max_active || share.total >= share.max_total {
+                } else if share.active >= share.max_active || (share.total >= share.max_total && !share.sent.contains_key(&peer)) {
                     (FULL, None)
                 } else if file_stamp(&share.path) != share.stamp {
                     // Deleted or rewritten since the link was made: what was promised is not there.
@@ -534,6 +622,8 @@ async fn serve(state: Arc<State>, incoming: iroh::endpoint::Incoming) -> Result<
     };
     if status == REFUSED {
         state.strike(peer);
+    } else {
+        state.guards.lock().unwrap().forgive(peer);
     }
     let Some((path, name, size, hash, expires, poster, cancel, stopped)) = granted else {
         send.write_all(&[status]).await.map_err(|e| e.to_string())?;
@@ -616,7 +706,7 @@ async fn serve(state: Arc<State>, incoming: iroh::endpoint::Incoming) -> Result<
         let (grant, gone) = {
             let mut shares = state.shares.lock().unwrap();
             match shares.get_mut(&share_id) {
-                Some(share) => (grant_download(share, slot.is_some()), false),
+                Some(share) => (grant_download(share, slot.is_some(), peer, offset), false),
                 // The link is gone: it was notified when it stopped, and the copy below ends on that.
                 None => (Grant::Start, true),
             }
@@ -647,7 +737,7 @@ async fn serve(state: Arc<State>, incoming: iroh::endpoint::Incoming) -> Result<
             }
             Grant::Spent => {
                 // Every download this link allows has been given out.
-                let _ = send.finish();
+                connection.close(REFUSED.into(), b"spent");
                 return Ok(());
             }
         }
@@ -658,22 +748,42 @@ async fn serve(state: Arc<State>, incoming: iroh::endpoint::Incoming) -> Result<
         return Ok(());
     }
     let _slot = slot;
+    let segments = connection.alpn() == ALPN;
     let share_hex = hex::encode(share_id);
     let mut file = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
     file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| e.to_string())?;
+    // The two PCs meet over a relay and then open a direct way. The free relays carry about 0.1 MB/s, so a clip
+    // that starts there only gets in the way of the messages that open the direct one.
+    let waited = Instant::now();
+    while via(&connection) == "relay" && waited.elapsed() < DIRECT_WAIT && !stopped.load(Ordering::SeqCst) && connection.close_reason().is_none() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     // The route, so the sharer's own sheet can say a relay is why it is slow.
-    let via = if connection.paths().iter().any(|p| p.is_relay() && p.is_selected()) { "relay" } else { "direct" };
+    let via = via(&connection);
     // Say a viewer started only once the file is really open: an open error must not leave a count.
     emit(json!({"ev": "viewer", "share": share_hex, "state": "start", "bytes": offset, "via": via}));
     let mut buffer = vec![0u8; CHUNK];
     let mut sent: u64 = offset;
+    let begun = Instant::now();
+    let _timer = FineTimer::hold();
     let outcome: Result<(), String> = async {
+        let mut segment_end = offset;
         while sent < size {
             if stopped.load(Ordering::SeqCst) {
                 return Err("cancelled".to_string());
             }
             let step = async {
-                let want = CHUNK.min((size - sent) as usize);
+                if !segments {
+                    segment_end = size;
+                } else if sent == segment_end {
+                    let next = timeout(Duration::from_secs(60), connection.open_uni())
+                        .await
+                        .map_err(|_| "the receiver stopped reading".to_string())?
+                        .map_err(|e| format!("{e:?}"))?;
+                    let _ = std::mem::replace(&mut send, next).finish();
+                    segment_end = size.min(sent + SEGMENT);
+                }
+                let want = CHUNK.min((segment_end - sent) as usize);
                 let read = file.read(&mut buffer[..want]).await.map_err(|e| e.to_string())?;
                 if read == 0 {
                     return Err("the file got shorter".to_string());
@@ -682,7 +792,7 @@ async fn serve(state: Arc<State>, incoming: iroh::endpoint::Incoming) -> Result<
                 timeout(Duration::from_secs(60), send.write_all(&buffer[..read]))
                     .await
                     .map_err(|_| "the receiver stopped reading".to_string())?
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:?}"))?;
                 Ok(read as u64)
             };
             let written: u64 = tokio::select! {
@@ -699,6 +809,10 @@ async fn serve(state: Arc<State>, incoming: iroh::endpoint::Incoming) -> Result<
     }
     .await;
     let state_name = if outcome.is_ok() { "done" } else { "failed" };
+    if let Some(count) = state.shares.lock().unwrap().get_mut(&share_id).and_then(|share| share.sent.get_mut(&peer)) {
+        *count += sent - offset;
+    }
+    log(format!("sent {}", trip(&connection, sent - offset, begun)));
     emit(json!({"ev": "viewer", "share": share_hex, "state": state_name, "bytes": sent, "via": via}));
     outcome
 }
@@ -727,14 +841,47 @@ fn reason_for(status: u8) -> &'static str {
     }
 }
 
-/// Whether the sharer closed the connection because every download slot it has is busy. That answer
-/// can only come after the header (the slots are re-checked when the receiver says yes), so it rides on
-/// the close code rather than on a status byte: "full" tells the engine to say "try again in a minute".
-fn closed_full(error: &ReadError) -> bool {
-    matches!(
-        error,
-        ReadError::ConnectionLost(ConnectionError::ApplicationClosed(close)) if close.error_code == VarInt::from(FULL)
-    )
+/// Why the wire ended, as a reason the engine knows. The sharer's own answers ride on the close code: every
+/// slot busy ("full") can only be said after the header, when the slots are looked at again, and "busy" is said
+/// before the request is read. Anything else is a line that broke, which the next try resumes; its true cause
+/// goes to the log, because "stalled" alone hid what was wrong for a whole release.
+fn lost(error: ReadError) -> String {
+    if let ReadError::ConnectionLost(ConnectionError::ApplicationClosed(close)) = &error {
+        for code in [FULL, SLOW_DOWN, REFUSED] {
+            if close.error_code == VarInt::from(code) {
+                return reason_for(code).to_string();
+            }
+        }
+    }
+    log(format!("the line broke: {error:?}"));
+    "stalled".to_string()
+}
+
+/// The way the bytes take now: it can change while they move.
+fn via(connection: &iroh::endpoint::Connection) -> &'static str {
+    if connection.paths().iter().any(|p| p.is_relay() && p.is_selected()) {
+        "relay"
+    } else {
+        "direct"
+    }
+}
+
+/// How a transfer went, for the log: how much, how fast, over which way, and how much of it had to be sent again.
+fn trip(connection: &iroh::endpoint::Connection, bytes: u64, begun: Instant) -> String {
+    let seconds = begun.elapsed().as_secs_f64().max(0.001);
+    let mut text = format!("{:.1} MB in {seconds:.1} s ({:.0} Mbit/s)", bytes as f64 / 1048576.0, bytes as f64 * 8.0 / 1e6 / seconds);
+    for path in connection.paths().iter() {
+        let stats = path.stats();
+        text += &format!(
+            "; {}{} rtt {} ms, {} of {} packets lost",
+            if path.is_relay() { "relay" } else { "direct" },
+            if path.is_selected() { " (used)" } else { "" },
+            stats.rtt.as_millis(),
+            stats.lost_packets,
+            stats.sent_packets
+        );
+    }
+    text
 }
 
 async fn fetch(state: Arc<State>, endpoint: Endpoint, request: FetchRequest, answer: oneshot::Receiver<bool>, cancel: Arc<Notify>) {
@@ -756,10 +903,17 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
     if let Some(relay) = &request.relay {
         addr = addr.with_relay_url(relay.clone());
     }
-    let connection = timeout(Duration::from_secs(30), endpoint.connect(addr, ALPN))
-        .await
-        .map_err(|_| "unreachable".to_string())?
-        .map_err(|_| "unreachable".to_string())?;
+    let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_ONE_STREAM.to_vec()]);
+    let connection = timeout(Duration::from_secs(30), async {
+        endpoint.connect_with_opts(addr, ALPN, options).await.map_err(|e| e.to_string())?.await.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "no answer in 30 s".to_string())
+    .and_then(|connected| connected)
+    .map_err(|e| {
+        log(format!("the sharer could not be reached: {e}"));
+        "unreachable".to_string()
+    })?;
     let (mut send, mut recv) = connection.open_bi().await.map_err(|_| "unreachable".to_string())?;
     let mut message = Vec::with_capacity(36);
     message.extend_from_slice(MAGIC);
@@ -771,7 +925,11 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
     timeout(Duration::from_secs(180), recv.read_exact(&mut status))
         .await
         .map_err(|_| "unreachable".to_string())?
-        .map_err(|_| "refused".to_string())?;
+        .map_err(|e| match e {
+            // Turned away before a status byte: the close code says why.
+            ReadExactError::ReadError(e) => lost(e),
+            ReadExactError::FinishedEarly(_) => "refused".to_string(),
+        })?;
     if status[0] != OK {
         return Err(reason_for(status[0]).to_string());
     }
@@ -815,8 +973,8 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
     }
     // The route, said while the bytes are still on their way: a relay is a fraction of a direct path's
     // speed, so a slow transfer is explained by this line rather than guessed at.
-    let via = if connection.paths().iter().any(|p| p.is_relay() && p.is_selected()) { "relay" } else { "direct" };
-    emit(json!({"ev": "meta", "id": request.id, "name": name, "size": size, "expires": expires, "tag": tag, "offset": offset, "poster": poster, "via": via}));
+    let route = via(&connection);
+    emit(json!({"ev": "meta", "id": request.id, "name": name, "size": size, "expires": expires, "tag": tag, "offset": offset, "poster": poster, "via": route}));
     // Small clips start at once; a large one waits for the user's yes.
     let accept = if size <= request.auto_bytes {
         true
@@ -864,12 +1022,25 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
     let mut buffer = vec![0u8; CHUNK];
     let mut received: u64 = offset;
     let mut last_report = Instant::now();
+    let begun = Instant::now();
+    let segments = connection.alpn() == ALPN;
+    let mut segment_end = if segments { offset } else { size };
     while received < size {
-        let want = CHUNK.min((size - received) as usize);
-        let read = timeout(Duration::from_secs(30), recv.read(&mut buffer[..want]))
-            .await
-            .map_err(|_| "stalled".to_string())?
-            .map_err(|e| if closed_full(&e) { "full".to_string() } else { "stalled".to_string() })?;
+        let read = timeout(READ_WAIT, async {
+            if received == segment_end {
+                // Streams are handed over in the order the sharer opened them, which is the file's order.
+                recv = connection.accept_uni().await.map_err(ReadError::ConnectionLost)?;
+                segment_end = size.min(received + SEGMENT);
+            }
+            let want = CHUNK.min((segment_end - received) as usize);
+            recv.read(&mut buffer[..want]).await
+        })
+        .await
+        .map_err(|_| {
+            log(format!("nothing arrived for {} s; {}", READ_WAIT.as_secs(), trip(&connection, received - offset, begun)));
+            "stalled".to_string()
+        })?
+        .map_err(lost)?;
         // None is the peer closing, Some(0) an empty read: either way the rest of the file is gone.
         match read {
             None | Some(0) => {
@@ -883,9 +1054,10 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
         }
         if last_report.elapsed() > Duration::from_millis(200) {
             last_report = Instant::now();
-            emit(json!({"ev": "progress", "id": request.id, "bytes": received, "size": size}));
+            emit(json!({"ev": "progress", "id": request.id, "bytes": received, "size": size, "via": via(&connection)}));
         }
     }
+    log(format!("received {}", trip(&connection, received - offset, begun)));
     // Anything past the promised size is not read: the stream is simply closed.
     file.flush().await.map_err(|_| "io".to_string())?;
     drop(file);
@@ -895,7 +1067,7 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
     // What arrived must be the file the sender promised, or it is deleted and never filed. Progress keeps
     // the engine's stall watchdog from mistaking the hash for a dead transfer.
     check_received(&request.dest, expected, &request.id, size).await?;
-    let path = if connection.paths().iter().any(|p| p.is_relay() && p.is_selected()) { "relay" } else { "direct" };
+    let path = via(&connection);
     connection.close(0u32.into(), b"done");
     Ok((received, path))
 }
@@ -942,18 +1114,11 @@ async fn main() {
     // blocks UDP. The product always prefers a direct connection, so a share is never slowed by a relay
     // it does not need.
     let relay_only = std::env::var("BUFFRX_SHARE_RELAY_ONLY").is_ok_and(|v| v == "1");
-    // The transport's own default is sized for a 100 Mbit line at 100 ms: its 1.25 MB stream window
-    // becomes a hard 40 Mbit ceiling over an intercontinental 250 ms, whatever the wire underneath is.
-    // 8 MB covers 250 ms at 250 Mbit, and the send buffer twice that; a faster or closer link buffers
-    // no more than what actually arrives, so the room costs nothing until it is used.
-    let transport = QuicTransportConfig::builder()
-        .stream_receive_window(VarInt::from_u32(8 * 1024 * 1024))
-        .send_window(2 * 8 * 1024 * 1024)
-        .build();
+    let transport = transport(SEND_WINDOW);
     let make = |proxy: Option<url::Url>| {
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::from_bytes(&secret))
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), ALPN_ONE_STREAM.to_vec()])
             .transport_config(transport.clone());
         if relay_only {
             builder = builder.clear_ip_transports();
@@ -1018,10 +1183,12 @@ async fn main() {
                     continue;
                 }
                 state.connections.fetch_add(1, Ordering::SeqCst);
-                let state = state.clone();
+                let (state, endpoint) = (state.clone(), endpoint.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = serve(state.clone(), incoming).await {
-                        log(format!("a transfer ended early: {e}"));
+                    if let Some(connection) = accept(&endpoint, incoming).await {
+                        if let Err(e) = serve(state.clone(), connection).await {
+                            log(format!("a transfer ended early: {e}"));
+                        }
                     }
                     state.connections.fetch_sub(1, Ordering::SeqCst);
                 });
@@ -1107,6 +1274,7 @@ async fn main() {
                         max_total: command["max_total"].as_u64().unwrap_or(25) as usize,
                         active: 0,
                         total: 0,
+                        sent: HashMap::new(),
                         cancel: Arc::new(Notify::new()),
                         stopped: Arc::new(AtomicBool::new(false)),
                     },
@@ -1296,6 +1464,7 @@ mod tests {
             max_total,
             active,
             total,
+            sent: HashMap::new(),
             cancel: Arc::new(Notify::new()),
             stopped: Arc::new(AtomicBool::new(false)),
         }
@@ -1305,7 +1474,7 @@ mod tests {
     fn a_slot_given_back_is_not_taken_again_past_the_cap() {
         // The receiver gave its slot back while its user chose, and another download took the last one.
         let mut share = share_for(1, 10, 1, 1);
-        assert_eq!(grant_download(&mut share, false), Grant::Full);
+        assert_eq!(grant_download(&mut share, false, peer(1), 0), Grant::Full);
         assert_eq!(share.active, 1, "a full link still streams for one viewer at a time");
         assert_eq!(share.total, 1, "and a download that cannot start spends nothing");
     }
@@ -1313,7 +1482,7 @@ mod tests {
     #[test]
     fn a_held_slot_starts_without_taking_a_second_one() {
         let mut share = share_for(2, 10, 2, 1);
-        assert_eq!(grant_download(&mut share, true), Grant::Start);
+        assert_eq!(grant_download(&mut share, true, peer(1), 0), Grant::Start);
         assert_eq!(share.active, 2, "the slot it holds is the one it streams under");
         assert_eq!(share.total, 2, "the download still spends the link's budget");
     }
@@ -1321,9 +1490,9 @@ mod tests {
     #[test]
     fn waiters_cannot_fill_a_link_past_its_cap() {
         let mut share = share_for(2, 10, 0, 0);
-        assert_eq!(grant_download(&mut share, false), Grant::Start);
-        assert_eq!(grant_download(&mut share, false), Grant::Start);
-        assert_eq!(grant_download(&mut share, false), Grant::Full, "the third waiter is turned away");
+        assert_eq!(grant_download(&mut share, false, peer(1), 0), Grant::Start);
+        assert_eq!(grant_download(&mut share, false, peer(1), 0), Grant::Start);
+        assert_eq!(grant_download(&mut share, false, peer(1), 0), Grant::Full, "the third waiter is turned away");
         assert_eq!(share.active, 2, "never more than max_active streams at once");
         assert_eq!(share.total, 2);
     }
@@ -1331,9 +1500,32 @@ mod tests {
     #[test]
     fn a_spent_link_takes_no_slot() {
         let mut share = share_for(4, 2, 0, 2);
-        assert_eq!(grant_download(&mut share, true), Grant::Spent, "the budget is checked before the cap");
+        assert_eq!(grant_download(&mut share, true, peer(1), 0), Grant::Spent, "the budget is checked before the cap");
         assert_eq!(share.active, 0);
         assert_eq!(share.total, 2);
+    }
+
+    #[test]
+    fn coming_back_for_the_rest_does_not_spend_the_link() {
+        let mut share = share_for(4, 1, 0, 0);
+        assert_eq!(grant_download(&mut share, false, peer(1), 0), Grant::Start);
+        for _ in 0..50 {
+            assert_eq!(grant_download(&mut share, true, peer(1), 5), Grant::Start, "a broken line is not another viewer");
+        }
+        assert_eq!(share.total, 1);
+        assert_eq!(grant_download(&mut share, true, peer(2), 5), Grant::Spent, "a stranger cannot pretend to come back");
+        share.sent.insert(peer(1), 2 * share.size);
+        assert_eq!(grant_download(&mut share, true, peer(1), 5), Grant::Spent, "and nobody resumes for ever");
+    }
+
+    /// The library ends a connection over 1,024 pieces in one stream, and a lost packet makes a piece.
+    #[test]
+    fn no_stream_can_hold_more_gaps_than_the_library_allows() {
+        const PACKET: u64 = 1160;
+        assert!(SEGMENT / PACKET < 1000);
+        assert!(STREAM_WINDOW as u64 / PACKET / 2 < 1000, "every other packet lost");
+        assert!(ONE_STREAM_SEND_WINDOW / PACKET < 1000, "everything under way lost to a 0.7.0 receiver");
+        assert!(SEGMENT < STREAM_WINDOW as u64, "a segment never waits for its own window");
     }
 
     // ------------------------------------------------------------ the peer guard table
@@ -1361,6 +1553,20 @@ mod tests {
 
     fn row(last: Instant, strikes: u32, ban: Option<Instant>) -> Guard {
         Guard { window: last, last, attempts: 0, strikes, banned_until: ban }
+    }
+
+    #[test]
+    fn a_download_that_keeps_coming_back_is_never_turned_away() {
+        let t0 = Instant::now();
+        let mut guards = Guards::new(t0);
+        for n in 0..200 {
+            assert!(guards.allow(peer(1), t0 + Duration::from_millis(n)), "try {n}");
+            guards.forgive(peer(1));
+        }
+        for n in 0..ATTEMPTS_PER_MINUTE {
+            assert!(guards.allow(peer(2), t0), "guess {n}");
+        }
+        assert!(!guards.allow(peer(2), t0), "a peer whose links are not real still runs out");
     }
 
     #[test]
@@ -1500,6 +1706,7 @@ mod tests {
                 max_total: 10,
                 active: 0,
                 total: 0,
+                sent: HashMap::new(),
                 cancel: Arc::new(Notify::new()),
                 stopped: Arc::new(AtomicBool::new(false)),
             },
@@ -1509,16 +1716,18 @@ mod tests {
     /// A helper on a loopback endpoint, serving every connection through `serve`, and a client that
     /// finds it by its id exactly as a receiver finds a sharer. Nothing listens off this machine.
     async fn link(state: Arc<State>) -> (Endpoint, EndpointAddr) {
-        let server = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let server = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec(), ALPN_ONE_STREAM.to_vec()]).transport_config(transport(SEND_WINDOW)).bind().await.unwrap();
         let addr = server.addr();
         let lookup = iroh::address_lookup::MemoryLookup::new();
         lookup.add_endpoint_info(addr.clone());
         let client = Endpoint::builder(presets::Minimal).address_lookup(lookup).bind().await.unwrap();
         tokio::spawn(async move {
             while let Some(incoming) = server.accept().await {
-                let state = state.clone();
+                let (state, server) = (state.clone(), server.clone());
                 tokio::spawn(async move {
-                    let _ = serve(state, incoming).await;
+                    if let Some(connection) = accept(&server, incoming).await {
+                        let _ = serve(state, connection).await;
+                    }
                 });
             }
         });
@@ -1637,7 +1846,7 @@ mod tests {
         let mut buffer = [0u8; 8];
         let read = timeout(Duration::from_secs(10), waiter.recv.read(&mut buffer)).await.expect("the link answers");
         match read {
-            Err(error) => assert!(closed_full(&error), "a full link says so on the close: {error:?}"),
+            Err(error) => assert_eq!(lost(error), "full", "a full link says so on the close"),
             Ok(read) => panic!("the receiver read {read:?} instead of the close, and would call the clip incomplete"),
         }
     }
@@ -1711,6 +1920,73 @@ mod tests {
         assert_eq!(reason, "stalled", "a stopped link ends the wait, without a word about slots");
     }
 
+    // ------------------------------------------------------------ the file on the wire
+
+    /// Offers `size` bytes that differ everywhere, and gives them back for comparing.
+    async fn offered_file(state: &State, name: &str, size: usize) -> Vec<u8> {
+        let path = scratch(name);
+        offered(state, path.clone(), 4).await;
+        let bytes: Vec<u8> = (0..size as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let mut shares = state.shares.lock().unwrap();
+        let share = shares.get_mut(&SHARE).unwrap();
+        share.size = size as u64;
+        share.stamp = file_stamp(&path);
+        share.max_total = 1;
+        bytes
+    }
+
+    fn asked(addr: &EndpointAddr, dest: &std::path::Path, tag: String) -> FetchRequest {
+        FetchRequest {
+            id: "file".to_string(),
+            endpoint: addr.id,
+            relay: None,
+            share: SHARE,
+            token: TOKEN,
+            dest: dest.to_path_buf(),
+            max_bytes: 1 << 30,
+            auto_bytes: 1 << 30,
+            resume_tag: tag,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_arrives_whole_over_its_segments_and_from_any_byte() {
+        let state = Arc::new(test_state(fast_waits()));
+        let size = 3 * SEGMENT as usize + 12345;
+        let bytes = offered_file(&state, "segments-src", size).await;
+        let tag = {
+            let mut shares = state.shares.lock().unwrap();
+            let share = shares.get_mut(&SHARE).unwrap();
+            share.max_total = 10;
+            file_tag(&share.path, share.size)
+        };
+        let dest = scratch_part("segments-dest");
+        let (client, addr) = link(state.clone()).await;
+        // Whole, then cut off at a segment's edge, inside one, and one byte before the end.
+        for at in [0, SEGMENT as usize, SEGMENT as usize + 7, size - 1, size] {
+            tokio::fs::write(&dest, &bytes[..at]).await.unwrap();
+            let (_answer, answer_rx) = oneshot::channel();
+            let got = timeout(Duration::from_secs(20), fetch_inner(&client, &asked(&addr, &dest, tag.clone()), answer_rx)).await;
+            assert_eq!(got.expect("it ends"), Ok((size as u64, "direct")), "from byte {at}");
+            assert!(tokio::fs::read(&dest).await.unwrap() == bytes, "the same bytes from byte {at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_receiver_from_0_7_0_still_gets_the_whole_file_on_one_stream() {
+        let state = Arc::new(test_state(fast_waits()));
+        let bytes = offered_file(&state, "old-peer-src", 3 * SEGMENT as usize + 99).await;
+        let (client, addr) = link(state.clone()).await;
+        let connection = client.connect(addr, ALPN_ONE_STREAM).await.expect("the old name is still answered");
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&[MAGIC.as_slice(), &SHARE, &TOKEN].concat()).await.unwrap();
+        header(&mut recv).await;
+        send.write_all(&GO).await.unwrap();
+        let got = timeout(Duration::from_secs(20), recv.read_to_end(bytes.len() + 1)).await.expect("it ends").unwrap();
+        assert!(got == bytes, "the file, on the stream that was asked");
+    }
+
     // ------------------------------------------------------------ a full link's answer
 
     #[test]
@@ -1722,10 +1998,10 @@ mod tests {
                 reason: Vec::<u8>::new().into(),
             }))
         };
-        assert!(closed_full(&closed(FULL)), "a full link is answered as full, not as a stall");
-        assert!(!closed_full(&closed(SLOW_DOWN)), "another close code says nothing about the slots");
-        assert!(!closed_full(&ReadError::ConnectionLost(ConnectionError::TimedOut)));
-        assert!(!closed_full(&ReadError::ClosedStream));
+        assert_eq!(lost(closed(FULL)), "full", "a full link is answered as full, not as a stall");
+        assert_eq!(lost(closed(SLOW_DOWN)), "busy", "too many tries is a reason to wait, not a link that refuses");
+        assert_eq!(lost(ReadError::ConnectionLost(ConnectionError::TimedOut)), "stalled");
+        assert_eq!(lost(ReadError::ClosedStream), "stalled");
         assert_eq!(reason_for(FULL), "full", "the engine says to try again in a minute");
     }
 }

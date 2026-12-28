@@ -1105,7 +1105,7 @@ void media_menu(ViewEnv& env, const char* popup_id, const UiMedia& item, const s
         {"reveal", "Show in folder", "folder", false, false},
         {"open", "Open file", "external", false, false},
         {"rename", "Rename", "edit", false, false},
-        {"delete", "Delete", "trash", true, false},
+        {"delete", per_system("Delete", "Move to Trash"), "trash", true, false},
     };
     float menu_width = px(150);
     for (const Entry& entry : entries) {
@@ -2090,13 +2090,13 @@ void receive_sheet(ViewEnv& env) {
     align_right(px(90));
     if (dialog_button("Cancel##receive", Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
   } else if (state == "retrying") {
-    const int attempt = static_cast<int>(shown["attempt"].as_int(2));
-    const int tries = static_cast<int>(shown["tries"].as_int(3));
     const ImVec2 at = ImGui::GetCursorScreenPos();
     spinner(ImGui::GetWindowDrawList(), ImVec2(at.x + px(7), at.y + fonts().body->LegacySize / 2), px(6), pal().accent);
     ImGui::SetCursorScreenPos(ImVec2(at.x + px(20), at.y));
     text(fonts().body, pal().muted,
-         "Trying again\xE2\x80\xA6 attempt " + std::to_string(attempt) + " of " + std::to_string(tries));
+         shown["bytes"].as_double() > 0 && size > 0
+             ? "Reconnecting\xE2\x80\xA6 " + std::to_string(static_cast<int>(shown["bytes"].as_double() * 100 / size)) + "% is here"
+             : std::string("Reconnecting\xE2\x80\xA6"));
     align_right(px(90));
     if (dialog_button("Cancel##receive", Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
   } else if (state == "asking") {
@@ -2110,13 +2110,20 @@ void receive_sheet(ViewEnv& env) {
     level_bar(unpx(width), size > 0 ? static_cast<float>(bytes / size) : 0.0f);
     // The route is worth saying when it is the slow one: a relay carries a fraction of a direct path.
     const std::string via = shown["via"].as_string();
-    const std::string route = via == "relay" ? " \xC2\xB7 through a relay, slower" : "";
-    text(fonts().small, pal().faint,
-         format_bytes(bytes) + " of " + format_bytes(size) + route + " \xC2\xB7 it plays as soon as it arrives");
+    const double rate = shown["rate"].as_double();
+    text(fonts().small, pal().faint, format_bytes(bytes) + " of " + format_bytes(size) + link_speed(rate, size - bytes));
+    if (via == "relay") {
+      text_wrapped(fonts().small, pal().warn, "Slow route: your networks block a direct connection.",
+                   width);
+    }
     align_right(px(90));
     if (dialog_button("Cancel##receive", Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
   } else {
-    text_wrapped(fonts().body, pal().muted, receive_failure_text(shown["error"].as_string()), width);
+    std::string words = receive_failure_text(shown["error"].as_string());
+    if (shown["bytes"].as_double() > 0 && size > 0) {
+      words += " " + std::to_string(static_cast<int>(shown["bytes"].as_double() * 100 / size)) + "% is here and is kept.";
+    }
+    text_wrapped(fonts().body, pal().muted, words, width);
     // The ticket the engine kept for this receive: the same link, dialled again, and the failed entry
     // goes first so the retry is the one card on screen.
     const std::string url = shown["url"].as_string();
@@ -2126,8 +2133,8 @@ void receive_sheet(ViewEnv& env) {
         command("link.cancel", false, false);
       }
       ImGui::SameLine();
-      if (dialog_button("Try again##receive", Variant::primary, "share", false, 100)) {
-        command("link.cancel", false, false);
+      if (dialog_button(shown["bytes"].as_double() > 0 ? "Continue##receive" : "Try again##receive", Variant::primary, "share", false, 100)) {
+        // The engine goes on with this entry and what it already has.
         Json args = Json::object();
         args.set("url", Json(url));
         store.attempt("link.open", args, "The link did not open");
@@ -2238,9 +2245,10 @@ void keys_sheet(ViewEnv& env) {
   };
   static const Step library_steps[] = {
       {"Open the panel.",
-       "Use Alt+X or the tray icon. The library is on the right: CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED."},
+       per_system("Use Alt+X or the tray icon. The library is on the right: CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED.",
+                  "Use Alt+X, the tray icon if your desktop has one, or your app menu. The library is on the right: CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED.")},
       {"Preview a card.",
-       "Click a card or press Enter. Clips and recordings open in the preview window; screenshots open here. Click a card's star to keep it in Favorites."},
+       "Click a card or press Enter. Clips, recordings and screenshots open in BuffrX's preview. Click a card's star to keep it in Favorites."},
       {"Manage a card.",
        "E edits, S shares, C copies and F shows the file. F2 renames the selected card and Del deletes it."},
       {"Move around.",
@@ -2272,10 +2280,10 @@ void keys_sheet(ViewEnv& env) {
       {"Capture and Audio.",
        "Choose the game or display source, buffer length, desktop sound and the microphone."},
       {"Video.",
-       "Pick Auto, Fast, Balanced or Quality, then a codec, resolution and frame rate. PERFORMANCE MODE is in OPTIONS."},
+       "Pick Low, Standard, High, Highest or Custom, then a codec, resolution and frame rate. PERFORMANCE MODE is in OPTIONS."},
       {"Storage.",
-       "Set the clips folder, the Timeline length and how long footage is kept. A clip is filed under its game, a "
-       "recording under Recordings; screenshots and edits have their own folders."},
+       "Set the clips folder and how long footage is kept. Timeline length is under Capture > Timeline. A clip is filed "
+       "under its game, a recording under Recordings; screenshots and edits have their own folders."},
   };
   static const Step keys_steps[] = {
       {"Change a binding.", "Open Settings > Hotkeys. Every action has a keyboard row and a controller chip."},
@@ -2299,7 +2307,7 @@ void keys_sheet(ViewEnv& env) {
        "Remove marker."},
       {"library", "film", "View and manage saves.",
        "The library is every clip, recording and screenshot BuffrX saved. Clips, recordings, screenshots, Timeline and Shared each have a tab, and favorites filter any of them.",
-       library_steps, 4, "The quick panel lists the newest saves and has the same two tabs. Every card's menu has the "
+       library_steps, 4, "The quick panel lists the newest saves and has the same three tabs. Every card's menu has the "
                          "same actions."},
       {"editor", "scissors", "Trim, crop and export.",
        "The editor trims, splits, crops, stitches and exports clips. It opens as its own window and closes when you are "
@@ -2553,9 +2561,9 @@ void keybinds_sheet(ViewEnv& env) {
       {"f1 or ?", "this help"},            {"esc", "back, then hide"},
   };
   static const Bind library_binds[] = {
-      {"arrows", "move over the cards"}, {"enter", "play or open"}, {"tab", "clips, screenshots"},
+      {"arrows", "move over the cards"}, {"enter", "play or open"}, {"tab", "next library tab"},
       {"e", "edit"},                     {"s", "share"},           {"c", "copy"},
-      {"f", "show in folder"},           {"f2", "rename"},         {"del", "delete"},
+      {"f", "show in folder"},           {"f2", "rename"},         {"del", per_system("delete", "move to trash")},
   };
   static const Bind settings_binds[] = {
       {"up / down or 1-9", "another section"}, {"tab", "next field"}, {"esc", "back to the panel"},
@@ -2752,7 +2760,7 @@ void media_dialogs(ViewEnv& env) {
     end_dialog();
   }
 
-  if (begin_dialog("##delete", "Delete", panel.remove_open)) {
+  if (begin_dialog("##delete", per_system("Delete", "Move to Trash"), panel.remove_open)) {
     text_wrapped(fonts().body, pal().muted, file_name(panel.removing.file) + per_system(" moves to the Recycle Bin.", " moves to the Trash."),
                  ImGui::GetContentRegionAvail().x);
     align_right(px(170));
@@ -2763,7 +2771,8 @@ void media_dialogs(ViewEnv& env) {
       ImGui::SameLine();
       // Enter answers the question the same as the button: every other action in this panel is reachable
       // from the keyboard, and Escape already means "keep it".
-      if (dialog_button("Delete##delete", Variant::danger) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+      if (dialog_button((std::string(per_system("Delete", "Move to Trash")) + "##delete").c_str(), Variant::danger) ||
+          ImGui::IsKeyPressed(ImGuiKey_Enter)) {
         Json args = Json::object();
         args.set("file", Json(panel.removing.file));
         const std::string file = panel.removing.file;

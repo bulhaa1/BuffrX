@@ -101,11 +101,17 @@ bool receive_retryable(const std::string& reason) {
   // same link can still deliver it. Anything else is a decision (the user's, the sender's, the link's)
   // or a disk that will say the same thing again.
   return reason == "unreachable" || reason == "stalled" || reason == "unresponsive" || reason == "busy" ||
-         reason == "helper" || reason == "incomplete";
+         reason == "helper" || reason == "incomplete" || reason == "full";
 }
 
 int receive_tries(bool reached_sharer) {
   return reached_sharer ? kReceiveTries : kConnectTries;
+}
+
+int receive_tries_after(int tries, int64_t bytes, int64_t& kept) {
+  if (bytes <= kept) return tries + 1;
+  kept = bytes;
+  return 1;
 }
 
 uint64_t receive_backoff_ms(int attempt) {
@@ -709,6 +715,9 @@ void LinkService::on_event(const Json& event) {
         const std::string via = event["via"].as_string();
         if (via == "direct" || via == "relay") receive.via = via;
         receive.bytes = event["offset"].as_int(0);
+        receive.kept = std::min(receive.kept, receive.bytes);  // the sharer's file changed: it starts again
+        receive.rate_at = 0;
+        receive.rate = 0;
         if (receive.bytes > 0) {
           BX_LOG_NOTE("link receive %s: resuming at byte %lld", receive.id.c_str(), static_cast<long long>(receive.bytes));
         }
@@ -750,6 +759,17 @@ void LinkService::on_event(const Json& event) {
         const int64_t count = event["bytes"].as_int(0);
         // Only new bytes move the stall clock, so a progress line cannot keep a dead wire alive.
         if (receive_clock_moves(receive.bytes, count, event["checking"].as_bool())) receive.progress = uptime_ms();
+        const std::string via = event["via"].as_string();
+        if (via == "direct" || via == "relay") receive.via = via;  // it can turn direct on the way
+        const uint64_t now = uptime_ms();
+        if (receive.rate_at == 0) {
+          receive.rate_at = now;
+          receive.rate_from = receive.bytes;
+        } else if (now - receive.rate_at >= 1500) {
+          receive.rate = (receive.bytes - receive.rate_from) * 1000 / static_cast<int64_t>(now - receive.rate_at);
+          receive.rate_at = now;
+          receive.rate_from = receive.bytes;
+        }
       } else if (kind == "done") {
         receive.bytes = event["bytes"].as_int(0);
         // The frame came from the sender's clip and has done its job: the clip itself is here now, so
@@ -779,17 +799,15 @@ void LinkService::on_event(const Json& event) {
 
 void LinkService::receive_failed_locked(Receive& receive, const std::string& reason) {
   if (receive.state == "failed" || receive.state == "cancelled" || receive.state == "done") return;
-  // The poster came from the sender's clip: a receive that ends without it ends without that too.
-  drop_thumbnail(receive.thumbnail);
-  // Whatever the helper was doing with this one stops here, and its half file goes with it: nothing
-  // partial is ever left in incoming, and the original (a file already in the library) is never touched.
+  // Whatever the helper was doing with this one stops here.
   if (receive.state != "retrying") {
     Json command = Json::object();
     command.set("op", Json("cancel"));
     command.set("id", Json(receive.helper_id));
     send_locked(command);
   }
-  ++receive.tries;
+  receive.tries = receive_tries_after(receive.tries, receive.bytes, receive.kept);
+  receive.rate = 0;
   // The tag comes with the sharer's first answer: a receive without one never got through.
   const int tries = receive_tries(!receive.tag.empty());
   const bool retry = receive_retryable(reason) && receive.tries < tries && !link_expired_here(receive.expires, now_unix());
@@ -803,11 +821,17 @@ void LinkService::receive_failed_locked(Receive& receive, const std::string& rea
                 receive.tries + 1, tries);
     return;
   }
-  fs::remove_file(receive.part);
-  receive.bytes = 0;
+  // The poster came from the sender's clip: a receive that ends without it ends without that too.
+  drop_thumbnail(receive.thumbnail);
+  if (!receive_retryable(reason) || link_expired_here(receive.expires, now_unix())) {
+    fs::remove_file(receive.part);
+    receive.bytes = 0;
+    receive.tag.clear();
+  }
   receive.state = "failed";
   receive.error = reason;
-  BX_LOG_WARN("link receive %s failed: %s", receive.id.c_str(), reason.c_str());
+  BX_LOG_WARN("link receive %s failed: %s (%lld of %lld bytes kept)", receive.id.c_str(), reason.c_str(),
+              static_cast<long long>(receive.bytes), static_cast<long long>(receive.size));
 }
 
 // The list of finished downloads is a short history, not a log: the oldest leaves when it is long. Called
@@ -823,6 +847,7 @@ void LinkService::trim_finished_locked() {
     const std::string& state = it->second.state;
     if (state == "done" || state == "failed" || state == "cancelled") {
       drop_thumbnail(it->second.thumbnail);
+      if (state == "failed" && !it->second.part.empty()) fs::remove_file(it->second.part);
       it = receives_.erase(it);
       --finished;
     } else {
@@ -996,6 +1021,7 @@ Json LinkService::state_json_locked() {
     if (!receive.path.empty()) item.set("file", Json(receive.path));
     if (!receive.via.empty()) item.set("via", Json(receive.via));
     if (!receive.thumbnail.empty()) item.set("thumbnail", Json(receive.thumbnail));
+    if (receive.state == "receiving" && receive.rate > 0) item.set("rate", Json(receive.rate));
     if (receive.state == "retrying") {
       const int tries = receive_tries(!receive.tag.empty());
       item.set("attempt", Json(std::min(receive.tries + 1, tries)));
@@ -1283,6 +1309,25 @@ bool LinkService::open_link(const std::string& url, const std::string& clips_dir
   std::string id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    // A download of this link that gave up goes on from what it has.
+    for (auto& [known, receive] : receives_) {
+      if (receive.state != "failed" || receive.peer != peer || receive.share != share || receive.part.empty()) continue;
+      receive.tries = 0;
+      receive.token = hex_encode(ticket.token, 16);
+      receive.relay = ticket.relay;
+      send_fetch_locked(receive);
+      id = known;
+      break;
+    }
+  }
+  if (!id.empty()) {
+    reply = Json::object();
+    reply.set("id", Json(id));
+    publish();
+    return true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
     id = "r" + std::to_string(uptime_ms()) + "-" + std::to_string(++next_id_);
     const std::string incoming = data_root_ + fs::kSep + "incoming";
     fs::make_dir(incoming);
@@ -1380,6 +1425,7 @@ bool LinkService::cancel(const std::string& id, std::string& error) {
     Receive& receive = found->second;
     if (receive.state == "done" || receive.state == "failed" || receive.state == "cancelled") {
       drop_thumbnail(receive.thumbnail);
+      if (receive.state == "failed" && !receive.part.empty()) fs::remove_file(receive.part);
       receives_.erase(found);  // dismissing a finished one
     } else {
       receive.state = "cancelled";
@@ -1460,6 +1506,12 @@ void LinkService::tick() {
     // The watchdog: a receive that never connects, or one that stops arriving, is not left hanging.
     const uint64_t clock = uptime_ms();
     for (auto& [id, receive] : receives_) {
+      if (receive.state == "failed" && !receive.tag.empty() && link_expired_here(receive.expires, now)) {
+        fs::remove_file(receive.part);  // the rest can never come
+        receive.tag.clear();
+        receive.bytes = 0;
+        changed = true;
+      }
       if (receive.state == "retrying") {
         if (receive.retry_at != 0 && clock >= receive.retry_at) retries.push_back(id);
         continue;
