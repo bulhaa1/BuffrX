@@ -40,6 +40,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::Write,
+    net::SocketAddr,
+    num::NonZeroU16,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -780,6 +782,9 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
                         .await
                         .map_err(|_| "the receiver stopped reading".to_string())?
                         .map_err(|e| format!("{e:?}"))?;
+                    // The file's own order: left alone, QUIC sends every open stream a little at a time, and the
+                    // receiver, which keeps only what has no hole before it, loses 16 MB when the line drops.
+                    let _ = next.set_priority(-((sent / SEGMENT) as i32) - 1);
                     let _ = std::mem::replace(&mut send, next).finish();
                     segment_end = size.min(sent + SEGMENT);
                 }
@@ -803,9 +808,15 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
             sent += written;
         }
         send.finish().map_err(|e| e.to_string())?;
-        // Wait for the receiver to close, so every byte is delivered before this side goes.
-        let _ = timeout(Duration::from_secs(60), connection.closed()).await;
-        Ok(())
+        // Everything is handed over, but megabytes of it can still be on their way over a slow relay. The receiver
+        // hangs up when it has the whole file and checked it; one that went away ends by the connection's own clock.
+        tokio::select! {
+            end = connection.closed() => match &end {
+                ConnectionError::ApplicationClosed(close) if close.reason.as_ref() == b"done" => Ok(()),
+                end => Err(format!("{end:?}")),
+            },
+            _ = cancel.notified() => Err("cancelled".to_string()),
+        }
     }
     .await;
     let state_name = if outcome.is_ok() { "done" } else { "failed" };
@@ -1072,6 +1083,38 @@ async fn fetch_inner(endpoint: &Endpoint, request: &FetchRequest, answer: onesho
     Ok((received, path))
 }
 
+/// Asks the router for a port by PCP and NAT-PMP, for as long as the helper runs. iroh asks by UPnP alone: it knows
+/// the other two but never looks whether the router speaks them. With a port open on one side, two PCs behind
+/// strict routers still meet directly instead of over a relay that carries 0.1 MB/s.
+async fn open_port(endpoint: Endpoint, moved: Arc<Notify>) {
+    loop {
+        let port = endpoint.bound_sockets().iter().find(|socket| socket.is_ipv4()).and_then(|socket| NonZeroU16::new(socket.port()));
+        let router = portmapper::Client::new(portmapper::Config { enable_upnp: false, enable_pcp: true, enable_nat_pmp: true, protocol: portmapper::Protocol::Udp });
+        let speaks = matches!(router.probe().await, Ok(Ok(found)) if found.pcp || found.nat_pmp);
+        let mut outside = router.watch_external_address();
+        let mut open: Option<SocketAddr> = None;
+        if let (true, Some(port)) = (speaks, port) {
+            router.update_local_port(port);
+        }
+        // Until the PC changes networks: the next router is asked afresh.
+        while tokio::select! { changed = outside.changed() => changed.is_ok(), _ = moved.notified() => false } {
+            let now = outside.borrow_and_update().map(SocketAddr::V4);
+            if let Some(old) = std::mem::replace(&mut open, now) {
+                endpoint.remove_external_addr(&old).await;
+            }
+            if let Some(address) = now {
+                log("the router opened a port");
+                endpoint.add_external_addr(address).await;
+            }
+        }
+        if let Some(old) = open {
+            endpoint.remove_external_addr(&old).await;
+        }
+        // The new network needs a moment to have a router at all.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 // ---------------------------------------------------------------- main
 
 /// iroh tunnels only through HTTP(S) CONNECT proxies; bare host:port means http://, and SOCKS entries are ignored.
@@ -1130,6 +1173,15 @@ async fn main() {
         if std::env::var("BUFFRX_SHARE_NO_LOOKUP").is_ok_and(|v| v == "1") {
             builder = builder.clear_address_lookup();
         }
+        #[cfg(feature = "lab")]
+        if let Ok(relays) = std::env::var("BUFFRX_LAB_RELAYS") {
+            let root = std::fs::read(std::env::var("BUFFRX_LAB_CA").unwrap_or_default()).unwrap_or_default();
+            let relays: Vec<RelayUrl> = relays.split(',').filter_map(|relay| relay.parse().ok()).collect();
+            builder = builder
+                .clear_address_lookup()
+                .relay_mode(iroh::RelayMode::custom(relays))
+                .ca_tls_config(iroh::tls::CaTlsConfig::custom_roots([root.into()]));
+        }
         builder
     };
     let bind = |builder: iroh::endpoint::Builder| async move {
@@ -1170,6 +1222,11 @@ async fn main() {
             let relay = endpoint.addr().relay_urls().next().map(|u| u.to_string()).unwrap_or_default();
             emit(json!({"ev": "online", "relay": relay}));
         });
+    }
+
+    let moved = Arc::new(Notify::new());
+    if !relay_only {
+        tokio::spawn(open_port(endpoint.clone(), moved.clone()));
     }
 
     // Serving.
@@ -1337,7 +1394,10 @@ async fn main() {
                 }
             }
             // The PC woke from sleep or changed networks: look for paths again now, not on the next timer.
-            "network" => endpoint.network_change().await,
+            "network" => {
+                endpoint.network_change().await;
+                moved.notify_one();
+            }
             // The engine is closing the helper: every transfer still running ends with it.
             "quit" => {
                 for share in state.shares.lock().unwrap().values() {

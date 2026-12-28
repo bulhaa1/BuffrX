@@ -63,6 +63,8 @@ std::string link_failure(const std::string& reason);
 std::string link_expiry(int64_t seconds_left);
 // " · 3.4 MB/s · 12 s left", or nothing while the speed is not known yet.
 std::string link_speed(double bytes_per_second, double left);
+// One line for a clip on its way: arriving, reconnecting, or waiting for a friend's PC that is off.
+std::string receive_line(const Json& receive);
 // The line under a live link: what the send is doing and the one thing that would make it faster.
 // "nobody has opened it yet", "direct", the slow route, and a cap the person set is named
 // with where to change it. Empty parts are dropped rather than shown as a blank.

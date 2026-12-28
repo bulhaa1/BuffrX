@@ -1214,6 +1214,8 @@ DWORD relaunch_as_administrator() {
   return ERROR_SUCCESS;
 }
 
+void keep_awake(bool on) { SetThreadExecutionState(on ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED : ES_CONTINUOUS); }
+
 bool on_battery_power() {
   SYSTEM_POWER_STATUS status{};
   if (!GetSystemPowerStatus(&status)) return false;

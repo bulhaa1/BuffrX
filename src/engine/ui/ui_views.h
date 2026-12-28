@@ -231,6 +231,7 @@ struct PanelState {
   bool link_busy = false;          // a link is being made (the first one waits for the network)
   std::string link_sender_text, link_sender_problem;  // Settings, Sharing: the name shown on links
   // A BuffrX link found on the clipboard while the panel is open: offered once ("Open the clip?").
+  std::string receive_hidden;  // the incoming clip whose sheet was put away
   std::string link_offer;
   int64_t link_offer_expires = 0;
   std::string share_message;

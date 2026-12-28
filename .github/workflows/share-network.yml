@@ -1,0 +1,51 @@
+name: Share network
+
+# Share links on made-up networks (tools/share-netlab.py), then across the real internet between GitHub's own machines.
+on:
+  push:
+    branches: [linux]
+    paths: ['src-share/**', 'tools/share-*.py', '.github/workflows/share-network.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: share-network-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  made-up-networks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked --features lab --manifest-path src-share/Cargo.toml
+      - run: cargo install iroh-relay --version "$(awk -F'"' '/^name = "iroh-relay"$/ { getline; print $2 }' src-share/Cargo.lock)" --features server --locked --root relay
+      - run: sudo python3 tools/share-netlab.py --helper src-share/target/release/buffrx-share --relay relay/bin/iroh-relay
+
+  # Two machines in two places, each behind its own provider's NAT, with nothing between them but the public relays.
+  real-internet:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { half: serve, os: ubuntu-24.04 }
+          - { half: fetch, os: windows-latest }
+          - { half: fetch, os: macos-latest }
+          - { half: fetch, os: ubuntu-24.04 }
+    name: real internet (${{ matrix.half }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - run: cargo build --release --locked --manifest-path src-share/Cargo.toml
+      - shell: bash
+        run: python tools/share-remote.py ${{ matrix.half }} --helper "$(ls src-share/target/release/buffrx-share src-share/target/release/buffrx-share.exe 2>/dev/null | head -1)" --phrase "${{ github.run_id }}-${{ github.run_attempt }}" --mb 20 --minutes 14

@@ -1099,6 +1099,7 @@ int main(int argc, char** argv) {
   links.make_poster = [](const std::string& part, const std::string& out, std::string& error) {
     return media_thumbnail(part, out, 320, 0.0, error);
   };
+  links.keep_awake = keep_awake;
   links.emit = [&](const std::string& name, const Json& data) {
     emit(Protocol::make_event(name, data));
     // A clip that arrived while the panel was hidden or another app was in front still says so.

@@ -231,6 +231,16 @@ std::string link_speed(double bytes_per_second, double left) {
          (seconds < 60 ? std::to_string(seconds) + " s left" : std::to_string((seconds + 59) / 60) + " min left");
 }
 
+std::string receive_line(const Json& receive) {
+  const std::string state = receive["state"].as_string();
+  const double size = receive["size"].as_double(), bytes = receive["bytes"].as_double();
+  const std::string share = size > 0 && bytes > 0 ? std::to_string(static_cast<int>(bytes * 100 / size)) + "%" : std::string();
+  if (state == "receiving") return "Clip arriving" + (share.empty() ? std::string() : " " + share);
+  if (state != "retrying") return "Finding the clip\xE2\x80\xA6";
+  const std::string here = share.empty() ? std::string() : " \xC2\xB7 " + share + " is here";
+  return (receive["waiting"].as_bool() ? "Waiting for your friend's PC" : "Reconnecting\xE2\x80\xA6") + here;
+}
+
 std::string link_expiry(int64_t seconds_left) {
   if (seconds_left <= 0) return "expired";
   // Never more time than is left, and never "0 min" while the link still works.

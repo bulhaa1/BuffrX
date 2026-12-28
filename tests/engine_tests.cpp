@@ -4450,12 +4450,14 @@ void test_links() {
             !bx::receive_retryable("cancelled"),
         "a settled refusal is not retried");
   check(bx::receive_backoff_ms(1) == 1000 && bx::receive_backoff_ms(2) == 3000 && bx::receive_backoff_ms(3) == 8000 &&
-            bx::receive_backoff_ms(4) == 15000 && bx::receive_backoff_ms(5) == 30000,
-        "retries wait 1, 3, 8, 15 and 30 seconds");
+            bx::receive_backoff_ms(4) == 15000 && bx::receive_backoff_ms(5) == 30000 && bx::receive_backoff_ms(8) == 60000 &&
+            bx::receive_backoff_ms(500) == 60000,
+        "retries wait 1, 3, 8, 15 and 30 seconds, then a minute");
   check(bx::receive_retryable("gone") == false, "a clip deleted on the sharer's PC is not retried");
   check(!bx::receive_retryable("corrupt"), "a file that does not match the sender's hash is not retried");
-  check(bx::receive_tries(false) == 3 && bx::receive_tries(true) == 8,
-        "a sharer that never answered gets 3 tries; one that did gets 8, because a retry resumes");
+  check(bx::receive_waits("unreachable") && bx::receive_waits("stalled") && bx::receive_waits("full") && !bx::receive_waits("helper") &&
+            !bx::receive_waits("incomplete") && !bx::receive_waits("refused"),
+        "a friend's PC that is off is waited for; a fault on this PC is not repeated for ever");
   check(bx::receive_retryable("full"), "a slot frees when another download ends, so a full link is asked again");
   {
     // The 0.7.0 failure: a line that broke every 5 MB used up five tries, then threw the clip away.
@@ -4464,11 +4466,23 @@ void test_links() {
     for (int64_t bytes = 5; bytes <= 500; bytes += 5) tries = bx::receive_tries_after(tries, bytes, kept);
     check(tries == 1 && kept == 500, "a line that breaks again and again but brings bytes never runs out of tries");
     for (int i = 0; i < 7; ++i) tries = bx::receive_tries_after(tries, 500, kept);
-    check(tries == bx::receive_tries(true), "eight tries in a row without a byte are the end");
+    check(tries == bx::kReceiveTries, "tries without a byte are counted");
   }
   check(bx::ui::link_speed(0, 100).empty() && bx::ui::link_speed(1048576, 10 * 1048576).find("11 s left") != std::string::npos &&
             bx::ui::link_speed(1048576, 90 * 1048576).find("2 min left") != std::string::npos,
         "the receive sheet says how fast and how long");
+  {
+    bx::Json receive = bx::Json::object();
+    receive.set("state", bx::Json("retrying"));
+    receive.set("size", bx::Json(static_cast<int64_t>(200)));
+    receive.set("bytes", bx::Json(static_cast<int64_t>(90)));
+    check(bx::ui::receive_line(receive).find("Reconnecting") == 0 && bx::ui::receive_line(receive).find("45% is here") != std::string::npos,
+          "a broken download says what is here");
+    receive.set("waiting", bx::Json(true));
+    check(bx::ui::receive_line(receive).find("Waiting for your friend's PC") == 0, "a friend's PC that is off is said in words");
+    receive.set("state", bx::Json("receiving"));
+    check(bx::ui::receive_line(receive) == "Clip arriving 45%", "a download under way says how far it is");
+  }
 
   // The sharer's PC decides when a link has expired; this PC's clock only turns away what is long gone.
   check(!bx::link_expired_here(1000, 1000 + 60), "a link a minute past its end is still tried (clocks differ)");
@@ -5903,6 +5917,36 @@ void test_link_helper_failures() {
     };
     check(poster_kept(1, {0xFF, 0xD8, 0xFF}) == 1, "a JPEG sent with a clip is shown while it arrives");
     check(poster_kept(2, {0x80, 0x00, 0x00, 0x20}) == 0, "other data sent as the clip's picture is not written");
+  }
+  {
+    // The two downloads above were under way when that service ended: BuffrX closed, or the PC restarted.
+    const std::string incoming = poster_root + fs::kSep + "incoming" + fs::kSep;
+    const bx::Json before = [&] {
+      bx::LinkService service(poster_root, executable);
+      return service.list();
+    }();
+    check(before["receives"].items().size() == 2, "a restart keeps the downloads that were under way");
+    std::string id;
+    for (const bx::Json& receive : before["receives"].items()) {
+      check(receive["state"].as_string() == "retrying" && receive["size"].as_int(0) == 16, "a kept download goes on by itself");
+      id = receive["id"].as_string();
+    }
+    bx::write_file_atomic(incoming + "r1-9.part", "nobody's");
+    {
+      bx::LinkService service(poster_root, executable);
+      std::string error;
+      check(!fs::exists(incoming + "r1-9.part"), "a part file no download owns is removed");
+      check(service.cancel(id, error), "a kept download can be cancelled");
+    }
+    bx::LinkService service(poster_root, executable);
+    check(service.list()["receives"].items().size() == 1, "a cancelled download does not come back");
+    std::string kept;
+    if (FILE* saved = std::fopen((poster_root + fs::kSep + "links.json").c_str(), "rb")) {
+      char block[4096];
+      while (const size_t got = std::fread(block, 1, sizeof(block), saved)) kept.append(block, got);
+      std::fclose(saved);
+    }
+    check(!kept.empty() && kept.find("buffrx://") == std::string::npos, "the link of a kept download is not written in the clear");
   }
   set_env("BUFFRX_LINK_TEST_HELPER", nullptr);
 

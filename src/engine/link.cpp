@@ -104,8 +104,8 @@ bool receive_retryable(const std::string& reason) {
          reason == "helper" || reason == "incomplete" || reason == "full";
 }
 
-int receive_tries(bool reached_sharer) {
-  return reached_sharer ? kReceiveTries : kConnectTries;
+bool receive_waits(const std::string& reason) {
+  return reason == "unreachable" || reason == "stalled" || reason == "unresponsive" || reason == "busy" || reason == "full";
 }
 
 int receive_tries_after(int tries, int64_t bytes, int64_t& kept) {
@@ -115,13 +115,13 @@ int receive_tries_after(int tries, int64_t bytes, int64_t& kept) {
 }
 
 uint64_t receive_backoff_ms(int attempt) {
-  // Long enough that a friend's PC coming back from sleep or a relay hiccup is worth another try, and,
-  // since a retry resumes where the last attempt stopped, cheap enough to try five times in a minute.
+  // Short enough that a broken line is hardly noticed, since a retry resumes where the last attempt stopped; a PC
+  // that stays silent is asked once a minute.
   if (attempt <= 1) return 1000;
   if (attempt == 2) return 3000;
   if (attempt == 3) return 8000;
   if (attempt == 4) return 15000;
-  return 30000;
+  return attempt < kReceiveTries ? 30000 : 60000;
 }
 
 std::string receive_watchdog(const std::string& state, uint64_t last_progress, uint64_t now) {
@@ -299,28 +299,30 @@ bool seal_carried_field(Json& item, const char* field, bool fragment) {
 
 void LinkService::load() {
   std::lock_guard<std::mutex> lock(mutex_);
-  // A part file left by an engine that was killed: a receive lives in memory only, so nothing in
-  // incoming can be resumed after a restart, and a dot-part can be gigabytes. The posters go with them
-  // (a frame of a friend's clip, or of this PC's own, that a killed engine never got to delete). Only the
-  // *.part and *.jpg files directly in that one folder are removed; nothing else there is touched.
+  Json stored;
+  std::string error;
+  const std::string text = read_text(data_root_ + fs::kSep + "links.json");
+  const bool readable = !text.empty() && Json::parse(text, stored, error);
+  if (readable) load_receives_locked(stored["receives"]);
+  // A part file no download owns any more, and it can be gigabytes. The posters go with them (a frame of a
+  // friend's clip, or of this PC's own, that a killed engine never got to delete). Only the *.part and *.jpg
+  // files directly in that one folder are removed; nothing else there is touched.
   const std::string incoming = data_root_ + fs::kSep + "incoming";
   std::vector<fs::Entry> entries;
   fs::list(incoming, entries);
   for (const fs::Entry& entry : entries) {
     if (entry.dir || !(entry.name.ends_with(".part") || entry.name.ends_with(".jpg"))) continue;
+    if (entry.name.ends_with(".part") && receives_.count(entry.name.substr(0, entry.name.size() - 5)) != 0) continue;
     if (fs::remove_file(incoming + fs::kSep + entry.name)) {
       BX_LOG_NOTE("removed a part file an earlier run left behind: %s", entry.name.c_str());
     } else {
       BX_LOG_WARN("a part file an earlier run left behind could not be removed: %s", entry.name.c_str());
     }
   }
-  Json stored;
-  std::string error;
-  const std::string text = read_text(data_root_ + fs::kSep + "links.json");
   // A file an older build wrote holds the short link and its ticket in the clear. Opening one is not a
   // failure: it works as it is, and one write below seals every entry that is kept.
   bool migrated = false;
-  if (!text.empty() && Json::parse(text, stored, error)) {
+  if (readable) {
     std::string secret;
     if (unprotect_secret(stored["key"].as_string(), secret) && secret.size() == 64) secret_ = secret;
     endpoint_ = stored["endpoint"].as_string();
@@ -465,7 +467,61 @@ void LinkService::save_locked() {
     links.push(item);
   }
   stored.set("links", links);
+  stored.set("receives", receives_json_locked());
   if (!write_file_atomic(data_root_ + fs::kSep + "links.json", stored.dump(2))) BX_LOG_WARN("links.json could not be written");
+}
+
+Json LinkService::receives_json_locked() const {
+  Json receives = Json::array();
+  for (const auto& [id, receive] : receives_) {
+    if (receive.url.empty() || receive.state == "failed" || receive.state == "done" || receive.state == "cancelled") continue;
+    const std::string sealed = protect_secret(receive.url);
+    if (sealed.empty()) continue;  // this one ends with the run, as every download did before 0.8.0
+    Json item = Json::object();
+    item.set("id", Json(id));
+    item.set("url", Json(sealed));
+    item.set("clips_dir", Json(receive.clips_dir));
+    item.set("screenshots_dir", Json(receive.screenshots_dir));
+    item.set("name", Json(receive.name));
+    item.set("size", Json(receive.size));
+    item.set("tag", Json(receive.tag));
+    item.set("accepted", Json(receive.accepted));
+    receives.push(item);
+  }
+  return receives;
+}
+
+void LinkService::load_receives_locked(const Json& stored) {
+  for (const Json& item : stored.items()) {
+    Receive receive;
+    receive.id = item["id"].as_string();
+    LinkTicket ticket;
+    // The id names the part file: only what this service writes is taken.
+    const bool ours = receive.id.size() > 1 && receive.id.size() < 64 &&
+                      receive.id.find_first_not_of("r-0123456789") == std::string::npos;
+    if (!ours || receives_.size() >= static_cast<size_t>(kMaxReceives) || !unprotect_secret(item["url"].as_string(), receive.url) ||
+        !parse_link_url(receive.url, ticket) || link_expired_here(static_cast<int64_t>(ticket.expires), now_unix())) {
+      continue;
+    }
+    receive.peer = hex_encode(ticket.endpoint, 32);
+    receive.share = hex_encode(ticket.share, 16);
+    receive.token = hex_encode(ticket.token, 16);
+    receive.relay = ticket.relay;
+    receive.expires = ticket.expires;
+    receive.clips_dir = item["clips_dir"].as_string();
+    receive.screenshots_dir = item["screenshots_dir"].as_string();
+    receive.name = item["name"].as_string();
+    receive.size = item["size"].as_int(0);
+    receive.tag = item["tag"].as_string();
+    receive.accepted = item["accepted"].as_bool();
+    receive.part = data_root_ + fs::kSep + "incoming" + fs::kSep + receive.id + ".part";
+    if (!receive.tag.empty()) receive.bytes = receive.kept = std::max<int64_t>(0, file_size(receive.part));
+    receive.state = "retrying";
+    receive.retry_at = uptime_ms() + 3000;
+    BX_LOG_NOTE("link receive %s: going on after a restart (%lld of %lld bytes here)", receive.id.c_str(),
+                static_cast<long long>(receive.bytes), static_cast<long long>(receive.size));
+    receives_[receive.id] = receive;
+  }
 }
 
 // ---------------------------------------------------------------- the helper process
@@ -624,7 +680,8 @@ void LinkService::reader_loop(PipedChild& child) {  // stop_helper keeps it unti
     // Its downloads ended with it: a count left behind would keep an expired link listed for good.
     for (auto& [id, link] : links_) link.watching = 0;
     for (auto& [id, receive] : receives_) {
-      if (receive.state == "connecting" || receive.state == "receiving" || receive.state == "asking") {
+      // At quit they are not over: links.json has them, and the next start goes on.
+      if (!stopping_ && (receive.state == "connecting" || receive.state == "receiving" || receive.state == "asking")) {
         receive_failed_locked(receive, "helper");
       }
     }
@@ -754,6 +811,7 @@ void LinkService::on_event(const Json& event) {
           receive_failed_locked(receive, "no_space");
         } else {
           receive.state = receive.size > kAskAbove && !receive.accepted ? "asking" : "receiving";
+          save_locked();  // the tag: a restart goes on from the part file only with it
         }
       } else if (kind == "progress") {
         const int64_t count = event["bytes"].as_int(0);
@@ -786,6 +844,7 @@ void LinkService::on_event(const Json& event) {
           }
           drop_thumbnail(receive.thumbnail);
           fs::remove_file(receive.part);
+          save_locked();
         } else {
           receive_failed_locked(receive, reason);
         }
@@ -808,17 +867,19 @@ void LinkService::receive_failed_locked(Receive& receive, const std::string& rea
   }
   receive.tries = receive_tries_after(receive.tries, receive.bytes, receive.kept);
   receive.rate = 0;
-  // The tag comes with the sharer's first answer: a receive without one never got through.
-  const int tries = receive_tries(!receive.tag.empty());
-  const bool retry = receive_retryable(reason) && receive.tries < tries && !link_expired_here(receive.expires, now_unix());
+  receive.faults = receive_waits(reason) || receive.tries == 1 ? 0 : receive.faults + 1;
+  const bool retry = receive_retryable(reason) && receive.faults < kReceiveTries &&
+                     !link_expired_here(receive.expires, now_unix());
   if (retry) {
     // The link may still deliver it: another fetch in a moment, with the sheet saying so. The part
     // file stays, and the next fetch asks only for what is missing.
     receive.state = "retrying";
     receive.error.clear();
     receive.retry_at = uptime_ms() + receive_backoff_ms(receive.tries);
-    BX_LOG_WARN("link receive %s: %s - trying again (attempt %d of %d)", receive.id.c_str(), reason.c_str(),
-                receive.tries + 1, tries);
+    // Once a minute for hours would fill the log: after the first ones, one line in ten.
+    if (receive.tries <= kReceiveTries || receive.tries % 10 == 0) {
+      BX_LOG_WARN("link receive %s: %s - trying again (try %d without news)", receive.id.c_str(), reason.c_str(), receive.tries);
+    }
     return;
   }
   // The poster came from the sender's clip: a receive that ends without it ends without that too.
@@ -830,6 +891,7 @@ void LinkService::receive_failed_locked(Receive& receive, const std::string& rea
   }
   receive.state = "failed";
   receive.error = reason;
+  save_locked();
   BX_LOG_WARN("link receive %s failed: %s (%lld of %lld bytes kept)", receive.id.c_str(), reason.c_str(),
               static_cast<long long>(receive.bytes), static_cast<long long>(receive.size));
 }
@@ -958,6 +1020,7 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
       found->second.path = target;
       found->second.via = via;
       found->second.url.clear();  // no longer needed: nothing left to retry
+      save_locked();
     }
   }
   trim_finished_locked();
@@ -1023,9 +1086,9 @@ Json LinkService::state_json_locked() {
     if (!receive.thumbnail.empty()) item.set("thumbnail", Json(receive.thumbnail));
     if (receive.state == "receiving" && receive.rate > 0) item.set("rate", Json(receive.rate));
     if (receive.state == "retrying") {
-      const int tries = receive_tries(!receive.tag.empty());
-      item.set("attempt", Json(std::min(receive.tries + 1, tries)));
-      item.set("tries", Json(tries));
+      item.set("attempt", Json(receive.tries + 1));
+      // The quick tries are used up: the friend's PC is off, asleep or offline, and is asked again now and then.
+      item.set("waiting", Json(receive.tries >= 5));
     }
     // The ticket comes back only while a retry is the user's to ask for, and never in a log line.
     if (receive.state == "failed" && !receive.url.empty()) item.set("url", Json(receive.url));
@@ -1348,6 +1411,7 @@ bool LinkService::open_link(const std::string& url, const std::string& clips_dir
     receive.expires = ticket.expires;
     receives_[id] = receive;
     send_fetch_locked(receives_[id]);
+    save_locked();
   }
   reply = Json::object();
   reply.set("id", Json(id));
@@ -1405,6 +1469,7 @@ bool LinkService::answer(const std::string& id, bool accept, std::string& error)
       drop_thumbnail(receive.thumbnail);
       fs::remove_file(receive.part);
     }
+    save_locked();
     Json command = Json::object();
     command.set("op", Json("answer"));
     command.set("id", Json(receive.helper_id));
@@ -1433,6 +1498,7 @@ bool LinkService::cancel(const std::string& id, std::string& error) {
       receive.url.clear();
       drop_thumbnail(receive.thumbnail);
       fs::remove_file(receive.part);
+      save_locked();
       Json command = Json::object();
       command.set("op", Json("cancel"));
       command.set("id", Json(receive.helper_id));
@@ -1485,6 +1551,7 @@ void LinkService::tick() {
     stop_helper();
   }
   std::vector<std::string> retries;
+  bool moving = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const int64_t now = now_unix();
@@ -1523,7 +1590,9 @@ void LinkService::tick() {
     }
     if (changed) trim_finished_locked();
     bool busy = !links_.empty();
+    for (const auto& [id, link] : links_) moving = moving || link.watching > 0;
     for (const auto& [id, receive] : receives_) {
+      moving = moving || receive.state == "receiving";
       if (receive.state == "connecting" || receive.state == "receiving" || receive.state == "asking" ||
           receive.state == "retrying") {
         busy = true;
@@ -1539,6 +1608,10 @@ void LinkService::tick() {
         start_helper_locked(ignored);
       }
     }
+  }
+  if (moving != awake_held_) {
+    awake_held_ = moving;
+    if (keep_awake) keep_awake(moving);
   }
   // A retry needs the helper on the network before it can send anything, and that wait is a network
   // wait: it happens here, on the tick's own thread, never on the engine's window thread.
@@ -1560,7 +1633,7 @@ void LinkService::tick() {
       } else if (link_expired_here(receive.expires, now_unix())) {
         receive_failed_locked(receive, "expired");
       } else {
-        BX_LOG_INFO("link receive %s: attempt %d of %d", id.c_str(), receive.attempt + 1, receive_tries(!receive.tag.empty()));
+        BX_LOG_INFO("link receive %s: attempt %d", id.c_str(), receive.attempt + 1);
         send_fetch_locked(receive);
       }
     }

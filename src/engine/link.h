@@ -36,9 +36,9 @@ namespace bx {
 // A receive's own rules, pure so they can be checked without a network (link_receive_self_check).
 // Tries in a row that bring nothing new. A try that brought bytes is not a failure: the count starts again, so a
 // line that keeps breaking still delivers the clip, a piece at a time.
-constexpr int kReceiveTries = 8;                 // once the sharer answered: about two minutes of trying
-constexpr int kConnectTries = 3;                 // fetches per receive that never reached the sharer (it is off or asleep)
-int receive_tries(bool reached_sharer);
+constexpr int kReceiveTries = 8;  // the end for a fault on this PC; from here on a silent friend is "waiting"
+// A friend's PC that is off, asleep or cut off comes back: such a receive waits for it as long as the link lives.
+bool receive_waits(const std::string& reason);
 // The tries used after one more failure with `bytes` here. `kept` is what the last failure left, and moves up.
 int receive_tries_after(int tries, int64_t bytes, int64_t& kept);
 constexpr uint64_t kConnectLimitMs = 180000;      // a receive that never gets as far as the file; a 4 GB
@@ -47,7 +47,7 @@ constexpr uint64_t kStallLimitMs = 60000;        // a receive that stops arrivin
 // A failure another attempt can fix. Everything the user or the sender decided (declined, expired,
 // refused, too large, no space, not a clip) is final, and so is a disk error: trying again cannot help.
 bool receive_retryable(const std::string& reason);
-// How long to wait before the attempt after `attempt`: 1 s, 3 s, 8 s, 15 s, then 30 s.
+// How long to wait before the attempt after `attempt`: 1 s, 3 s, 8 s, 15 s, 30 s, and a minute once it is waiting.
 uint64_t receive_backoff_ms(int attempt);
 // The watchdog's verdict on a receive under way: "" while it still has time, else the reason to fail
 // with. `last_progress` is when bytes last arrived, or when the attempt started while connecting.
@@ -83,6 +83,9 @@ public:
   // Decodes the first frame of a file that is still arriving, so the sheet can show what is coming.
   // Installed by the engine (main.cpp) because the decoder lives outside this file's link graph.
   std::function<bool(const std::string& part, const std::string& out, std::string& error)> make_poster;
+  // Keeps the PC from falling asleep by itself while a clip is on its way, in or out; called from the service's own
+  // thread only. A link nobody is downloading keeps nothing awake.
+  std::function<void(bool on)> keep_awake;
 
   // Settings the engine passes on whenever they change: the page links point to (empty: buffrx://
   // links), the name the page shows as "Shared by" (empty: none), and the upload cap in kbit/s (0:
@@ -142,14 +145,15 @@ private:
     std::string clips_dir;
   std::string screenshots_dir;
     std::string via;
-    // The ticket, kept in memory only and never logged, so an automatic retry dials the same link
-    // again and the sheet's Retry button can hand it back to link.open. It is gone once the entry is
-    // dismissed, and it is never written to links.json.
+    // The ticket, never logged, so an automatic retry dials the same link again and the sheet's Retry
+    // button can hand it back to link.open. While the clip is still to come, links.json has it too, sealed
+    // like a token, so a restart goes on with the download. It is gone once the entry is over.
     std::string url, peer, relay, share, token;
     int64_t expires = 0;
     int attempt = 0;        // fetches sent so far
     std::string helper_id;
     int tries = 0;          // failures handled for this receive, so a dead helper cannot loop forever
+    int faults = 0;         // failures in a row that were this PC's own, not a silent friend's
     uint64_t progress = 0;  // when a byte last arrived, or when the attempt was sent
     uint64_t retry_at = 0;  // when the next attempt is due while retrying
     // The first frame of the file as it arrives, so the sheet shows what is coming before it is here.
@@ -181,6 +185,9 @@ private:
   // link again goes on from there. Dismissing the entry, the link's expiry or the next start removes it.
   void receive_failed_locked(Receive& receive, const std::string& reason);
   void trim_finished_locked();
+  // The downloads still to come: written into links.json, and taken up again at the next start.
+  Json receives_json_locked() const;
+  void load_receives_locked(const Json& stored);
   void load();
   // Removes a link for good: the active one and every carried links.json entry with its id.
   void drop_link_locked(const std::string& id);
@@ -223,6 +230,7 @@ private:
   uint64_t last_start_ = 0;
   bool restart_pending_ = false;
   uint64_t next_id_ = 0;
+  bool awake_held_ = false;  // keep_awake's last word
   std::map<std::string, Link> links_;
   // links.json entries this run did not bring back because they cannot be served right now: a file on a
   // drive that is not plugged in, a token or short link sealed to another account. They are not active -

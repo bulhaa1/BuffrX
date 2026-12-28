@@ -76,6 +76,9 @@ std::string pick_sound(const std::string& title, const std::string& start);
 
 bool set_launch_on_startup(bool enabled, const std::string& exe_path);
 bool on_battery_power();
+// Asks the system not to fall asleep by itself while something moves. Windows ties it to the calling thread: say
+// `false` on the thread that said `true`.
+void keep_awake(bool on);
 // The tick_ms of the last key press or mouse move anywhere on the desktop. False when the desktop does not say.
 bool last_input_tick(uint32_t& tick);
 

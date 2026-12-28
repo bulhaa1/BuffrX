@@ -1897,6 +1897,21 @@ void status_strip(ViewEnv& env) {
     ImGui::SetCursorScreenPos(pos);
     right -= px(12);
   }
+  // A clip on its way whose sheet was put away: one line, and a press brings the sheet back.
+  for (const Json& receive : env.store.links["receives"].items()) {
+    if (env.panel.receive_hidden.empty() || receive["id"].as_string() != env.panel.receive_hidden) continue;
+    const std::string receive_state = receive["state"].as_string();
+    if (receive_state != "connecting" && receive_state != "receiving" && receive_state != "retrying") continue;
+    const std::string words = receive_line(receive);
+    const float words_w = text_width(small, words);
+    right -= words_w + px(12);
+    ImGui::SetCursorScreenPos(ImVec2(right - px(4), pos.y));
+    if (ImGui::InvisibleButton("##receiving", ImVec2(words_w + px(8), h))) env.panel.receive_hidden.clear();
+    draw->AddText(small, small->LegacySize, ImVec2(right, text_y), ImGui::IsItemHovered() ? pal().ink : pal().accent, words.c_str());
+    ImGui::SetCursorScreenPos(pos);
+    right -= px(12);
+    break;
+  }
   float limit = right;
   if (status["recording"].as_bool()) {
     const std::string recording = "rec " + format_duration(status["recording_seconds"].as_double());
@@ -2358,6 +2373,7 @@ Animation animation_reason(const ViewEnv& env) {
   if (status["recording"].as_bool()) return {"recording", 500, true};
   for (const Json& receive : env.store.links["receives"].items()) {                            // a clip arriving
     const std::string state = receive["state"].as_string();
+    if (receive["id"].as_string() == env.panel.receive_hidden) continue;  // put away: its line changes with the state alone
     if (state == "connecting" || state == "receiving" || state == "retrying") return {"link_receiving", kSpinnerMs};
   }
   if (env.panel.share_open) {                                                                  // the share sheet's spinner

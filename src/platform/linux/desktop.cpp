@@ -6,6 +6,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <gio/gdesktopappinfo.h>
+#include <gio/gunixfdlist.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -25,6 +26,26 @@
 extern char** environ;
 
 namespace bx {
+
+void keep_awake(bool on) {
+  // Held for as long as this descriptor is open. "idle" stops the desktop's own timer, never the person's own Suspend.
+  static int held = -1;
+  if (held >= 0) ::close(held);
+  held = -1;
+  GDBusConnection* bus = on ? system_bus() : nullptr;
+  if (!bus) return;
+  GUnixFDList* files = nullptr;
+  GVariant* answer = g_dbus_connection_call_with_unix_fd_list_sync(
+      bus, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+      g_variant_new("(ssss)", "idle", "BuffrX", "A shared clip is on its way", "block"), G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE,
+      2000, nullptr, &files, nullptr, nullptr);
+  if (!answer) return;
+  int index = 0;
+  g_variant_get(answer, "(h)", &index);
+  if (files) held = g_unix_fd_list_get(files, index, nullptr);
+  if (files) g_object_unref(files);
+  g_variant_unref(answer);
+}
 namespace {
 
 bool open_with_desktop(const std::string& what) {

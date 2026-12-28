@@ -360,7 +360,7 @@ std::pair<std::string, bool> restart_cost(const UiStore& store) {
   if (recording_now(store)) return {"Stop the recording first: a restart would cut the file.", true};
   for (const Json& receive : store.links["receives"].items()) {
     const std::string state = receive["state"].as_string();
-    if (state != "failed" && state != "done") return {"A clip is still arriving. Restarting cancels it.", true};
+    if (state != "failed" && state != "done") return {"A clip is still arriving. It goes on after the restart.", false};
   }
   for (const Json& link : store.links["links"].items()) {
     if (link["watching"].as_int(0) > 0) return {"A friend is still downloading. Restarting interrupts it.", true};
@@ -2054,7 +2054,10 @@ void receive_sheet(ViewEnv& env) {
     }
     if (state == "failed") shown = receive;
   }
-  bool open = !shown["id"].as_string().empty();
+  // A question and a failure are always said. A download only being waited for can be put away: the strip at the
+  // bottom carries it, and brings the sheet back.
+  const bool under_way = shown["state"].as_string() != "asking" && shown["state"].as_string() != "failed";
+  bool open = !shown["id"].as_string().empty() && !(under_way && env.panel.receive_hidden == shown["id"].as_string());
   if (!begin_dialog("##receive", "Incoming clip", open, 440)) return;
   if (!open) {
     close_sheet();
@@ -2072,6 +2075,15 @@ void receive_sheet(ViewEnv& env) {
     if (with_answer) args.set("accept", Json(accept));
     store.attempt(name, args, std::string(name) == "link.cancel" ? "The clip could not be cancelled" : "The answer was not sent");
   };
+  // Hide and Cancel, the same pair for every step of a download.
+  const auto hide_or_cancel = [&] {
+    align_right(px(90) + px(90) + ImGui::GetStyle().ItemSpacing.x);
+    if (dialog_button("Cancel##receive", Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
+    ImGui::SameLine();
+    if (dialog_button("Hide##receive", Variant::ghost, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      env.panel.receive_hidden = id;
+    }
+  };
   if (!name.empty()) text_ellipsis(fonts().strong, pal().ink, name, width);
   // What is coming, before it is here: the first frame of the file while it is still arriving.
   const std::string poster = shown["thumbnail"].as_string();
@@ -2087,18 +2099,16 @@ void receive_sheet(ViewEnv& env) {
     spinner(ImGui::GetWindowDrawList(), ImVec2(at.x + px(7), at.y + fonts().body->LegacySize / 2), px(6), pal().accent);
     ImGui::SetCursorScreenPos(ImVec2(at.x + px(20), at.y));
     text(fonts().body, pal().muted, "Finding the clip\xE2\x80\xA6");
-    align_right(px(90));
-    if (dialog_button("Cancel##receive", Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
+    hide_or_cancel();
   } else if (state == "retrying") {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     spinner(ImGui::GetWindowDrawList(), ImVec2(at.x + px(7), at.y + fonts().body->LegacySize / 2), px(6), pal().accent);
     ImGui::SetCursorScreenPos(ImVec2(at.x + px(20), at.y));
-    text(fonts().body, pal().muted,
-         shown["bytes"].as_double() > 0 && size > 0
-             ? "Reconnecting\xE2\x80\xA6 " + std::to_string(static_cast<int>(shown["bytes"].as_double() * 100 / size)) + "% is here"
-             : std::string("Reconnecting\xE2\x80\xA6"));
-    align_right(px(90));
-    if (dialog_button("Cancel##receive", Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
+    text(fonts().body, pal().muted, receive_line(shown));
+    if (shown["waiting"].as_bool()) {
+      text_wrapped(fonts().small, pal().faint, "It may be off or asleep. The clip comes when it is back.", width);
+    }
+    hide_or_cancel();
   } else if (state == "asking") {
     text_wrapped(fonts().body, pal().muted, "This clip is " + format_bytes(size) + ". Download it to your clips?", width);
     align_right(px(90) + px(110) + ImGui::GetStyle().ItemSpacing.x);
@@ -2116,8 +2126,7 @@ void receive_sheet(ViewEnv& env) {
       text_wrapped(fonts().small, pal().warn, "Slow route: your networks block a direct connection.",
                    width);
     }
-    align_right(px(90));
-    if (dialog_button("Cancel##receive", Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
+    hide_or_cancel();
   } else {
     std::string words = receive_failure_text(shown["error"].as_string());
     if (shown["bytes"].as_double() > 0 && size > 0) {
