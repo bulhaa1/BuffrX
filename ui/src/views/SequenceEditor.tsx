@@ -3,7 +3,7 @@
 // With no clip in the edit the same panes stand empty, and the picture area is the drop target.
 
 import clsx from 'clsx'
-import { useCallback, useEffect, useMemo, useRef, useState, } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from '../components/icons'
 import { Button, ContextMenu, DialogBox, IconButton, Segmented, Spinner, Tabs } from '../components/ui'
@@ -105,6 +105,9 @@ interface ExportResult {
   error: string
   encoder: string
 }
+
+/** Keeps what it last drew while `still`: full screen covers these panes, and the playhead would draw them 30 times a second. */
+const Still = memo(({ children }: { still: boolean; children: React.ReactNode }) => children, (_, next) => next.still)
 
 export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir, screenshotsDir, header, libraryRoots, focusClip, sourceProblem, onBrowse, onExportingChange, onDirtyChange, onShared }: {
   /** The clips and music, with their undo history. */
@@ -394,8 +397,10 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   // The parts the player on screen is held to: the selected part alone in a Selection, the clip's kept parts otherwise.
   const playParts = (entry: SequenceClip, slot: 0 | 1): Part[] => (span && slot === activeSlot ? [[span.from, span.to]] : entry.parts)
 
+  const showPlayhead = useRef<(now: boolean) => void>(() => undefined)
   const togglePlay = useCallback(() => {
     if (wantPlay.current) {
+      showPlayhead.current(true)  // the frame on screen: the pause must not step back to the last one the page drew
       wantPlay.current = false
       for (const player of players) player.current?.pause()
       setPlaying(false)
@@ -567,6 +572,18 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   useEffect(() => {
     if (!playing) return
     let frame = 0
+    // Moving the playhead draws the whole editor again. Once per frame of the clip is all there is to see, not once per refresh
+    // of a 165 Hz screen; in full screen only the seek bar shows it, and 30 a second is smooth there.
+    const rate = fullscreen ? 30 : clip.fps || 60
+    let drawn = -1
+    showPlayhead.current = (now) => {
+      const element = players[activeSlot].current
+      if (!element) return
+      const step = Math.floor(element.currentTime * rate)
+      if (!now && step === drawn) return
+      drawn = step
+      setPlayhead(span ? spanAt(span, element.currentTime) : clipStart(clips, index) + outputOffsetOfSource(clip, element.currentTime))
+    }
     const tick = () => {
       const element = players[activeSlot].current
       if (element) {
@@ -584,7 +601,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
         else if (step === 'advance') {
           const jump = playbackJump(parts, element.currentTime)
           if (jump !== null) element.currentTime = jump
-          setPlayhead(span ? spanAt(span, element.currentTime) : clipStart(clips, index) + outputOffsetOfSource(clip, element.currentTime))
+          showPlayhead.current(jump !== null)
         } else if (step === 'handover') place(clipStart(clips, index + 1))
         else if (step === 'finish') {
           wantPlay.current = false
@@ -596,8 +613,11 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       if (wantPlay.current) frame = requestAnimationFrame(tick)
     }
     frame = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(frame)
-  }, [playing, clip, index, clips, total, activeSlot, place, span])
+    return () => {
+      cancelAnimationFrame(frame)
+      showPlayhead.current = () => undefined
+    }
+  }, [playing, clip, index, clips, total, activeSlot, place, span, fullscreen])
 
   // A cut part is skipped when playback starts, as on the stage of the single-clip editor.
   // The playhead and the player go to a second of the clip under the given parts. A committed cut passes its own parts:
@@ -922,8 +942,10 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
 
   const [help, setHelp] = useState(false)
   // Full screen: the picture and its transport take the whole window, and the window itself goes full screen.
+  // Only a real change reaches the window: every call resizes it, and a second one on the way in was a visible stutter.
   useEffect(() => {
-    void setWindowFullscreen(fullscreen)
+    if (!fullscreen) return
+    void setWindowFullscreen(true)
     return () => void setWindowFullscreen(false)
   }, [fullscreen])
   // The frame on screen, with its crop and colour, saved beside the other screenshots.
@@ -1249,6 +1271,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       </div>
 
       {/* the clips' look, then how the sequence is saved */}
+      <Still still={fullscreen}>
       <aside className="pane area-inspector flex flex-col">
         <h3 className="pane-title">{empty ? 'clip' : `clip ${String(index + 1).padStart(2, '0')}`}</h3>
         <Tabs
@@ -1311,6 +1334,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
           ]}
         />
       </aside>
+      </Still>
 
       {/* the timeline: its toolbar, then the sequence on one time axis */}
       <div inert={replacing} data-drop className={clsx('pane area-timeline flex min-h-0 flex-col', focus === 'trim' && 'is-focused')} onPointerDown={() => setFocus('trim')}>
@@ -1319,6 +1343,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
           <div className="m-3 grid flex-1 place-items-center text-[13px] text-faint">Added clips appear here.</div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col gap-1.5 px-3 pb-2 pt-2">
+            <Still still={fullscreen}>
             <ZoomedTimeline
               handle={zoom}
               tools={<>
@@ -1381,6 +1406,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
               onMusic={(next) => setMusic(next, next ? 'music' : undefined)}
               onPickMusic={() => void pickMusic()}
             />
+            </Still>
             {music && <audio ref={song} src={mediaUrl(music.path)} preload="auto" />}
             {soundWarning && <p className="shrink-0 text-[12px] leading-snug text-warn">{soundWarning}</p>}
           </div>
