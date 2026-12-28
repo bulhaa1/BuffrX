@@ -26,5 +26,7 @@ ClipCheck check_clip_file(const std::string& path);
 // True only for a small fragmented MP4 that declares a video track and has fragments, none of them video: a
 // Timeline piece that was cut before its first picture. Anything larger, unreadable or unfamiliar is false.
 bool mp4_video_missing(const std::string& path);
+// A whole MP4 header with nothing after it: the writer opened the file and stopped before its first frame.
+bool mp4_header_only(const std::string& path);
 
 }  // namespace bx

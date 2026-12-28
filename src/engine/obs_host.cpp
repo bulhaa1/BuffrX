@@ -8005,7 +8005,7 @@ void ObsHost::reap_output(obs_output* output, const std::string& delete_path, ob
 void ObsHost::index_open_chunk(uint32_t now) {
   // An output that wrote no frame left a container with nothing in it. It is deleted, not indexed: the
   // library listed it as a zero second clip that no player opens (a double tap on the record key made one).
-  // A file the splitter opened after another is never empty, so this only ever matches a segment's first.
+  // This only matches a segment's first file: one the splitter opened just before the stop is seen when it is published.
   const bool empty = closed_chunk_frames_ == 0 && closed_chunk_path_ == current_chunk_ && !current_chunk_.empty() &&
                      !closed_chunk_path_.empty();
   if (!empty) queue_session_chunk(current_chunk_, current_chunk_start_ms_, now);
@@ -8064,6 +8064,13 @@ void ObsHost::pending_chunk_publish_locked(uint32_t now, bool settle) {
   for (std::ptrdiff_t index = 0; index < static_cast<std::ptrdiff_t>(pending_chunks_.size());) {
     PendingChunk& pending = pending_chunks_[static_cast<size_t>(index)];
     if (file_writer_closed(pending.chunk.file)) {
+      // The writer had opened the next piece when it was stopped, and never wrote a frame into it.
+      if (mp4_header_only(pending.chunk.file) && fs::remove_file(pending.chunk.file)) {
+        fs::remove_file(audio_sidecar_path(pending.chunk.file));
+        BX_LOG_INFO("an empty timeline piece was dropped: %s", pending.chunk.file.c_str());
+        pending_chunks_.erase(pending_chunks_.begin() + index);
+        continue;
+      }
       // Stopped within a frame of a split, the last piece holds sound and no picture: it is not footage.
       if (mp4_video_missing(pending.chunk.file)) {
         BX_LOG_INFO("a timeline piece with no picture was left out: %s", pending.chunk.file.c_str());

@@ -31,6 +31,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 ## Timeline
 - Fixed: footage of a single game now carries the game's name, and clips you save from it go to that game's folder instead of Desktop.
 - Fixed: footage that is in use while you delete it no longer goes missing from the list and stays on your disk.
+- Fixed: stopping at the wrong moment no longer leaves an empty piece at the end of the Timeline.
 
 ## Editor
 - Improved: full screen plays much smoother, and opens in one step.

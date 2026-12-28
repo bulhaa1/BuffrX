@@ -332,6 +332,22 @@ bool mp4_video_missing(const std::string& path) {
          std::find(found.in_fragments.begin(), found.in_fragments.end(), found.video) == found.in_fragments.end();
 }
 
+bool mp4_header_only(const std::string& path) {
+  FILE* file = std::fopen(path.c_str(), "rb");
+  if (!file) return false;
+  const int64_t size = file_size_of(file);
+  bool moov = false;
+  int64_t at = 0;
+  Box box;
+  while (at + 8 <= size && read_box(file, size, at, box) && box.end > at) {
+    if (box.type == 0x6D6F6F66u || box.type == 0x6D646174u) break;  // moof, mdat: there is footage
+    moov = moov || box.type == 0x6D6F6F76u;
+    at = box.end;
+  }
+  std::fclose(file);
+  return moov && at == size;  // read to the very end: a cut or unknown file is not judged
+}
+
 ClipCheck check_clip_file(const std::string& path) {
   ClipCheck result;
   FILE* file = std::fopen(path.c_str(), "rb");

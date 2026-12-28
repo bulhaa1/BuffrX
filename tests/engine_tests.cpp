@@ -3235,6 +3235,15 @@ void test_sound_only_piece() {
   check(!bx::mp4_video_missing(file({})), "a file with no fragments is not judged");
   check(!bx::mp4_video_missing(file_bytes({1, 2, 3})), "nor is a file that is not an MP4");
   check(!bx::mp4_video_missing(temp_directory() + fs::kSep + "not-there.mp4"), "nor one that cannot be read");
+  check(bx::mp4_header_only(file({})), "a header with nothing after it holds no footage");
+  check(!bx::mp4_header_only(file({2})), "one fragment is something, also when it is only sound");
+  Bytes cut = box("ftyp", {words({0})});
+  check(!bx::mp4_header_only(file_bytes(cut)), "a file without its tracks is not judged");
+  const Bytes tracks = box("moov", {trak(1, 0x76696465u)});
+  cut.insert(cut.end(), tracks.begin(), tracks.end());
+  cut.insert(cut.end(), {0, 0, 0});
+  check(!bx::mp4_header_only(file_bytes(cut)), "nor one that goes on with a cut box");
+  check(!bx::mp4_header_only(temp_directory() + fs::kSep + "not-there.mp4"), "nor one that is not there");
 }
 
 void test_clip_check() {
