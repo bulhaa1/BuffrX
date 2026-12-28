@@ -33,6 +33,20 @@ void test_capture_recovery() {
   t = p.offer(f, 15004);
   check(t.valid && t.method == 1 && p.begin(t, f, 15004), "auto then retries reachable DXGI");
   check(p.exhausted(f) && !p.backend_pending(f), "two attempts exhaust auto recovery");
+  {
+    // Issue #38: a buffer started after the PC was locked waited for ever once the two attempts were spent.
+    CaptureRecovery locked = p;
+    CaptureRecoveryFacts l = f;
+    locked.adopt_generation(3); l.generation = 3;
+    locked.observe(l, 20000);
+    check(!locked.offer(l, 79999).valid, "after two attempts the next one waits a minute");
+    auto again = locked.offer(l, 80000);
+    check(again.valid && again.method == 2 && locked.begin(again, l, 80000), "a minute later it tries again, from the first method");
+    again = locked.offer(l, 139999);
+    check(!again.valid, "and stays at one a minute");
+    again = locked.offer(l, 140000);
+    check(again.valid && again.method == 1, "alternating between the two methods");
+  }
   f.ready = true; p.observe(f, 16000); p.observe(f, 45999);
   f.ready = false; p.observe(f, 46000);
   check(p.attempts() == 2, "ready flicker cannot rearm");

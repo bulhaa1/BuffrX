@@ -3,6 +3,7 @@
 #include "../encoder_settings.h"
 #include "../config.h"
 #include "../hotkey_chord.h"
+#include "../performance.h"
 #include "../recording_watch.h"
 
 #include <algorithm>
@@ -439,6 +440,11 @@ std::vector<int> with_current(std::vector<int> presets, int current) {
   if (std::find(presets.begin(), presets.end(), current) == presets.end()) presets.push_back(current);
   std::sort(presets.begin(), presets.end());
   return presets;
+}
+
+bool performance_one_track(const Json& status, const Json& config) {
+  return status["performance"]["active"].as_bool() &&
+         performance_mixes_down(config["mixer_enabled"].as_bool(), config["audio_capture_mode"].as_string("desktop"));
 }
 
 void resolution_for_height(int height, int& width, int& out_height) {

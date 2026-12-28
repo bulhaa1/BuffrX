@@ -6,6 +6,10 @@ namespace bx {
 inline int capture_recovery_method(int requested, int override_method) {
   return requested == 0 && (override_method == 1 || override_method == 2) ? override_method : requested;
 }
+// Two quick attempts, then one a minute for as long as something wants the picture: a screen that was locked,
+// asleep or on a UAC prompt for hours comes back on its own time, and a buffer must not wait for a restart of BuffrX.
+constexpr int kCaptureQuickAttempts = 2;
+constexpr uint64_t kCaptureQuickGraceMs = 5000, kCaptureSlowRetryMs = 60000;
 // Times are monotonic milliseconds. target and topology are caller-owned identity tokens.
 struct CaptureRecoveryFacts {
   uint64_t target = 0, topology = 0, generation = 0;
@@ -41,7 +45,8 @@ class CaptureRecovery {
   }
   CaptureRecoveryTicket offer(const CaptureRecoveryFacts& f, uint64_t now) {
     observe(f, now);
-    if (!eligible(f) || f.ready || pending_ || attempts_ >= 2 || !timing_ || now - since_ < 5000) return {};
+    if (!eligible(f) || f.ready || pending_ || !timing_ ||
+        now - since_ < (attempts_ < kCaptureQuickAttempts ? kCaptureQuickGraceMs : kCaptureSlowRetryMs)) return {};
     int method = choose(f);
     if (!method) return {};
     pending_ = true;
@@ -58,7 +63,7 @@ class CaptureRecovery {
   void explicit_retry() { reset(); }
   int attempts() const { return attempts_; }
   bool pending() const { return pending_; }
-  bool exhausted(const CaptureRecoveryFacts& f) const { return attempts_ >= 2 || choose(f) == 0; }
+  bool exhausted(const CaptureRecoveryFacts& f) const { return attempts_ >= kCaptureQuickAttempts || choose(f) == 0; }
   bool backend_pending(const CaptureRecoveryFacts& f) const {
     return !f.window && !f.native_hook && f.method == 0 && !exhausted(f);
   }
@@ -72,7 +77,7 @@ class CaptureRecovery {
     if (f.method == 1) return f.dxgi ? 1 : 0;
     if (f.method == 2) return f.wgc ? 2 : 0;
     if (f.method != 0) return 0;
-    if (attempts_ == 0 && f.wgc) return 2;
+    if (attempts_ % 2 == 0 && f.wgc) return 2;
     if (f.dxgi) return 1;
     return f.wgc ? 2 : 0;
   }

@@ -112,6 +112,8 @@ std::string performance_summary(int out_height, int fps, int peak_kbps);
 // The second line of the "Clip saved" card: "Replays  \xC2\xB7  0:20". The folder part is left out
 // at the library's root. The card has one line; the hotkey is in Settings and the tray menu.
 std::string clip_saved_detail(const std::string& folder, const std::string& length);
+// Whether Performance mode is on and mixes the person's tracks into one (performance.h: performance_mixes_down).
+bool performance_one_track(const Json& status, const Json& config);
 // 16:9 output size for a picked height, width even ("1080" → 1920x1080).
 void resolution_for_height(int height, int& width, int& out_height);
 

@@ -326,8 +326,8 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   const float body_h = std::max(px(90), std::min(body_content, height - px(kFootHeight) - why_h));
   const ImVec2 outer = ImGui::GetCursorScreenPos();
 
-  // Performance mode records one mixed track: the others stay drawn, but faded, so the picture is not a lie.
-  const bool perf = store.status["audio"]["auto"]["performance_override"].as_bool() || store.status["performance"]["active"].as_bool();
+  // Performance mode can record one mixed track: then the others stay drawn, but faded, so the picture is not a lie.
+  const bool perf = store.status["audio"]["auto"]["performance_override"].as_bool() || performance_one_track(store.status, store.config);
   const auto fade = [perf](ImU32 color, int track) { return perf && track != 1 ? with_alpha(color, 0.35f) : color; };
 
   ImGui::BeginChild("##audiodiagram", ImVec2(width, body_h), ImGuiChildFlags_None,

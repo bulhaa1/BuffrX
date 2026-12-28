@@ -96,6 +96,13 @@ struct GameCaptureState {
 
 enum class GameCaptureDecision { none, enter, leave };
 
+// An automatic game that sends no picture and is not in front is as good as gone: minimised, closed to the tray, or
+// left on another desktop. The capture goes back to what the person chose; the game is taken again when it is in front.
+constexpr uint32_t kGamePictureLostMs = 5000;
+inline bool game_capture_lost(bool alive, bool in_front, uint32_t without_picture_ms) {
+  return !alive || (!in_front && without_picture_ms >= kGamePictureLostMs);
+}
+
 GameCaptureDecision game_capture_observe(GameCaptureState& state, uint32_t now_ms, const std::string& exe,
                                          const std::string& title, bool eligible_window, bool excluded, bool active_alive);
 

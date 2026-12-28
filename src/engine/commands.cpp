@@ -2365,7 +2365,14 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
     return;
   }
   const bool was_capturing = game_capture_.capturing;
-  const bool active_alive = !was_capturing || active_game_alive(now_ms);
+  const bool active_in_front = !exe.empty() && normalized_exe_name(exe) == normalized_exe_name(game_capture_.active_exe);
+  // The Timeline's own follow moves the picture to the display already, and Games only never shows the desktop.
+  const uint32_t without_picture = follow_display_ || config_.game_only ? 0 : host_.capture_without_picture_ms();
+  const bool active_alive =
+      !was_capturing || !game_capture_lost(active_game_alive(now_ms), active_in_front, without_picture);
+  if (was_capturing && !active_alive && without_picture >= kGamePictureLostMs) {
+    BX_LOG_NOTE("%s sends no picture and is not in front: the capture goes back", game_capture_.active_exe.c_str());
+  }
   const GameCaptureDecision decision =
       game_capture_observe(game_capture_, now_ms, exe, sample.title, eligible_window, excluded, active_alive);
   if (decision == GameCaptureDecision::none) {

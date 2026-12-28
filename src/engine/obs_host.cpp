@@ -1253,6 +1253,11 @@ CanvasPlan ObsHost::plan_canvas_for(const Config& user) {
   }
   target_width_ = target_width;
   target_height_ = target_height;
+  // The output follows the screen, not the window or game on it: those come and go under a canvas that stays.
+  Config on_screen = sized_for_target(user);
+  if (on_screen.capture_mode != "display") on_screen.capture_all_displays = false;
+  on_screen.capture_mode = "display";
+  if (!desktop_target_size(on_screen, screen_width_, screen_height_)) primary_monitor_size(screen_width_, screen_height_);
   const Config config = layered(user);
   // Performance mode draws the capture straight into a canvas the size of the output. With the canvas at the capture's own size
   // it is drawn there and then scaled to the output, a second pass over every pixel; measured, the single pass is the better
@@ -1286,14 +1291,23 @@ CanvasPlan ObsHost::plan_canvas_for(const Config& user) {
 }
 
 Config ObsHost::layered(const Config& user, bool ignore_hdr_layer) const {
+  return layered_on(user, screen_width_, screen_height_, ignore_hdr_layer);
+}
+
+Config ObsHost::layered_on(const Config& user, int screen_width, int screen_height, bool ignore_hdr_layer) const {
   Config resolved = user;
   const bool hdr_requested = explicit_hdr_requested(user);
   const bool force_sdr = hdr_fallback_to_sdr(ignore_hdr_layer);
   if (hdr_requested && force_sdr) resolved.dynamic_range = "sdr";
   // Explicit HDR never takes the H.264 performance layer. A live switch that would enable both is
   // refused in apply preflight instead of silently downgrading HDR to SDR.
-  if (!bx::performance_layer_applies(user.performance_when, performance_game_, hdr_requested, force_sdr)) return resolved;
-  return bx::apply_performance_plan(resolved, bx::performance_plan());
+  if (user.stretch_mode == "stretch") screen_width = screen_height = 0;  // Stretch fills the chosen 16:9 picture
+  if (bx::performance_layer_applies(user.performance_when, performance_game_, hdr_requested, force_sdr))
+    return bx::apply_performance_plan(resolved, bx::performance_plan(screen_width, screen_height));
+  const PictureSize picture = output_on_screen(user.output_width, user.output_height, screen_width, screen_height);
+  resolved.output_width = picture.width;
+  resolved.output_height = picture.height;
+  return resolved;
 }
 
 void ObsHost::sync_hdr_layer_state() {
@@ -1500,8 +1514,11 @@ bool ObsHost::configure_video(const Config& requested, std::string& error) {
   int last_hdr_code = 0;
   std::string refused_variants;  // one log line per try, not one per variant and adapter
   // Released sources are destroyed on libobs's own thread: one still alive across a reset keeps its capture
-  // session's handles for good.
+  // session's handles for good. The display source then hands its duplicator to the graphics thread, and a reset
+  // drops what that thread has not run: the display stayed taken and every later capture of it was black until
+  // BuffrX restarted (issue #38, found by its reporter).
   obs_wait_for_destroy_queue();
+  if (obs_video_info running{}; obs_get_video_info(&running)) obs_queue_task(OBS_TASK_GRAPHICS, [](void*) {}, nullptr, true);
   for (const int adapter_index : adapter_order)
   for (const Variant& variant : variants) {
     obs_video_info video{};
@@ -8861,6 +8878,15 @@ void ObsHost::watchdog() {
       salvage_buffer("the game capture froze", false, true);
       if (on_notice) on_notice("Buffer stopped", "Game released so it stays responsive. Start the buffer again.");
       stop_buffer();
+      // The hook sits in the game until its source goes: without this the notice was not true yet. The next start makes it again.
+      if (!recording_busy()) {
+        drop_retiring_capture();
+        destroy_backdrop();
+        if (capture_item_) {
+          obs_sceneitem_remove(capture_item_);
+          capture_item_ = nullptr;
+        }
+      }
       return;
     }
     // Before the stop below: the restart throws the ring away, and this is the last chance to keep it.
@@ -9838,8 +9864,10 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   // capture's own size, the source is fitted inside the canvas, and a switch of native size must not reset the
   // video (which would clear the ring and split a recording) for a picture that is already right.
   const bool output_configured = next.output_width > 0 && next.output_height > 0;
-  const bool canvas_is_output =
-      output_configured && same_picture_shape(canvas_width_, canvas_height_, next.output_width, next.output_height);
+  // The shape the output takes on the display that is asked for: a chosen height is as wide as that screen.
+  const Config on_display = display_target_width > 0 ? layered_on(config, display_target_width, display_target_height) : next;
+  const bool canvas_is_output = output_configured && same_picture_shape(canvas_width_, canvas_height_, on_display.output_width,
+                                                                       on_display.output_height);
   // The person's own change to a display, never the follow layer's alt-tab swap: that one is a source swap under the
   // running ring (set_capture_follow) and does not come through here with different modes.
   const bool explicit_display_switch = config.capture_mode == "display" && config_.capture_mode != "display";

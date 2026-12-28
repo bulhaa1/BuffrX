@@ -134,6 +134,41 @@ void test_configured_same_shape() {
   check(scale_is_even(plan), "both shapes are 16:9, so the single output scale is even");
 }
 
+// ---------------------------------------------------------------- a chosen height on a screen of another shape
+
+void test_output_on_screen() {
+  std::printf("shape: a chosen height is as wide as the screen\n");
+  const auto is = [](bx::PictureSize got, int width, int height) { return got.width == width && got.height == height; };
+  using bx::output_on_screen;
+  check(is(output_on_screen(1920, 1080, 3440, 1440), 2580, 1080), "21:9 at 1080p has no bars");
+  check(is(output_on_screen(2560, 1440, 3440, 1440), 3440, 1440), "and at its own height it is native");
+  check(is(output_on_screen(2560, 1440, 2560, 1080), 2560, 1080), "a height above the screen's is never scaled up to");
+  check(is(output_on_screen(1920, 1080, 5120, 1440), 3840, 1080), "32:9 at 1080p stays under H.264's 4096 pixels");
+  check(is(output_on_screen(1920, 1080, 1920, 1200), 1728, 1080), "16:10 at 1080p");
+  check(is(output_on_screen(1920, 1080, 1080, 1920), 608, 1080), "a portrait screen keeps its shape");
+  for (const int height : {720, 1080, 1440}) {
+    const int width = height * 16 / 9;
+    for (const auto& screen : {bx::PictureSize{1920, 1080}, bx::PictureSize{2560, 1440}, bx::PictureSize{3840, 2160}, bx::PictureSize{1366, 768}})
+      check(is(output_on_screen(width, height, screen.width, screen.height), width, height), "a 16:9 screen keeps the size it had");
+  }
+  check(is(output_on_screen(1920, 1080, 0, 0), 1920, 1080), "an unknown screen keeps the chosen size");
+  check(is(output_on_screen(0, 0, 3440, 1440), 0, 0), "Native stays Native");
+  check(is(output_on_screen(1280, 1024, 3440, 1440), 1280, 1024), "a size written by hand in another shape is kept");
+  // Performance mode: inside 1920x1080, the screen's shape, never larger than the screen.
+  check(is(output_on_screen(1920, 1080, 3440, 1440, true), 1920, 804), "Performance mode on 21:9");
+  check(is(output_on_screen(1920, 1080, 1920, 1200, true), 1728, 1080), "Performance mode on 16:10");
+  check(is(output_on_screen(1920, 1080, 2560, 1440, true), 1920, 1080), "Performance mode on 16:9");
+  check(is(output_on_screen(1920, 1080, 1366, 768, true), 1366, 768), "Performance mode does not scale a small screen up");
+  check(is(output_on_screen(1920, 1080, 0, 0, true), 1920, 1080), "Performance mode without a known screen");
+  for (int width = 640; width <= 7680; width += 37)
+    for (int height = 480; height <= 4320; height += 91) {
+      const bx::PictureSize tall = output_on_screen(1920, 1080, width, height);
+      const bx::PictureSize fit = output_on_screen(1920, 1080, width, height, true);
+      if ((tall.width | tall.height | fit.width | fit.height) & 1 || tall.height > 1080 || fit.width > 1920 || fit.height > 1080)
+        check(false, "every screen gives an even size within the chosen one");
+    }
+}
+
 // ---------------------------------------------------------------- a configured output of another shape
 
 void test_configured_other_shape() {
@@ -240,6 +275,7 @@ int main() {
   test_same_shape();
   test_native_output();
   test_configured_same_shape();
+  test_output_on_screen();
   test_configured_other_shape();
   test_stretch_choice();
   test_performance_mode_agrees();

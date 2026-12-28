@@ -4,10 +4,13 @@
 
 namespace bx {
 
-PerformancePlan performance_plan() {
-  // The picture is the plan's own: 1080p60 (decided with the user, 2026-11-05). A smaller game is scaled up by the
-  // encoder, a larger one down; the rate below is planned for exactly this picture.
+PerformancePlan performance_plan(int screen_width, int screen_height) {
+  // 1080p60 (decided with the user, 2026-11-05), without the bars a screen of another shape would get and without scaling a
+  // small screen up (2026-12-28): both only gave the encoder more to do. The rate below is planned for exactly this picture.
   PerformancePlan plan;
+  const PictureSize picture = output_on_screen(plan.width, plan.height, screen_width, screen_height, true);
+  plan.width = picture.width;
+  plan.height = picture.height;
   plan.peak_kbps = preset_kbps(plan.codec, plan.width, plan.height, plan.fps, "standard");
   return plan;
 }
@@ -27,7 +30,13 @@ Config apply_performance_plan(const Config& user, const PerformancePlan& plan) {
   // One track is the point of this mode for the legacy desktop mix. Automatic mode keeps its separation:
   // the person asked for separate tracks in the editor, and the video preset must not silently merge them
   // back into one desktop track. Its six encoders cost more; that is measured, not hidden (docs/measurement.md).
-  if (user.mixer_enabled) {
+  if (performance_mixes_down(user.mixer_enabled, user.audio_capture_mode)) {
+    // Application capture would need the loopback off and several encoders, so the effective config records
+    // the desktop; the stored mode and routes are untouched and come back when the mode ends.
+    out.audio_capture_mode = "desktop";
+    out.audio_apps.clear();
+    out.audio_bitrate_kbps = plan.audio_bitrate_kbps;
+  } else if (user.mixer_enabled) {
     // The universal mixer owns its selected sources, capture mode, legacy routes and track count. Never
     // widen its capture or collapse its tracks: the mixer's own routing remains in force for the plan.
     out.audio_capture_mode = user.audio_capture_mode;
@@ -37,15 +46,9 @@ Config apply_performance_plan(const Config& user, const PerformancePlan& plan) {
     out.mixer_enabled = user.mixer_enabled;
     out.audio_sources = user.audio_sources;
     out.audio_bitrate_kbps = plan.audio_bitrate_kbps;
-  } else if (user.audio_capture_mode == "auto") {
+  } else {
     out.audio_capture_mode = "auto";
     out.audio_tracks = 6;
-    out.audio_bitrate_kbps = plan.audio_bitrate_kbps;
-  } else {
-    // Application capture would need the loopback off and several encoders, so the effective config records
-    // the desktop; the stored mode and routes are untouched and come back when the mode ends.
-    out.audio_capture_mode = "desktop";
-    out.audio_apps.clear();
     out.audio_bitrate_kbps = plan.audio_bitrate_kbps;
   }
   out.quality = "standard";

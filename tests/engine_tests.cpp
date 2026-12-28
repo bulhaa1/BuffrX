@@ -4939,6 +4939,24 @@ void test_pipe_server() {
   for (int i = 0; i < 200 && frames_read.load() < 96; ++i) sleep_ms(20);
   check(frames_read.load() == 96, "the client that keeps reading receives every frame");
 
+  // Clients that stop reading but stay connected, one after another and more of them than there are slots: each is dropped
+  // and its slot serves the next one. The caller never waits for any of them.
+  for (int round = 0; round < 6; ++round) {
+    bx::PipeClient stalled;
+    check(stalled.connect(name, 2000), "a slot is free again after a client that would not read");
+    for (int i = 0; i < 100 && server.client_count() < 2; ++i) sleep_ms(20);
+    const int before = frames_read.load();
+    const uint64_t dropped_before = server.dropped_clients();
+    const uint32_t began = bx::tick_ms();
+    for (int i = 0; i < 16; ++i) server.broadcast_async(std::string(128 * 1024, 'y'));
+    for (int i = 0; i < 1000; ++i) server.broadcast_async("status " + std::to_string(i), true);
+    check(bx::tick_ms() - began < 500, "an event is queued without waiting for a client that does not read");
+    for (int i = 0; i < 300 && frames_read.load() < before + 17; ++i) sleep_ms(20);
+    const int got = frames_read.load() - before;
+    check(got >= 17 && got < 100, "the reading client gets every event, and only the newest of the waiting statuses");
+    check(server.dropped_clients() == dropped_before + 1, "and the one that does not read is dropped");
+  }
+
   server.stop();
   draining.join();
   check(server.client_count() == 0, "stopping the server retires every client");
@@ -6139,6 +6157,18 @@ void test_session_store() {
                         R"({"version":1,"generator":"BuffrX","tracks":[]})");
   const std::string foreign_labels = R"({"version":1,"generator":"Other","tracks":[]})";
   bx::write_file_atomic(foreign_chunk + bx::kAudioLayoutSuffix, foreign_labels);
+#ifdef _WIN32
+  {
+    // Another program holds one file: the session stays listed, so its footage is never left behind with nothing that finds it.
+    HANDLE held = CreateFileA(labelled.chunks.front().file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(held != INVALID_HANDLE_VALUE && !bx::session_store_delete(labelled, error) && !error.empty(),
+          "a session with a file in use is not deleted");
+    bx::SessionEntry again;
+    std::string again_error;
+    check(bx::session_store_load_one(labelled.id, again, again_error), "and keeps its index");
+    CloseHandle(held);
+  }
+#endif
   check(bx::session_store_delete(labelled, error), "the labelled session deletes");
   check(!fs::exists(own_chunk + bx::kAudioLayoutSuffix),
         "this product's chunk labels go with the session");
@@ -9538,7 +9568,7 @@ void test_timeline_prune_index_races() {
             !fs::exists(old_files[1]),
         "the expired chunks are still deleted");
 
-  // A session another route removes while the sweep waits is not written back. The held file keeps its directory
+  // A session another route removes while the sweep waits is not written back. A stranger's file keeps its directory
   // alive, which is exactly the case where the stale write would recreate the index.
   SessionEntry removed;
   check(bx::session_store_begin("timeline", removed, error), "a session begins for the removal race");
@@ -9564,7 +9594,9 @@ void test_timeline_prune_index_races() {
   check(entered_again_future.wait_for(std::chrono::milliseconds(5000)) == std::future_status::ready,
         "the second sweep reaches the index write of the session it will keep finding");
   const std::string removed_index = root + fs::kSep + removed.id + fs::kSep + "index.json";
+  bx::write_file_atomic(root + fs::kSep + removed.id + fs::kSep + "note.txt", "not ours");
   std::string delete_error;
+  held.release();
   check(bx::session_store_delete(removed, delete_error), "another route removes the session while the sweep waits");
   check(!fs::exists(removed_index), "the other route took the index");
   release_again.set_value();
@@ -9574,7 +9606,6 @@ void test_timeline_prune_index_races() {
         "the sweep does not write the removed session's index back");
   SessionEntry resurrected;
   check(!bx::session_store_load_one(removed.id, resurrected, error), "and the session is not resurrected");
-  held.release();
 
   set_test_leases({});
   bx::session_store_init("");
@@ -13968,6 +13999,10 @@ void test_game_detection() {
     t += 250;
     return bx::game_capture_observe(st, t, exe, title, fullscreen, excluded, alive);
   };
+  check(!bx::game_capture_lost(true, false, 4999) && bx::game_capture_lost(true, false, 5000),
+        "an automatic game that is minimised gives the picture back after five seconds");
+  check(!bx::game_capture_lost(true, true, 60000), "a game in front keeps its capture while its hook is still trying");
+  check(bx::game_capture_lost(false, true, 0), "a game that ended is gone at once");
   // A windowed app is never a candidate, however long it stays.
   for (int i = 0; i < 12; ++i) check(observe(state, "game.exe", "Game", false, false, true) == D::none, "windowed is not a candidate");
   for (int i = 0; i < 12; ++i) check(observe(state, "chrome.exe", "Tab", true, false, true) == D::none, "excluded fullscreen is not a candidate");
@@ -14134,8 +14169,11 @@ void test_memory_policy() {
   check(!watch.observe(300, false, 1000), "no warning while the buffer is not running");
   check(watch.observe(300, true, 6000), "a buffer running with memory under the need is said once");
   check(!watch.observe(300, true, 7000) && !watch.observe(300, true, 12000), "the same episode is not said again, and not sooner than 5 s");
-  check(!watch.observe(4000, true, 17000), "memory coming back says nothing");
-  check(watch.observe(200, true, 22000), "a second episode is said again");
+  check(!watch.observe(770, true, 17000) && !watch.observe(740, true, 22000), "swinging around the limit is one episode");
+  check(!watch.observe(4000, true, 27000) && !watch.observe(200, true, 32000), "a short recovery does not end it");
+  check(!watch.observe(-1, true, 37000) && !watch.observe(200, true, 42000), "nor does a reading Windows would not give");
+  for (uint32_t now = 47000; now <= 77000; now += 5000) check(!watch.observe(1024, true, now), "memory coming back says nothing");
+  check(watch.observe(200, true, 82000), "a second episode, after 30 s of free memory, is said again");
 
   bx::MemoryWatch high_uptime;
   check(high_uptime.observe(300, true, 0x90000000u), "a low-memory warning still fires after 25+ days of uptime");

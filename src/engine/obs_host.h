@@ -444,6 +444,8 @@ public:
   bool recover_capture_source(CaptureRecoveryTicket ticket, std::string& error);
   bool can_try_game_window_capture() const;
   bool try_game_window_capture(std::string& error);
+  // How long something has wanted a picture and got none; 0 while there is one.
+  uint32_t capture_without_picture_ms() const;
   void set_capture_session_locked(bool value) { capture_session_locked_.store(value); }
   void set_capture_sleeping(bool value) { capture_sleeping_.store(value); }
   bool recovery_paused() const { return capture_session_locked_.load() || capture_sleeping_.load(); }
@@ -572,7 +574,7 @@ public:
   std::string capture_mode_now() const { return follow_display_ && config_.capture_mode == "game" ? std::string("display") : config_.capture_mode; }
   // What the mode records on this machine's capture target, at the user's own size and rate (what it would, when it is
   // off): for the page's one-line summary.
-  bx::PerformancePlan performance_plan_now() const { return bx::performance_plan(); }
+  bx::PerformancePlan performance_plan_now() const { return bx::performance_plan(screen_width_, screen_height_); }
   // A manual recording runs or is about to: a game-caused change of the mode waits for it to end. Timeline's own segment is
   // not one (manual_recording_flag): with Timeline writing, a game on the list never switched the mode on.
   bool recording_busy() const { return manual_recording_active() || recording_pending_; }
@@ -707,6 +709,8 @@ private:
   // `user` with the layers over it that decide what is really built: Performance mode's plan. (The codec fallback is
   // effective_config's.) The target size is the capture target's, from plan_canvas_for.
   Config layered(const Config& user, bool ignore_hdr_layer = false) const;
+  // `layered` for a given screen: the output size follows its shape.
+  Config layered_on(const Config& user, int screen_width, int screen_height, bool ignore_hdr_layer = false) const;
   bool hdr_fallback_to_sdr(bool ignore_startup_fallback = false) const {
     return (hdr_startup_sdr_layer_ && !ignore_startup_fallback) || hdr_auto_screen_ == HdrAutoScreen::sdr;
   }
@@ -715,6 +719,10 @@ private:
   bool make_capture_again_ = false;
   int target_width_ = 0;
   int target_height_ = 0;
+  // The screen the output size was worked out for (output_on_screen in config.h). Only a video build changes it, so a setting
+  // is compared with what is running on the same terms and nothing rebuilds because a window has another shape.
+  int screen_width_ = 0;
+  int screen_height_ = 0;
   bool deep_idle_ = false;
   std::atomic<bool> deep_idle_due_{false};
   uint32_t deep_idle_failed_ms_ = 0;
@@ -781,6 +789,7 @@ private:
   int capture_display_method_override_ = 0;
   uint32_t capture_created_ms_ = 0;
   uint32_t capture_seen_ms_ = 0;  // when it last had a picture
+  uint32_t capture_wait_logged_ms_ = 0;
   // The start of the current attach: the fallback clock. libobs restarts its attach on an in-place update, so the clock does too.
   uint32_t hook_attempt_started_ms_ = 0;
   bool hook_attempt_away_ = false;  // the game was behind another window during this wait: no miss is recorded

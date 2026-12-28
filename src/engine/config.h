@@ -577,6 +577,30 @@ inline bool canvas_takes_output_shape(const Config& config, int target_width, in
   return !same_picture_shape(target_width, target_height, config.output_width, config.output_height);
 }
 
+struct PictureSize {
+  int width = 0;
+  int height = 0;
+};
+
+// The picture a chosen output size gives on a screen of `screen_width` x `screen_height`.
+// The Resolution row stores a 16:9 pair, but what the person picks is a height: on a screen of another shape the width
+// follows the screen (3440x1440 at 1080p is 2580x1080), so a clip has no bars, and it is never larger than the screen.
+// `inside` keeps both sides within the chosen pair instead: Performance mode, where every pixel costs (1920x804).
+// A 16:9 screen at a chosen height, a size written by hand in another shape, and an unknown screen keep the pair as it is.
+inline PictureSize output_on_screen(int width, int height, int screen_width, int screen_height, bool inside = false) {
+  const PictureSize chosen{width, height};
+  if (width <= 0 || height <= 0 || screen_width <= 0 || screen_height <= 0) return chosen;
+  const auto even = [](int64_t value) { return static_cast<int>(value < 2 ? 2 : value & ~int64_t{1}); };
+  // side * by / of, to the nearest even number: an encoder takes no odd side.
+  const auto scaled = [](int64_t side, int64_t by, int64_t of) { return static_cast<int>((side * by + of) / (of * 2) * 2); };
+  if (inside && screen_width <= width && screen_height <= height) return {even(screen_width), even(screen_height)};
+  if (same_picture_shape(width, height, screen_width, screen_height) || !same_picture_shape(width, height, 16, 9)) return chosen;
+  if (inside && static_cast<int64_t>(screen_width) * height > static_cast<int64_t>(screen_height) * width)
+    return {width, scaled(width, screen_height, screen_width)};
+  const int rows = even(height < screen_height ? height : screen_height);
+  return {scaled(rows, screen_width, screen_height), rows};
+}
+
 // The canvas follows the capture target's native size and the output is what the user asked to record
 // at, so the frame is scaled once, by the video thread, and never inside the scene. `target_width`
 // and `target_height` come from Win32 before the first obs_reset_video (0 when the target is not

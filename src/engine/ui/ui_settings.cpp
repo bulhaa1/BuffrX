@@ -21,6 +21,7 @@
 #include "../public_links.h"
 #include "misc/cpp/imgui_stdlib.h"
 #include "../config.h"
+#include "../performance.h"
 #include "../displays.h"
 #include "../audio_routing.h"
 #include "audio_speaker.h"
@@ -1626,7 +1627,7 @@ void audio_section(ViewEnv& env) {
   const Json& audio_status = status["audio"];
   const bool group_mode = audio_status["auto"]["group"].as_bool(false);
   const bool capturing = store.buffer_on() || status["recording"].as_bool();
-  const bool performance_on = status["performance"]["active"].as_bool();
+  const bool performance_mix = performance_one_track(status, config);
   const std::string source_lock = audio_sources_change_block_reason(status, store.connected);
   if (panel.picking_audio_app) {
     const bool replace_missing = !panel.audio_replace_source.empty() &&
@@ -1680,7 +1681,7 @@ void audio_section(ViewEnv& env) {
   }
 
   if (!source_lock.empty()) note(source_lock, true);
-  if (performance_on) note("Performance mode is on: it records one mixed track until it ends.");
+  if (performance_mix) note("Performance mode is on: it records one mixed track until it ends.");
   const auto seam_between_sources = [&](size_t index) {
     if (index == 0) return;
     // Between two sources: room, a full seam, room. Inside one, rows sit tight with no seam.
@@ -2281,7 +2282,11 @@ void encoder_section(ViewEnv& env) {
   int width = 0, height = 0;
   const int capture_width = static_cast<int>(status["capture"]["width"].as_int(0));
   const int capture_height = static_cast<int>(status["capture"]["height"].as_int(0));
-  encoder_size(config["output_width"].as_int(0), config["output_height"].as_int(0), capture_width > 0 ? capture_width : 1920,
+  const PictureSize chosen = config["stretch_mode"].as_string() == "stretch"
+                                 ? PictureSize{static_cast<int>(config["output_width"].as_int(0)), static_cast<int>(config["output_height"].as_int(0))}
+                                 : output_on_screen(static_cast<int>(config["output_width"].as_int(0)),
+                                                    static_cast<int>(config["output_height"].as_int(0)), capture_width, capture_height);
+  encoder_size(chosen.width, chosen.height, capture_width > 0 ? capture_width : 1920,
                capture_height > 0 ? capture_height : 1080, width, height);
 
   // Locked while Performance mode is on: the rows show the choices Performance makes (its plan, encoder.properties), not the
@@ -2422,7 +2427,7 @@ void encoder_section(ViewEnv& env) {
   ImGui::Dummy(ImVec2(0, px(6)));
   begin_section("##picture", "Picture");
   if (locked_by_performance) ImGui::BeginDisabled();
-  begin_row("Resolution", lock_hint("Native keeps every pixel; lower sizes make smaller clips. Performance mode runs 1080p."));
+  begin_row("Resolution", lock_hint("Native keeps every pixel; lower sizes make smaller clips. The width follows your screen. Performance mode runs 1080p."));
   {
     // Performance mode owns the picture: the row shows what it runs, not the stored choice it is not using.
     const int out_height =
@@ -2811,7 +2816,9 @@ void encoder_section(ViewEnv& env) {
   const float when_full = ImGui::GetContentRegionAvail().x;
   const float when_left = when_full - strip_w - px(24) - px(18);
   const float when_left_bottom =
-      words("When to use", "Choose when Performance mode turns on.", when_left, state);
+      words("When to use", performance_mixes_down(config["mixer_enabled"].as_bool(), config["audio_capture_mode"].as_string("desktop"))
+                               ? "Records 1080p at 60 fps with the lightest encoder settings and one mixed audio track."
+                               : "Records 1080p at 60 fps with the lightest encoder settings. Your audio tracks stay as you set them.", when_left, state);
   // Centred on the words beside it, so a shorter strip does not hang from the row's top.
   const float strip_y = when_top + std::max(0.0f, (when_left_bottom - when_top - strip_h) * 0.5f);
   ImGui::SetCursorScreenPos(ImVec2(when_x + when_full - strip_w, strip_y));

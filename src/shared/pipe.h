@@ -58,6 +58,9 @@ constexpr uint32_t kWriteTimeoutMs = 1000;
 // each, so a count alone would still allow gigabytes.
 constexpr size_t kMaxPendingCommands = 256;
 constexpr size_t kMaxPendingBytes = 64u * 1024u * 1024u;
+// How many events may wait to be sent, and how many bytes together. A client that stopped reading costs at most this.
+constexpr size_t kMaxPendingEvents = 256;
+constexpr size_t kMaxPendingEventBytes = 32u * 1024u * 1024u;
 
 inline bool pipe_write_frame(PipeHandle pipe, const std::string& payload) {
   if (payload.size() > kMaxFrameBytes) return false;
@@ -107,11 +110,16 @@ public:
     // leave the server answering nobody while the engine is perfectly alive.
     start_workers(kWorkers);
     if (is_long_) workers_.emplace_back([this] { worker_loop(pending_long_); });
+    broadcaster_ = std::thread([this] { broadcast_loop(); });
     return true;
   }
 
   void stop() {
     if (!running_.exchange(false)) return;
+    // What was already queued still goes out ("app.quit" is one): a client that does not read costs one write timeout.
+    { std::lock_guard<std::mutex> lock(event_mutex_); }
+    event_ready_.notify_all();
+    if (broadcaster_.joinable()) broadcaster_.join();
 
     // The workers are told to stop and are waited for: a command still running when the server
     // goes is a command writing into a pipe that is closing.
@@ -134,6 +142,7 @@ public:
     }
     for (auto& client : clients) {
       client->closed = true;
+      client->dropped = true;
       client->line.cancel();
     }
     // A reader thread detaches itself, so nobody joins one: stopping waits for them to retire
@@ -170,6 +179,27 @@ public:
       }
     }
     for (auto& target : targets) write_to(*target.first, target.second, payload);
+  }
+
+  // Sends an event to every client without making the caller wait: the window thread emits, and a client that stopped reading
+  // would hold it for a second each time. Events keep their order. `status` replaces a status that has not gone out yet.
+  void broadcast_async(const std::string& payload, bool status = false) {
+    if (payload.size() > kMaxFrameBytes) return;
+    {
+      std::lock_guard<std::mutex> lock(event_mutex_);
+      if (!running_) return;
+      if (status) {
+        latest_status_ = payload;
+      } else {
+        if (events_.size() >= kMaxPendingEvents || event_bytes_ + payload.size() > kMaxPendingEventBytes) {
+          BX_LOG_WARN("the pipe's event queue is full; an event was not sent");
+          return;
+        }
+        event_bytes_ += payload.size();
+        events_.push_back(payload);
+      }
+    }
+    event_ready_.notify_one();
   }
 
   size_t client_count() {
@@ -296,8 +326,9 @@ private:
         client->dropped = false;
         client->connected = true;
       }
-      while (!client->closed && running_) {
-        if (!client->line.read_frame(payload, &client->closed)) {
+      // `dropped` too: a client can be dropped while this thread waits for a worker, when there is no read to cancel.
+      while (!client->closed && !client->dropped && running_) {
+        if (!client->line.read_frame(payload, &client->dropped)) {
           break;
         }
         if (payload.empty()) continue;
@@ -377,6 +408,26 @@ private:
     }
   }
 
+  void broadcast_loop() {
+    for (;;) {
+      std::string payload;
+      {
+        std::unique_lock<std::mutex> lock(event_mutex_);
+        event_ready_.wait(lock, [&] { return !running_ || !events_.empty() || !latest_status_.empty(); });
+        if (!events_.empty()) {
+          payload = std::move(events_.front());
+          events_.pop_front();
+          event_bytes_ -= payload.size();
+        } else if (!latest_status_.empty()) {
+          payload.swap(latest_status_);
+        } else {
+          return;
+        }
+      }
+      broadcast(payload);
+    }
+  }
+
   void start_workers(int count) {
     for (int i = 0; i < count; ++i) {
       workers_.emplace_back([this] { worker_loop(pending_); });
@@ -404,6 +455,12 @@ private:
   std::condition_variable pending_room_;
   bool stopping_workers_ = false;
   std::vector<std::thread> workers_;
+  std::thread broadcaster_;
+  std::mutex event_mutex_;
+  std::condition_variable event_ready_;
+  std::deque<std::string> events_;
+  std::string latest_status_;
+  size_t event_bytes_ = 0;
   // How many clients can be served at once. The editor holds one connection for its whole life, the
   // interface is in-process, and a probe may want one as well: four is room for all of them.
   static constexpr int kSlots = 4;

@@ -2033,7 +2033,7 @@ void draw_audio_mixer(ViewEnv& env, float width, float height) {
     text_wrapped(fonts().small, pal().muted, "No audio sources yet. Use ADD SOURCE to add sound to the recording.", width);
     y = ImGui::GetCursorScreenPos().y + px(4);
   }
-  if (status["performance"]["active"].as_bool()) {
+  if (performance_one_track(status, store.config)) {
     ImGui::SetCursorScreenPos(ImVec2(start.x, y));
     text_wrapped(fonts().small, pal().muted, "Performance mode is on: it records one mixed track until it ends.", width);
     y = ImGui::GetCursorScreenPos().y + px(4);
@@ -2172,7 +2172,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
   // Only faults and limits sit under the pane, pinned, so the list's scroll never cuts them.
   const std::vector<std::string> excluded = audio_excluded(prefs);
   const size_t uncaptured = audio_uncaptured_total(audio_status);
-  const bool performance = audio_status["auto"]["performance_override"].as_bool() || status["performance"]["active"].as_bool();
+  const bool performance = audio_status["auto"]["performance_override"].as_bool() || performance_one_track(status, env.store.config);
   const bool unsupported = audio_status["auto"]["unsupported"].as_bool();
   const float footer = (uncaptured > 0 || unsupported ? px(28) : 0.0f) + (performance ? px(20) : 0.0f);
   const float body_h = std::max(px(110), ImGui::GetContentRegionAvail().y - footer);

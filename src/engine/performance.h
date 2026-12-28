@@ -16,7 +16,8 @@
 namespace bx {
 
 struct PerformancePlan {
-  // The picture the mode runs and the bit rate was planned for. A smaller game is scaled up, a larger one down.
+  // The picture the mode runs and the bit rate was planned for: it fits in 1920x1080, keeps the screen's shape and is never
+  // larger than the screen (output_on_screen in config.h). 1920x1080 on every 16:9 screen from 1080p up.
   int width = 1920;
   int height = 1080;
   int fps = 60;
@@ -28,8 +29,14 @@ struct PerformancePlan {
   std::string encoder_mode = "fast";  // the fast tier of the machine's own encoder
 };
 
-// The plan for a clip. The picture is the plan's own 1080p60 now.
-PerformancePlan performance_plan();
+// The plan for a clip on a screen of this size; 1920x1080 when the size is not known.
+PerformancePlan performance_plan(int screen_width = 0, int screen_height = 0);
+
+// Whether the mode records one mixed track. The mixer and the automatic app lanes keep the tracks the person set up; only the
+// older desktop and app-list modes are mixed down. The interface asks this too, so it never says otherwise.
+inline bool performance_mixes_down(bool mixer_enabled, const std::string& audio_capture_mode) {
+  return !mixer_enabled && audio_capture_mode != "auto";
+}
 
 // `user` with the plan's values in place of its own: the picture, the codec, the effort, the scaling and the rate. The
 // user's object is not touched.

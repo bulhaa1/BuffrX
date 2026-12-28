@@ -4,6 +4,7 @@
 #include "../shared/log.h"
 
 #include <obs.h>
+#include <algorithm>
 #include <cstring>
 
 namespace bx {
@@ -103,6 +104,30 @@ void ObsHost::observe_capture_recovery() {
     if (last_error_ == recovery_message()) last_error_.clear();
     capture_recovery_noticed_ = false;
   }
+  // "Buffer starting" for ten minutes left nothing in the log that said why (issue #38).
+  const uint32_t without = capture_without_picture_ms();
+  if (without < 10000) {
+    capture_wait_logged_ms_ = 0;
+  } else if (capture_wait_logged_ms_ == 0 || without - capture_wait_logged_ms_ >= 30000) {
+    capture_wait_logged_ms_ = without;
+    BX_LOG_NOTE("no picture for %u s: mode %s, source %s, %s, %d attempts", without / 1000, capture_mode_now().c_str(),
+                f.available ? capture_recovery_status_.source_id.c_str() : "none",
+                capture_session_locked_        ? "the PC is locked"
+                : capture_sleeping_            ? "the PC is asleep"
+                : capture_device_recovering()  ? "the graphics device is recovering"
+                : f.driver_backoff             ? "waiting after a driver fault"
+                : f.rebuilding                 ? "a rebuild is running"
+                : f.window && !window_id_available(capture_recovery_status_.window_target) ? "the window is closed or hidden"
+                : f.native_hook                ? "the game's hook sends nothing"
+                                               : "the source sends nothing",
+                capture_recovery_.attempts());
+  }
+}
+
+uint32_t ObsHost::capture_without_picture_ms() const {
+  if (!initialized_ || !capture_wanted() || deep_idle_ || !capture_item_ || capture_source_ready()) return 0;
+  const uint32_t now = tick_ms();
+  return std::min(now - capture_created_ms_, now - capture_seen_ms_);
 }
 
 CaptureRecoveryTicket ObsHost::take_capture_recovery_due() {

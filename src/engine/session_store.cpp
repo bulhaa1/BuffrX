@@ -779,11 +779,20 @@ bool session_store_delete(const SessionEntry& entry, std::string& error) {
   const std::string media = session_media_dir(entry.id);
   // Only files inside this session's own directory are ever removed, so a tampered index cannot turn
   // a delete into a file shredder.
+  size_t still_open = 0;
   for (const SessionChunk& chunk : entry.chunks) {
-    if (path_inside(chunk.file, directory)) {
-      fs::remove_file(chunk.file);
-      remove_chunk_sidecar(chunk.file);
+    if (!path_inside(chunk.file, directory)) continue;
+    if (!fs::remove_file(chunk.file) && fs::exists(chunk.file)) {
+      ++still_open;
+      continue;
     }
+    remove_chunk_sidecar(chunk.file);
+  }
+  // The index stays while any of its footage does: without it those files would lie on the disk with nothing that finds them.
+  if (still_open) {
+    error = "some of this footage is still in use; try again in a moment";
+    BX_LOG_WARN("session %s keeps its index: %zu of its files could not be deleted", entry.id.c_str(), still_open);
+    return false;
   }
   // Footage the open session dropped and a crash kept from deleting is still on disk as "<chunk>.expired": it goes with the session.
   remove_expired_leftovers(media);

@@ -75,7 +75,8 @@ inline bool pipe_overlapped_transfer(HANDLE pipe, void* buffer, DWORD bytes, DWO
       if (wait == WAIT_TIMEOUT) {
         if (timeout_ms != INFINITE || (abort && abort->load())) {
           CancelIoEx(pipe, &overlapped);
-          WaitForSingleObject(event, 1000);
+          // Windows owns the buffer and the OVERLAPPED until the cancelled transfer has ended.
+          GetOverlappedResult(pipe, &overlapped, &done, TRUE);
           return false;
         }
         continue;
@@ -176,20 +177,14 @@ public:
   // that has just gone, and a new client is told the pipe is busy. No client can land in the
   // window between the two calls, for exactly that reason - the instance is not free yet.
   //
-  // The unread data is discarded before the disconnect, and that is the whole trick. DisconnectNamedPipe
-  // waits until the client has read everything the server wrote - and the client has just gone, so
-  // that wait would never end. A slot stuck in it keeps its instance to itself, and when enough slots
-  // are stuck the server has no instance left that a client can reach: the engine is alive, and it
-  // answers nobody. FlushFileBuffers throws the data away, which is worth nothing now, and the
-  // disconnect returns at once.
+  // DisconnectNamedPipe throws away what the client never read, and returns at once. No FlushFileBuffers before it: that
+  // one waits until the client has read everything, and a client that was dropped for not reading never does. The slot would
+  // stay in that wait for good, and with every slot stuck the engine is alive and answers nobody.
   //
   // The very first wait does NOT disconnect: the instance was created a moment ago and a client
   // may have connected to it already, and disconnecting then would throw that client away.
   bool wait_for_client(bool first) {
-    if (!first) {
-      FlushFileBuffers(pipe_);
-      DisconnectNamedPipe(pipe_);
-    }
+    if (!first) DisconnectNamedPipe(pipe_);
     ResetEvent(connect_event_);
     connect_ov_.hEvent = connect_event_;
     if (ConnectNamedPipe(pipe_, &connect_ov_)) return true;
@@ -224,9 +219,7 @@ public:
     drop_client();
   }
 
-  // The slot's thread only, as it retires, under the slot's write lock. DisconnectNamedPipe is deliberately not used here:
-  // on a pipe with a write still queued it waits for the client to read the data, which is the very stall this class
-  // exists to avoid. Closing the handle ends the connection just as well.
+  // The slot's thread only, as it retires, under the slot's write lock. Closing the handle ends the connection.
   void close() {
     if (pipe_ != INVALID_HANDLE_VALUE) CloseHandle(pipe_);
     pipe_ = INVALID_HANDLE_VALUE;

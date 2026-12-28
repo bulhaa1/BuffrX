@@ -910,8 +910,8 @@ int main(int argc, char** argv) {
   // The interface, drawn in this process (src/engine/ui): it sends the protocol's own commands through
   // Protocol::handle and receives every event the pipe clients do.
   ui::UiHost ui_host;
-  auto emit = [&](const std::string& frame) {
-    if (server.running()) server.broadcast(frame);
+  auto emit = [&](const std::string& frame, bool status = false) {
+    server.broadcast_async(frame, status);
     ui_host.push_event(frame);
   };
   // The engine's own notification card (toast.h): created with the message window below, safe to call
@@ -1065,7 +1065,7 @@ int main(int argc, char** argv) {
     Json data = Json::object();
     data.set("files", list);
     data.set("preview", Json(preview));
-    server.broadcast(Protocol::make_event("editor.files", data));
+    server.broadcast_async(Protocol::make_event("editor.files", data));
     return true;
   };
 
@@ -1465,7 +1465,7 @@ int main(int argc, char** argv) {
       if (!update_apply_allowed(host.recording_busy())) {
         protocol.report_update_error("Stop the recording first. The update will wait until it ends.");
         notify(ToastKind::warning, "Stop the recording first", "The update will wait until the recording ends.");
-        emit(Protocol::make_event("status", protocol.status_json()));
+        emit(Protocol::make_event("status", protocol.status_json()), true);
         return;
       }
       std::string install_error;
@@ -1520,7 +1520,7 @@ int main(int argc, char** argv) {
       ui_host.request("toggle");
     }
     if (!action_error.empty()) BX_LOG_WARN("action %s failed: %s", action.c_str(), action_error.c_str());
-    emit(Protocol::make_event("status", protocol.status_json()));
+    emit(Protocol::make_event("status", protocol.status_json()), true);
   };
 
   // Hotkeys and tray actions run here, one at a time and in order, never on the window thread. They
@@ -1605,6 +1605,7 @@ int main(int argc, char** argv) {
         break;
       case 101:  // session unlocked
         host.set_capture_session_locked(false);
+        host.set_capture_sleeping(false);  // someone is here, whatever became of the resume message
         protocol.pause_controller_hotkeys(false);
         queue_action("resume_after_lock");
         break;
@@ -2103,6 +2104,20 @@ int main(int argc, char** argv) {
             queue_action("resume");
           }
         }
+        // The same for the lock screen: BUFFRX_TEST_LOCK_MS=4000-15000 locks and unlocks at those times, as the session events do.
+        {
+          static uint32_t lock_at = 0, unlock_at = 0;
+          static const bool lock_test = [] {
+            char text[32];
+            return read_env("BUFFRX_TEST_LOCK_MS", text, sizeof(text)) != 0 && std::sscanf(text, "%u-%u", &lock_at, &unlock_at) == 2;
+          }();
+          static const uint32_t lock_started = bx::tick_ms();
+          if (lock_test) {
+            const uint32_t ran = bx::tick_ms() - lock_started;
+            if (lock_at && ran > lock_at) { lock_at = 0; BX_LOG_NOTE("BUFFRX_TEST_LOCK_MS: locked"); run_command(100); }
+            if (!lock_at && unlock_at && ran > unlock_at) { unlock_at = 0; BX_LOG_NOTE("BUFFRX_TEST_LOCK_MS: unlocked"); run_command(101); }
+          }
+        }
         // The same probe for the display rebuild: a second monitor on another card cannot be produced on
         // demand here, so BUFFRX_TEST_DISPLAY_REPLAN_MS queues the action the follow check queues, once.
         {
@@ -2327,7 +2342,7 @@ int main(int argc, char** argv) {
       beat.emit = false;
     }
     ui_host.set_buffer_active(stats.buffer_active);
-    if (send) emit(Protocol::make_event("status", status));
+    if (send) emit(Protocol::make_event("status", status), true);
     std::string tooltip = stats.buffer_active ? "BuffrX - buffering" : game_wait ? "BuffrX - waiting for a game" : "BuffrX - buffer stopped";
     if (stats.recording) tooltip += " + recording";
     tooltip += " | " + std::to_string(static_cast<int>(stats.capture_fps)) + " fps";

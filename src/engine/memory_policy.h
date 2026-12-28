@@ -32,20 +32,32 @@ inline int64_t free_memory_reading(int64_t real_mb, const char* text) {
 }
 
 // While the buffer runs nothing else watches memory: when it falls under the capture's need one warn line names the cause, so a later
-// crash in engine.log has a reason beside it. Read every 5 s, said once per episode, never shown to the person (a game is in front).
+// crash in engine.log has a reason beside it. Read every 5 s and said once per episode. A game can swing around the limit for
+// minutes, so an episode is over only after 30 s with 1 GiB free.
 struct MemoryWatch {
   uint32_t next_ms = 0;
   bool started = false;
   bool low = false;
+  bool recovering = false;
+  uint32_t recovering_since = 0;
   // True when the warn line is due now.
   bool observe(int64_t free_mb, bool buffering, uint32_t now_ms) {
     if (started && static_cast<int32_t>(now_ms - next_ms) < 0) return false;
     started = true;
     next_ms = now_ms + 5000;
-    const bool is_low = buffering && !capture_memory_ok(free_mb);
-    const bool say = is_low && !low;
-    low = is_low;
-    return say;
+    if (low) {
+      if (free_mb < 1024) {
+        recovering = false;
+      } else if (!recovering) {
+        recovering = true;
+        recovering_since = now_ms;
+      } else if (now_ms - recovering_since >= 30000) {
+        low = recovering = false;
+      }
+      return false;
+    }
+    low = buffering && !capture_memory_ok(free_mb);
+    return low;
   }
 };
 
