@@ -10,7 +10,7 @@
 # sake; trim from package.ps1 instead.
 
 param(
-  [string]$Version = '0.7.0',
+  [string]$Version = '0.8.0',
   [string]$OutDir = 'dist',
   [switch]$NoZip,
   [switch]$StageToolsOnly

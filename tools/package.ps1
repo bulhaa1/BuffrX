@@ -10,7 +10,7 @@
 # and SHA256SUMS.txt.
 
 param(
-  [string]$Version = '0.7.0',
+  [string]$Version = '0.8.0',
   [string]$OutDir = 'dist'
 )
 
