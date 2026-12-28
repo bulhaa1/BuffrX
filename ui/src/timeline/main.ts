@@ -3468,7 +3468,8 @@ async function main() {
 
   // A resized window (Hide video, a DPI change) moves every percentage: the labels and the clip readout follow.
   window.addEventListener('resize', () => paintAll())
-  // The card follows the recording's shape; until a size is known it is 16:9.
+  // The card follows the recording's shape; until a size is known it is the window's, which a recording of this screen has.
+  frame.style.setProperty('--ar', String(innerWidth / innerHeight))
   const fitFrame = () => {
     if (video.videoWidth && video.videoHeight) frame.style.setProperty('--ar', String(video.videoWidth / video.videoHeight))
   }
