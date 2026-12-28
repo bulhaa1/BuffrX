@@ -14,7 +14,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 - **Your own sounds.** Your mix is kept, and you can pick a piece of a longer file.
 
 ## Recording
-- Improved: Performance mode keeps the shape of your screen and never makes the picture bigger. Settings now says what happens to your sound tracks.
+- Improved: Performance mode keeps the shape of your screen, and the smaller size or lower frame rate if you chose one. Settings now says what happens to your sound tracks.
 - Improved: ultrawide screens record without black bars at 720p, 1080p and 1440p. Not yet tested on a real ultrawide screen. (#41)
 - Improved: while the buffer waits for a picture, the log says why.
 - Improved: the low memory warning is not repeated each time memory goes up and down.
@@ -35,6 +35,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 
 ## Library
 - Improved: the small .buffrx-audio.json files beside your clips are now hidden on Windows. (#22)
+- Fixed: you can keep typing a clip's new name after you switch to another window and back.
 
 ## Sharing
 - Improved: links are faster on poor connections.

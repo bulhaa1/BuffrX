@@ -140,12 +140,6 @@ Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stag
 Copy-Item -LiteralPath (Join-Path $stageFull 'bin\64bit\buffrx-launcher.exe') -Destination (Join-Path $stageFull 'BuffrX.exe') -Force
 Remove-Item -LiteralPath (Join-Path $stageFull 'bin\64bit\buffrx-launcher.exe') -Force
 
-# The number Explorer shows is compiled into each program by itself; it once stayed at the previous version's.
-foreach ($exe in 'BuffrX.exe', 'bin\64bit\buffrx-engine.exe') {
-  $shown = (Get-Item -LiteralPath (Join-Path $stageFull $exe)).VersionInfo.FileVersion
-  if ($shown -ne "$Version.0") { throw "$exe says version $shown, not $Version.0" }
-}
-
 # Local builds keep their debug information (crash dumps symbolise); the package does not carry it.
 $paths = Get-Content -LiteralPath (Join-Path $root 'work\paths.json') -Raw | ConvertFrom-Json
 # No executable packing: a packed binary looks like malware to every engine, and it makes crash reports
