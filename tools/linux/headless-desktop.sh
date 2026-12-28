@@ -2,7 +2,8 @@
 # Runs a command on a desktop nobody sees, with something moving on it, a session bus and PipeWire with one output.
 #
 #   tools/linux/headless-desktop.sh [--wayland] <command> [arguments]     (BUFFRX_TEST_PORTAL=<program> replaces the system's portal,
-#                                                                             BUFFRX_TEST_SCREEN=3440x1440 is another screen)
+#                                                                             BUFFRX_TEST_SCREEN=3440x1440 is another screen,
+#                                                                             BUFFRX_TEST_RENDERER=gles2 draws with the graphics card)
 #
 # X11: Xvfb with openbox. --wayland: sway without a screen, with XWayland and a portal that hands out the one screen unasked.
 set -euo pipefail
@@ -38,7 +39,7 @@ if [ "$desktop" = wayland ]; then
   printf 'output HEADLESS-1 resolution %s\nxwayland force\ndefault_border none\nfor_window [class=".*"] floating enable\n' "${BUFFRX_TEST_SCREEN:-1280x720}" > "$XDG_CONFIG_HOME/sway/config"
   printf '[screencast]\noutput_name=HEADLESS-1\nchooser_type=none\nmax_fps=30\n' > "$XDG_CONFIG_HOME/xdg-desktop-portal-wlr/config"
   printf '[preferred]\ndefault=wlr\n' > "$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf"
-  WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman sway > "$XDG_RUNTIME_DIR/sway.log" 2>&1 & jobs+=($!)
+  WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=${BUFFRX_TEST_RENDERER:-pixman} sway > "$XDG_RUNTIME_DIR/sway.log" 2>&1 & jobs+=($!)
   for _ in $(seq 40); do
     socket=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'wayland-*' -type s | head -1)
     [ -n "$socket" ] && break

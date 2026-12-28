@@ -145,7 +145,10 @@ void test_output_on_screen() {
   check(is(output_on_screen(2560, 1440, 2560, 1080), 2560, 1080), "a height above the screen's is never scaled up to");
   check(is(output_on_screen(1920, 1080, 5120, 1440), 3840, 1080), "32:9 at 1080p stays under H.264's 4096 pixels");
   check(is(output_on_screen(1920, 1080, 1920, 1200), 1728, 1080), "16:10 at 1080p");
-  check(is(output_on_screen(1920, 1080, 1080, 1920), 608, 1080), "a portrait screen keeps its shape");
+  check(is(output_on_screen(1920, 1080, 1080, 1920), 1080, 1920), "an upright screen at 1080p is 1080 wide");
+  check(is(output_on_screen(1280, 720, 1440, 2560), 720, 1280), "and 720 wide at 720p");
+  check(is(output_on_screen(1920, 1080, 1440, 3440), 1080, 2580), "an ultrawide stood on its end");
+  check(is(output_on_screen(1920, 1080, 1080, 1920, true), 1080, 1920), "Performance mode on an upright screen");
   for (const int height : {720, 1080, 1440}) {
     const int width = height * 16 / 9;
     for (const auto& screen : {bx::PictureSize{1920, 1080}, bx::PictureSize{2560, 1440}, bx::PictureSize{3840, 2160}, bx::PictureSize{1366, 768}})
@@ -175,7 +178,9 @@ void test_output_on_screen() {
     for (int height = 480; height <= 4320; height += 91) {
       const bx::PictureSize tall = output_on_screen(1920, 1080, width, height);
       const bx::PictureSize fit = output_on_screen(1920, 1080, width, height, true);
-      if ((tall.width | tall.height | fit.width | fit.height) & 1 || tall.height > 1080 || fit.width > 1920 || fit.height > 1080)
+      const auto small = [](bx::PictureSize size) { return size.width < size.height ? size.width : size.height; };
+      const auto large = [](bx::PictureSize size) { return size.width > size.height ? size.width : size.height; };
+      if ((tall.width | tall.height | fit.width | fit.height) & 1 || small(tall) > 1080 || large(fit) > 1920 || small(fit) > 1080)
         check(false, "every screen gives an even size within the chosen one");
     }
 }

@@ -71,11 +71,12 @@ enum Role {
 }
 
 /// One strict router and one ordinary one is the only pair this helps: two ordinary ones meet by themselves, and two
-/// strict ones would have to guess both ports at once.
+/// strict ones would have to guess both ports at once. A side that does not know yet (one relay of the two did not answer)
+/// is taken for the kind that explains why the two have not met.
 fn role(mine: Option<bool>, theirs: Option<bool>) -> Option<Role> {
-    match (mine?, theirs?) {
-        (true, false) => Some(Role::Strict),
-        (false, true) => Some(Role::Open),
+    match (mine, theirs) {
+        (Some(true), Some(false) | None) | (None, Some(false)) => Some(Role::Strict),
+        (Some(false), Some(true) | None) | (None, Some(true)) => Some(Role::Open),
         _ => None,
     }
 }
@@ -341,7 +342,6 @@ pub async fn ask(net: &Net, connection: &Connection, sharer: EndpointId, hello: 
     timeout(PATIENCE, async {
         let (mine, strict) = network(&net.endpoint).await;
         let mine = mine?;
-        strict?;
         let (mut send, mut recv) = connection.open_bi().await.ok()?;
         send.write_all(hello).await.ok()?;
         say(&mut send, json!({"v4": mine.to_string(), "strict": strict})).await?;
@@ -409,10 +409,11 @@ mod tests {
 
     #[test]
     fn only_a_strict_and_an_ordinary_router_need_a_knock() {
-        assert_eq!(role(Some(true), Some(false)), Some(Role::Strict));
-        assert_eq!(role(Some(false), Some(true)), Some(Role::Open));
-        for (mine, theirs) in [(Some(true), Some(true)), (Some(false), Some(false)), (None, Some(true)), (Some(true), None)] {
-            assert_eq!(role(mine, theirs), None);
+        for (strict, open) in [(Some(true), Some(false)), (Some(true), None), (None, Some(false))] {
+            assert_eq!((role(strict, open), role(open, strict)), (Some(Role::Strict), Some(Role::Open)), "{strict:?} {open:?}");
+        }
+        for both in [Some(true), Some(false), None] {
+            assert_eq!(role(both, both), None);
         }
     }
 

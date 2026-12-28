@@ -23,20 +23,27 @@ def even(value):
     return int(value) // 2 * 2
 
 
+def wide(size):
+    return abs(size[0] * 9 - size[1] * 16) * 200 <= min(size[0] * 9, size[1] * 16)
+
+
 def expected(screen, height, inside=False):
     """The size a clip has: the screen's shape at the chosen height, never larger than the screen."""
     w, h = screen
-    if not height:
-        return even(w), even(h)
+    if height and h > w:  # an upright screen: the number is its short side
+        lying = expected((h, w), height, inside)
+        return lying[1] // 4 * 4, lying[0]
     chosen = height * 16 // 9
-    if inside and w <= chosen and h <= height:
-        return even(w), even(h)
-    if abs(w * 9 - h * 16) * 200 <= min(w * 9, h * 16):
-        return chosen, height
-    if inside and w * height > h * chosen:
-        return chosen, int((chosen * h / w + 1) // 2 * 2)
-    rows = even(min(h, height))
-    return int((rows * w / h + 1) // 2 * 2) // 4 * 4, rows  # libobs cuts a width to a multiple of 4
+    if not height or inside and w <= chosen and h <= height:
+        size = w, even(h)
+    elif wide(screen):
+        size = chosen, height
+    elif inside and w * height > h * chosen:
+        size = chosen, int((chosen * h / w + 1) // 2 * 2)
+    else:
+        rows = even(min(h, height))
+        size = int((rows * w / h + 1) // 2 * 2), rows
+    return size[0] // 4 * 4, size[1]  # libobs cuts a width to a multiple of 4
 
 
 def pattern(size, place):
@@ -152,7 +159,8 @@ try:
             clip(f"a 16:9 window ({game[0]}x{game[1]}) on {name} at 1080p", (1920, 1080))
         ask("config.set", {"capture_mode": "display"})
         # The desktop moves to another screen while the buffer runs: the clip takes its shape once the buffer holds nothing else.
-        for new in ("1920x1080", "2560x1080"):
+        # Only the desktop is pretended here: a 16:9 picture on it would rightly be taken for a game's.
+        for new in () if wide(screen) else ("1920x1080", "2560x1080"):
             env["BUFFRX_TEST_DESK"] = f"{name},20000,{new}"
             start()
             client.ask("config.set", {"output_width": 1920, "output_height": 1080, "capture_mode": "display"})

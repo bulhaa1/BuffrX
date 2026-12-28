@@ -586,11 +586,16 @@ struct PictureSize {
 // The picture a chosen output size gives on a screen of `screen_width` x `screen_height`.
 // The Resolution row stores a 16:9 pair, but what the person picks is a height: on a screen of another shape the width
 // follows the screen (3440x1440 at 1080p is 2580x1080), so a clip has no bars, and it is never larger than the screen.
+// On an upright screen the picked number is the short side, as it is everywhere: 1080p of 1080x1920 is 1080x1920, not 608x1080.
 // `inside` keeps both sides within the chosen pair instead: Performance mode, where every pixel costs (1920x804).
 // A 16:9 screen at a chosen height, a size written by hand in another shape, and an unknown screen keep the pair as it is.
 inline PictureSize output_on_screen(int width, int height, int screen_width, int screen_height, bool inside = false) {
   const PictureSize chosen{width, height};
   if (width <= 0 || height <= 0 || screen_width <= 0 || screen_height <= 0) return chosen;
+  if (screen_height > screen_width && same_picture_shape(width, height, 16, 9)) {
+    const PictureSize lying = output_on_screen(width, height, screen_height, screen_width, inside);
+    return {lying.height, lying.width};
+  }
   const auto even = [](int64_t value) { return static_cast<int>(value < 2 ? 2 : value & ~int64_t{1}); };
   // side * by / of, to the nearest even number: an encoder takes no odd side.
   const auto scaled = [](int64_t side, int64_t by, int64_t of) { return static_cast<int>((side * by + of) / (of * 2) * 2); };
