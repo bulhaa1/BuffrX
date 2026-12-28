@@ -212,7 +212,7 @@ std::string link_failure(const std::string& reason) {
   if (reason == "refused" || reason == "bad_link") return "This link doesn't work any more - it may have been stopped. Ask for a new one.";
   if (reason == "busy") return "Your friend's PC is busy. Try again in a minute.";
   if (reason == "stalled" || reason == "protocol") return "The connection to your friend's PC was lost.";
-  if (reason == "too_large") return "That clip is larger than BuffrX accepts (4 GB).";
+  if (reason == "too_large") return "That clip is larger than BuffrX accepts (2 GB).";
   if (reason == "not_a_clip") return "What arrived is not a clip BuffrX can play, so it was not kept.";
   if (reason == "gone") return "That clip is no longer on your friend's PC. Ask them for a new link.";
   if (reason == "no_space") return "There isn't enough free space for this clip.";

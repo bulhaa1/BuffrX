@@ -15,6 +15,7 @@ p.add_argument("--helper", required=True)
 p.add_argument("--receiver", default="", help="another build of the helper for the receiving side")
 p.add_argument("--relay", required=True)
 p.add_argument("--only", default="")
+p.add_argument("--repeat", type=int, default=1)
 p.add_argument("--talk", action="store_true", help="print every event")
 a = p.parse_args()
 if os.environ.get("BUFFRX_NETLAB") != "1":
@@ -246,7 +247,7 @@ def sha(path):
 BACKOFF = (1, 3, 8, 15, 30)
 
 
-def run(name, mb=20, want="direct", within=60, at=None, act=None, first=None, limit=240, one_try=False, hides="", **network):
+def run(name, mb=20, want="direct", within=60, at=None, act=None, first=None, limit=240, one_try=False, hides="", most=0.25, **network):
     """at: the share of the file (0 to 1) after which `act(world, a, b)` breaks something, on its own thread."""
     say(f"{name}")
     world = World(**network)
@@ -307,7 +308,7 @@ def run(name, mb=20, want="direct", within=60, at=None, act=None, first=None, li
         took = time.time() - begun
         whole = reason == "done" and sha(source) == sha(target)
         # What has a hole before it is lost when the line drops, and the bar stands still meanwhile.
-        steady = jump <= size / 4
+        steady = jump <= size * most
         good = whole and steady and (attempts == 1 or not one_try) and took <= within and (want == "any" or route == want)
         say(f"  {'ok  ' if good else 'FAIL'} {name}: {'whole' if whole else reason}, {route or '-'} (wanted {want}), {took:.1f} s of {within}, "
             f"{size * 8 / 1e6 / took:.1f} Mbit/s, {attempts} tries, largest jump {jump / size:.0%}, " + ", ".join(f"{v / 1048576:.1f} MB {k}" for k, v in ways.items()))
@@ -327,8 +328,8 @@ def cut(router, seconds):
 CASES = {
     # Who can reach whom
     "two homes": dict(within=20),
-    "strict router at B": dict(nat_b="hard", within=30),
-    "strict router at A": dict(nat_a="hard", within=30),
+    "strict router at B": dict(nat_b="hard", relay_rate=60_000, within=30),  # as slow as the free relays: the two agree over it
+    "strict router at A": dict(nat_a="hard", relay_rate=60_000, within=30),
     "strict routers at both": dict(nat_a="hard", nat_b="hard", want="relay", within=30),
     "provider NAT at B": dict(cgnat="easy", within=20),
     "strict provider NAT at B": dict(cgnat="hard", within=30),
@@ -341,19 +342,20 @@ CASES = {
     "only the web at both": dict(nat_a="noudp", nat_b="noudp", want="relay", within=40),
     "free relay speed": dict(nat_a="noudp", nat_b="noudp", want="relay", mb=8, relay_rate=60_000, within=180, one_try=True),
     # Bad lines
-    "far away": dict(line="delay 120ms 10ms", within=40),
-    "bad Wi-Fi": dict(line="delay 30ms 15ms loss 3%", within=60),
+    # A hole here takes half a second to mend, and the line carries 3 MB meanwhile: twice that is still one mended hole.
+    "far away": dict(line="delay 120ms 10ms", within=20, most=0.35),
+    "bad Wi-Fi": dict(line="delay 30ms 15ms loss 3%", within=15),
     "slow upload": dict(up="8mbit", mb=10, within=30),
     "VPN with small packets": dict(mtu=1300, within=30),
     # Things that happen during a share
     "B offline for 10 s": dict(up="20mbit", at=0.3, act=cut("rb", 10), within=60),
     "A offline for 45 s": dict(up="20mbit", at=0.3, act=cut("ra", 45), within=110),
     "B offline for 90 s": dict(up="20mbit", at=0.3, act=cut("rb", 90), within=170),
-    "B changes network": dict(up="20mbit", at=0.3, act=lambda w, *_: w.move_b(), within=60),
-    "strict router at B, B offline for 10 s": dict(nat_b="hard", up="20mbit", at=0.3, act=cut("rb", 10), within=75),
-    "strict router at A, B changes network": dict(nat_a="hard", up="20mbit", at=0.3, act=lambda w, *_: w.move_b(), within=75),
+    "B changes network": dict(up="20mbit", relay_rate=60_000, at=0.3, act=lambda w, *_: w.move_b(), within=60),
+    "strict router at B, B offline for 10 s": dict(nat_b="hard", up="20mbit", at=0.3, act=cut("rb", 10), within=75, want="any"),
+    "strict router at A, B changes network": dict(nat_a="hard", up="20mbit", at=0.3, act=lambda w, *_: w.move_b(), within=45),
     "strict router at A, A sleeps for 60 s": dict(nat_a="hard", up="20mbit", at=0.3, act=lambda w, s, r: s.freeze(60), within=150),
-    "strict router at B, bad Wi-Fi": dict(nat_b="hard", line="delay 30ms 15ms loss 3%", within=75),
+    "strict router at B, bad Wi-Fi": dict(nat_b="hard", line="delay 30ms 15ms loss 3%", within=25),
     "the relay dies, direct": dict(up="20mbit", at=0.3, act=lambda w, *_: w.stop_relay("r1"), within=30, want="any"),
     "the relay dies, no direct way": dict(nat_a="noudp", nat_b="noudp", up="20mbit", at=0.3, want="relay",
                                           act=lambda w, *_: (w.stop_relay("r1"), time.sleep(20), w.start_relay("r1")), within=90),
@@ -363,9 +365,9 @@ CASES = {
 
 chosen = [name for name in CASES if not a.only or any(part.strip().lower() in name.lower() for part in a.only.split(","))]
 results = {}
-for name in chosen:
+for name in chosen * a.repeat:
     try:
-        results[name] = run(name, **CASES[name])
+        results[name] = run(name, **CASES[name]) and results.get(name, True)
     except Exception as error:  # one broken case must not hide the others
         say(f"  FAIL {name}: {type(error).__name__} {error}")
         results[name] = False

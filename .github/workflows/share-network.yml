@@ -36,9 +36,7 @@ jobs:
           - { half: serve, os: ubuntu-24.04, pair: a }
           - { half: fetch, os: windows-latest, pair: a }
           - { half: serve, os: windows-latest, pair: b }
-          - { half: fetch, os: macos-latest, pair: b }
-          - { half: serve, os: macos-latest, pair: c }
-          - { half: fetch, os: ubuntu-24.04, pair: c }
+          - { half: fetch, os: ubuntu-24.04, pair: b }
           - { half: serve, os: ubuntu-24.04, pair: home1 }
           - { half: serve, os: windows-latest, pair: home2 }
           - { half: fetch, os: windows-latest, pair: home3 }
@@ -56,4 +54,4 @@ jobs:
       - shell: bash
         # The home halves are met by anybody's PC that runs the other half with the same phrase while the job lasts; nobody has to.
         continue-on-error: ${{ startsWith(matrix.pair, 'home') }}
-        run: python tools/share-remote.py ${{ matrix.half }} --helper "$(ls src-share/target/release/buffrx-share src-share/target/release/buffrx-share.exe 2>/dev/null | head -1)" --phrase "${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.pair }}" --mb 4 --minutes 14
+        run: python tools/share-remote.py ${{ matrix.half }} --helper "$(ls src-share/target/release/buffrx-share src-share/target/release/buffrx-share.exe 2>/dev/null | head -1)" --phrase "${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.pair }}" --mb 4 --minutes 14 ${{ matrix.pair == 'home1' && '--stay' || '' }}

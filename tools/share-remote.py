@@ -16,6 +16,7 @@ p.add_argument("--phrase", required=True)
 p.add_argument("--mb", type=int, default=50)
 p.add_argument("--minutes", type=float, default=10)
 p.add_argument("--relay-only", action="store_true")
+p.add_argument("--stay", action="store_true", help="serve: go on after the first transfer, until the minutes are over")
 a = p.parse_args()
 
 
@@ -100,7 +101,7 @@ if a.half == "serve":
             continue
         say({k: v for k, v in event.items() if k != "share"})
         good = good or event.get("state") == "done"
-        if good:
+        if good and not a.stay:
             break
 else:
     digest = hashlib.sha256()

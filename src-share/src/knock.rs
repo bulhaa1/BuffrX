@@ -334,11 +334,10 @@ impl Drop for Way {
 }
 
 /// The receiver asks. `hello` is the link's own request, so the sharer checks the token before anything else.
-pub async fn ask(net: &Net, connection: &Connection, sharer: EndpointId, hello: &[u8], alpn: &[u8], transport: iroh::endpoint::QuicTransportConfig) -> Option<(Connection, Way)> {
-    if net.hidden {
-        return None;
-    }
-    let _busy = Busy::take(&net.busy)?;
+/// The error says whether the routers were the right pair and only luck was missing, so that another try is worth it.
+pub async fn ask(net: &Net, connection: &Connection, sharer: EndpointId, hello: &[u8], alpn: &[u8], transport: iroh::endpoint::QuicTransportConfig) -> Result<(Connection, Way), bool> {
+    let Some(_busy) = Busy::take(&net.busy) else { return Err(false) };
+    let mut again = false;
     timeout(PATIENCE, async {
         let (mine, strict) = network(&net.endpoint).await;
         let mine = mine?;
@@ -350,6 +349,7 @@ pub async fn ask(net: &Net, connection: &Connection, sharer: EndpointId, hello: 
         let theirs = answer["v4"].as_str()?.parse().ok().filter(|ip| on_the_internet(*ip))?;
         let nonce = crate::hex_array::<NONCE>(answer["nonce"].as_str()?)?;
         let role = role(strict, answer["strict"].as_bool())?;
+        again = true;
         let found = meet(net, role, theirs, nonce, &mut send, &mut recv).await;
         crate::log(format!("a direct way past the strict router: {}", if found.is_some() { "open" } else { "not found" }));
         let (outside, peer) = found?;
@@ -376,6 +376,7 @@ pub async fn ask(net: &Net, connection: &Connection, sharer: EndpointId, hello: 
     .await
     .ok()
     .flatten()
+    .ok_or(again)
 }
 
 /// The sharer answers, once the token was checked.

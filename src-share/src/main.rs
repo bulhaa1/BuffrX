@@ -37,6 +37,7 @@
 //! and its file is taken as it always was.
 
 mod knock;
+mod pace;
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -111,6 +112,8 @@ const SLOT_WAIT: Duration = Duration::from_secs(15);
 const SLOT_POLL: Duration = Duration::from_millis(200);
 /// How long a download waits for its next byte before it dials again.
 const READ_WAIT: Duration = Duration::from_secs(30);
+/// The same on a way past a strict router.
+const WAY_WAIT: Duration = Duration::from_secs(8);
 /// How long a sender gives the direct way to open before it starts over a relay.
 const DIRECT_WAIT: Duration = Duration::from_secs(6);
 /// How long the two PCs have to meet by themselves before the receiver asks for a way past a strict router.
@@ -524,7 +527,7 @@ impl Drop for Slot {
 /// beside a share feels.
 fn transport(send_window: u64) -> QuicTransportConfig {
     QuicTransportConfig::builder()
-        .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        .congestion_controller_factory(Arc::new(pace::Steady::default()))
         .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
         .receive_window(VarInt::from_u32(2 * SEND_WINDOW as u32))
         .send_window(send_window)
@@ -955,10 +958,18 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
         while via(&connection) == "relay" && waited.elapsed() < MEET_WAIT && connection.close_reason().is_none() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if via(&connection) == "relay" {
-            if let Some((direct, way)) = knock::ask(net, &connection, request.endpoint, &hello(MAGIC_KNOCK), ALPN, transport(SEND_WINDOW)).await {
-                std::mem::replace(&mut connection, direct).close(0u32.into(), b"moved");
-                _way = Some(way);
+        for _ in 0..2 {
+            if via(&connection) != "relay" || connection.close_reason().is_some() {
+                break;
+            }
+            match knock::ask(net, &connection, request.endpoint, &hello(MAGIC_KNOCK), ALPN, transport(SEND_WINDOW)).await {
+                Ok((direct, way)) => {
+                    std::mem::replace(&mut connection, direct).close(0u32.into(), b"moved");
+                    _way = Some(way);
+                    break;
+                }
+                Err(again) if again => {}
+                Err(_) => break,
             }
         }
     }
@@ -1070,8 +1081,10 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
     let begun = Instant::now();
     let segments = connection.alpn() == ALPN;
     let mut segment_end = if segments { offset } else { size };
+    // iroh moves its own connection to another road when one fails. This one has a single road, so a dead one is left sooner.
+    let patience = if _way.is_some() { WAY_WAIT } else { READ_WAIT };
     while received < size {
-        let read = timeout(READ_WAIT, async {
+        let read = timeout(patience, async {
             if received == segment_end {
                 // Streams are handed over in the order the sharer opened them, which is the file's order.
                 recv = connection.accept_uni().await.map_err(ReadError::ConnectionLost)?;
@@ -1082,7 +1095,7 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
         })
         .await
         .map_err(|_| {
-            log(format!("nothing arrived for {} s; {}", READ_WAIT.as_secs(), trip(&connection, received - offset, begun)));
+            log(format!("nothing arrived for {} s; {}", patience.as_secs(), trip(&connection, received - offset, begun)));
             "stalled".to_string()
         })?
         .map_err(lost)?;
