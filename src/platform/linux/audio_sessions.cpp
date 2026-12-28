@@ -30,7 +30,7 @@ std::vector<AudioSessionEntry> audio_session_snapshot(std::string& error) {
     return pa_context_get_server_info(context, [](pa_context*, const pa_server_info*, void*) {}, nullptr);
   }});
   if (!answered || !streams.answered()) {
-    error = "the sound server did not answer";
+    error = "PipeWire/PulseAudio did not answer";
     for (AudioSessionEntry& entry : kept) entry.active = false;  // the rows stay; nothing says they play now
     return kept;
   }

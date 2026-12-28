@@ -1056,6 +1056,13 @@ fn show_timeline(window: &tauri::WebviewWindow) {
     let _ = window.set_fullscreen(true);
     let _ = window.show();
     let _ = window.set_focus();
+    // Some Linux desktops hand focus back to the game while the window maps: try once more after it is up.
+    let retry = window.clone();
+    gtk::glib::timeout_add_once(std::time::Duration::from_millis(200), move || {
+        if retry.is_visible().unwrap_or(false) {
+            let _ = retry.set_focus();
+        }
+    });
 }
 
 /// The page's arrival has started: the window fades in (it was shown at alpha 0).

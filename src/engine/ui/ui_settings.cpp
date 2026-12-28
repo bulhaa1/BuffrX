@@ -34,6 +34,7 @@
 #include "ui_sounds.h"
 #include "ui_icons.h"
 #include "../../shared/fs.h"
+#include "../../shared/system_words.h"
 
 namespace bx::ui {
 // A section caption: a name over a hairline (ui_live.cpp), shared with the panel's audio rack.
@@ -183,7 +184,8 @@ void timeline_settings(ViewEnv& env) {
   if (!on || everywhere) ImGui::BeginDisabled();
   switch_row(env, "timeline_windowed_games", "Windowed games",
              everywhere ? "Not needed: everywhere records windowed games too."
-                        : "Also record when a windowed game is in front, not only a fullscreen one. A game is recognised by where it is installed (a Steam, Epic, GOG, Xbox, Riot or EA library), never by looking inside it, so a game kept elsewhere is not: pick that one under Source.");
+                        : per_system("Also record when a windowed game is in front, not only a fullscreen one. A game is recognised by where it is installed (a Steam, Epic, GOG, Xbox, Riot or EA library), never by looking inside it, so a game kept elsewhere is not: pick that one under Source.",
+                                     "Also record when a windowed game is in front, not only a fullscreen one. A game is recognised by its program name and known game clients (Steam, Lutris, Heroic, Bottles, Prism Launcher), never by looking inside it, so a game kept elsewhere is not: add that one under Games > Remembered games."));
   if (!on || everywhere) ImGui::EndDisabled();
   if (!on || !everywhere) ImGui::BeginDisabled();
   begin_row("Pause when idle", "Stops writing the desktop after this long without keyboard or mouse, and writes again when you are back. A game is never paused for it: a controller does not count as input.");
@@ -392,7 +394,10 @@ void capture_section(ViewEnv& env) {
     // seams. Placed by hand it drifted off both, because the label and the box were measured separately. The box is
     // taller than a usual row, so the row is told its height (in window pixels) and the label centres on it.
     const float change_h = 34;  // design units, as every control height here
-    begin_row("Capturing", "The window BuffrX records. Change picks another one.", 0, px(change_h),
+    const char* capturing_hint = desktop_picks
+        ? "Your desktop's screen-sharing dialog chooses what is recorded. Change asks it again."
+        : "The window BuffrX records. Change picks another one.";
+    begin_row("Capturing", capturing_hint, 0, px(change_h),
               capturing.empty() ? std::string("one window") : capturing);
     if (button("Change##window", Variant::normal, "window", false, px(124), change_h)) {
       // The list is read again on the way in: a window opened since it was last read had to be waited for and refreshed by
@@ -603,6 +608,7 @@ void capture_section(ViewEnv& env) {
     for (const Json& entry : entries) (entry["builtin"].as_bool() ? builtin : mine) += 1;
     const Json& off = config["hook_off_games"];
     int off_count = 0;
+#ifdef _WIN32
     std::vector<std::string> off_names, allowed_names;
     for (const Json& item : off.items()) {
       if (item.as_string().empty()) continue;
@@ -612,6 +618,9 @@ void capture_section(ViewEnv& env) {
     }
     for (const Json& item : config["hook_allowed_games"].items()) allowed_names.push_back(item.as_string());
     panel.games_tab = std::clamp(panel.games_tab, 0, 2);
+#else
+    panel.games_tab = panel.games_tab == 2 ? 2 : 0;
+#endif
 
     // One row for the app in front of you. Both rules live here so the same detected game never produces two
     // separate duplicate buttons under two headings.
@@ -622,7 +631,9 @@ void capture_section(ViewEnv& env) {
       for (const Json& item : config["game_exclusions"].items()) {
         in_exclusions = in_exclusions || normalized_exe_name(item.as_string()) == detected_key;
       }
+#ifdef _WIN32
       const bool in_hook_off = game_hook_off(detected, off_names, allowed_names);
+#endif
       begin_row("Detected now", "", 0, 28, detected);
       if (button("Not a game##exclude_detected", Variant::normal, nullptr, in_exclusions, 0, 28)) {
         Json list = Json::array();
@@ -631,6 +642,7 @@ void capture_section(ViewEnv& env) {
         set(env, "game_exclusions", list);
       }
       tooltip(in_exclusions ? "Already never treated as a game." : "Never treat this app as a game.");
+#ifdef _WIN32
       ImGui::SameLine(0, px(8));
       if (button("Never inject##hookoff_detected", Variant::normal, nullptr, in_hook_off, 0, 28)) {
         Json list = Json::array();
@@ -640,6 +652,7 @@ void capture_section(ViewEnv& env) {
         if (hook_builtin_game(detected)) panel.games_hook_builtins_open = true;
       }
       tooltip(in_hook_off ? "Already never injected into." : "Still record this game, but capture its window and never inject the hook.");
+#endif
       end_row();
     }
 
@@ -653,7 +666,11 @@ void capture_section(ViewEnv& env) {
     const ImVec2 rules_at = ImGui::GetCursorScreenPos();
     const float rule_width = px(174), rule_height = px(26);
     ImGui::BeginGroup();
+#ifdef _WIN32
     for (const int i : {2, 0, 1}) {
+#else
+    for (const int i : {2, 0}) {
+#endif
       ImGui::PushID(i);
       const ImVec2 at = ImGui::GetCursorScreenPos();
       if (ImGui::InvisibleButton(rule_labels[i], ImVec2(rule_width, rule_height), ImGuiButtonFlags_EnableNav))
@@ -766,7 +783,9 @@ void capture_section(ViewEnv& env) {
           if (entry["builtin"].as_bool()) list_row(entry["name"].as_string(), pal().faint, nullptr, std::string());
         }
       }
-    } else if (tab == 1) {
+    }
+#ifdef _WIN32
+    else if (tab == 1) {
       const std::vector<HookOffGame>& games = builtin_hook_off();
       fold("Preselected anti-cheat games (" + std::to_string(games.size()) + ")##hooktoggle", panel.games_hook_builtins_open);
       if (panel.games_hook_builtins_open) {
@@ -791,6 +810,7 @@ void capture_section(ViewEnv& env) {
         }
       }
     }
+#endif
     ImGui::EndChild();
     ImGui::PopStyleVar();
 
@@ -833,6 +853,7 @@ void capture_section(ViewEnv& env) {
                                       ImVec2(divider_x, std::max(rules_bottom, ImGui::GetItemRectMax().y)),
                                       pal().line);
 
+#ifdef _WIN32
     // The card on a hook miss: name the anti-cheat found beside the game and offer the one action that stops future
     // injection. An exclusive-fullscreen game is told to change its mode, never offered a false window fallback.
     const Json miss = env.store.status["game"]["hook_miss"];
@@ -862,6 +883,7 @@ void capture_section(ViewEnv& env) {
         end_row();
       }
     }
+#endif
   }
   end_section();
   // "Capture games automatically" lived here as well, a second switch for the Games + display choice
@@ -1234,7 +1256,8 @@ void draw_audio_settings_app_picker(ViewEnv& env, const std::string& lock_reason
     }
     if (drawn == 0) {
       text(fonts().small, pal().faint,
-           panel.audio_order.empty() ? "No application windows found. Open the app, then refresh."
+           panel.audio_order.empty() ? per_system("No application windows found. Open the app, then refresh.",
+                                                  "No apps found. Play sound in an app, then refresh.")
                                      : "No app matches that search.");
     }
   }
@@ -1384,7 +1407,7 @@ void draw_audio_source_group(ViewEnv& env, const Json& source, const Json& sourc
       ImGui::PushID("device_track");
       std::vector<std::string> labels = {
           kind == "input" ? "Shared microphone track" : "Shared desktop track",
-          "Track 4 (Game)", "Track 5 (App)", "Track 6 (Backup)"};
+          "Track 4 (Game)", per_system("Track 5 (App)", "Track 5 (Separate app)"), "Track 6 (Backup)"};
       for (int extra = 7; extra <= kMixerLastDeviceTrack; ++extra) labels.push_back("Track " + std::to_string(extra));
       std::vector<bool> unavailable(labels.size(), false);
       for (const Json& other : sources.items()) {
@@ -1397,7 +1420,7 @@ void draw_audio_source_group(ViewEnv& env, const Json& source, const Json& sourc
       int selected = track >= kMixerFirstDeviceTrack && track <= kMixerLastDeviceTrack
                          ? track - kMixerFirstDeviceTrack + 1 : 0;
       begin_row("Recording track",
-                "A device on its own track still feeds the mix. Game or the separate app goes through Desktop sounds "
+                "A device on its own track still feeds the mix. Game or a separate app goes through Desktop sounds "
                 "while its slot is in use. Using track 6 turns off the backup copy.");
       const bool default_output = kind == "output" && audio_source_endpoint_key(audio_source_device_id(source)) == "default";
       if (select("##devicetrack", labels, selected, kAudioControlW, !source_lock.empty() || default_output,
@@ -2551,6 +2574,7 @@ void encoder_section(ViewEnv& env) {
     }
     // Unavailable vendors stay grey; until the engine has said, nothing is greyed.
     std::vector<bool> missing(5, false);
+    std::vector<std::string> vendor_hints(5);
     const Json& vendors = std::as_const(panel.encoder)["hardware"]["encoder_vendors"];
     if (vendors.is_array()) {
       for (int i = 1; i <= 3; ++i) {
@@ -2558,10 +2582,11 @@ void encoder_section(ViewEnv& env) {
         for (const Json& have : vendors.items()) present = present || have.as_string() == encoders[i];
         // The one chosen stays selectable, so a config carried over from another PC can still be read and changed.
         missing[static_cast<size_t>(i)] = !present && i != selected;
+        if (missing[static_cast<size_t>(i)]) vendor_hints[static_cast<size_t>(i)] = "Not detected on this PC";
       }
     }
     if (select("##encoderchoice", {"Automatic", "NVIDIA NVENC", second, "Intel Quick Sync", "CPU (x264)"}, selected, 260, false,
-               {}, false, {}, false, missing)) {
+               vendor_hints, false, {}, false, missing)) {
       set(env, "encoder", Json(encoders[selected]));
       panel.encoder = Json();
     }
@@ -3433,7 +3458,8 @@ void hotkeys_section(ViewEnv& env) {
   }
   end_section();
   const int controllers = static_cast<int>(store.hotkeys["controllers"].as_int(0));
-  note("Hotkeys work everywhere, in games too. Click one to change it. " +
+  note(per_system("Hotkeys work everywhere, in games too. Click one to change it. ",
+                  "Hotkeys work everywhere, in games too. Click one to change it. On Wayland, your desktop may ask you to approve shortcuts; bind any it leaves unbound in your desktop's settings. ") +
        (controllers > 0 ? std::to_string(controllers) + (controllers == 1 ? " controller connected." : " controllers connected.")
                         : std::string("Connect a controller to set its buttons.")));
   ImGui::Dummy(ImVec2(0, px(4)));
@@ -4137,12 +4163,16 @@ void system_section(ViewEnv& env) {
   const Json& config = env.store.config;
   begin_section("##notifications", "Notifications");
   const bool show_notifications = config["notifications"].as_bool();
-  switch_row(env, "notifications", "Enable notifications", "Turn off to silence notification sounds and hide desktop cards.");
-  switch_row(env, "hide_notification_cards", "Hide notification cards",
-             "Hide all desktop cards, including warnings. Sounds follow the settings below.",
+  switch_row(env, "notifications", "Enable notifications",
+             per_system("Turn off to silence notification sounds and hide desktop cards.",
+                        "Turn off to silence notification sounds and hide desktop notifications."));
+  switch_row(env, "hide_notification_cards", per_system("Hide notification cards", "Hide desktop notifications"),
+             per_system("Hide all desktop cards, including warnings. Sounds follow the settings below.",
+                        "Hide all desktop notifications, including warnings. Sounds follow the settings below."),
              !show_notifications);
   switch_row(env, "notify_over_fullscreen", "Show over fullscreen games",
-             "Off: no card over a fullscreen game, because a window on top of it can cost the game a frame. Warnings still show.",
+             per_system("Off: no card over a fullscreen game, because a window on top of it can cost the game a frame. Warnings still show.",
+                        "Your desktop decides whether notifications show over fullscreen games. Warnings still show."),
              !show_notifications || config["hide_notification_cards"].as_bool());
   switch_row(env, "notification_sound", "Notification sound",
              "A different chime for a clip saved, a recording started, a recording stopped and a problem.",
@@ -4154,7 +4184,9 @@ void system_section(ViewEnv& env) {
   ImGui::Dummy(ImVec2(0, px(6)));
   begin_section("##startup", "Startup");
   switch_row(env, "launch_on_startup", per_system("Start with Windows", "Start when you sign in"), "BuffrX starts buffering when you sign in.");
-  switch_row(env, "start_minimized", "Start in the tray", "No window at sign-in; the tray icon opens it.");
+  switch_row(env, "start_minimized", per_system("Start in the tray", "Start hidden"),
+             per_system("No window at sign-in; the tray icon opens it.",
+                        "No window at sign-in; launch BuffrX again or use the Panel hotkey to open it."));
   // Buffering at startup is separate from starting at all: someone who only wants the hotkeys and
   // the editor still wants BuffrX open, just not a ring filling the disk behind it.
   switch_row(env, "start_buffering", "Start buffering", "Off means the ring waits until you ask, from the tray or the panel.");

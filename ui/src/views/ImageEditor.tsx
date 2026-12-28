@@ -806,7 +806,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
           <div className="flex-1" />
           <div className="editor-group">
             <IconButton icon="undo" label="Undo (Ctrl+Z)" isDisabled={!history.past.length || replacing} onPress={undo} />
-            <IconButton icon="undo" label="Redo (Ctrl+Y)" className="-scale-x-100" isDisabled={!history.future.length || replacing} onPress={redo} />
+            <IconButton icon="undo" label="Redo (Ctrl+Y / Ctrl+Shift+Z)" className="-scale-x-100" isDisabled={!history.future.length || replacing} onPress={redo} />
           </div>
           <button type="button" className="editor-tool" title="Copy the picture (Ctrl+C)" disabled={!picture} onClick={() => void copy()}><Icon name="copy" size={15} />Copy</button>
         </>,

@@ -61,12 +61,12 @@ void AudioSessionWatcher::Impl::run() {
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (served) said = false;
-      if (!stop) error = "the sound server is not there";
+      if (!stop) error = "PipeWire or PulseAudio is not running";
       entries.clear();
     }
     ++generation;
     if (!stop && !said) {
-      BX_LOG_WARN("the sound server is not there; BuffrX looks again every two seconds");
+      BX_LOG_WARN("PipeWire or PulseAudio is not running; BuffrX looks again every two seconds");
       said = true;
     }
     {

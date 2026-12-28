@@ -245,7 +245,7 @@ inline std::string audio_own_holder(const Json& prefs, const std::string& key) {
   const std::string want = audio_exe_key(key);
   for (const auto& field : prefs.fields()) {
     if (audio_exe_key(field.first) == want || field.second["place"].as_string() != "own") continue;
-    return audio_exe_key(field.first) == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(field.first);
+    return audio_exe_key(field.first) == kWindowsSoundsKey ? std::string(kWindowsSoundsLabel) : auto_display_name(field.first);
   }
   return std::string();
 }
@@ -294,7 +294,7 @@ inline GroupAppRow audio_group_row(const Json& app, int track, bool lane_game, c
   row.key = app["key"].as_string();
   if (row.key.empty()) row.key = audio_exe_key(app["exe"].as_string());
   row.name = app["name"].as_string();
-  if (row.name.empty() && row.key == kWindowsSoundsKey) row.name = "Windows sounds";
+  if (row.name.empty() && row.key == kWindowsSoundsKey) row.name = kWindowsSoundsLabel;
   row.exe = app["exe"].as_string();
   row.state = app["state"].as_string();
   row.note = app["note"].as_string();
@@ -402,7 +402,7 @@ inline std::vector<GroupAppRow> audio_group_rows(const Json& auto_status, const 
       Json app = Json::object();
       app.set("key", Json(key));
       app.set("exe", Json(key));
-      app.set("name", Json(key == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(key)));
+      app.set("name", Json(key == kWindowsSoundsKey ? std::string(kWindowsSoundsLabel) : auto_display_name(key)));
       app.set("state", Json("closed"));
       row = audio_group_row(app, assigned, false, prefs);
     }
@@ -1707,7 +1707,28 @@ inline AudioDiagram audio_diagram_model(const Json& audio_status, const Json& pr
   return out;
 }
 
-// The explanation and track guide shown when "Why only 6?" is pressed.
+// One app or device assigned to an isolated own-track slot (track 5, and tracks 7..16 on Linux).
+struct AudioSeparateSlot {
+  int track = 0;
+  const AudioDiagramMember* member = nullptr;
+  size_t more = 0;  // additional members sharing the same track (rare, e.g. manual overflow)
+};
+
+inline std::vector<AudioSeparateSlot> audio_separate_slots(const AudioDiagram& model) {
+  std::vector<AudioSeparateSlot> out;
+  for (const AudioDiagramGroup& group : model.groups) {
+    if ((group.track != 5 && group.track <= 6) || group.members.empty()) continue;
+    out.push_back({group.track, &group.members.front(), group.members.size() - 1});
+  }
+  return out;
+}
+
+inline size_t audio_separate_free_slots(size_t used) {
+  const size_t cap = static_cast<size_t>(std::max(1, kOwnTrackAppMax));
+  return used < cap ? cap - used : 0;
+}
+
+// The explanation and track guide shown when "Why only 6?" (Windows) or "How tracks work" (Linux) is pressed.
 struct AudioWhyRow {
   std::string name, desc;
 };
@@ -1715,7 +1736,7 @@ struct AudioWhy {
   std::string heading;
   std::vector<std::string> reason;  // paragraphs
   std::string callout;              // the consequence for the person
-  std::vector<AudioWhyRow> rows;    // tracks 1..6, named as the diagram names them; then one row for 7 and up
+  std::vector<AudioWhyRow> rows;    // roles shown beside the explanation
 };
 inline AudioWhy audio_why() {
   AudioWhy out;
@@ -1734,13 +1755,20 @@ inline AudioWhy audio_why() {
       {"Backup", "Spare, if app sound is missed."},
   };
 #ifndef _WIN32
-  out.heading = "Why sixteen tracks?";
+  out.heading = "How tracks work";
   out.reason = {
-      "BuffrX on Linux records with its own build of the engine, with sixteen audio tracks instead of the usual six.",
-      "Track 1 is the full mix, so a clip sounds right in any player. Tracks 2 to 5 keep your mic, apps and game apart, so you can turn each one up, down or off in the editor. Track 6 is a spare copy, used if an app's sound is missed. Tracks 7 to 16 hold more apps and devices you keep apart.",
+      "Every clip records a Final Mix so it plays normally in any player, while keeping your mic, game, shared sound and separate apps apart for the editor.",
+      "A hidden Backup copy sits beside the mix and steps in automatically if an app's audio is ever missed.",
   };
-  out.callout = "The game and up to eleven apps you pick get a track of their own. All your other apps share the Sound track.";
-  out.rows.push_back({"Extra", "Tracks 7 to 16: more apps and devices."});
+  out.callout = "Your game and up to eleven apps you pick each get a track of their own. Everything else shares the Sound track.";
+  out.rows = {
+      {"Final Mix", "Everything combined. Plays everywhere."},
+      {"Mic", "Your microphone, always separate."},
+      {"Sound", "Desktop and all other apps together."},
+      {"Game", "The game you are playing, auto isolated."},
+      {"Separate apps", "Up to eleven apps or devices kept apart."},
+      {"Backup", "Hidden safety copy of the mix."},
+  };
 #endif
   return out;
 }

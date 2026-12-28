@@ -71,7 +71,7 @@ class Worker final : public ProcessAudioWorker {
       attempt = came_up ? 1 : attempt + 1;
       status_->mark_stopped();
       if (attempt >= 3) {
-        status_->mark_failed("the sound server is not there");
+        status_->mark_failed("PipeWire or PulseAudio is not running");
         break;
       }
       for (int i = 0; i < 8 * attempt && !stop_; ++i) sleep_ms(50);
@@ -237,7 +237,7 @@ std::unique_ptr<ProcessAudioWorker> start_process_audio(obs_source* source, cons
   }
   pa_mainloop* loop = pa_mainloop_new();
   if (!loop) {
-    status->mark_failed("the sound connection could not be made");
+    status->mark_failed("PipeWire/PulseAudio could not be connected");
     return nullptr;
   }
   try {

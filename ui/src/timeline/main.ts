@@ -496,11 +496,13 @@ async function main() {
     window.clearTimeout(chipTimer)
     if (!text) {
       chip.className = 'chip playback'
+      chip.title = ''
       refreshPlaybackStatus()
       return
     }
     if (chip.textContent !== text) swapFade(chip)
     chip.textContent = text
+    chip.title = text
     chip.className = `chip on ${kind}`
     if (text && kind === 'state' && text !== 'BUFFERING') chipTimer = window.setTimeout(() => say(''), 4000)
   }

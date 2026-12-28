@@ -921,15 +921,18 @@ void test_mixer_ui() {
               why.callout.find("one app you pick") != std::string::npos && named_like_diagram,
           "the six-track explanation connects recording slots to tracks, lists every track, and states the one-app limit");
 #else
-    bool named_like_diagram = why.rows.size() == 7;
-    for (size_t i = 0; named_like_diagram && i < 7; ++i) named_like_diagram = why.rows[i].name == full.tracks[i].title;
-    check(why.heading == "Why sixteen tracks?" && why.reason.size() == 2 &&
-              why.reason[0].find("sixteen audio tracks") != std::string::npos &&
-              why.reason[1].find("Track 1 is the full mix") != std::string::npos &&
-              why.reason[1].find("Tracks 7 to 16") != std::string::npos &&
-              why.callout.find("up to eleven apps") != std::string::npos && named_like_diagram &&
-              why.rows[6].name == "Extra" && full.tracks[15].title == "Extra",
-          "the sixteen-track explanation connects recording slots to tracks, lists the extra ones, and states the limit");
+    check(why.heading == "How tracks work" && why.reason.size() == 2 &&
+              why.reason[0].find("Final Mix") != std::string::npos &&
+              why.reason[1].find("Backup") != std::string::npos &&
+              why.callout.find("up to eleven apps") != std::string::npos &&
+              why.rows.size() == 6 && why.rows[0].name == "Final Mix" &&
+              why.rows[4].name == "Separate apps" && why.rows[5].name == "Backup",
+          "the Linux role-first explanation describes Final Mix, Separate apps and Backup without track numbers");
+    const std::vector<AudioSeparateSlot> sep = audio_separate_slots(full);
+    check(sep.size() == 1 && sep[0].track == 5 && audio_separate_free_slots(sep.size()) == 10 &&
+              audio_separate_free_slots(0) == 11 && audio_separate_free_slots(11) == 0 &&
+              audio_separate_free_slots(14) == 0,
+          "Linux separate-slot helpers unify track 5 and 7..16 and bound free slots to eleven");
 #endif
   }
 

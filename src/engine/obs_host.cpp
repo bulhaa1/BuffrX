@@ -110,7 +110,9 @@ constexpr uint32_t kAutoLaneMax = kMaxAudioTracks - 2;
 constexpr uint32_t kAutoAudioViewChannelBase =
     std::max<uint32_t>(24, kAppAudioViewChannelBase + static_cast<uint32_t>(kAudioAppMax));
 constexpr uint32_t kSpareViewChannel = kAutoAudioViewChannelBase + kAutoLaneMax;  // group layout: the hidden spare copy
+#ifndef _WIN32
 constexpr uint32_t kPulseFallbackMs = 10000;
+#endif
 static_assert(kSpareViewChannel < MAX_CHANNELS, "the audio view channels do not fit libobs");
 static_assert(kMaxAudioTracks <= MAX_AUDIO_MIXES && kMaxAudioTracks <= MAX_OUTPUT_AUDIO_ENCODERS,
               "libobs was built with fewer audio tracks than BuffrX offers");
@@ -4585,7 +4587,7 @@ void ObsHost::note_audible_spans(const std::vector<AudibleSpan>& spans) {
     if (!kind) continue;
     std::string name;
     if (session->system_sounds)
-      name = "Windows sounds";
+      name = kWindowsSoundsLabel;
     else if (facts.own)
       name = "BuffrX";
     else

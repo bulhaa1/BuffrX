@@ -126,8 +126,8 @@ body.library-leaving #timeline-library { opacity: 0; pointer-events: none; }
 
 .tl-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 16px; min-height: 48px; }
 .tl-bar-name { display: flex; align-items: baseline; gap: 12px; min-width: 0; white-space: nowrap; }
-.tl-bar-name strong { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: clamp(14px, 0.9vw, 20px); font-weight: 800; }
-.tl-bar-name small { overflow: hidden; text-overflow: ellipsis; color: var(--bx-muted); font-size: 12px; }
+.tl-bar-name strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: clamp(14px, 0.9vw, 20px); font-weight: 800; }
+.tl-bar-name small { flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; color: var(--bx-muted); font-size: 12px; }
 .tl-bar-hdr { align-self: center; flex: none; padding: 0 5px; border: 1px solid var(--bx-acc); font-size: 11px; font-weight: 700; }
 .tl-rename { width: min(100%, 480px); }
 .tl-bar-step,

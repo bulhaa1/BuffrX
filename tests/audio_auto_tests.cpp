@@ -1563,17 +1563,22 @@ int test_audio_auto() {
     bx::AutoLaneMemory sounds_memory;
     const bx::AutoAudioPlan sounds_plan = bx::plan_auto_audio(sounds_input, sounds_memory);
     const bx::AutoAudioLane* sounds_desktop = lane_at(sounds_plan, 3);
+#ifdef _WIN32
+    const char* sounds_name = "Windows sounds";
+#else
+    const char* sounds_name = "System sounds";
+#endif
     expect(failures, sounds_plan.lanes.size() == 1 && sounds_desktop && sounds_desktop->apps.size() == 1 &&
                          sounds_desktop->apps[0].key == bx::kWindowsSoundsKey &&
-                         sounds_desktop->apps[0].name == "Windows sounds" && sounds_desktop->apps[0].exe.empty() &&
+                         sounds_desktop->apps[0].name == sounds_name && sounds_desktop->apps[0].exe.empty() &&
                          !sounds_desktop->apps[0].capturable && sounds_desktop->apps[0].state == "connected" &&
                          sounds_desktop->apps[0].roots.empty(),
-           "a visible system-sounds session is a non-capturable Windows sounds app in Desktop");
+           "a visible system-sounds session is a non-capturable system sounds app in Desktop");
     sounds_input.prefs[bx::kWindowsSoundsKey].excluded = true;
     const bx::AutoAudioPlan excluded_sounds = bx::plan_auto_audio(sounds_input, sounds_memory);
     expect(failures, excluded_sounds.removed.size() == 1 &&
                          excluded_sounds.removed[0].key == bx::kWindowsSoundsKey &&
-                         excluded_sounds.removed[0].name == "Windows sounds" &&
+                         excluded_sounds.removed[0].name == sounds_name &&
                          excluded_sounds.removed[0].exe.empty() &&
                          excluded_sounds.removed[0].state == "connected" &&
                          lane_at(excluded_sounds, 3) && lane_at(excluded_sounds, 3)->apps.empty(),

@@ -1413,7 +1413,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
           <div className="flex-1" />
           <div className="editor-group">
             <IconButton icon="undo" label="Undo (Ctrl+Z)" isDisabled={!sequence.canUndo || replacing} onPress={undo} />
-            <IconButton icon="undo" label="Redo (Ctrl+Y)" className="-scale-x-100" isDisabled={!sequence.canRedo || replacing} onPress={redo} />
+            <IconButton icon="undo" label="Redo (Ctrl+Y / Ctrl+Shift+Z)" className="-scale-x-100" isDisabled={!sequence.canRedo || replacing} onPress={redo} />
             <IconButton icon="keyboard" label="Keyboard shortcuts (?)" onPress={() => setHelp(true)} />
           </div>
         </>,

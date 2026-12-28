@@ -19,8 +19,14 @@ const PanelClip = lazy(() => import('./views/PanelClip').then((module) => ({ def
 // the switch arrives before the editor listens.
 if (view === 'preview') void loadEditor()
 
-// The WebView's own context menu (Reload, Inspect…) is not part of the product.
-if (transport === 'tauri') window.addEventListener('contextmenu', (event) => event.preventDefault())
+// The WebView's own context menu (Reload, Inspect…) is not part of the product, but editable fields keep
+// the browser's cut, copy and paste menu.
+if (transport === 'tauri') {
+  window.addEventListener('contextmenu', (event) => {
+    if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return
+    event.preventDefault()
+  })
+}
 
 function App() {
   const [mode, setMode] = useState<{ view: 'editor' | 'preview'; files?: string[] }>({ view: view === 'preview' ? 'preview' : 'editor' })

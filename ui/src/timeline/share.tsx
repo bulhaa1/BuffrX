@@ -76,7 +76,7 @@ function ShareSheet({ file, close, pending }: { file: string; close: () => void;
       // A short fit can finish before the prepare reply reaches the sheet.
       const current = await call('share.get', { id: next.id }).catch(() => null)
       if (active && current) setJob((previous) => previous?.state === 'posting' || previous?.state === 'posted' ? previous : fromEngine<Job>(current))
-    }).catch((reason: unknown) => { if (active) setError(String(reason)) })
+    }).catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : String(reason)) })
     track(pending, preparing)
     return () => {
       active = false

@@ -417,7 +417,7 @@ export function ClipView({ path, kind, details, actions, counter, siblings, cont
       })
       .catch((reason: unknown) => {
         if (!live) return
-        setProxyError(String(reason))
+        setProxyError(reason instanceof Error ? reason.message : String(reason))
         setPreparing(false)
       })
     return () => {
@@ -696,7 +696,7 @@ function SessionView({ id, fullscreen, onFullscreen }: { id: string; fullscreen:
     void engine
       .timeline(id)
       .then((data) => live && setFootage(data))
-      .catch((reason: unknown) => live && setError(String(reason)))
+      .catch((reason: unknown) => live && setError(reason instanceof Error ? reason.message : String(reason)))
     return () => {
       live = false
     }

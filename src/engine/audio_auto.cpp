@@ -445,7 +445,7 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
       AutoAudioApp entry;
       entry.key = key;
       entry.exe = key == kWindowsSoundsKey ? std::string() : key;
-      entry.name = key == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(key);
+      entry.name = key == kWindowsSoundsKey ? std::string(kWindowsSoundsLabel) : auto_display_name(key);
       entry.state = state_for_key(key);
       plan.removed.push_back(std::move(entry));
     }
@@ -535,7 +535,7 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
     const auto make_sounds_app = [&inputs, &sounds_it]() {
       AutoAudioApp app;
       app.key = kWindowsSoundsKey;
-      app.name = "Windows sounds";
+      app.name = kWindowsSoundsLabel;
       app.capturable = false;
       if (sounds_it != inputs.prefs.end()) {
         app.volume = auto_volume(sounds_it->second.volume);
@@ -571,7 +571,7 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
       AutoAudioApp app;
       app.key = key;
       app.exe = key == kWindowsSoundsKey ? std::string() : key;
-      app.name = key == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(key);
+      app.name = key == kWindowsSoundsKey ? std::string(kWindowsSoundsLabel) : auto_display_name(key);
       app.state = "closed";
       app.volume = auto_volume(pref.volume);
       app.muted = pref.muted;
@@ -619,7 +619,7 @@ AutoAudioPlan plan_auto_audio(const AutoAudioInputs& inputs, AutoLaneMemory& mem
       AutoAudioLane lane;
       lane.track = track;
       lane.exe = key == kWindowsSoundsKey ? std::string() : key;
-      lane.name = key == kWindowsSoundsKey ? std::string("Windows sounds") : auto_display_name(key);
+      lane.name = key == kWindowsSoundsKey ? std::string(kWindowsSoundsLabel) : auto_display_name(key);
       lane.state = "closed";
       lane.volume = auto_volume(pref.volume);
       lane.muted = pref.muted;

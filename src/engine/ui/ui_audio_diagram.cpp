@@ -48,20 +48,36 @@ struct ChipBox {
   ImVec2 min, max;
 };
 
+constexpr bool kLinuxRivers = kMaxAudioTracks > 6;
+
 Metrics metrics_for(float width) {
   Metrics m;
   m.chip_h = px(26);
   m.chip_gap = px(4);
   m.box_h = px(58);
-  m.box_gap = px(10);
+  m.box_gap = kLinuxRivers ? px(8) : px(10);
   m.river_top = px(34);     // from the pile of apps down into the box
-  m.river_bottom = px(50);  // from the box down into the Mix
+  m.river_bottom = kLinuxRivers ? px(46) : px(50);  // from the box down into the Mix
   m.mix_h = px(40);
-  m.inner = std::min(px(700), std::max(px(320), width - px(14)));
+  m.inner = std::min(kLinuxRivers ? px(760) : px(700), std::max(px(320), width - px(14)));
   return m;
 }
 
-// Tracks 7 and up (Linux) are a short list under the picture, two to a row, and only the ones in use.
+[[maybe_unused]] void add_dashed_rect(ImDrawList* draw, ImVec2 lo, ImVec2 hi, ImU32 color, float dash, float gap) {
+  const float step = std::max(1.0f, dash + gap);
+  for (float x = lo.x; x < hi.x; x += step) {
+    const float x2 = std::min(hi.x, x + dash);
+    draw->AddLine(ImVec2(x, lo.y), ImVec2(x2, lo.y), color, 1.0f);
+    draw->AddLine(ImVec2(x, hi.y), ImVec2(x2, hi.y), color, 1.0f);
+  }
+  for (float y = lo.y; y < hi.y; y += step) {
+    const float y2 = std::min(hi.y, y + dash);
+    draw->AddLine(ImVec2(lo.x, y), ImVec2(lo.x, y2), color, 1.0f);
+    draw->AddLine(ImVec2(hi.x, y), ImVec2(hi.x, y2), color, 1.0f);
+  }
+}
+
+// Tracks 7 and up on the legacy layout (unused when kLinuxRivers is true).
 constexpr float kExtraRow = 24.0f, kExtraGap = 4.0f;
 
 struct ExtraTrack {
@@ -72,6 +88,7 @@ struct ExtraTrack {
 
 std::vector<ExtraTrack> extras_of(const AudioDiagram& model) {
   std::vector<ExtraTrack> out;
+  if constexpr (kLinuxRivers) return out;
   for (const AudioDiagramGroup& group : model.groups) {
     if (group.track <= 6 || group.members.empty()) continue;
     out.push_back({group.track, &group.members.front(), group.members.size() - 1});
@@ -128,7 +145,10 @@ struct Item {
 std::vector<Item> items_of(const AudioDiagram& model) {
   std::vector<Item> items;
   for (const AudioDiagramGroup& group : model.groups) {
-    if (group.members.empty() || group.track > 6) continue;  // 7 and up have their own list under the picture
+    if (group.members.empty() || group.track > 6) continue;
+    if constexpr (kLinuxRivers) {
+      if (group.track == 5) continue;  // track 5 joins tracks 7..16 in the Separate Apps bay
+    }
     const bool capped = group.members.size() > kShown;
     const size_t shown = capped ? kShown - 1 : group.members.size();
     for (size_t i = 0; i < shown; ++i) {
@@ -213,9 +233,10 @@ struct Place {
 };
 
 // The tallest pile of apps in any one column: every other pile sits on the same baseline.
-size_t rows_of(const std::vector<Item>& items) {
+size_t rows_of(const std::vector<Item>& items, size_t separate_count = 0) {
   size_t rows = 1;
   for (int t = 2; t <= 6; ++t) rows = std::max<size_t>(rows, std::count_if(items.begin(), items.end(), [t](const Item& i) { return i.track == t; }));
+  if constexpr (kLinuxRivers) rows = std::max<size_t>(rows, (separate_count + 1) / 2);
   return rows;
 }
 
@@ -246,7 +267,8 @@ ImU32 track_color(int track) {
 float audio_diagram_height(ViewEnv& env, float width) {
   Metrics m = metrics_for(width);
   const AudioDiagram model = audio_diagram_model(env.store.status["audio"], env.store.config["audio_app_prefs"], audio_sources_of(env.store.config));
-  m.rows = rows_of(items_of(model));
+  const std::vector<AudioSeparateSlot> sep = kLinuxRivers ? audio_separate_slots(model) : std::vector<AudioSeparateSlot>{};
+  m.rows = rows_of(items_of(model), sep.size());
   static const AudioWhy text = audio_why();
   const float open = tween_to(ImGui::GetID("##why_open"), env.panel.live.mixer.why ? 1.0f : 0.0f, kDurBase);
   const float why = open > 0.0f ? std::round(why_layout(m.inner, text).height * open) : 0.0f;
@@ -261,7 +283,9 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   const AudioDiagram model = audio_diagram_model(store.status["audio"], prefs, sources);
   Metrics m = metrics_for(width);
   const std::vector<Item> items = items_of(model);
-  m.rows = rows_of(items);
+  const std::vector<AudioSeparateSlot> sep = kLinuxRivers ? audio_separate_slots(model) : std::vector<AudioSeparateSlot>{};
+  const size_t sep_free = kLinuxRivers ? audio_separate_free_slots(sep.size()) : 0;
+  m.rows = rows_of(items, sep.size());
   const Place place = place_for(m);
   static const AudioWhy text = audio_why();
   const float why_open = tween_to(ImGui::GetID("##why_open"), mixer.why ? 1.0f : 0.0f, kDurBase);
@@ -286,11 +310,18 @@ void audio_diagram(ViewEnv& env, float width, float height) {
       level[1] = std::max(level[1], level[group.track]);
     }
   level[6] = std::max(level[6], level[1]);  // the backup is a copy of the Mix
+  float sep_level = level[5];
+  std::vector<float> sep_chip_level(sep.size(), 0.0f);
+  for (size_t i = 0; i < sep.size(); ++i) {
+    sep_chip_level[i] = sep[i].member ? member_peak(*sep[i].member) : level[sep[i].track];
+    sep_level = std::max(sep_level, std::max(sep_chip_level[i], level[sep[i].track]));
+  }
+  if constexpr (kLinuxRivers) level[5] = sep_level;
   std::vector<float> chip_level(items.size(), 0.0f);
   for (size_t i = 0; i < items.size(); ++i) chip_level[i] = items[i].member ? member_peak(*items[i].member) : level[items[i].track];
   const auto sounding = [&](int track) { return level[track] * level[track] >= kAudiblePeak; };
   bool any_sound = false;
-  for (int t = 1; t <= 6; ++t) any_sound = any_sound || sounding(t);
+  for (int t = 1; t <= kMaxAudioTracks; ++t) any_sound = any_sound || sounding(t);
   history_push(level[1], ImGui::GetTime());
   const float body_h = std::max(px(90), std::min(body_content, height - px(kFootHeight) - why_h));
   const ImVec2 outer = ImGui::GetCursorScreenPos();
@@ -310,12 +341,27 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   const ImVec2 origin(std::round(ImGui::GetCursorScreenPos().x), std::round(ImGui::GetCursorScreenPos().y));
 
   // --- place every box first: the rivers and the hover read these, never a widget's own flow
-  const float box_w = std::floor((m.inner - 4 * m.box_gap) / 5);
-  ImVec2 box_min[7], box_max[7];  // by track number, 2..6
-  for (int t = 2; t <= 6; ++t) {
-    const float x = origin.x + (t - 2) * (box_w + m.box_gap);
-    box_min[t] = ImVec2(x, std::round(origin.y + place.boxes_y));
-    box_max[t] = ImVec2(x + box_w, box_min[t].y + m.box_h);
+  ImVec2 box_min[7], box_max[7];  // by track number, 2..6 (5 = Separate Apps bay on Linux)
+  if constexpr (kLinuxRivers) {
+    // Proportional 5-column layout: Mic, Sound, Game, wide Separate Apps bay, slim Backup.
+    constexpr float kWeights[5] = {1.00f, 1.10f, 1.00f, 1.95f, 0.75f};
+    constexpr float kWeightSum = kWeights[0] + kWeights[1] + kWeights[2] + kWeights[3] + kWeights[4];
+    const float avail = m.inner - 4 * m.box_gap;
+    float x = origin.x;
+    for (int i = 0; i < 5; ++i) {
+      const int t = i + 2;
+      const float w = i == 4 ? std::max(px(48), origin.x + m.inner - x) : std::floor(avail * kWeights[i] / kWeightSum);
+      box_min[t] = ImVec2(x, std::round(origin.y + place.boxes_y));
+      box_max[t] = ImVec2(x + w, box_min[t].y + m.box_h);
+      x += w + m.box_gap;
+    }
+  } else {
+    const float box_w = std::floor((m.inner - 4 * m.box_gap) / 5);
+    for (int t = 2; t <= 6; ++t) {
+      const float x = origin.x + (t - 2) * (box_w + m.box_gap);
+      box_min[t] = ImVec2(x, std::round(origin.y + place.boxes_y));
+      box_max[t] = ImVec2(x + box_w, box_min[t].y + m.box_h);
+    }
   }
   // Each track's apps pile up right above its own box, bottom-aligned, so every river drops straight down and none cross.
   std::vector<ChipBox> chips(items.size());
@@ -329,17 +375,51 @@ void audio_diagram(ViewEnv& env, float width, float height) {
       ++j;
     }
   }
+  // On Linux, isolated apps sit in a 2-column mini-grid right above the Separate Apps box, bottom-aligned.
+  std::vector<ChipBox> sep_chips(sep.size());
+  ChipBox sep_ghost = {};
+  bool show_sep_ghost = false;
+  if constexpr (kLinuxRivers) {
+    const float bay_w = box_max[5].x - box_min[5].x;
+    const float cell_gap = px(4);
+    const float cell_w = std::floor((bay_w - cell_gap) / 2);
+    const size_t sep_rows = std::max<size_t>(1, (sep.size() + 1) / 2);
+    const float grid_top = origin.y + place.stack_h - sep_rows * m.chip_h - (sep_rows - 1) * m.chip_gap;
+    for (size_t i = 0; i < sep.size(); ++i) {
+      const size_t row = i / 2, col = i % 2;
+      const float x0 = col == 0 ? box_min[5].x : box_min[5].x + cell_w + cell_gap;
+      const float x1 = col == 0 ? x0 + cell_w : box_max[5].x;
+      const float y0 = grid_top + row * (m.chip_h + m.chip_gap);
+      sep_chips[i] = {ImVec2(x0, y0), ImVec2(x1, y0 + m.chip_h)};
+    }
+    if (sep.empty() && sep_free > 0) {
+      show_sep_ghost = true;
+      sep_ghost = {ImVec2(box_min[5].x, grid_top), ImVec2(box_max[5].x, grid_top + m.chip_h)};
+    } else if (sep.size() % 2 == 1 && sep_free > 0) {
+      show_sep_ghost = true;
+      const size_t row = sep.size() / 2;
+      const float x0 = box_min[5].x + cell_w + cell_gap;
+      const float y0 = grid_top + row * (m.chip_h + m.chip_gap);
+      sep_ghost = {ImVec2(x0, y0), ImVec2(box_max[5].x, y0 + m.chip_h)};
+    }
+  }
   const ImVec2 mix_min(origin.x, std::round(origin.y + place.mix_y)), mix_max(origin.x + m.inner, mix_min.y + m.mix_h);
 
   // The pointer over an app, a box or the Mix lights that track's rivers and dims the rest.
   const bool window_hot = ImGui::IsWindowHovered();
   int hot_track = 0;
   size_t hot_item = items.size();
+  size_t hot_sep = sep.size();
   if (window_hot) {
     for (size_t i = 0; i < items.size(); ++i)
       if (ImGui::IsMouseHoveringRect(chips[i].min, chips[i].max)) {
         hot_track = items[i].track;
         hot_item = i;
+      }
+    for (size_t i = 0; i < sep.size(); ++i)
+      if (ImGui::IsMouseHoveringRect(sep_chips[i].min, sep_chips[i].max)) {
+        hot_track = 5;
+        hot_sep = i;
       }
     for (int t = 2; t <= 6; ++t)
       if (ImGui::IsMouseHoveringRect(box_min[t], box_max[t])) hot_track = t;
@@ -349,7 +429,7 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   // still and nothing redraws.
   const bool moving = window_hot && ImGui::IsMouseHoveringRect(origin, ImVec2(origin.x + m.inner, mix_max.y));
   const double now = ImGui::GetTime();
-  // Each track's pulses start at their own offset, so six rivers never beat in step.
+  // Each track's pulses start at their own offset, so rivers never beat in step.
   const auto phase_for = [&](int track) { return static_cast<float>(std::fmod(now * 0.5 + track * 0.17, 1.0)); };
   if (moving || any_sound) anim_touch_slow();
   const auto lit = [&](int track) { return hot_track == track; };
@@ -361,6 +441,9 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   const auto box_bottom = [&](int t) { return ImVec2(std::floor((box_min[t].x + box_max[t].x) / 2) + 0.5f, box_max[t].y); };
   for (const AudioDiagramGroup& group : model.groups) {
     if (group.track < 2 || group.track > 6 || group.members.empty()) continue;
+    if constexpr (kLinuxRivers) {
+      if (group.track == 5) continue;  // Separate Apps draws its own converging + parallel rivers below
+    }
     const bool on = lit(group.track);
     const bool bundle = group.members.size() > 1;
     const float v = level[group.track];
@@ -378,6 +461,52 @@ void audio_diagram(ViewEnv& env, float width, float height) {
     river(draw, top, box_top(group.track), line, pulse, w, pulses, phase_for(group.track), false, false, strength, glow);
     river(draw, box_bottom(group.track), ImVec2(box_bottom(group.track).x, mix_min.y), line, pulse, w, pulses, phase_for(group.track), false, false,
           strength, glow);
+  }
+  if constexpr (kLinuxRivers) {
+    if (!sep.empty()) {
+      const bool on = lit(5);
+      const ImU32 color = flow_color(5);
+      const float bay_cx = std::floor((box_min[5].x + box_max[5].x) / 2) + 0.5f;
+      const float bay_w = box_max[5].x - box_min[5].x;
+      const float cell_gap = px(4);
+      const float cell_w = std::floor((bay_w - cell_gap) / 2);
+      // Top converging rivers from the 2-column Separate Apps chip grid into the Separate Apps box.
+      float col_lvl[2] = {0.0f, 0.0f};
+      for (size_t i = 0; i < sep.size(); ++i) col_lvl[i % 2] = std::max(col_lvl[i % 2], sep_chip_level[i]);
+      const int top_streams = sep.size() >= 2 ? 2 : 1;
+      for (int c = 0; c < top_streams; ++c) {
+        const float v = col_lvl[c];
+        const bool loud = v * v >= kAudiblePeak;
+        const float w = (on ? px(2.8f) : px(2.2f)) + v * px(1.3f);
+        const ImU32 line = dim(fade(with_alpha(color, on ? 1.0f : 0.42f + 0.58f * v), 5), 5);
+        const ImU32 pulse = dim(fade(color, 5), 5);
+        const int pulses = loud ? 1 + static_cast<int>(v * 2.0f) : 1;
+        const float strength = loud ? 0.55f + 0.45f * v : moving ? 0.4f : 0.0f;
+        const float from_x = c == 0 ? std::floor(box_min[5].x + cell_w / 2) + 0.5f
+                                    : std::floor(box_min[5].x + cell_w + cell_gap + (bay_w - cell_w - cell_gap) / 2) + 0.5f;
+        const float to_x = top_streams == 1 ? bay_cx : bay_cx + (c == 0 ? -px(16) : px(16));
+        river(draw, ImVec2(from_x, origin.y + place.stack_h), ImVec2(to_x, box_min[5].y), line, pulse, w, pulses,
+              phase_for(5 + c * 3), false, false, strength, loud ? v : 0.0f);
+      }
+      // Bottom parallel rivers (up to 5) running straight from Separate Apps down into Final Mix.
+      const size_t n_bot = std::min<size_t>(5, sep.size());
+      const float spacing = n_bot > 1 ? std::min(px(18), (bay_w * 0.55f) / static_cast<float>(n_bot - 1)) : 0.0f;
+      const float first_x = bay_cx - spacing * static_cast<float>(n_bot - 1) * 0.5f;
+      for (size_t s = 0; s < n_bot; ++s) {
+        float v = sep_chip_level[s];
+        for (size_t k = s + n_bot; k < sep.size(); k += n_bot) v = std::max(v, sep_chip_level[k]);
+        const bool loud = v * v >= kAudiblePeak;
+        const bool hot_this = hot_sep < sep.size() && (hot_sep % n_bot) == s;
+        const float w = (on || hot_this ? px(2.6f) : px(2.0f)) + v * px(1.3f);
+        const ImU32 line = dim(fade(with_alpha(color, (on || hot_this) ? 1.0f : 0.42f + 0.58f * v), 5), 5);
+        const ImU32 pulse = dim(fade(color, 5), 5);
+        const int pulses = loud ? 1 + static_cast<int>(v * 2.0f) : 1;
+        const float strength = loud ? 0.55f + 0.45f * v : moving ? 0.38f : 0.0f;
+        const float sx = std::floor(first_x + static_cast<float>(s) * spacing) + 0.5f;
+        river(draw, ImVec2(sx, box_max[5].y), ImVec2(sx, mix_min.y), line, pulse, w, pulses,
+              phase_for(5 + static_cast<int>(s) * 2), false, false, strength, loud ? v : 0.0f);
+      }
+    }
   }
   // The hidden backup is a copy of the Mix: a dotted river that flows up into it, unless a device sits there.
   if (!model.group(6) || model.group(6)->members.empty())
@@ -450,32 +579,138 @@ void audio_diagram(ViewEnv& env, float width, float height) {
     ImGui::PopID();
   }
 
+  // --- Linux Separate Apps 2-column chip grid + free-slots ghost chip
+  if constexpr (kLinuxRivers) {
+    for (size_t i = 0; i < sep.size(); ++i) {
+      const AudioSeparateSlot& slot = sep[i];
+      const AudioDiagramMember& member = *slot.member;
+      const ChipBox& box = sep_chips[i];
+      const float mid = (box.min.y + box.max.y) / 2;
+      sound_in(box.min, box.max, sep_chip_level[i], 5);
+      const bool active = member.to_sound;
+      ImGui::PushID(static_cast<int>(2000 + i));
+      bool pressed = false;
+      if (active) {
+        ImGui::SetCursorScreenPos(box.min);
+        pressed = ImGui::InvisibleButton("##sepchip", ImVec2(box.max.x - box.min.x, box.max.y - box.min.y));
+      }
+      const bool hovered = hot_sep == i;
+      draw->AddRect(box.min, box.max, dim(fade(hovered && active ? lift(flow_color(5), 0.3f) : with_alpha(flow_color(5), 0.72f), 5), 5));
+      float tx = box.min.x + px(7);
+      if (!member.exe.empty() && draw_program_icon(env.images, member.exe, ImVec2(tx, std::round(mid - px(7))), px(14), member.closed ? 0.45f : 1.0f)) {
+        tx += px(14) + px(6);
+      } else {
+        draw_icon(draw, member.game ? "game" : "speaker", ImVec2(tx, std::round(mid - px(7))), px(14),
+                  member.closed ? pal().faint : dim(fade(flow_color(5), 5), 5), 1.5f);
+        tx += px(14) + px(6);
+      }
+      const std::string display = member.name + (slot.more > 0 ? " +" + std::to_string(slot.more) : std::string());
+      ImGui::SetCursorScreenPos(ImVec2(tx, mid - fonts().strong->LegacySize / 2));
+      const float name_room = std::max(px(20), box.max.x - px(6) - tx);
+      text_ellipsis(fonts().strong, member.closed ? pal().muted : pal().ink, display, name_room, false);
+      if (hovered) {
+        std::string tip = display + " (Track " + std::to_string(slot.track) + ")";
+        if (member.to_sound) tip += "\nClick: mix it back into Sound";
+        else tip += "\nDevice on its own track";
+        if (member.closed) tip += "\nNot open now";
+        else if (sep_chip_level[i] * sep_chip_level[i] >= kAudiblePeak) tip += "\nMaking sound now";
+        tooltip_rect(box.min, box.max, tip);
+      }
+      if (pressed && member.to_sound) store.set_config(audio_move_back_patch(member.key, false));
+      ImGui::PopID();
+    }
+    if (show_sep_ghost) {
+      add_dashed_rect(draw, sep_ghost.min, sep_ghost.max, dim(fade(with_alpha(flow_color(5), 0.35f), 5), 5), px(4), px(3));
+      const std::string ghost_label = "+" + std::to_string(sep_free) + (sep_free == 1 ? " slot free" : " slots free");
+      const float gw = sep_ghost.max.x - sep_ghost.min.x;
+      const float tw = text_width(fonts().small, ghost_label);
+      const float gx = tw <= gw - px(10) ? sep_ghost.min.x + std::floor((gw - tw) / 2) : sep_ghost.min.x + px(6);
+      const float gy = (sep_ghost.min.y + sep_ghost.max.y - fonts().small->LegacySize) / 2;
+      ImGui::SetCursorScreenPos(ImVec2(gx, gy));
+      text_ellipsis(fonts().small, pal().faint, ghost_label, std::max(px(16), gw - px(12)), false);
+      if (window_hot && ImGui::IsMouseHoveringRect(sep_ghost.min, sep_ghost.max))
+        tooltip_rect(sep_ghost.min, sep_ghost.max, "Click any app in Sound to give it its own separate track");
+    }
+  }
+
   // --- the five track boxes
   for (int t = 2; t <= 6; ++t) {
     const AudioDiagramTrack& track = model.tracks[t - 1];
     const AudioDiagramGroup* group = model.group(t);
-    const bool empty = !group || group->members.empty();
+    const bool empty = kLinuxRivers && t == 5 ? sep.empty() : (!group || group->members.empty());
     const ImU32 color = flow_color(t);
     const ImU32 edge = dim(fade(lit(t) ? lift(color, 0.3f) : with_alpha(color, empty ? 0.35f : 0.8f), t), t);
     if (!empty) draw->AddRectFilled(box_min[t], box_max[t], dim(fade(with_alpha(color, 0.07f), t), t));
     sound_in(box_min[t], box_max[t], level[t], t);
     draw->AddRect(box_min[t], box_max[t], edge);
-    const ImU32 number = dim(fade(color, t), t);
-    draw->AddText(fonts().strong, fonts().strong->LegacySize + px(3), ImVec2(box_min[t].x + px(10), box_min[t].y + px(8)), number, std::to_string(t).c_str());
-    draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(box_min[t].x + px(30), box_min[t].y + px(9)), dim(fade(pal().ink, t), t), track.title.c_str());
-    // The track's own icon, top right: it brightens with the sound and rests dim when the box is empty.
-    draw_icon(draw, track_icon(t), ImVec2(box_max[t].x - px(10) - px(14), box_min[t].y + px(9)), px(14),
-              dim(fade(with_alpha(color, empty ? 0.4f : 0.7f + 0.3f * level[t]), t), t), 1.5f);
-    const ImU32 tone = dim(fade(with_alpha(color, empty ? 0.65f : 1.0f), t), t);
-    // An empty microphone or Sound box says so where the tag would be; the others are already "Free".
-    const std::string tag = empty && t == 2 ? "No mic" : empty && t == 3 ? "Empty" : track.tag;
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(box_min[t].x + px(10), box_max[t].y - px(12) - fonts().small->LegacySize), tone, tag.c_str());
-    tooltip_rect(box_min[t], box_max[t],
-                 t == 2   ? "Your microphone, always on its own track"
-                 : t == 3 ? "Desktop sound and any number of apps, mixed together"
-                 : t == 4 ? "The game you are playing, kept apart while it runs"
-                 : t == 5 ? "One app kept apart, so the editor can change its volume alone"
-                          : (empty ? "A hidden copy of the Mix, kept in case something goes wrong" : "A device you put on its own track"));
+    if constexpr (kLinuxRivers) {
+      const float bw = box_max[t].x - box_min[t].x;
+      if (t == 5) {
+        // Unified Separate Apps box: role title + N / 11 counter + 11 crisp square capacity pips.
+        const std::string count_str = std::to_string(sep.size()) + " / " + std::to_string(kOwnTrackAppMax);
+        const float count_w = text_width(fonts().small, count_str);
+        const float title_room = std::max(px(36), bw - px(24) - count_w);
+        ImGui::SetCursorScreenPos(ImVec2(box_min[5].x + px(10), box_min[5].y + px(9)));
+        text_ellipsis(fonts().strong, dim(fade(color, 5), 5), "Separate apps", title_room, false);
+        draw->AddText(fonts().small, fonts().small->LegacySize,
+                      ImVec2(box_max[5].x - px(10) - count_w, box_min[5].y + px(10)),
+                      dim(fade(sep.empty() ? pal().muted : color, 5), 5), count_str.c_str());
+        const int cap = std::max(1, kOwnTrackAppMax);
+        const float pip_avail = std::max(px(40), bw - px(20));
+        const float pip_gap = px(4);
+        const float pip_w = std::clamp(std::floor((pip_avail - (cap - 1) * pip_gap) / cap), px(4), px(15));
+        const float pip_h = px(5);
+        const float pip_y = std::round(box_max[5].y - px(14) - pip_h);
+        float px0 = box_min[5].x + px(10);
+        for (int s = 0; s < cap; ++s) {
+          const bool used_slot = static_cast<size_t>(s) < sep.size();
+          const ImU32 pip_col = used_slot ? dim(fade(color, 5), 5) : dim(fade(with_alpha(pal().line, 0.85f), 5), 5);
+          draw->AddRectFilled(ImVec2(px0, pip_y), ImVec2(px0 + pip_w, pip_y + pip_h), pip_col);
+          px0 += pip_w + pip_gap;
+        }
+        tooltip_rect(box_min[5], box_max[5],
+                     "Up to eleven apps or devices kept apart, so the editor can change each one's volume alone");
+      } else {
+        const char* role = t == 2 ? "Mic" : t == 3 ? "Sound" : t == 4 ? "Game" : "Backup";
+        const bool show_icon = bw >= px(82);
+        const float title_room = std::max(px(28), bw - px(20) - (show_icon ? px(18) : 0.0f));
+        ImGui::SetCursorScreenPos(ImVec2(box_min[t].x + px(10), box_min[t].y + px(9)));
+        text_ellipsis(fonts().strong, dim(fade(color, t), t), role, title_room, false);
+        if (show_icon) {
+          draw_icon(draw, track_icon(t), ImVec2(box_max[t].x - px(10) - px(14), box_min[t].y + px(9)), px(14),
+                    dim(fade(with_alpha(color, empty ? 0.4f : 0.7f + 0.3f * level[t]), t), t), 1.5f);
+        }
+        const char* role_tag = t == 2   ? (empty ? "No mic" : "Own track")
+                               : t == 3 ? (empty ? "Empty" : "Shared apps")
+                               : t == 4 ? (empty ? "Free" : "Auto isolated")
+                                        : (empty ? "Safety" : "Device");
+        const ImU32 tone = dim(fade(with_alpha(pal().muted, empty ? 0.7f : 0.95f), t), t);
+        ImGui::SetCursorScreenPos(ImVec2(box_min[t].x + px(10), box_max[t].y - px(12) - fonts().small->LegacySize));
+        text_ellipsis(fonts().small, tone, role_tag, std::max(px(28), bw - px(18)), false);
+        tooltip_rect(box_min[t], box_max[t],
+                     t == 2   ? "Your microphone, always on its own track"
+                     : t == 3 ? "Desktop sound and any number of apps, mixed together"
+                     : t == 4 ? "The game you are playing, kept apart while it runs"
+                              : (empty ? "A hidden copy of the Final Mix, kept in case something goes wrong" : "A device you put on its own track"));
+      }
+    } else {
+      const ImU32 number = dim(fade(color, t), t);
+      draw->AddText(fonts().strong, fonts().strong->LegacySize + px(3), ImVec2(box_min[t].x + px(10), box_min[t].y + px(8)), number, std::to_string(t).c_str());
+      draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(box_min[t].x + px(30), box_min[t].y + px(9)), dim(fade(pal().ink, t), t), track.title.c_str());
+      // The track's own icon, top right: it brightens with the sound and rests dim when the box is empty.
+      draw_icon(draw, track_icon(t), ImVec2(box_max[t].x - px(10) - px(14), box_min[t].y + px(9)), px(14),
+                dim(fade(with_alpha(color, empty ? 0.4f : 0.7f + 0.3f * level[t]), t), t), 1.5f);
+      const ImU32 tone = dim(fade(with_alpha(color, empty ? 0.65f : 1.0f), t), t);
+      // An empty microphone or Sound box says so where the tag would be; the others are already "Free".
+      const std::string tag = empty && t == 2 ? "No mic" : empty && t == 3 ? "Empty" : track.tag;
+      draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(box_min[t].x + px(10), box_max[t].y - px(12) - fonts().small->LegacySize), tone, tag.c_str());
+      tooltip_rect(box_min[t], box_max[t],
+                   t == 2   ? "Your microphone, always on its own track"
+                   : t == 3 ? "Desktop sound and any number of apps, mixed together"
+                   : t == 4 ? "The game you are playing, kept apart while it runs"
+                   : t == 5 ? "One app kept apart, so the editor can change its volume alone"
+                            : (empty ? "A hidden copy of the Mix, kept in case something goes wrong" : "A device you put on its own track"));
+    }
   }
 
   // --- the Mix: every river ends here
@@ -483,14 +718,15 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   draw->AddRect(mix_min, mix_max, pal().accent);
   const AudioDiagramTrack& mix = model.tracks[0];
   const float mix_mid = (mix_min.y + mix_max.y) / 2;
-  const std::string mix_title = "1 · " + mix.title;
+  const std::string mix_title = kLinuxRivers ? std::string("Final Mix") : ("1 \xC2\xB7 " + mix.title);
+  const std::string mix_tag = kLinuxRivers ? std::string("Plays everywhere") : mix.tag;
   draw_icon(draw, track_icon(1), ImVec2(mix_min.x + px(10), mix_mid - px(7)), px(14), pal().accent, 1.5f);
   draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(mix_min.x + px(30), mix_mid - fonts().strong->LegacySize / 2), pal().ink, mix_title.c_str());
-  const float tag_w = text_width(fonts().small, mix.tag) + px(12), tag_h = px(18);
+  const float tag_w = text_width(fonts().small, mix_tag) + px(12), tag_h = px(18);
   const ImVec2 tag_min(mix_max.x - px(10) - tag_w, std::round(mix_mid - tag_h / 2));
   draw->AddRect(tag_min, ImVec2(tag_min.x + tag_w, tag_min.y + tag_h), pal().accent);
   draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(tag_min.x + px(6), tag_min.y + (tag_h - fonts().small->LegacySize) / 2), pal().accent,
-                mix.tag.c_str());
+                mix_tag.c_str());
   // The Mix's recent sound as a mirrored waveform between its name and its tag, newest at the right.
   {
     const float x0 = mix_min.x + px(30) + text_width(fonts().strong, mix_title) + px(18), x1 = tag_min.x - px(14);
@@ -532,29 +768,57 @@ void audio_diagram(ViewEnv& env, float width, float height) {
   ImGui::Dummy(ImVec2(m.inner, 0.0f));
   ImGui::EndChild();
 
-  // --- the footer, outside the picture: tracks in use, and why there are only six
+  // --- the footer, outside the picture: capacity strip and explainer toggle
   const float foot_y = std::round(outer.y + body_h + px(10));
   const float fx = std::round(outer.x);
   ImDrawList* foot = ImGui::GetWindowDrawList();
   float cx = fx;
-  // Six marks, and on Linux as many more as the highest track in use; past six they sit closer.
-  int marks = 6;
-  for (const ExtraTrack& extra : extras) marks = std::max(marks, extra.track);
-  const float mark_w = marks > 6 ? px(6) : px(14), mark_step = marks > 6 ? px(8) : px(17);
-  for (int i = 1; i <= marks; ++i) {
-    const bool has = i == 1 || i == 6 || (model.group(i) && !model.group(i)->members.empty());
-    foot->AddRectFilled(ImVec2(cx, foot_y + px(6)), ImVec2(cx + mark_w, foot_y + px(12)), has ? track_color(i) : pal().line);
-    cx += mark_step;
-  }
   size_t loud_apps = 0;
   for (size_t i = 0; i < items.size(); ++i) loud_apps += items[i].member && chip_level[i] * chip_level[i] >= kAudiblePeak;
-  std::string used = perf ? std::string("Performance mode: one mixed track") : std::to_string(model.used) + " of " + std::to_string(kMaxAudioTracks) + " tracks in use";
+  for (size_t i = 0; i < sep.size(); ++i) loud_apps += sep[i].member && sep_chip_level[i] * sep_chip_level[i] >= kAudiblePeak;
+
+  std::string used;
+  if constexpr (kLinuxRivers) {
+    // 5 core bars | 11 separate-app bars (no track numbers).
+    const int core_tracks[5] = {1, 2, 3, 4, 6};
+    const float core_w = px(9), core_step = px(12);
+    for (int i = 0; i < 5; ++i) {
+      const int ct = core_tracks[i];
+      const bool has = ct == 1 || ct == 6 || (model.group(ct) && !model.group(ct)->members.empty());
+      foot->AddRectFilled(ImVec2(cx, foot_y + px(6)), ImVec2(cx + core_w, foot_y + px(11)), has ? track_color(ct) : pal().line);
+      cx += core_step;
+    }
+    cx += px(2);
+    foot->AddLine(ImVec2(std::floor(cx) + 0.5f, foot_y + px(3)), ImVec2(std::floor(cx) + 0.5f, foot_y + px(14)), pal().line, 1.0f);
+    cx += px(6);
+    const int sep_cap = std::max(1, kOwnTrackAppMax);
+    const float sep_w = px(7), sep_step = px(9.5f);
+    for (int i = 0; i < sep_cap; ++i) {
+      const bool has = static_cast<size_t>(i) < sep.size();
+      foot->AddRectFilled(ImVec2(cx, foot_y + px(6)), ImVec2(cx + sep_w, foot_y + px(11)), has ? track_color(5) : pal().line);
+      cx += sep_step;
+    }
+    used = perf ? std::string("Performance mode: one mixed track")
+                : std::to_string(sep.size()) + " of " + std::to_string(kOwnTrackAppMax) + " separate apps";
+  } else {
+    int marks = 6;
+    for (const ExtraTrack& extra : extras) marks = std::max(marks, extra.track);
+    const float mark_w = marks > 6 ? px(6) : px(14), mark_step = marks > 6 ? px(8) : px(17);
+    for (int i = 1; i <= marks; ++i) {
+      const bool has = i == 1 || i == 6 || (model.group(i) && !model.group(i)->members.empty());
+      foot->AddRectFilled(ImVec2(cx, foot_y + px(6)), ImVec2(cx + mark_w, foot_y + px(12)), has ? track_color(i) : pal().line);
+      cx += mark_step;
+    }
+    used = perf ? std::string("Performance mode: one mixed track")
+                : std::to_string(model.used) + " of " + std::to_string(kMaxAudioTracks) + " tracks in use";
+  }
   if (!perf && loud_apps > 0) used += " \xC2\xB7 " + std::to_string(loud_apps) + " making sound";
-  foot->AddText(fonts().small, fonts().small->LegacySize, ImVec2(cx + px(6), foot_y + (px(18) - fonts().small->LegacySize) / 2), pal().faint,
-                used.c_str());
-  const std::string link = kMaxAudioTracks == 6 ? "Why only 6?" : "Why 16 tracks?";
+  const std::string link = kLinuxRivers ? "How tracks work" : "Why only 6?";
   const float chevron = px(12), link_w = text_width(fonts().small, link) + chevron + px(6);
   const ImVec2 link_min(fx + m.inner - link_w, foot_y);
+  const float used_room = std::max(px(20), link_min.x - px(10) - (cx + px(6)));
+  ImGui::SetCursorScreenPos(ImVec2(cx + px(6), foot_y + (px(18) - fonts().small->LegacySize) / 2));
+  text_ellipsis(fonts().small, pal().faint, used, used_room, false);
   ImGui::SetCursorScreenPos(link_min);
   if (ImGui::InvisibleButton("##why", ImVec2(link_w, px(18)))) mixer.why = !mixer.why;
   const ImU32 link_ink = ImGui::IsItemHovered() || mixer.why ? pal().accent : pal().muted;
@@ -593,10 +857,10 @@ void audio_diagram(ViewEnv& env, float width, float height) {
     foot->AddRectFilled(ImVec2(fx, note_y), ImVec2(fx + px(2), note_y + why_l.callout_h), track_color(5));
     ImGui::SetCursorScreenPos(ImVec2(fx + px(14), note_y + px(9)));
     text_wrapped(fonts().small, pal().ink, text.callout, why_l.col_w - px(26));
-    // Right: the six tracks in rows of one height, each in its own colour. Narrow, they sit under the reason.
+    // Right: the six tracks (Windows) or six roles (Linux) in rows of one height, each in its own colour.
     const float rx = fx + why_l.right_x;
     const float ry0 = why_l.two ? y0 : body_top + why_l.body_h + px(16);
-    head(rx, ry0, kMaxAudioTracks == 6 ? "The six tracks" : "The tracks");
+    head(rx, ry0, kLinuxRivers ? "The roles" : "The six tracks");
     if (why_l.two) {
       const float seam = std::round(fx + why_l.col_w + px(kWhyGap) / 2);
       foot->AddLine(ImVec2(seam, y0), ImVec2(seam, body_top + why_l.body_h), pal().line);
@@ -615,9 +879,14 @@ void audio_diagram(ViewEnv& env, float width, float height) {
       const ImVec2 box_min(rx, row_mid - box / 2), box_max(rx + box, row_mid + box / 2);
       foot->AddRectFilled(box_min, box_max, with_alpha(color, 0.12f));
       foot->AddRect(box_min, box_max, with_alpha(color, 0.8f));
-      const std::string number = std::to_string(t);
-      foot->AddText(fonts().strong, fonts().strong->LegacySize,
-                    ImVec2(box_min.x + (box - text_width(fonts().strong, number)) / 2, row_mid - fonts().strong->LegacySize / 2), color, number.c_str());
+      if constexpr (kLinuxRivers) {
+        const float icon_sz = px(13);
+        draw_icon(foot, track_icon(t), ImVec2(box_min.x + (box - icon_sz) / 2, box_min.y + (box - icon_sz) / 2), icon_sz, color, 1.5f);
+      } else {
+        const std::string number = std::to_string(t);
+        foot->AddText(fonts().strong, fonts().strong->LegacySize,
+                      ImVec2(box_min.x + (box - text_width(fonts().strong, number)) / 2, row_mid - fonts().strong->LegacySize / 2), color, number.c_str());
+      }
       const float name_x = rx + box + px(12), desc_x = name_x + name_col;
       foot->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(name_x, row_mid - fonts().strong->LegacySize / 2), color, text.rows[i].name.c_str());
       ImGui::PushClipRect(ImVec2(desc_x, ry), ImVec2(rx + why_l.col_w, ry + why_l.row_h), true);

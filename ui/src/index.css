@@ -903,6 +903,21 @@ header:has(.editor-actions-bar) button[aria-label='Back'] {
 .overflow-y-auto {
   overscroll-behavior: contain;
 }
+/* Thin, visible scrollbars for the editor's scrollable lanes and mixer strips (WebKitGTK and Firefox). */
+.bx-thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--bx-line) transparent;
+}
+.bx-thin-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.bx-thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.bx-thin-scroll::-webkit-scrollbar-thumb {
+  background: var(--bx-line);
+}
 
 /* Motion utilities (ui-fluidity plan, 6.3). Each runs once when its element mounts, on the token it names; none runs at rest. */
 /* F5: a tab's panel rises 6 px and fades in when its tab is chosen. */

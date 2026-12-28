@@ -40,6 +40,7 @@
 #include "driver_fault.h"
 #include "encoder_choice.h"
 #include "../shared/pipe.h"
+#include "../shared/system_words.h"
 #include "benchmark.h"
 #include "audio_meter.h"
 #include "clip_check.h"
@@ -792,7 +793,7 @@ int main(int argc, char** argv) {
     const DisplayPick pick = pick_display(host.displays(), config.display_id, config.display_name);
     if (!pick.found) {
       startup_notes.emplace_back("No display to record",
-                                 "No display answered Windows, so there is nothing to capture until one is connected.");
+                                 "No display was found, so there is nothing to capture until one is connected.");
     } else if (pick.primary_fallback) {
       startup_notes.emplace_back("The display is not connected",
                                  "BuffrX records the primary display until it comes back. Pick another display on the Video page if you meant to.");
@@ -1175,9 +1176,10 @@ int main(int argc, char** argv) {
                     // to name it only sends that command down the slower lane.
                     [](const std::string& payload) { return payload.find("\"timeline.save\"") != std::string::npos; })) {
     BX_LOG_ERROR("protocol server could not start");
-    fatal_notice("Another copy of BuffrX may already be running.\n\nLook for it in the tray, next to the clock. "
-                 "To start this copy instead, right-click that icon, choose Quit, then open BuffrX again.\n\nDetails are in: " +
-                 data_root + fs::kSep + "logs" + fs::kSep + "engine.log");
+    fatal_notice(std::string("Another copy of BuffrX may already be running.\n\n") +
+                 per_system("Look for it in the tray, next to the clock. To start this copy instead, right-click that icon, choose Quit, then open BuffrX again.",
+                            "Quit it from the tray menu or end the buffrx-engine process, then open BuffrX again.") +
+                 "\n\nDetails are in: " + data_root + fs::kSep + "logs" + fs::kSep + "engine.log");
     return 5;
   }
   BX_LOG_INFO("protocol listening on %s", pipe_name().c_str());

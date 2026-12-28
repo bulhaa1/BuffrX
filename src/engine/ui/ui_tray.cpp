@@ -241,7 +241,7 @@ void draw_tray(ViewEnv& env) {
   }
   env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
   ImGui::SameLine(0, 0);
-  if (icon_button("##minimise", "minus", "Minimize to the tray", false, 28, 14)) env.shell.close_window();
+  if (icon_button("##minimise", "minus", per_system("Minimize to the tray", "Hide BuffrX"), false, 28, 14)) env.shell.close_window();
   env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
   ImGui::SameLine(0, 0);
   if (icon_button("##close", "close", "Close (Esc)", false, 28, 14, true)) env.shell.close_window();

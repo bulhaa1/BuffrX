@@ -1,4 +1,5 @@
 #include "hotkey_chord.h"
+#include "../shared/system_words.h"
 
 #include <algorithm>
 #include <cctype>
@@ -116,7 +117,7 @@ bool parse_chord(const std::string& chord, uint32_t& modifiers, uint32_t& virtua
     if (token == "CTRL" || token == "CONTROL") modifiers |= mod::control;
     else if (token == "ALT") modifiers |= mod::alt;
     else if (token == "SHIFT") modifiers |= mod::shift;
-    else if (token == "WIN") modifiers |= mod::win;
+    else if (token == "WIN" || (!kOnWindows && token == "SUPER")) modifiers |= mod::win;
     else {
       problem = "unknown modifier: " + tokens[i];
       return false;
@@ -163,7 +164,7 @@ std::string format_chord(uint32_t modifiers, uint32_t virtual_key) {
   if (modifiers & mod::control) out += "Ctrl+";
   if (modifiers & mod::alt) out += "Alt+";
   if (modifiers & mod::shift) out += "Shift+";
-  if (modifiers & mod::win) out += "Win+";
+  if (modifiers & mod::win) out += per_system("Win+", "Super+");
   out += key_name_from_virtual(virtual_key);
   return out;
 }

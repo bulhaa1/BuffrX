@@ -1454,7 +1454,9 @@ void draw_audio_picker(ViewEnv& env, const Json& sources, float width, float hei
     }
     if (drawn == 0) {
       text(fonts().small, pal().faint,
-           mixer.order.empty() ? "No application windows found. Open the app, then try again." : "No app matches that search.");
+           mixer.order.empty() ? per_system("No application windows found. Open the app, then refresh.",
+                                            "No apps found. Play sound in an app, then refresh.")
+                               : "No app matches that search.");
     }
   }
   ImGui::EndChild();
@@ -2333,7 +2335,8 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     else if (track_has_device(4)) empty_row("speaker", "Used by an audio device");
     else empty_row("game", game_in_desktop ? "Recorded together" : "Your game will show here");
   });
-  lane(5, "App track", "One app on its own track", [&] {
+  lane(5, kOwnTrackAppMax > 1 ? "Separate apps" : "App track",
+       kOwnTrackAppMax > 1 ? "Apps on their own tracks" : "One app on its own track", [&] {
     if (app_slot) app_row(*app_slot);
     for (const GroupAppRow* row : more_apart) app_row(*row);
     if (app_slot || !more_apart.empty()) return;

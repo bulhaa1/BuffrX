@@ -55,13 +55,32 @@ function RulerMarks({ start, span, width }: { start: number; span: number; width
   )
 }
 
+/** Distinct high-contrast colours for app, generic and backup tracks, indexed by track ordinal. */
+const TRACK_PALETTE = [
+  'var(--bx-acc)',
+  '#38bdf8',
+  '#a78bfa',
+  '#fb7185',
+  '#2dd4bf',
+  '#a3e635',
+  '#fbbf24',
+  '#60a5fa',
+  '#f472b6',
+  '#34d399',
+  '#c084fc',
+  '#fb923c',
+  '#22d3ee',
+  '#facc15',
+  '#818cf8',
+  '#f87171',
+] as const
+
 /** The colour a track is read by everywhere: its lane, its name and its mixer strip. */
-export function trackColor(track: AudioTrack | undefined): string {
+export function trackColor(track: AudioTrack | undefined, index: number): string {
   switch (track?.role) {
     case 'microphone': return 'var(--bx-ok)'
-    case 'application': return 'var(--bx-acc)'
     case 'desktop': return 'var(--bx-warn)'
-    default: return 'var(--bx-fg)'
+    default: return TRACK_PALETTE[index % TRACK_PALETTE.length]
   }
 }
 
@@ -528,18 +547,18 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
           'h-[72px] shrink-0',
         )}
 
-        <div className="flex min-h-0 flex-col gap-1 overflow-y-auto">
+        <div className="bx-thin-scroll flex min-h-0 flex-col gap-1 overflow-y-auto">
           {rows.map((entry) => {
             const index = entry.index
             const label = trackName(entry.track, index)
-            const color = trackColor(entry.track)
+            const color = trackColor(entry.track, index)
             const gain = clip ? gainsOf(clip)[index] ?? 1 : 1
             const muted = !!clip?.muted[index]
             const probe = clip ? probes.get(clip.path) : undefined
             const values = probe?.peaks?.[index]
             const unreadable = !!clip && (probe?.undecoded?.includes(index) || failedSound.has(clip.path))
             return (
-              <div key={index} className="flex h-11 min-h-[20px] gap-2">
+              <div key={index} className="flex h-11 shrink-0 gap-2">
                 <div data-lane={index + 1} className="flex shrink-0 items-center gap-1 border-l-2 bg-canvas pl-2 pr-1.5" style={{ width: GUTTER - 8, borderColor: color }}>
                   <button type="button" aria-label={`${label}. Show it in the mixer`} className="flex min-w-0 flex-1 text-left" onClick={() => onSelectTrack(index)}>
                     <span title={label} className={clsx('truncate text-[12px] font-bold', muted ? 'text-warn' : selectedTrack === index ? 'text-accent' : 'text-ink')}>{label}</span>

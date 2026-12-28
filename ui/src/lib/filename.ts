@@ -39,7 +39,7 @@ export function exportFileName(value: string): ExportName {
   if (!stem) return { name: '', error: 'Give the copy a name first.' }
   // Windows reserves the part before the first dot, even with multiple extensions.
   if (DEVICE_NAMES.test(stem.split('.')[0].trimEnd())) {
-    return { name: '', error: 'CON, PRN, AUX, NUL, COM1-9 and LPT1-9 are Windows device names. Choose another name.' }
+    return { name: '', error: 'CON, PRN, AUX, NUL, COM1-9 and LPT1-9 are reserved device names. Choose another name.' }
   }
   if (typed.length > 200) return { name: '', error: 'That name is too long. Use 200 characters or fewer.' }
   return { name: named, error: '' }

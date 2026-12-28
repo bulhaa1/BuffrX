@@ -108,6 +108,12 @@ export function Mixer({ clip, title, preparing, audioEdit, selectedTrack, onSele
   const rows = audioRows(clip.audio, layout)
   const strips = rows.filter((row) => row.kind === 'source' || row.kind === 'isolated')
   const locked = rows.filter((row) => row.kind === 'locked')
+  const selectedStrip = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const element = selectedStrip.current
+    if (!element || typeof element.scrollIntoView !== 'function') return
+    element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [selectedTrack])
   const reason = mixLockReason(layout)
   const defaults = audioDefaults(clip.audio)
   const changed = Math.abs(clip.master - defaults.master) > 0.005 || clip.audio.some((_, i) =>
@@ -130,42 +136,44 @@ export function Mixer({ clip, title, preparing, audioEdit, selectedTrack, onSele
       ) : locked.length > 0 ? (
         <p className="p-4 text-[12px] leading-relaxed text-muted" title={reason}>Levels are locked for this file. It plays and saves as recorded.</p>
       ) : (
-        <div className="flex min-h-0 flex-1 gap-1 overflow-x-auto px-2 pb-2 pt-3">
-          {strips.map(({ track, index, kind }) => {
-            const name = trackName(track, index)
-            const muted = !!clip.muted[index]
-            const solo = !!clip.solo[index]
-            const level = Math.round((clip.volumes[index] ?? 1) * 100)
-            return (
-              <div key={track.index} className={clsx('flex min-h-0 min-w-[58px] flex-1 flex-col items-center gap-1.5', selectedTrack === index && 'bg-raised')} onPointerDown={() => onSelectTrack(index)}>
-                <span className={clsx('num text-[13px] font-bold', muted ? 'text-warn' : 'text-ink')}>{level}</span>
-                <Fader
-                  name={name}
-                  track={index}
-                  value={level}
-                  off={muted || (listening && !solo)}
-                  onChange={(value) => audioEdit({ volumes: clip.volumes.map((x, i) => (i === index ? value / 100 : x)) }, `volume-${index}`)}
-                  onReset={() => audioEdit({
-                    volumes: clip.volumes.map((x, i) => (i === index ? defaults.volumes[i] ?? 1 : x)),
-                    muted: clip.muted.map((x, i) => (i === index ? !!defaults.muted[i] : x)),
-                    solo: clip.solo.map((x, i) => (i === index ? !!defaults.solo[i] : x)),
-                  })}
-                />
-                <span className="flex max-w-full items-center gap-1" title={kind === 'isolated' ? `${name}: separate only, saved on its own track. Listen alone to hear it.` : name}>
-                  <span aria-hidden="true" className="h-[7px] w-[7px] shrink-0" style={{ background: trackColor(track) }} />
-                  <span className="truncate text-[11px] font-bold text-ink">{name}</span>
-                </span>
-                <span className="flex gap-0.5">
-                  <Key label={`Mute ${name}`} title={`${muted ? 'Unmute' : 'Mute'} ${name}: preview and saved file`} pressed={muted} tone="warn" onPress={() => audioEdit({ muted: flip(clip.muted, index) })}>M</Key>
-                  {(strips.length > 1 || kind === 'isolated') && (
-                    <Key label={`Listen alone to ${name}`} title={`${solo ? 'Stop listening alone to' : 'Listen alone to'} ${name} (preview only)`} pressed={solo} tone="accent" onPress={() => audioEdit({ solo: flip(clip.solo, index) })}>S</Key>
-                  )}
-                </span>
-              </div>
-            )
-          })}
+        <div className="flex min-h-0 flex-1 gap-1 px-2 pb-2 pt-3">
+          <div className="bx-thin-scroll flex min-h-0 min-w-0 flex-1 gap-1 overflow-x-auto">
+            {strips.map(({ track, index, kind }) => {
+              const name = trackName(track, index)
+              const muted = !!clip.muted[index]
+              const solo = !!clip.solo[index]
+              const level = Math.round((clip.volumes[index] ?? 1) * 100)
+              return (
+                <div key={track.index} ref={selectedTrack === index ? selectedStrip : undefined} className={clsx('flex min-h-0 min-w-[58px] flex-1 flex-col items-center gap-1.5', selectedTrack === index && 'bg-raised')} onPointerDown={() => onSelectTrack(index)}>
+                  <span className={clsx('num text-[13px] font-bold', muted ? 'text-warn' : 'text-ink')}>{level}</span>
+                  <Fader
+                    name={name}
+                    track={index}
+                    value={level}
+                    off={muted || (listening && !solo)}
+                    onChange={(value) => audioEdit({ volumes: clip.volumes.map((x, i) => (i === index ? value / 100 : x)) }, `volume-${index}`)}
+                    onReset={() => audioEdit({
+                      volumes: clip.volumes.map((x, i) => (i === index ? defaults.volumes[i] ?? 1 : x)),
+                      muted: clip.muted.map((x, i) => (i === index ? !!defaults.muted[i] : x)),
+                      solo: clip.solo.map((x, i) => (i === index ? !!defaults.solo[i] : x)),
+                    })}
+                  />
+                  <span className="flex max-w-full items-center gap-1" title={kind === 'isolated' ? `${name}: separate only, saved on its own track. Listen alone to hear it.` : name}>
+                    <span aria-hidden="true" className="h-[7px] w-[7px] shrink-0" style={{ background: trackColor(track, index) }} />
+                    <span className="truncate text-[11px] font-bold text-ink">{name}</span>
+                  </span>
+                  <span className="flex gap-0.5">
+                    <Key label={`Mute ${name}`} title={`${muted ? 'Unmute' : 'Mute'} ${name}: preview and saved file`} pressed={muted} tone="warn" onPress={() => audioEdit({ muted: flip(clip.muted, index) })}>M</Key>
+                    {(strips.length > 1 || kind === 'isolated') && (
+                      <Key label={`Listen alone to ${name}`} title={`${solo ? 'Stop listening alone to' : 'Listen alone to'} ${name} (preview only)`} pressed={solo} tone="accent" onPress={() => audioEdit({ solo: flip(clip.solo, index) })}>S</Key>
+                    )}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
           {strips.length > 1 && (
-            <div className="flex min-h-0 min-w-[58px] flex-1 flex-col items-center gap-1.5 border-l border-line">
+            <div className="flex min-h-0 min-w-[58px] shrink-0 flex-col items-center gap-1.5 border-l border-line">
               <span className="num text-[13px] font-bold text-ink">{Math.round((clip.master ?? 1) * 100)}</span>
               <Fader
                 name="All tracks"

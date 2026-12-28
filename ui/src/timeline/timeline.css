@@ -823,6 +823,9 @@ kbd { font: inherit; font-size: 11px; font-weight: 500; color: var(--bx-muted); 
   background: var(--bx-raised);
   border: 1px solid var(--line-strong);
   white-space: nowrap;
+  max-width: min(72ch, calc(100vw - 2 * var(--pad)));
+  overflow: hidden;
+  text-overflow: ellipsis;
   pointer-events: none;
   z-index: 12;
 }

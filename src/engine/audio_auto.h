@@ -37,6 +37,8 @@
 #include <string>
 #include <vector>
 
+#include "../shared/system_words.h"
+
 namespace bx {
 
 // A program's saved controls, keyed by the lower-case executable name. Volume is 0..1; muted silences
@@ -55,6 +57,7 @@ struct AutoAudioPref {
 };
 using AutoAudioPrefs = std::map<std::string, AutoAudioPref>;
 inline constexpr const char* kWindowsSoundsKey = "windows-sounds";
+inline constexpr const char* kWindowsSoundsLabel = per_system("Windows sounds", "System sounds");
 
 // The lower-case executable name a preference is keyed by ("Discord.exe" -> "discord.exe").
 std::string auto_pref_key(const std::string& exe);

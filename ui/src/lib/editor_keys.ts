@@ -133,7 +133,7 @@ export const SHORTCUTS: { group: string; items: Shortcut[] }[] = [
       { keys: 'Alt+drag an end', label: 'Snap it to a keyframe' },
       { keys: 'Alt+Left / Right', label: 'Move the clip earlier or later', action: 'earlier', press: { key: 'ArrowLeft', altKey: true } },
       { keys: 'Ctrl+Z', label: 'Undo', action: 'undo', press: { key: 'z', ctrlKey: true } },
-      { keys: 'Ctrl+Y', label: 'Redo', action: 'redo', press: { key: 'y', ctrlKey: true } },
+      { keys: 'Ctrl+Y / Ctrl+Shift+Z', label: 'Redo', action: 'redo', press: { key: 'y', ctrlKey: true } },
     ],
   },
   {

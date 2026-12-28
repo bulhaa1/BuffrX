@@ -314,7 +314,7 @@ void welcome(ViewEnv& env) {
     for (size_t at = keys.find('+'); at != std::string::npos; at = keys.find('+', at + 3)) keys.replace(at, 1, " + ");
     return keys.empty() ? std::string(fallback) : keys;
   };
-  const std::string folder = env.store.config["clips_dir"].as_string("Videos\\BuffrX");
+  const std::string folder = env.store.config["clips_dir"].as_string(per_system("Videos\\BuffrX", "Videos/BuffrX"));
   const std::string length = format_span(static_cast<int>(env.store.config["buffer_seconds"].as_double(60)));
   // Two lines of what it is and who it is for, then one step per control. Each fits four lines of the small face.
   const std::vector<std::pair<std::string, std::string>> steps = {
@@ -2090,7 +2090,7 @@ void lightbox(ViewEnv& env) {
   ImGui::SameLine(0, px(2));
   if (icon_button("##rename", "edit", "Rename", false, 28, 15)) run_media_action(env, "rename", item, list);
   ImGui::SameLine(0, px(2));
-  if (icon_button("##delete", "trash", "Delete", false, 28, 15, true)) run_media_action(env, "delete", item, list);
+  if (icon_button("##delete", "trash", per_system("Delete", "Move to Trash"), false, 28, 15, true)) run_media_action(env, "delete", item, list);
   if (!item.clip) {
     ImGui::SameLine(0, px(2));
     if (icon_button("##fullscreen", fullscreen ? "compact" : "expand",
