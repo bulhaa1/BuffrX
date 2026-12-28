@@ -6,7 +6,7 @@ description = "BuffrX's app-to-app clip sharing helper: started by the engine on
 license = "GPL-2.0-or-later"
 
 [dependencies]
-iroh = "=1.4.1"
+iroh = { version = "=1.4.1", features = ["unstable-net-report"] }  # `say_network`
 # iroh does not name its congestion controllers itself; the same version it uses.
 noq-proto = "=1.4.0"
 # The version iroh uses, for the two ways of asking a router for a port that iroh leaves out (`open_port`).

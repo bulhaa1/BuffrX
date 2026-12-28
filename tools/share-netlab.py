@@ -19,7 +19,7 @@ p.add_argument("--talk", action="store_true", help="print every event")
 a = p.parse_args()
 if os.environ.get("BUFFRX_NETLAB") != "1":
     os.environ["BUFFRX_NETLAB"] = "1"
-    os.execvp("unshare", ["unshare", "-Urnmpf", "--mount-proc", "--kill-child", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    os.execvp("unshare", ["unshare", "-nmpf" if os.geteuid() == 0 else "-Urnmpf", "--mount-proc", "--kill-child", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 HELPER, RECEIVER, RELAY = (os.path.abspath(x) for x in (a.helper, a.receiver or a.helper, a.relay))
 WORK = tempfile.mkdtemp(prefix="buffrx-netlab-")

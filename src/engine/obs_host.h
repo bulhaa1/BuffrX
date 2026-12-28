@@ -544,6 +544,10 @@ public:
   // takes it and queues the action worker, because switching range is a video reset.
   bool take_hdr_auto_replan_due() { return hdr_auto_replan_due_.exchange(false); }
   void rearm_hdr_auto_replan() { hdr_auto_replan_due_ = true; }
+  // The tick raises this when the picture kept another shape than the output's (config.h: picture_shape_hold_ms).
+  bool take_picture_replan_due() { return picture_replan_due_.exchange(false); }
+  // Plans the canvas and the output again for the picture's own shape: a video reset and an emptied buffer.
+  bool rebuild_for_picture(std::string& error);
   // Rebuilds the pipeline from the current config so Auto runs the captured screen's range (a video reset).
   // Refuses and rearms rather than waiting while a rebuild holds the gate.
   bool rebuild_for_auto_hdr(std::string& error);
@@ -695,6 +699,13 @@ private:
   // The tick's check: the display the capture resolved to is not the one the settings mean now (unplugged,
   // rearranged, a docking station left), so the source follows without the config being rewritten.
   void check_display_present();
+  void check_picture_shape();
+  // The size whose shape the output should have now, and whether a game gives it; false while that cannot be told (alt-tabbed,
+  // minimised, closed).
+  bool picture_now(PictureSize& picture, bool& game) const;
+  // The desktop the capture is on, whatever mode a fullscreen game has set there.
+  PictureSize desk_size(const Config& user) const;
+  bool output_fits(PictureSize picture) const;
   struct obs_scene_item* retiring_item_ = nullptr;
   uint32_t retiring_since_ms_ = 0;
   static constexpr uint32_t kRetireMaxMs = 4000;
@@ -725,6 +736,10 @@ private:
   // is compared with what is running on the same terms and nothing rebuilds because a window has another shape.
   int screen_width_ = 0;
   int screen_height_ = 0;
+  PictureSize picture_seen_, picture_tried_;  // the shape being waited for, and the last one a rebuild was made for
+  uint32_t picture_seen_at_ = 0;
+  uint32_t picture_check_at_ = 0;
+  std::atomic<bool> picture_replan_due_{false};
   bool deep_idle_ = false;
   std::atomic<bool> deep_idle_due_{false};
   uint32_t deep_idle_failed_ms_ = 0;

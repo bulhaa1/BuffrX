@@ -51,7 +51,7 @@ use std::{
 };
 
 use iroh::{
-    endpoint::{presets, ConnectOptions, ConnectionError, QuicTransportConfig, ReadError, ReadExactError, VarInt},
+    Watcher as _, endpoint::{presets, ConnectOptions, ConnectionError, QuicTransportConfig, ReadError, ReadExactError, VarInt},
     Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
 };
 use serde_json::{json, Value};
@@ -1115,6 +1115,19 @@ async fn open_port(endpoint: Endpoint, moved: Arc<Notify>) {
     }
 }
 
+/// One line for the log that says whether friends can reach this PC directly, the first question a slow link raises.
+/// It names no address.
+async fn say_network(endpoint: Endpoint) {
+    let Ok(report) = timeout(Duration::from_secs(20), endpoint.net_report().initialized()).await else { return };
+    let v4 = match (report.udp_v4, report.mapping_varies_by_dest_ipv4) {
+        (false, _) => "blocked",
+        (true, Some(true)) => "a strict router (another port for every peer)",
+        (true, Some(false)) => "open to direct connections",
+        (true, None) => "works",
+    };
+    log(&format!("this network: IPv4 {v4}, IPv6 {}", if report.udp_v6 { "works" } else { "none" }));
+}
+
 // ---------------------------------------------------------------- main
 
 /// iroh tunnels only through HTTP(S) CONNECT proxies; bare host:port means http://, and SOCKS entries are ignored.
@@ -1227,6 +1240,7 @@ async fn main() {
     let moved = Arc::new(Notify::new());
     if !relay_only {
         tokio::spawn(open_port(endpoint.clone(), moved.clone()));
+        tokio::spawn(say_network(endpoint.clone()));
     }
 
     // Serving.

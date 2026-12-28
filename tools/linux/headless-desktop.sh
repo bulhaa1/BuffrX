@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs a command on a desktop nobody sees, with something moving on it, a session bus and PipeWire with one output.
 #
-#   tools/linux/headless-desktop.sh [--wayland] <command> [arguments]     (BUFFRX_TEST_PORTAL=<program> replaces the system's portal)
+#   tools/linux/headless-desktop.sh [--wayland] <command> [arguments]     (BUFFRX_TEST_PORTAL=<program> replaces the system's portal,
+#                                                                             BUFFRX_TEST_SCREEN=3440x1440 is another screen)
 #
 # X11: Xvfb with openbox. --wayland: sway without a screen, with XWayland and a portal that hands out the one screen unasked.
 set -euo pipefail
@@ -16,7 +17,7 @@ if [ -z "${BUFFRX_HEADLESS:-}" ]; then
     dbus-run-session -- bash "$0" "$@"
   else
     unset WAYLAND_DISPLAY
-    dbus-run-session -- xvfb-run -a -s "-screen 0 1280x720x24" bash "$0" "$@"
+    dbus-run-session -- xvfb-run -a -s "-screen 0 ${BUFFRX_TEST_SCREEN:-1280x720}x24" bash "$0" "$@"
   fi
   exit
 fi
@@ -34,7 +35,7 @@ pactl load-module module-null-sink sink_name=buffrx_test sink_properties=device.
 pactl set-default-sink buffrx_test
 if [ "$desktop" = wayland ]; then
   mkdir -p "$XDG_CONFIG_HOME/sway" "$XDG_CONFIG_HOME/xdg-desktop-portal-wlr" "$XDG_CONFIG_HOME/xdg-desktop-portal"
-  printf 'output HEADLESS-1 resolution 1280x720\nxwayland force\ndefault_border none\nfor_window [class=".*"] floating enable\n' > "$XDG_CONFIG_HOME/sway/config"
+  printf 'output HEADLESS-1 resolution %s\nxwayland force\ndefault_border none\nfor_window [class=".*"] floating enable\n' "${BUFFRX_TEST_SCREEN:-1280x720}" > "$XDG_CONFIG_HOME/sway/config"
   printf '[screencast]\noutput_name=HEADLESS-1\nchooser_type=none\nmax_fps=30\n' > "$XDG_CONFIG_HOME/xdg-desktop-portal-wlr/config"
   printf '[preferred]\ndefault=wlr\n' > "$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf"
   WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman sway > "$XDG_RUNTIME_DIR/sway.log" 2>&1 & jobs+=($!)

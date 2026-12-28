@@ -160,6 +160,17 @@ void test_output_on_screen() {
   check(is(output_on_screen(1920, 1080, 2560, 1440, true), 1920, 1080), "Performance mode on 16:9");
   check(is(output_on_screen(1920, 1080, 1366, 768, true), 1366, 768), "Performance mode does not scale a small screen up");
   check(is(output_on_screen(1920, 1080, 0, 0, true), 1920, 1080), "Performance mode without a known screen");
+  // A 16:9 game on another desktop keeps the chosen pair: no side bars. Every other picture has the desktop's shape.
+  using bx::picture_shape_of;
+  check(is(picture_shape_of({3440, 1440}, {2560, 1440}), 2560, 1440), "a 16:9 game on a 21:9 desktop gives its own shape");
+  check(is(picture_shape_of({3440, 1440}, {3440, 1440}), 3440, 1440), "a 21:9 game after it gives the desktop's back");
+  check(is(picture_shape_of({3440, 1440}, {1280, 960}), 3440, 1440), "a 4:3 one has the desktop's");
+  check(is(picture_shape_of({2560, 1440}, {1280, 960}), 2560, 1440), "a 4:3 mode set on a 16:9 desktop changes nothing");
+  check(is(picture_shape_of({2560, 1440}, {1280, 720}), 2560, 1440), "nor does a small window there");
+  check(is(picture_shape_of({0, 0}, {1280, 720}), 0, 0), "an unknown desktop stays unknown");
+  check(bx::picture_shape_hold_ms(true, 300) == 5000, "a game's shape is taken once it settled");
+  check(bx::picture_shape_hold_ms(false, 300) == 300000 && bx::picture_shape_hold_ms(false, 15) == 60000,
+        "the desktop's comes back when the buffer holds only the desktop: ending a game costs no footage");
   for (int width = 640; width <= 7680; width += 37)
     for (int height = 480; height <= 4320; height += 91) {
       const bx::PictureSize tall = output_on_screen(1920, 1080, width, height);

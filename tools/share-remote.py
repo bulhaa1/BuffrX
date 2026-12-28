@@ -100,6 +100,8 @@ if a.half == "serve":
             continue
         say({k: v for k, v in event.items() if k != "share"})
         good = good or event.get("state") == "done"
+        if good:
+            break
 else:
     digest = hashlib.sha256()
     for block in content():

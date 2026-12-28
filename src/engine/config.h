@@ -602,6 +602,22 @@ inline PictureSize output_on_screen(int width, int height, int screen_width, int
   return {scaled(rows, screen_width, screen_height), rows};
 }
 
+// The size whose shape a chosen height takes: the desktop's, except when what is captured is 16:9 on a desktop that is not -
+// a game's window, or the mode a fullscreen game has set. That picture has no bars at the chosen 16:9 pair, and side bars at
+// the desktop's shape. Nothing changes on a 16:9 desktop, whatever mode a game sets there.
+inline PictureSize picture_shape_of(PictureSize desk, PictureSize target) {
+  const bool wide_game = desk.width > 0 && desk.height > 0 && same_picture_shape(target.width, target.height, 16, 9);
+  return wide_game && !same_picture_shape(desk.width, desk.height, 16, 9) ? target : desk;
+}
+
+// How long a picture has to keep its new shape before the output takes it. Taking it empties the buffer, so a game's shape is
+// taken as soon as it has settled, and the desktop's comes back only when the buffer holds nothing but the desktop: the last
+// moments of a game, and an alt-tab, are never lost to it.
+inline uint32_t picture_shape_hold_ms(bool game, int buffer_seconds) {
+  if (game) return 5000;
+  return static_cast<uint32_t>(buffer_seconds > 60 ? buffer_seconds : 60) * 1000u;
+}
+
 // The canvas follows the capture target's native size and the output is what the user asked to record
 // at, so the frame is scaled once, by the video thread, and never inside the scene. `target_width`
 // and `target_height` come from Win32 before the first obs_reset_video (0 when the target is not

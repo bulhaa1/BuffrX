@@ -1408,6 +1408,11 @@ int main(int argc, char** argv) {
         BX_LOG_WARN("the auto dynamic range rebuild did not happen: %s", action_error.c_str());
         action_error.clear();
       }
+    } else if (action == "picture_replan") {
+      if (!host.rebuild_for_picture(action_error)) {
+        BX_LOG_WARN("the output did not take the picture's shape: %s", action_error.c_str());
+        action_error.clear();
+      }
     } else if (action == "capture_again") {
       BX_LOG_NOTE("the desktop came back: the screen is captured again");
       if (!host.capture_again(action_error)) {
@@ -2073,6 +2078,7 @@ int main(int argc, char** argv) {
         // The followed display is not on the running device's own card: moving the device is a video reset.
         if (host.take_display_replan_due() && !actions.push(QueuedAction{"display_replan"})) host.rearm_display_replan();
         if (host.take_hdr_auto_replan_due() && !actions.push(QueuedAction{"hdr_auto_replan"})) host.rearm_hdr_auto_replan();
+        if (host.take_picture_replan_due()) queue_action("picture_replan");
         // The second check after a display woke without a sleep, four seconds after the first.
         if (g_display_wake.take_recheck(bx::tick_ms())) {
           BX_LOG_NOTE("the display wake's second capture check is due");

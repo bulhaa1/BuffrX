@@ -27,6 +27,12 @@ std::vector<Screen> screens() {
         DEVMODEA mode{};
         mode.dmSize = sizeof(mode);
         if (EnumDisplaySettingsA(info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) {
+          DEVMODEA desk{};
+          desk.dmSize = sizeof(desk);
+          if (EnumDisplaySettingsA(info.szDevice, ENUM_REGISTRY_SETTINGS, &desk)) {
+            screen.desk_width = desk.dmPelsWidth;
+            screen.desk_height = desk.dmPelsHeight;
+          }
           screen.mode_width = mode.dmPelsWidth;
           screen.mode_height = mode.dmPelsHeight;
           screen.hz = mode.dmDisplayFrequency > 1 ? static_cast<int>(mode.dmDisplayFrequency) : 0;

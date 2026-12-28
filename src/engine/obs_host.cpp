@@ -267,7 +267,24 @@ std::string slashify(const std::string& path) {
 
 
 
+// A probe, not a setting: BUFFRX_TEST_DESK=3440x1440 is a desktop this PC does not have, and 3440x1440,20000,1920x1080 one that
+// changes after 20 s.
+bool test_desk(int& width, int& height) {
+  static const uint32_t started = tick_ms();
+  char text[64] = {};
+  if (!read_env("BUFFRX_DATA_ROOT", nullptr, 0) || !read_env("BUFFRX_TEST_DESK", text, sizeof(text))) return false;
+  unsigned after = 0;
+  int next_width = 0, next_height = 0;
+  const int read = std::sscanf(text, "%dx%d,%u,%dx%d", &width, &height, &after, &next_width, &next_height);
+  if (read == 5 && tick_ms() - started >= after) {
+    width = next_width;
+    height = next_height;
+  }
+  return read == 2 || read == 5;
+}
+
 bool primary_monitor_size(int& width, int& height) {
+  if (test_desk(width, height)) return true;
   for (const Screen& screen : screens()) {
     if (!screen.primary) continue;
     width = screen.width;
@@ -1244,7 +1261,11 @@ bool ObsHost::load_modules(std::string& error) {
   return true;
 }
 
-CanvasPlan ObsHost::plan_canvas_for(const Config& user) {
+CanvasPlan ObsHost::plan_canvas_for(const Config& asked) {
+  // The output the person chose, not the one worked out for the screen before: a caller may hand over the effective settings.
+  Config user = asked;
+  user.output_width = config_.output_width;
+  user.output_height = config_.output_height;
   int target_width = 0;
   int target_height = 0;
   const bool target_known = desktop_target_size(sized_for_target(user), target_width, target_height);
@@ -1254,10 +1275,10 @@ CanvasPlan ObsHost::plan_canvas_for(const Config& user) {
   target_width_ = target_width;
   target_height_ = target_height;
   // The output follows the screen, not the window or game on it: those come and go under a canvas that stays.
-  Config on_screen = sized_for_target(user);
-  if (on_screen.capture_mode != "display") on_screen.capture_all_displays = false;
-  on_screen.capture_mode = "display";
-  if (!desktop_target_size(on_screen, screen_width_, screen_height_)) primary_monitor_size(screen_width_, screen_height_);
+  // Except a 16:9 one on a desktop of another shape (picture_shape_of).
+  const PictureSize shape = picture_shape_of(desk_size(user), {target_width, target_height});
+  screen_width_ = shape.width;
+  screen_height_ = shape.height;
   const Config config = layered(user);
   // Performance mode draws the capture straight into a canvas the size of the output. With the canvas at the capture's own size
   // it is drawn there and then scaled to the output, a second pass over every pixel; measured, the single pass is the better
@@ -7118,6 +7139,77 @@ bool ObsHost::rebuild_for_auto_hdr(std::string& error) {
   return ok;
 }
 
+PictureSize ObsHost::desk_size(const Config& user) const {
+  PictureSize fake;
+  if (test_desk(fake.width, fake.height)) return fake;
+  Config on_screen = sized_for_target(user);
+  if (on_screen.capture_mode != "display") on_screen.capture_all_displays = false;
+  on_screen.capture_mode = "display";
+  PictureSize size;
+  if (!desktop_target_size(on_screen, size.width, size.height)) primary_monitor_size(size.width, size.height);
+  if (stitched_capture(on_screen)) return size;
+  const std::string device = monitor_device_name(on_screen);
+  for (const Screen& screen : screens()) {
+    if (device.empty() ? !screen.primary : screen.device != device) continue;
+    if (screen.desk_width && screen.desk_height) size = {static_cast<int>(screen.desk_width), static_cast<int>(screen.desk_height)};
+    break;
+  }
+  return size;
+}
+
+bool ObsHost::picture_now(PictureSize& picture, bool& game) const {
+  const bool display = capture_mode_now() == "display";
+  if (display != (config_.capture_mode == "display")) return false;  // alt-tabbed: the game comes back
+  if (!display && !window_id_available(capture_window_target(config_))) return false;
+  PictureSize target;
+  if (!desktop_target_size(sized_for_target(config_), target.width, target.height)) return false;
+  const PictureSize desk = desk_size(config_);
+  picture = picture_shape_of(desk, target);
+  game = !display || !same_picture_shape(picture.width, picture.height, desk.width, desk.height);
+  return desk.width > 0 && desk.height > 0;
+}
+
+bool ObsHost::output_fits(PictureSize picture) const {
+  const Config wanted = layered_on(config_, picture.width, picture.height);
+  const Config running = layered(config_);
+  return same_picture_shape(wanted.output_width, wanted.output_height, running.output_width, running.output_height);
+}
+
+void ObsHost::check_picture_shape() {
+  const uint32_t now = tick_ms();
+  if (now - picture_check_at_ < kDisplayCheckMs) return;
+  picture_check_at_ = now;
+  PictureSize picture;
+  bool game = false;
+  // At Native the canvas is the capture's own size, which check_display_present follows.
+  if (config_.output_width <= 0 || config_.output_height <= 0 || !capture_wanted() || deep_idle_ || recovery_paused() ||
+      rebuild_gate_.busy() || !picture_now(picture, game) || output_fits(picture)) {
+    picture_seen_ = {};
+    return;
+  }
+  if (!same_picture_shape(picture.width, picture.height, picture_seen_.width, picture_seen_.height)) {
+    picture_seen_ = picture;
+    picture_seen_at_ = now;
+  }
+  if (recording_busy() || save_busy() || same_picture_shape(picture.width, picture.height, picture_tried_.width, picture_tried_.height)) return;
+  if (now - picture_seen_at_ >= picture_shape_hold_ms(game, config_.buffer_seconds)) picture_replan_due_ = true;
+}
+
+bool ObsHost::rebuild_for_picture(std::string& error) {
+  PictureSize picture;
+  bool game = false;
+  // Anything that changed since the tick asked: the tick looks again.
+  if (!initialized_ || deep_idle_ || recovery_paused() || rebuild_gate_.busy() || recording_busy() || save_busy() ||
+      capture_device_recovering() || !buffrx::video_init_allowed(video_backoff_, tick_ms()) || !picture_now(picture, game) || output_fits(picture)) return true;
+  BX_LOG_NOTE("the picture is %dx%d now; the output takes its shape (the buffer restarts)", picture.width, picture.height);
+  picture_tried_ = picture;
+  force_video_rebuild_ = true;
+  const bool ok = apply(config_, true, error);
+  force_video_rebuild_ = false;
+  if (ok && output_fits(picture)) picture_tried_ = {};  // kept after a failure, so the same shape is not tried again and again
+  return ok;
+}
+
 bool ObsHost::capture_device_recovering() const {
   const uint32_t report = static_cast<uint32_t>(libobs_device_lost_at_ms());
   return capture_device_invalid_ || device_probe_pending_.load() || device_reset_recovery_.waiting(report);
@@ -9201,6 +9293,7 @@ void ObsHost::tick() {
   update_backdrop();
   check_hook_crash();
   check_display_present();
+  check_picture_shape();
   observe_capture_recovery();
   update_capture_fit();
   // Auto dynamic range: read the captured screen at most every 2 s and ask for a rebuild when its
@@ -10081,9 +10174,11 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
         capture_item_ = nullptr;
       }
       if (video_reset && !configure_video(wanted, build_error)) return false;
-      if ((video_reset || capture_changed) && !configure_capture(wanted, build_error)) return false;
-      if (audio_changed && !sdr_retry) configure_audio(wanted);
-      if (!configure_encoders(wanted, build_error)) {
+      // The video build may have found another screen: the encoder is made for the size worked out there.
+      const Config built = video_reset ? effective_config() : wanted;
+      if ((video_reset || capture_changed) && !configure_capture(built, build_error)) return false;
+      if (audio_changed && !sdr_retry) configure_audio(built);
+      if (!configure_encoders(built, build_error)) {
         // Auto's HDR encoder could not start after the HDR video was built: rebuild the same settings
         // in SDR once, with the reason kept, so the buffer is never left off.
         if (!sdr_retry && auto_mode_requested(wanted) && hdr_video_verified_ && hdr_auto_failed_) {

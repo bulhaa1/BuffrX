@@ -16,6 +16,7 @@ struct Screen {
   int x = 0, y = 0;          // where the desktop puts it
   int width = 0, height = 0; // its size on the desktop
   uint32_t mode_width = 0, mode_height = 0;  // the pixels it is sent; 0 when they could not be read
+  uint32_t desk_width = 0, desk_height = 0;  // the same for the desktop, while a fullscreen game has set a mode of its own; 0: no other
   int hz = 0;                // rounded; 0 when unknown
   bool primary = false;
 };

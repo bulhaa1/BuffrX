@@ -26,17 +26,21 @@ jobs:
       - run: cargo install iroh-relay --version "$(awk -F'"' '/^name = "iroh-relay"$/ { getline; print $2 }' src-share/Cargo.lock)" --features server --locked --root relay
       - run: sudo python3 tools/share-netlab.py --helper src-share/target/release/buffrx-share --relay relay/bin/iroh-relay
 
-  # Two machines in two places, each behind its own provider's NAT, with nothing between them but the public relays.
+  # Pairs of machines in two places, each behind its own provider's NAT, with nothing between them but the public relays.
+  # One receiver to a sharer, because a relay's speed limit is the sharer's to divide; a small file, because that limit is low.
   real-internet:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { half: serve, os: ubuntu-24.04 }
-          - { half: fetch, os: windows-latest }
-          - { half: fetch, os: macos-latest }
-          - { half: fetch, os: ubuntu-24.04 }
-    name: real internet (${{ matrix.half }}, ${{ matrix.os }})
+          - { half: serve, os: ubuntu-24.04, pair: a }
+          - { half: fetch, os: windows-latest, pair: a }
+          - { half: serve, os: windows-latest, pair: b }
+          - { half: fetch, os: macos-latest, pair: b }
+          - { half: serve, os: macos-latest, pair: c }
+          - { half: fetch, os: ubuntu-24.04, pair: c }
+          - { half: serve, os: ubuntu-24.04, pair: home }
+    name: real internet ${{ matrix.pair }} (${{ matrix.half }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -48,4 +52,6 @@ jobs:
           python-version: '3.13'
       - run: cargo build --release --locked --manifest-path src-share/Cargo.toml
       - shell: bash
-        run: python tools/share-remote.py ${{ matrix.half }} --helper "$(ls src-share/target/release/buffrx-share src-share/target/release/buffrx-share.exe 2>/dev/null | head -1)" --phrase "${{ github.run_id }}-${{ github.run_attempt }}" --mb 20 --minutes 14
+        # The home half is anybody's PC that runs `fetch` with the same phrase while the job lasts; nobody has to.
+        continue-on-error: ${{ matrix.pair == 'home' }}
+        run: python tools/share-remote.py ${{ matrix.half }} --helper "$(ls src-share/target/release/buffrx-share src-share/target/release/buffrx-share.exe 2>/dev/null | head -1)" --phrase "${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.pair }}" --mb 4 --minutes 14

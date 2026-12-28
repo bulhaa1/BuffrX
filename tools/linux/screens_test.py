@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Records screens of unusual shapes and looks at the clips: the whole screen is in them, nothing is squeezed, and there are no bars.
+
+    BUFFRX_TEST_SCREEN=3440x1440 headless-desktop.sh [--wayland] python3 screens_test.py <runtime prefix> <output folder>
+
+One screen a run. On X11 a 16:9 "game" window on it is recorded as well, and then the desktop
+moves to another screen while the buffer runs.
+The picture is a moving pattern with a colour in each corner. Exits 0 when every line says ok.
+"""
+import json, os, pathlib, shutil, signal, subprocess, sys, time
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+from engine_test import ROOT, Client, check, failures, wait
+
+CORNERS = ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0))
+prefix, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve()
+wayland = os.environ["BUFFRX_TEST_DESKTOP"] == "wayland"
+name = os.environ["BUFFRX_TEST_SCREEN"]
+screen = tuple(int(x) for x in name.split("x"))
+
+
+def even(value):
+    return int(value) // 2 * 2
+
+
+def expected(screen, height, inside=False):
+    """The size a clip has: the screen's shape at the chosen height, never larger than the screen."""
+    w, h = screen
+    if not height:
+        return even(w), even(h)
+    chosen = height * 16 // 9
+    if inside and w <= chosen and h <= height:
+        return even(w), even(h)
+    if abs(w * 9 - h * 16) * 200 <= min(w * 9, h * 16):
+        return chosen, height
+    if inside and w * height > h * chosen:
+        return chosen, int((chosen * h / w + 1) // 2 * 2)
+    rows = even(min(h, height))
+    return int((rows * w / h + 1) // 2 * 2), rows
+
+
+def pattern(size, place):
+    """A window with a moving picture of its own size and one colour in each corner."""
+    w, h = size
+    box = h // 6
+    boxes = ",".join(f"drawbox=x={x}:y={y}:w={box}:h={box}:color=0x{r:02x}{g:02x}{b:02x}:t=fill"
+                     for (x, y), (r, g, b) in zip(((0, 0), (w - box, 0), (0, h - box), (w - box, h - box)), CORNERS))
+    return subprocess.Popen(["ffplay", "-v", "error", "-noborder", "-alwaysontop", "-window_title", "BuffrX test game", *place, "-f", "lavfi",
+                             "-i", f"testsrc2=size={w}x{h}:rate=30,{boxes}"],
+                            env={**os.environ, "SDL_VIDEODRIVER": "x11", "SDL_RENDER_DRIVER": "software"}, stdout=subprocess.DEVNULL)
+
+
+def look(path):
+    """(width, height, wrong corners) of the clip's last second. A corner pixel that has lost its colour is a bar or a cut."""
+    text = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height,codec_name", "-of", "json", str(path)],
+                          capture_output=True, text=True).stdout
+    stream = json.loads(text)["streams"][0]
+    w, h = stream["width"], stream["height"]
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-sseof", "-1", "-i", str(path), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                         capture_output=True).stdout
+    wrong = []
+    for name, (x, y), colour in zip(("top left", "top right", "bottom left", "bottom right"), ((2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)), CORNERS):
+        at = (y * w + x) * 3
+        seen = tuple(raw[at:at + 3])
+        if len(seen) < 3 or max(abs(a - b) for a, b in zip(seen, colour)) > 70:
+            wrong.append(f"{name} is {seen}")
+    return w, h, stream["codec_name"], wrong
+
+
+shutil.rmtree(out, ignore_errors=True)
+data, clips = out / "data", out / "clips"
+for folder in (data, clips / "Screenshots"):
+    folder.mkdir(parents=True)
+settings = json.loads((ROOT / "tools/gate/config.json").read_text("utf-8"))
+settings.update(clips_dir=str(clips), screenshots_dir=str(clips / "Screenshots"), capture_mode="display", window_id="", window_name="", encoder="auto",
+                capture_fps=30, start_buffering=False, buffer_seconds=15, timeline_minutes=0, notifications=False, output_width=0, output_height=0)
+(data / "config.json").write_text(json.dumps(settings), "utf-8")
+env = {k: v for k, v in os.environ.items() if not k.startswith("BUFFRX_")}
+env.update(BUFFRX_DATA_ROOT=str(data), BUFFRX_PIPE=str(out / "engine.sock"), BUFFRX_RUNTIME_ROOT=str(prefix), BUFFRX_TEST_NO_DIALOGS="1",
+           BUFFRX_NO_HOTKEYS="1", BUFFRX_UPDATE_FEED="http://127.0.0.1:9/none")
+players = []
+engine = None
+
+
+def stop(process):
+    if process and process.poll() is None:
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+
+def start():
+    global engine, client
+    stop(engine)
+    engine = subprocess.Popen([str(prefix / "bin/buffrx-engine")], env=env, cwd=prefix / "bin", stdout=open(out / "engine.out", "ab"), stderr=subprocess.STDOUT)
+
+    def connect():
+        try:
+            return Client(env["BUFFRX_PIPE"])
+        except OSError:
+            return None
+    time.sleep(1)
+    client = wait(30, connect)
+
+
+def clip(what, want):
+    """Saves what is on now and says whether it is the whole picture at the size it should be."""
+    ask = client.ask
+    on = wait(30, lambda: (s := ask("status.get")["data"]).get("buffer_state") == "on" and s.get("buffered_ms", s.get("buffered_seconds", 9)) and s)
+    if not on:
+        return check(False, what, "the buffer does not run: " + str(ask("status.get")["data"].get("last_error")))
+    time.sleep(5)
+    known = set(clips.rglob("*.mp4"))
+    reply = ask("buffer.save", {"seconds": 15})
+    file = wait(30, lambda: next((p for p in clips.rglob("*.mp4") if p not in known and p.parent != clips and p.stat().st_size), None))
+    if not file:
+        return check(False, what, "no clip: " + json.dumps(reply)[:200])
+    w, h, codec, wrong = look(file)
+    return check((w, h) == want and not wrong, what, f"{w}x{h} {codec}, wanted {want[0]}x{want[1]}" + "".join("; " + x for x in wrong))
+
+
+def show(size, place=()):
+    for player in players:
+        stop(player)
+    players[:] = [pattern(size, place or ("-fs",))]
+    time.sleep(2)
+
+
+try:
+    show(screen)
+    start()
+    ask = client.ask
+    ask("buffer.start")
+    for height in (0, 1440, 1080, 720):
+        ask("config.set", {"output_width": height * 16 // 9, "output_height": height})
+        clip(f"{name} at {f'{height}p' if height else 'Native'}", expected(screen, height))
+    ask("config.set", {"output_width": 1920, "output_height": 1080, "performance_when": "always"})
+    clip(f"{name} in Performance mode", expected(screen, 1080, True))
+    ask("config.set", {"performance_when": "off"})
+    for view in ("panel", "settings:capture", "quick"):
+        ask("ui.capture", {"view": view, "file": str(out / f"{view.replace(':', '-')}.png")})
+    if not wayland:
+        unit = min(screen[0] // 16, screen[1] // 9) * 8 // 9
+        game = (unit * 16, unit * 9)
+        show(game, ("-left", "20", "-top", "20"))
+        window = wait(10, lambda: next((w for w in ask("sources.windows").get("data") or [] if w["exe"].startswith("ffplay")), None))
+        if check(window, f"{name}: the game's window is listed"):
+            ask("config.set", {"capture_mode": "window", "window_id": window["id"]})
+            time.sleep(12)  # the output takes the window's shape once it has settled
+            clip(f"a 16:9 window ({game[0]}x{game[1]}) on {name} at 1080p", (1920, 1080))
+        ask("config.set", {"capture_mode": "display"})
+        # The desktop moves to another screen while the buffer runs: the clip takes its shape once the buffer holds nothing else.
+        for new in ("1920x1080", "2560x1080"):
+            env["BUFFRX_TEST_DESK"] = f"{name},20000,{new}"
+            start()
+            client.ask("config.set", {"output_width": 1920, "output_height": 1080, "capture_mode": "display"})
+            client.ask("buffer.start")
+            shapes = []
+            for pause in (3, 25, 70):
+                time.sleep(pause)
+                known = set(clips.rglob("*.mp4"))
+                client.ask("buffer.save", {"seconds": 15})
+                file = wait(20, lambda: next((p for p in clips.rglob("*.mp4") if p not in known and p.parent != clips and p.stat().st_size), None))
+                shapes.append(look(file)[:2] if file else None)
+            here, there = expected(screen, 1080), expected(tuple(int(x) for x in new.split("x")), 1080)
+            check(shapes == [here, here, there], f"{name} became {new} while buffering", str(shapes))
+finally:
+    for player in players:
+        stop(player)
+    stop(engine)
+print(f"{len(failures)} failures")
+sys.exit(1 if failures else 0)
