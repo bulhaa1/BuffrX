@@ -325,6 +325,16 @@ def cut(router, seconds):
     return act
 
 
+def hush(router, seconds):
+    """Nothing direct gets through for a while; the web still does."""
+    def act(*_):
+        n = f"ip netns exec {router} nft"
+        sh(f"{n} add table inet hush; {n} 'add chain inet hush forward {{ type filter hook forward priority -5 ; }}'; {n} add rule inet hush forward meta l4proto udp drop")
+        time.sleep(seconds)
+        sh(f"{n} delete table inet hush")
+    return act
+
+
 CASES = {
     # Who can reach whom
     "two homes": dict(within=20),
@@ -351,7 +361,10 @@ CASES = {
     "B offline for 10 s": dict(up="20mbit", at=0.3, act=cut("rb", 10), within=60),
     "A offline for 45 s": dict(up="20mbit", at=0.3, act=cut("ra", 45), within=110),
     "B offline for 90 s": dict(up="20mbit", at=0.3, act=cut("rb", 90), within=170),
-    "B changes network": dict(up="20mbit", relay_rate=60_000, at=0.3, act=lambda w, *_: w.move_b(), within=60),
+    # What was under way on the old network is sent again only once that road is given up, seconds later.
+    "B changes network": dict(up="20mbit", relay_rate=60_000, most=0.5, at=0.3, act=lambda w, *_: w.move_b(), within=60),
+    # Lost for a moment, the direct way has to be found again: the relay alone needs four minutes for the rest.
+    "no direct way for 15 s": dict(up="20mbit", relay_rate=60_000, most=0.5, at=0.3, act=hush("rb", 15), within=60),
     "strict router at B, B offline for 10 s": dict(nat_b="hard", up="20mbit", at=0.3, act=cut("rb", 10), within=75, want="any"),
     "strict router at A, B changes network": dict(nat_a="hard", up="20mbit", at=0.3, act=lambda w, *_: w.move_b(), within=45),
     "strict router at A, A sleeps for 60 s": dict(nat_a="hard", up="20mbit", at=0.3, act=lambda w, s, r: s.freeze(60), within=150),

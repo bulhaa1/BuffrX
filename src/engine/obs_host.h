@@ -736,6 +736,9 @@ private:
   // is compared with what is running on the same terms and nothing rebuilds because a window has another shape.
   int screen_width_ = 0;
   int screen_height_ = 0;
+  // The Native canvas is a 16:9 game's on a desktop of another shape. It stays until check_picture_shape says otherwise, so the
+  // display's own size rules leave it alone: the end of a game must not empty the buffer.
+  bool native_game_canvas_ = false;
   PictureSize picture_seen_, picture_tried_;  // the shape being waited for, and the last one a rebuild was made for
   uint32_t picture_seen_at_ = 0;
   uint32_t picture_check_at_ = 0;

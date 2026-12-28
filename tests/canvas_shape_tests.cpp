@@ -166,6 +166,21 @@ void test_output_on_screen() {
   // A 16:9 game on another desktop keeps the chosen pair: no side bars. Every other picture has the desktop's shape.
   using bx::picture_shape_of;
   check(is(picture_shape_of({3440, 1440}, {2560, 1440}), 2560, 1440), "a 16:9 game on a 21:9 desktop gives its own shape");
+  check(is(picture_shape_of({3440, 1440}, {1280, 720}), 2560, 1440), "a small 16:9 window has room to grow to the full height");
+  check(is(picture_shape_of({3440, 1440}, {3840, 2160}), 3840, 2160), "a game drawn larger than the desktop keeps its size");
+  check(is(picture_shape_of({1080, 1920}, {1920, 1080}), 1920, 1080), "also on an upright screen");
+  check(is(picture_shape_of({1080, 1920}, {640, 360}), 1056, 594), "a 16:9 window on an upright screen is as wide as an exact 16:9 allows");
+  check(is(picture_shape_of({1024, 768}, {896, 504}), 1024, 576), "and on a 4:3 one");
+  // Native: the canvas is the picture itself.
+  using bx::native_canvas_fits;
+  check(!native_canvas_fits({3440, 1440}, {3440, 1440}, {2560, 1440}), "Native: a 16:9 game on a 21:9 canvas has side bars");
+  check(native_canvas_fits({2560, 1440}, {3440, 1440}, {1920, 1080}), "Native: and none on a 16:9 one");
+  check(!native_canvas_fits({2560, 1440}, {3440, 1440}, {3440, 1440}), "Native: the desktop does not belong on the game's canvas");
+  check(native_canvas_fits({1280, 960}, {3440, 1440}, {1280, 960}), "Native: a 4:3 window on a canvas of its own is left alone");
+  check(native_canvas_fits({3440, 1440}, {3440, 1440}, {1280, 960}), "Native: and on the desktop's, for it comes and goes");
+  check(native_canvas_fits({2560, 1440}, {2560, 1440}, {1280, 960}) && native_canvas_fits({1280, 960}, {2560, 1440}, {1920, 1080}),
+        "Native: nothing changes on a 16:9 desktop");
+  check(native_canvas_fits({0, 0}, {3440, 1440}, {2560, 1440}), "Native: no canvas yet, nothing to judge");
   check(is(picture_shape_of({3440, 1440}, {3440, 1440}), 3440, 1440), "a 21:9 game after it gives the desktop's back");
   check(is(picture_shape_of({3440, 1440}, {1280, 960}), 3440, 1440), "a 4:3 one has the desktop's");
   check(is(picture_shape_of({2560, 1440}, {1280, 960}), 2560, 1440), "a 4:3 mode set on a 16:9 desktop changes nothing");

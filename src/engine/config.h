@@ -609,10 +609,25 @@ inline PictureSize output_on_screen(int width, int height, int screen_width, int
 
 // The size whose shape a chosen height takes: the desktop's, except when what is captured is 16:9 on a desktop that is not -
 // a game's window, or the mode a fullscreen game has set. That picture has no bars at the chosen 16:9 pair, and side bars at
-// the desktop's shape. Nothing changes on a 16:9 desktop, whatever mode a game sets there.
+// the desktop's shape. Nothing changes on a 16:9 desktop, whatever mode a game sets there. The size is the largest 16:9 one the
+// desktop holds, not the window's own: a game that opens as a small window and then fills the screen keeps its sharpness.
 inline PictureSize picture_shape_of(PictureSize desk, PictureSize target) {
   const bool wide_game = desk.width > 0 && desk.height > 0 && same_picture_shape(target.width, target.height, 16, 9);
-  return wide_game && !same_picture_shape(desk.width, desk.height, 16, 9) ? target : desk;
+  if (!wide_game || same_picture_shape(desk.width, desk.height, 16, 9)) return desk;
+  // Exactly 16:9 in even numbers: half a row too many is a dark line under the picture.
+  const int unit = desk.width / 32 < desk.height / 18 ? desk.width / 32 : desk.height / 18;
+  const PictureSize fit{unit * 32, unit * 18};
+  return target.height > fit.height ? target : fit;
+}
+
+// Whether a canvas that is the picture's own size (Native) still suits it: it has the shape the picture should have, or the
+// capture's own, which has no bars either.
+inline bool native_canvas_fits(PictureSize canvas, PictureSize desk, PictureSize target) {
+  if (canvas.width <= 0 || canvas.height <= 0) return true;
+  if (same_picture_shape(desk.width, desk.height, 16, 9)) return true;
+  const PictureSize wanted = picture_shape_of(desk, target);
+  return same_picture_shape(canvas.width, canvas.height, wanted.width, wanted.height) ||
+         same_picture_shape(canvas.width, canvas.height, target.width, target.height);
 }
 
 // How long a picture has to keep its new shape before the output takes it. Taking it empties the buffer, so a game's shape is

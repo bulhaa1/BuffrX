@@ -114,6 +114,9 @@ const SLOT_POLL: Duration = Duration::from_millis(200);
 const READ_WAIT: Duration = Duration::from_secs(30);
 /// The same on a way past a strict router.
 const WAY_WAIT: Duration = Duration::from_secs(8);
+/// How long a transfer that had a direct way may stay on a relay. A PC that moved to another network is sometimes left there for
+/// a minute and more with a direct way open again; a new connection finds it in a second or two, and goes on where this one was.
+const RELAY_WAIT: Duration = Duration::from_secs(10);
 /// How long a sender gives the direct way to open before it starts over a relay.
 const DIRECT_WAIT: Duration = Duration::from_secs(6);
 /// How long the two PCs have to meet by themselves before the receiver asks for a way past a strict router.
@@ -1081,6 +1084,7 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
     let begun = Instant::now();
     let segments = connection.alpn() == ALPN;
     let mut segment_end = if segments { offset } else { size };
+    let mut last_direct = None;
     // iroh moves its own connection to another road when one fails. This one has a single road, so a dead one is left sooner.
     let patience = if _way.is_some() { WAY_WAIT } else { READ_WAIT };
     while received < size {
@@ -1112,7 +1116,14 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
         }
         if last_report.elapsed() > Duration::from_millis(200) {
             last_report = Instant::now();
-            emit(json!({"ev": "progress", "id": request.id, "bytes": received, "size": size, "via": via(&connection)}));
+            let path = via(&connection);
+            emit(json!({"ev": "progress", "id": request.id, "bytes": received, "size": size, "via": path}));
+            if path == "direct" {
+                last_direct = Some(last_report);
+            } else if last_direct.is_some_and(|at| at.elapsed() > RELAY_WAIT) {
+                log(format!("on a relay since the direct way was lost, asking for a new one; {}", trip(&connection, received - offset, begun)));
+                return Err("stalled".into());
+            }
         }
     }
     log(format!("received {}", trip(&connection, received - offset, begun)));

@@ -797,10 +797,12 @@ fn main() {
             #[cfg(unix)]
             {
                 // The page grows with the desktop's text size, so its window does too. A Wayland desktop does not say how much of
-                // the screen its bars and title bars take: some is left for them.
+                // the screen its bars and title bars take: some is left for them. On a small screen that is less than the page's
+                // own least size, and the page shrinks (`page_zoom`) rather than hang over the edge.
                 let text = take_text_scale();
-                let room = |wanted: f64, limit: f64, least: f64| (wanted * text).min(limit * 0.9).max(least);
-                let start = (room(EDITOR_SIZE.0, max.0, min.0), room(EDITOR_SIZE.1, max.1, min.1));
+                let room = |wanted: f64, limit: f64| (wanted * text).min(limit * 0.9);
+                let start = (room(EDITOR_SIZE.0, max.0), room(EDITOR_SIZE.1, max.1));
+                let _ = min;
                 let _ = EDITOR_TEXT.set(text);
                 zoom = editor_zoom(start);
                 // Some desktops give a new window a size of their own, but none goes under a window's smallest size: it opens with
@@ -853,6 +855,15 @@ fn main() {
             #[cfg(windows)]
             if launch.parent == 0 {
                 settle();
+                // In the middle of what the taskbar leaves free: Windows' own place for a new window is a step down and to the
+                // right, and on a 1080p screen the editor is as tall as the screen allows, so its lower edge could end up under it.
+                if let (Ok(Some(monitor)), Ok(size)) = (editor.current_monitor(), editor.outer_size()) {
+                    let work = monitor.work_area();
+                    let _ = editor.set_position(tauri::PhysicalPosition::new(
+                        work.position.x + (work.size.width as i32 - size.width as i32).max(0) / 2,
+                        work.position.y + (work.size.height as i32 - size.height as i32).max(0) / 2,
+                    ));
+                }
             }
             #[cfg(unix)]
             {

@@ -112,7 +112,7 @@ def start():
     client = wait(30, connect)
 
 
-def clip(what, want):
+def clip(what, want, corners=True):
     """Saves what is on now and says whether it is the whole picture at the size it should be."""
     ask = client.ask
     on = wait(30, lambda: (s := ask("status.get")["data"]).get("buffer_state") == "on" and s.get("buffered_ms", s.get("buffered_seconds", 9)) and s)
@@ -125,6 +125,8 @@ def clip(what, want):
     if not file:
         return check(False, what, "no clip: " + json.dumps(reply)[:200])
     w, h, codec, wrong = look(file)
+    if not corners:  # the desktop with a window on it: only the size is asked
+        wrong = []
     return check((w, h) == want and not wrong, what, f"{w}x{h} {codec}, wanted {want[0]}x{want[1]}" + "".join("; " + x for x in wrong))
 
 
@@ -148,15 +150,47 @@ try:
     ask("config.set", {"performance_when": "off"})
     for view in ("panel", "settings:capture", "quick"):
         ask("ui.capture", {"view": view, "file": str(out / f"{view.replace(':', '-')}.png")})
+    # The windows as they stand on this screen, for a person to look at.
+    ask("config.set", {"output_width": 0, "output_height": 0, "timeline_minutes": 30, "timeline_everywhere": True})
+    newest = max(clips.rglob("*.mp4"), key=lambda p: p.stat().st_mtime)
+    wait(60, lambda: len(ask("timeline.get")["data"].get("chunks") or []) >= 2)
+    while players:
+        stop(players.pop())
+    for window, command, more in (("panel", "ui.show", {"view": "main"}), ("editor", "editor.open", {"files": [str(newest)]}), ("timeline", "timeline.open", {})):
+        reply = ask(command, more)
+        time.sleep(12)
+        known = set(clips.rglob("*.png"))
+        ask("screenshot.take")
+        seen = wait(15, lambda: next((p for p in clips.rglob("*.png") if p not in known and p.stat().st_size), None))
+        if check(reply.get("ok") and seen, f"{name}: the {window} is on the screen", str(reply.get("error", ""))):
+            shutil.copy(seen, out / f"screen-{window}.png")
+        ask("ui.show", {"view": "hide"})
+        subprocess.run(["pkill", "-f", str(prefix / "bin/buffrx-ui")])
+        time.sleep(2)
+    ask("config.set", {"timeline_minutes": 0, "timeline_everywhere": False, "output_width": 1920, "output_height": 1080})
     if not wayland:
-        unit = min(screen[0] // 16, screen[1] // 9) * 8 // 9
-        game = (unit * 16, unit * 9)
+        unit = min(screen[0] // 32, screen[1] // 18) * 8 // 9
+        game = (unit * 32, unit * 18)
         show(game, ("-left", "20", "-top", "20"))
         window = wait(10, lambda: next((w for w in ask("sources.windows").get("data") or [] if w["exe"].startswith("ffplay")), None))
         if check(window, f"{name}: the game's window is listed"):
             ask("config.set", {"capture_mode": "window", "window_id": window["id"]})
             time.sleep(12)  # the output takes the window's shape once it has settled
             clip(f"a 16:9 window ({game[0]}x{game[1]}) on {name} at 1080p", (1920, 1080))
+            if not wide(screen):
+                # Native: the same window gives the largest 16:9 picture the screen holds, and the desktop's own comes back only
+                # when the buffer holds nothing of the window any more.
+                ask("config.set", {"capture_mode": "display", "output_width": 0, "output_height": 0})
+                clip(f"{name} at Native again", expected(screen, 0), False)
+                ask("config.set", {"capture_mode": "window", "window_id": window["id"]})
+                time.sleep(12)
+                unit = min(screen[0] // 32, screen[1] // 18)
+                fit = (unit * 32, unit * 18)
+                clip(f"a 16:9 window on {name} at Native", fit)
+                ask("config.set", {"capture_mode": "display"})
+                clip(f"{name} right after it", fit, False)
+                time.sleep(75)
+                clip(f"{name} once the window is out of the buffer", expected(screen, 0), False)
         ask("config.set", {"capture_mode": "display"})
         # The desktop moves to another screen while the buffer runs: the clip takes its shape once the buffer holds nothing else.
         # Only the desktop is pretended here: a 16:9 picture on it would rightly be taken for a game's.

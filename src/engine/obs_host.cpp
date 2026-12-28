@@ -1276,10 +1276,20 @@ CanvasPlan ObsHost::plan_canvas_for(const Config& asked) {
   target_height_ = target_height;
   // The output follows the screen, not the window or game on it: those come and go under a canvas that stays.
   // Except a 16:9 one on a desktop of another shape (picture_shape_of).
-  const PictureSize shape = picture_shape_of(desk_size(user), {target_width, target_height});
+  const PictureSize desk = desk_size(user);
+  const PictureSize shape = picture_shape_of(desk, {target_width, target_height});
   screen_width_ = shape.width;
   screen_height_ = shape.height;
   const Config config = layered(user);
+  const bool native = config.output_width <= 0 || config.output_height <= 0;
+  native_game_canvas_ = false;
+  // Only a window or a game: a display serves the size its mode has, and the canvas is that. A 16:9 desktop keeps what it had.
+  if (user.capture_mode != "display" && target_known && !same_picture_shape(desk.width, desk.height, 16, 9) &&
+      same_picture_shape(target_width, target_height, shape.width, shape.height)) {
+    target_width = std::max(target_width, shape.width);
+    target_height = std::max(target_height, shape.height);
+    native_game_canvas_ = native && !same_picture_shape(shape.width, shape.height, desk.width, desk.height);
+  }
   // Performance mode draws the capture straight into a canvas the size of the output. With the canvas at the capture's own size
   // it is drawn there and then scaled to the output, a second pass over every pixel; measured, the single pass is the better
   // 1% low (+0.9 points, docs/measurement.md) at no cost to the picture, since the mode scales bilinear either way. Only when
@@ -2505,7 +2515,8 @@ void ObsHost::check_display_present() {
   desktop_target_size(sized_for_target(served), target_width, target_height);
   const Config running = effective_config();
   const bool native_size_stale = display_native_size_needs_replan(
-      target_width, target_height, canvas_width_, canvas_height_, running.output_width > 0 && running.output_height > 0,
+      target_width, target_height, canvas_width_, canvas_height_,
+      native_game_canvas_ || (running.output_width > 0 && running.output_height > 0),
       config_.capture_mode == "game" && follow_display_);
   if (native_size_stale) {
     queue_replan("the display " + wanted + " delivers " + std::to_string(target_width) + "x" + std::to_string(target_height) +
@@ -7170,6 +7181,13 @@ bool ObsHost::picture_now(PictureSize& picture, bool& game) const {
 }
 
 bool ObsHost::output_fits(PictureSize picture) const {
+  if (config_.output_width <= 0 || config_.output_height <= 0) {
+    // A display's own size is check_display_present's to follow, except after a game that left its canvas behind.
+    if (config_.capture_mode == "display" && !native_game_canvas_) return true;
+    PictureSize target;
+    return !desktop_target_size(sized_for_target(config_), target.width, target.height) ||
+           native_canvas_fits({canvas_width_, canvas_height_}, desk_size(config_), target);
+  }
   const Config wanted = layered_on(config_, picture.width, picture.height);
   const Config running = layered(config_);
   return same_picture_shape(wanted.output_width, wanted.output_height, running.output_width, running.output_height);
@@ -7181,9 +7199,7 @@ void ObsHost::check_picture_shape() {
   picture_check_at_ = now;
   PictureSize picture;
   bool game = false;
-  // At Native the canvas is the capture's own size, which check_display_present follows.
-  if (config_.output_width <= 0 || config_.output_height <= 0 || !capture_wanted() || deep_idle_ || recovery_paused() ||
-      rebuild_gate_.busy() || !picture_now(picture, game) || output_fits(picture)) {
+  if (!capture_wanted() || deep_idle_ || recovery_paused() || rebuild_gate_.busy() || !picture_now(picture, game) || output_fits(picture)) {
     picture_seen_ = {};
     return;
   }
@@ -7454,7 +7470,7 @@ bool ObsHost::rebuild_for_display(std::string& error) {
     if (!target_size(width, height)) return false;  // the display's size is not known: nothing to plan
     const Config running = effective_config();
     return display_native_size_needs_replan(width, height, canvas_width_, canvas_height_,
-                                            running.output_width > 0 && running.output_height > 0,
+                                            native_game_canvas_ || (running.output_width > 0 && running.output_height > 0),
                                             config_.capture_mode == "game" && follow_display_);
   };
   // The stitched picture has no one device to reach or restart: only its size can need a new plan.
@@ -9968,8 +9984,9 @@ bool ObsHost::apply(const Config& config, bool restart_outputs, std::string& err
   const bool output_configured = next.output_width > 0 && next.output_height > 0;
   // The shape the output takes on the display that is asked for: a chosen height is as wide as that screen.
   const Config on_display = display_target_width > 0 ? layered_on(config, display_target_width, display_target_height) : next;
-  const bool canvas_is_output = output_configured && same_picture_shape(canvas_width_, canvas_height_, on_display.output_width,
-                                                                       on_display.output_height);
+  const bool canvas_is_output =
+      native_game_canvas_ || (output_configured && same_picture_shape(canvas_width_, canvas_height_, on_display.output_width,
+                                                                      on_display.output_height));
   // The person's own change to a display, never the follow layer's alt-tab swap: that one is a source swap under the
   // running ring (set_capture_follow) and does not come through here with different modes.
   const bool explicit_display_switch = config.capture_mode == "display" && config_.capture_mode != "display";
@@ -10539,7 +10556,10 @@ namespace {
 // keeps saying zero until the writer closes it, which is why the listing must ask the file itself.
 int64_t file_size_now(const std::string& file) {
   const fs::SharedReader reader(file);
-  return reader.ok() ? reader.size() : 0;
+  if (reader.ok()) return reader.size();
+  // Another program (a virus scanner) may refuse reading for a moment. That is not an empty recording, which would be deleted.
+  fs::Info info;
+  return fs::info(file, info) ? info.size : 0;
 }
 }  // namespace
 
