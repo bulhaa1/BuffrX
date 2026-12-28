@@ -352,13 +352,20 @@ fn page_zoom(text: f64, window: (f64, f64), roomy: (f64, f64), least: (f64, f64)
     if fit(least) < 1.0 { fit(least).max(0.5) } else { text.min(fit(roomy)).max(1.0) }
 }
 
-/// The desktop's text size, read once when the editor opens.
-#[cfg(unix)]
-static EDITOR_TEXT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+/// The desktop's text size, read once when the editor opens (on the window thread). Windows puts it in the monitor's scale.
+fn editor_text() -> f64 {
+    #[cfg(unix)]
+    {
+        static TEXT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *TEXT.get_or_init(take_text_scale)
+    }
+    #[cfg(not(unix))]
+    1.0
+}
 
 #[cfg(unix)]
 fn editor_zoom(window: (f64, f64)) -> f64 {
-    page_zoom(*EDITOR_TEXT.get().unwrap_or(&1.0), window, (1400.0, 880.0), EDITOR_MIN)
+    page_zoom(editor_text(), window, (1400.0, 880.0), EDITOR_MIN)
 }
 
 /// Where the page finds the person's files when the system's page player cannot play them from a scheme.
@@ -431,13 +438,13 @@ const EDITOR_MAX: (f64, f64) = (1944.0, 1360.8);
 ///
 /// At 200% the default and minimum can exceed a 1920x1040 work area. All three sizes are clamped to
 /// the work area in physical pixels and turned back into logical ones, so the editor still fits a
-/// 1024x600 screen.
-fn editor_sizes(work: (u32, u32), scale: f64) -> ((f64, f64), (f64, f64), (f64, f64)) {
+/// 1024x600 screen. The maximum grows with the desktop's text size, as the page does.
+fn editor_sizes(work: (u32, u32), scale: f64, text: f64) -> ((f64, f64), (f64, f64), (f64, f64)) {
     let scale = if scale.is_finite() && scale > 0.1 { scale } else { 1.0 };
     let fit = |(width, height): (f64, f64)| {
         ((width * scale).min(work.0 as f64) / scale, (height * scale).min(work.1 as f64) / scale)
     };
-    (fit(EDITOR_SIZE), fit(EDITOR_MIN), fit(EDITOR_MAX))
+    (fit(EDITOR_SIZE), fit(EDITOR_MIN), fit((EDITOR_MAX.0 * text.max(1.0), EDITOR_MAX.1 * text.max(1.0))))
 }
 
 /// A tiling desktop gives a window less than its smallest size and shows only a part of it. On Linux the page shrinks with its
@@ -476,7 +483,7 @@ fn clamp_editor(
     let Some(monitor) = monitor else { return };
     let scale = monitor.scale_factor();
     let work = monitor.work_area().size;
-    let (_, min, max) = editor_sizes((work.width, work.height), scale);
+    let (_, min, max) = editor_sizes((work.width, work.height), scale, editor_text());
     let min = window_min(min);
     let key = (scale.to_bits(), min.0.round() as u32, min.1.round() as u32, max.0.round() as u32, max.1.round() as u32);
     let known = EDITOR_MIN_SET.get_or_init(Default::default);
@@ -771,7 +778,7 @@ fn main() {
                 .flatten()
                 // Wayland names no primary monitor: a size that fits the smallest fits wherever the window lands.
                 .or_else(|| app.available_monitors().ok()?.into_iter().min_by_key(|monitor| monitor.size().width as u64 * monitor.size().height as u64))
-                .map(|monitor| editor_sizes((monitor.work_area().size.width, monitor.work_area().size.height), monitor.scale_factor()))
+                .map(|monitor| editor_sizes((monitor.work_area().size.width, monitor.work_area().size.height), monitor.scale_factor(), editor_text()))
                 .unwrap_or((EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
             #[cfg(windows)]
             let zoom = 1.0;
@@ -799,11 +806,10 @@ fn main() {
                 // The page grows with the desktop's text size, so its window does too. A Wayland desktop does not say how much of
                 // the screen its bars and title bars take: some is left for them. On a small screen that is less than the page's
                 // own least size, and the page shrinks (`page_zoom`) rather than hang over the edge.
-                let text = take_text_scale();
+                let text = editor_text();
                 let room = |wanted: f64, limit: f64| (wanted * text).min(limit * 0.9);
                 let start = (room(EDITOR_SIZE.0, max.0), room(EDITOR_SIZE.1, max.1));
                 let _ = min;
-                let _ = EDITOR_TEXT.set(text);
                 zoom = editor_zoom(start);
                 // Some desktops give a new window a size of their own, but none goes under a window's smallest size: it opens with
                 // the size it wants as its smallest, and gets the real one once it is on screen (`settle` below). The same size as
@@ -1188,7 +1194,7 @@ fn preview_fullscreen(window: tauri::WebviewWindow, on: bool) -> bool {
     } else {
         let _ = window.set_fullscreen(false);
         if let Ok(Some(monitor)) = window.current_monitor() {
-            let (_, min, max) = editor_sizes((monitor.work_area().size.width, monitor.work_area().size.height), monitor.scale_factor());
+            let (_, min, max) = editor_sizes((monitor.work_area().size.width, monitor.work_area().size.height), monitor.scale_factor(), editor_text());
             let min = window_min(min);
             let _ = window.set_min_size(Some(tauri::LogicalSize::new(min.0, min.1)));
             let _ = window.set_max_size(Some(tauri::LogicalSize::new(max.0, max.1)));
@@ -1613,14 +1619,18 @@ mod tests {
     #[test]
     fn the_editor_opens_inside_the_monitor_it_is_on() {
         // A big desktop at 100%: its own size, and its own minimum and maximum.
-        assert_eq!(editor_sizes((2560, 1400), 1.0), (EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
+        assert_eq!(editor_sizes((2560, 1400), 1.0, 1.0), (EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
         // 1080p at 100%: the work area is 1920x1040, shorter than the editor's own height, so every height is clamped.
-        assert_eq!(editor_sizes((1920, 1040), 1.0), ((1555.2, 1040.0), (1270.08, 816.48), (1920.0, 1040.0)));
+        assert_eq!(editor_sizes((1920, 1040), 1.0, 1.0), ((1555.2, 1040.0), (1270.08, 816.48), (1920.0, 1040.0)));
         // 1080p at 200%: the work area is 960x520 logical; the minimum is clamped too, or
         // the window could not shrink back inside the screen.
-        assert_eq!(editor_sizes((1920, 1040), 2.0), ((960.0, 520.0), (960.0, 520.0), (960.0, 520.0)));
+        assert_eq!(editor_sizes((1920, 1040), 2.0, 1.0), ((960.0, 520.0), (960.0, 520.0), (960.0, 520.0)));
         // 4K at 100% is 3840x2080: the editor's own size.
-        assert_eq!(editor_sizes((3840, 2080), 1.0), (EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
+        assert_eq!(editor_sizes((3840, 2080), 1.0, 1.0), (EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
+        // A 4K screen with text at 200%: twice the size, inside the screen. Smaller text never makes the maximum smaller.
+        assert_eq!(editor_sizes((3840, 2160), 1.0, 2.0).2, (3840.0, 2160.0));
+        assert_eq!(editor_sizes((5120, 2880), 1.0, 2.0).2, (EDITOR_MAX.0 * 2.0, EDITOR_MAX.1 * 2.0));
+        assert_eq!(editor_sizes((3840, 2160), 1.0, 0.8).2, EDITOR_MAX);
         // The page's scale: the desktop's text size where there is room for it, and never a control cut off where there is not.
         let zoom = |text, window| page_zoom(text, window, (1400.0, 880.0), EDITOR_MIN);
         assert_eq!(zoom(1.0, (1728.0, 1080.0)), 1.0);
@@ -1628,13 +1638,13 @@ mod tests {
         assert_eq!(zoom(1.64, (1300.0, 820.0)), 1.0);
         assert!((zoom(1.64, (941.0, 1133.0)) - 941.0 / 1270.08).abs() < 1e-9);
         // A small screen: the editor fits it exactly instead of hanging past its edges.
-        assert_eq!(editor_sizes((1024, 560), 1.0), ((1024.0, 560.0), (1024.0, 560.0), (1024.0, 560.0)));
+        assert_eq!(editor_sizes((1024, 560), 1.0, 1.0), ((1024.0, 560.0), (1024.0, 560.0), (1024.0, 560.0)));
     }
 
     #[test]
     fn a_scale_factor_of_zero_does_not_divide_by_it() {
-        assert_eq!(editor_sizes((1920, 1040), 0.0), editor_sizes((1920, 1040), 1.0));
-        assert_eq!(editor_sizes((1920, 1040), f64::NAN), editor_sizes((1920, 1040), 1.0));
+        assert_eq!(editor_sizes((1920, 1040), 0.0, 1.0), editor_sizes((1920, 1040), 1.0, 1.0));
+        assert_eq!(editor_sizes((1920, 1040), f64::NAN, 1.0), editor_sizes((1920, 1040), 1.0, 1.0));
     }
 
     #[test]
