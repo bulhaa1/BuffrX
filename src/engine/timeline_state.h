@@ -110,10 +110,10 @@ inline bool timeline_test_pause_due(uint32_t now_ms, int64_t pause_ms) {
 }
 
 // A session spans a game, a look at the desktop and the next game: a change of game is a marker in it, not
-// a new session. Case-insensitive, and either side empty (the session has no game yet, or the desktop has
-// none) is not a change - the label is only worth writing when two real games differ.
+// a new session. So is its first game: that marker names the session and the folder its clips go to. Case-insensitive;
+// the desktop, which has no game, is not a change.
 inline bool timeline_game_changed(const std::string& tracked_exe, const std::string& game_exe) {
-  if (tracked_exe.empty() || game_exe.empty()) return false;
+  if (game_exe.empty()) return false;
   if (tracked_exe.size() != game_exe.size()) return true;
   for (size_t i = 0; i < tracked_exe.size(); ++i) {
     const unsigned char a = static_cast<unsigned char>(tracked_exe[i]);

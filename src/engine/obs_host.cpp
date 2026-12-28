@@ -6581,13 +6581,13 @@ void ObsHost::poll_timeline(uint32_t now, const TimelineFacts& facts) {
   if (session_open && timeline_game_changed(timeline_game_exe_, facts.game_exe)) {
     std::string session_id, marker_error;
     SessionMarker marker;
-    const std::string label = media_folder_name(facts.game_exe);
+    const std::string label = program_folder_name(facts.game_exe);
     if (add_marker("game", label, session_id, marker, marker_error)) {
-      BX_LOG_INFO("timeline marker: game changed to %s", facts.game_exe.c_str());
+      BX_LOG_INFO("timeline marker: the game is %s", facts.game_exe.c_str());
     } else if (marker_error != "no session open") {
       BX_LOG_WARN("the timeline game marker was not written: %s", marker_error.c_str());
     }
-    timeline_game_exe_ = facts.game_exe;
+    if (marker_error != "no session open") timeline_game_exe_ = facts.game_exe;
   }
   // A start or a resume that is refused is asked for again next tick, so it is said once, not four times a
   // second: "waiting for the capture source to produce frames" is the usual one while a game hooks.
@@ -6614,7 +6614,7 @@ void ObsHost::poll_timeline(uint32_t now, const TimelineFacts& facts) {
         return;
       }
       timeline_last_error_.clear();
-      timeline_game_exe_ = facts.game_exe;
+      timeline_game_exe_.clear();  // the next tick marks the game it starts with
       timeline_paused_ = false;
       timeline_pause_state_ = TimelineState::Off;
       timeline_last_write_ms_ = now;

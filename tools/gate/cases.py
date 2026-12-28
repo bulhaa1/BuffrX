@@ -715,6 +715,23 @@ def timeline(bench):
 
 
 @case
+def timeline_game(bench):
+    """One game in the Timeline: the session carries its name, and a clip saved from it goes to its folder."""
+    e = Engine(bench, "timeline_game", None, {}, {"BUFFRX_TEST_TIMELINE_GAME": "gategame.exe"})
+    e.buffer(14)
+    session = next(iter(e.do("timeline.get", {})["data"]["sessions"]), {})
+    if session.get("title", "").lower() != "gategame":
+        e.problems.append(f"the session is called {session.get('title')!r}")
+    e.do("timeline.save", {"session": session.get("id", ""), "start_ms": 1000, "end_ms": 6000})
+    e.watch(2)
+    saved = [f.parent.name.lower() for f in e.files() if "Timeline" not in f.parts]
+    if saved != ["gategame"]:
+        e.problems.append(f"the clip went to {saved}")
+    e.quit()
+    return e.result()
+
+
+@case
 def timeline_live(bench):
     """The Timeline on a running buffer: Live, a step back, playing on into published footage, marking from Live."""
     e, port = timeline_engine(bench, "timeline_live", 9500)

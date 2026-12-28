@@ -45,6 +45,7 @@
   "timeline_dies": {"encoders": ["h264_texture_amf", "h264_fallback_amf"], "notices": ["Buffer restarted", "Clip saved", "Encoder changed"], "errors": ["libobs: Error encoding with encoder 'BuffrX video'", "libobs: obs_encoder_set_group: encoder 'BuffrX video' is already active"], "refused": [], "exits": [0], "clips": 1, "seconds": 23.4, "worst": 1, "unnumbered": 0, "took": 42},
   "timeline_silent": {"encoders": ["h264_texture_amf", "h264_fallback_amf"], "notices": ["Buffer restarted", "Clip saved", "Encoder changed"], "errors": [], "refused": [], "exits": [0], "clips": 1, "seconds": 14.3, "worst": 1, "unnumbered": 0, "took": 41},
   "timeline": {"encoders": [], "notices": [], "errors": [], "refused": [], "exits": [0], "clips": 0, "seconds": 0, "took": 192},
+  "timeline_game": {"encoders": ["obs_nvenc_h264_tex"], "notices": [], "errors": [], "refused": [], "exits": [0], "clips": 1, "seconds": 5.9, "worst": 5, "unnumbered": 0, "took": 30},
   "timeline_live": {"encoders": [], "notices": [], "errors": [], "refused": [], "exits": [0], "clips": 0, "seconds": 0, "took": 173},
   "too_wide": {"encoders": ["h264_texture_amf"], "notices": ["Clip saved", "Recording at 4096 x 1152"], "errors": [], "refused": [], "exits": [0], "clips": 1, "seconds": 10.5, "worst": 1, "unnumbered": 0, "took": 39},
   "wake": {"encoders": ["obs_nvenc_h264_tex"], "notices": ["Capture did not come back", "Clip saved", "Recording saved", "Recording started"], "errors": [], "refused": [], "exits": [0], "clips": 2, "seconds": 55.5, "worst": 5, "unnumbered": 0, "took": 46}

@@ -1607,9 +1607,10 @@ void Protocol::poll_timeline(uint32_t now_ms) {
       const char* value = std::getenv("BUFFRX_TEST_TIMELINE_GAME");
       if (value && std::string(value) == "1") return 1;
       if (value && std::string(value) == "0") return 0;
-      return -1;
+      return value && *value ? 2 : -1;  // the name of the game's program
     }();
-    if (facts.buffer_on && test_timeline_game >= 0) facts.game_running = test_timeline_game == 1;
+    if (facts.buffer_on && test_timeline_game >= 0) facts.game_running = test_timeline_game != 0;
+    if (facts.game_running && test_timeline_game == 2) facts.game_exe = std::getenv("BUFFRX_TEST_TIMELINE_GAME");
     // A bounded simulated game lets a probe exercise the game-exit save without closing a real game.
     static const uint32_t test_game_ms = [] {
       const char* value = std::getenv("BUFFRX_TEST_TIMELINE_GAME_MS");

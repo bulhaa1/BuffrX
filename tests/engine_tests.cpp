@@ -7643,7 +7643,7 @@ void test_timeline_state() {
   // A change of game is a marker inside one session, never a second session.
   check(bx::timeline_game_changed("cs2.exe", "dota2.exe"), "another game is a change");
   check(!bx::timeline_game_changed("CS2.EXE", "cs2.exe"), "the same game in another case is not");
-  check(!bx::timeline_game_changed("", "cs2.exe"), "the first game of a session is not a change");
+  check(bx::timeline_game_changed("", "cs2.exe"), "the first game of a session gets its marker: it names the session and its folder");
   check(!bx::timeline_game_changed("cs2.exe", ""), "footage with no game (the desktop) is not a change");
 }
 // A manual buffer stop ends the Timeline session at once; the internal pauses (a sleep, the lock, a
