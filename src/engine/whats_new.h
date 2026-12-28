@@ -55,6 +55,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 - **New:** Linux packages: AppImage, deb, rpm and Arch.
 - Fixed: a frozen editor or Timeline window can no longer hold up the rest of BuffrX.
 - Fixed: lists in Settings no longer cut off their text at a larger interface size.
+- Fixed: buttons and lists keep their borders on a small screen.
 )";
 
 }  // namespace bx

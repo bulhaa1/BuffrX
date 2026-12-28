@@ -3206,9 +3206,8 @@ void storage_section(ViewEnv& env) {
       used += bytes;
       begin_row(row.first);
       ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (px(26) - fonts().body->LegacySize) / 2);  // centred on the label beside it
-      text(fonts().body, pal().muted, std::to_string(usage[std::string(row.second) + "_count"].as_int()) +
-                                       (std::string(row.second) == "sessions" ? " sessions \xC2\xB7 " : " files \xC2\xB7 ") +
-                                       format_bytes(bytes));
+      text(fonts().body, pal().muted, format_count(usage[std::string(row.second) + "_count"].as_int(), std::string(row.second) == "sessions" ? "session" : "file") +
+                                       " \xC2\xB7 " + format_bytes(bytes));
       end_row();
     }
     begin_row("Free space", "On the drive holding your clips.");

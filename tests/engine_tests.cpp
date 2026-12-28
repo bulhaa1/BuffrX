@@ -15618,6 +15618,9 @@ void test_ui_format() {
         "encoder names");
   check(encoder_name("jim_av1_nvenc").find("AV1") != std::string::npos && encoder_name("") == "Encoder starting",
         "encoder codec and empty");
+  check(encoder_fallback_note("nvenc", "ffmpeg_vaapi_tex") == "NVIDIA NVENC could not start here. Using VA-API \xC2\xB7 H.264.",
+        "a replaced encoder is named in words, not by its libobs id");
+  check(format_count(1, "file") == "1 file" && format_count(0, "session") == "0 sessions", "one file, not one files");
 
   Json status = Json::object();
   check(status_line(status, false).tone == Tone::busy, "not connected is busy");

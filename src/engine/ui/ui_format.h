@@ -39,6 +39,9 @@ unsigned upper_codepoint(unsigned c);
 std::string card_title(const std::string& name);
 std::string file_stem(const std::string& path);
 std::string quality_label(const std::string& level);  // high → High; a version 3 tier reads as its level
+// "NVIDIA NVENC could not start here. Using VA-API · H.264.": the chosen encoder (a settings word), then the one in use.
+std::string encoder_fallback_note(const std::string& chosen, const std::string& encoder_id);
+std::string format_count(int64_t count, const std::string& one);  // "1 file", "2 files"
 std::string encoder_name(const std::string& encoder_id);  // "NVIDIA NVENC · H.264"
 
 // How the encoder page words a rate. Below 1000 kbps is said in kbps, because "0.8 Mbps" reads like a

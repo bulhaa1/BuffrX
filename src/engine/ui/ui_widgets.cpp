@@ -982,7 +982,28 @@ bool slider_commit(const char* id, int& value, int minimum, int maximum, const c
   const float grow = anim_to(ImGui::GetID("grow"), storage->GetBool(hover_id) || storage->GetBool(dragging_id) ? 1.0f : 0.0f, kRateHover);
   ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, px(8) + px(2) * grow);
   ImGui::SetNextItemWidth(px(width));
+  ImGui::PushStyleColor(ImGuiCol_Text, 0);  // the number is drawn below, so that it stays readable where the thumb covers it
   ImGui::SliderInt("##slider", &live, minimum, maximum, format, ImGuiSliderFlags_AlwaysClamp);
+  ImGui::PopStyleColor();
+  {
+    char shown[32];
+    std::snprintf(shown, sizeof shown, format, live);
+    const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+    // The thumb, as ImGui places it.
+    const float track = max.x - min.x - 4.0f;
+    const float grab = std::min(track, std::max(track / static_cast<float>(maximum - minimum + 1), ImGui::GetStyle().GrabMinSize));
+    const float left = min.x + 2.0f + (track - grab) * static_cast<float>(live - minimum) / static_cast<float>(std::max(1, maximum - minimum));
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+    const auto part = [&](float from, float to, ImU32 color) {
+      draw->PushClipRect(ImVec2(from, min.y), ImVec2(to, max.y), true);
+      centred_text(draw, ImGui::GetFont(), color, min, max, shown);
+      draw->PopClipRect();
+    };
+    part(min.x, left, ink);
+    part(left, left + grab, ImGui::GetColorU32(pal().on_accent));
+    part(left + grab, max.x, ink);
+  }
   const bool active = ImGui::IsItemActive();
   const bool released = ImGui::IsItemDeactivatedAfterEdit();
   storage->SetBool(hover_id, ImGui::IsItemHovered());

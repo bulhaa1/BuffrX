@@ -1,6 +1,7 @@
 #include "ui_theme.h"
 
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -264,6 +265,10 @@ void apply_style(const Palette& p, float scale) {
   c[ImGuiCol_TableBorderLight] = to_vec(p.line);
   c[ImGuiCol_TableBorderStrong] = to_vec(p.line);
   style.ScaleAllSizes(scale);
+  // It rounds down, so below 100% (a small screen, UI scale 75%) every line would be gone.
+  style.ChildBorderSize = std::max(1.0f, style.ChildBorderSize);
+  style.FrameBorderSize = std::max(1.0f, style.FrameBorderSize);
+  style.PopupBorderSize = std::max(1.0f, style.PopupBorderSize);
   ImGui::GetStyle() = style;
 }
 

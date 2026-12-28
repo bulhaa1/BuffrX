@@ -303,6 +303,13 @@ std::string encoder_name(const std::string& id) {
   return vendor + " \xC2\xB7 " + codec;
 }
 
+std::string encoder_fallback_note(const std::string& chosen, const std::string& id) {
+  const std::string name = encoder_name(chosen);
+  return name.substr(0, name.find(" \xC2\xB7 ")) + " could not start here. Using " + encoder_name(id) + ".";
+}
+
+std::string format_count(int64_t count, const std::string& one) { return std::to_string(count) + " " + one + (count == 1 ? "" : "s"); }
+
 StatusLine status_line(const Json& status, bool connected) {
   StatusLine line;
   if (!connected || !status.is_object() || !status.has("buffer_state")) {

@@ -442,9 +442,19 @@ def device_lost(bench):
             e.pipe.ask("status.get")
             time.sleep(0.3)
         except OSError:
-            e.connect(20)
             replaced = True
-    if not replaced:
+    # The old engine still answers a new connection for a moment while it closes: only another process counts.
+    taken_over = False
+    limit = time.monotonic() + 20
+    while replaced and not taken_over and time.monotonic() < limit:
+        try:
+            e.connect(20)
+            taken_over = e.pipe.owner() != e.process.pid and e.pipe.ask("status.get")["ok"]
+        except OSError:
+            pass
+        if not taken_over:
+            time.sleep(0.2)
+    if not taken_over:
         e.problems.append("no new engine took over")
         return e.result()
     e.watch(8)

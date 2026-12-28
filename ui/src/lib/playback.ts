@@ -53,9 +53,32 @@ export function playbackStep(state: {
 }
 
 /** Whether a player must move to its target. A committed edit, a seek or a paused playhead places it exactly; a playing
- *  player is moved only once it has drifted past the tolerance, so ordinary playback is never chased. */
-export function needsSeek(current: number, target: number, exact: boolean): boolean {
-  return Math.abs(current - target) > (exact ? PLACE_SECONDS : DRIFT_SECONDS)
+ *  player is moved only once it has drifted past the tolerance, so ordinary playback is never chased. `followed` is the second
+ *  the playhead last took from the player itself: a target that only repeats it is no drift. WebKitGTK reports a time ahead of
+ *  the picture as it starts, and seeking to that left the player waiting for good. */
+export function needsSeek(current: number, target: number, exact: boolean, followed: number | null = null): boolean {
+  if (exact) return Math.abs(current - target) > PLACE_SECONDS
+  if (followed !== null && Math.abs(followed - target) <= DRIFT_SECONDS) return false
+  return Math.abs(current - target) > DRIFT_SECONDS
+}
+
+/** How long the picture of a playing clip may stand still before it is started again. */
+export const STILL_MS = 1000
+
+/** Watches a playing player: true once it has shown the same second for STILL_MS, and then again after as long. */
+export function stillWatch(): (time: number, now: number) => boolean {
+  let seen = -1
+  let since = 0
+  return (time, now) => {
+    if (time !== seen) {
+      seen = time
+      since = now
+      return false
+    }
+    if (now - since < STILL_MS) return false
+    since = now
+    return true
+  }
 }
 
 /** The last second a part shows: its exclusive end one microsecond inside it, never before the part's own start. A seek shows

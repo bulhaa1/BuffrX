@@ -15,11 +15,11 @@ import { trimTimelineAt } from '../lib/editor_timeline'
 import { canShareSaved, shareThenLeave } from '../lib/editor-share'
 import { duration, fileName, stem } from '../lib/format'
 import { copyFolder, exportFileName, inFolder } from '../lib/filename'
-import { pathKey, trashName } from '../lib/platform'
+import { isLinux, pathKey, trashName } from '../lib/platform'
 import { setFullscreen as setWindowFullscreen } from '../lib/window'
 import { mediaWork } from '../lib/media'
 import type { MediaProbe } from '../lib/media_queue'
-import { displaySource, holdInSpan, inSpan, lastShownSource, needsSeek, partSpan, playbackStep, playerSlot, preloadTime, previewClock, restartAt, slotClipIndex, spanAt, spanSource } from '../lib/playback'
+import { displaySource, holdInSpan, inSpan, lastShownSource, needsSeek, partSpan, playbackStep, playerSlot, preloadTime, previewClock, restartAt, slotClipIndex, spanAt, spanSource, stillWatch } from '../lib/playback'
 import { hdrExportPlan, jobDynamicRange, type HdrExportChoice } from '../lib/hdr-export'
 import { estimateBytes, exportShape, exportSize } from '../lib/export_size'
 import { loadExportDefaults, saveExportDefaults } from '../lib/preferences'
@@ -398,6 +398,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   const playParts = (entry: SequenceClip, slot: 0 | 1): Part[] => (span && slot === activeSlot ? [[span.from, span.to]] : entry.parts)
 
   const showPlayhead = useRef<(now: boolean) => void>(() => undefined)
+  const followed = useRef<number | null>(null)  // the second of the player on screen that the playhead last showed
   const togglePlay = useCallback(() => {
     if (wantPlay.current) {
       showPlayhead.current(true)  // the frame on screen: the pause must not step back to the last one the page drew
@@ -558,7 +559,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       element.playbackRate = entry.speed
       if (element.readyState < 1) return
       const target = slot === activeSlot ? displaySource(playParts(entry, slot as 0 | 1), Math.min(entry.duration, sourceTime)) : preloadTime(entry)
-      if (needsSeek(element.currentTime, target, exact)) element.currentTime = target
+      if (needsSeek(element.currentTime, target, exact, slot === activeSlot ? followed.current : null)) element.currentTime = target
       if (slot === activeSlot) {
         if (wantPlay.current && element.paused) void element.play().catch(() => undefined)
       } else if (!element.paused) element.pause()
@@ -582,8 +583,10 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       const step = Math.floor(element.currentTime * rate)
       if (!now && step === drawn) return
       drawn = step
+      followed.current = element.currentTime
       setPlayhead(span ? spanAt(span, element.currentTime) : clipStart(clips, index) + outputOffsetOfSource(clip, element.currentTime))
     }
+    const still = stillWatch()
     const tick = () => {
       const element = players[activeSlot].current
       if (element) {
@@ -602,6 +605,11 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
           const jump = playbackJump(parts, element.currentTime)
           if (jump !== null) element.currentTime = jump
           showPlayhead.current(jump !== null)
+          // WebKitGTK can stop to buffer and never go on, with the player still saying that it plays.
+          if (isLinux() && still(element.currentTime, performance.now())) {
+            element.pause()
+            void element.play().catch(() => undefined)
+          }
         } else if (step === 'handover') place(clipStart(clips, index + 1))
         else if (step === 'finish') {
           wantPlay.current = false
@@ -616,6 +624,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
     return () => {
       cancelAnimationFrame(frame)
       showPlayhead.current = () => undefined
+      followed.current = null
     }
   }, [playing, clip, index, clips, total, activeSlot, place, span, fullscreen])
 

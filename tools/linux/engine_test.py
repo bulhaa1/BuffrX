@@ -279,6 +279,33 @@ def main():
             for pid in editors():
                 os.kill(pid, signal.SIGTERM)
             wait(10, lambda: not editors())
+        if with_editor and own_desktop == "x11":
+            # The picture goes on after the first press of play. (The stop that WebKitGTK has there on a desktop with a graphics card does
+            # not happen on this one, so this check alone does not catch it.)
+            large = clips / "Game/large.mp4"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=30", "-f", "lavfi", "-i", "sine=d=30", "-c:v", "libx264",
+                            "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(large)])
+            ask("editor.open", {"files": [str(large)]})
+            wait(10, editors)
+            time.sleep(15)
+            subprocess.run(["xdotool", "key", "space"])
+            time.sleep(4)
+            seen = []
+            for number in range(2):
+                known = set(clips.rglob("*"))
+                ask("screenshot.take")
+                shot = wait(15, lambda: new_file(clips, known, ".png"))
+                if shot:
+                    picture = pages / f"editor-playing-{number}.png"
+                    shutil.copy(shot, picture)
+                    middle = [ffmpeg, "-v", "error", "-i", str(picture), "-vf", "crop=iw*0.24:ih*0.28:iw*0.32:ih*0.11", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+                    seen.append(subprocess.run(middle, capture_output=True).stdout)
+                time.sleep(1.5)
+            check(len(seen) == 2 and seen[0] != seen[1], "a clip plays in the editor")
+            for pid in editors():
+                os.kill(pid, signal.SIGTERM)
+            wait(10, lambda: not editors())
+            large.unlink()
 
         if desktop:
             icon = wait(10, lambda: on_desktop("tray")) or {}

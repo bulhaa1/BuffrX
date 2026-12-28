@@ -21,6 +21,7 @@
 #include "audio_router.h"
 #include "process_audio_source.h"
 #include "play_sound.h"
+#include "ui/ui_format.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -5285,11 +5286,11 @@ bool ObsHost::configure_encoders(const Config& requested, std::string& error) {
         }
         BX_LOG_WARN("no %s encoder could be started here (%s); recording H.264", effective.codec.c_str(), failures.c_str());
       } else if (attempt.config.encoder != effective.encoder) {
-        last_error_ = "the " + effective.encoder + " encoder is not available here; using " + attempt.id;
+        last_error_ = bx::ui::encoder_fallback_note(effective.encoder, attempt.id);
         BX_LOG_WARN("%s", last_error_.c_str());
       } else if (!failures.empty() && start_notice_due(effective, attempt.id)) {
         pending_notice_title_ = "Encoder changed";
-        pending_notice_detail_ = "The first encoder would not start, so BuffrX is using " + attempt.id + ".";
+        pending_notice_detail_ = "The first encoder would not start, so BuffrX is using " + bx::ui::encoder_name(attempt.id) + ".";
       }
       // Against what the person asked for: `requested` can have the plan in it already.
       const Config asked = layered(config_);
@@ -5311,11 +5312,11 @@ bool ObsHost::configure_encoders(const Config& requested, std::string& error) {
         }
       }
     } else if (attempt.config.encoder != effective.encoder) {
-      last_error_ = "the " + effective.encoder + " encoder is not available for HDR here; using " + attempt.id;
+      last_error_ = bx::ui::encoder_fallback_note(effective.encoder, attempt.id);
       BX_LOG_WARN("%s", last_error_.c_str());
     } else if (!failures.empty() && start_notice_due(effective, attempt.id)) {
       pending_notice_title_ = "Encoder changed";
-      pending_notice_detail_ = "The first HDR encoder would not start, so BuffrX is using " + attempt.id + ".";
+      pending_notice_detail_ = "The first HDR encoder would not start, so BuffrX is using " + bx::ui::encoder_name(attempt.id) + ".";
     }
     break;
   }
@@ -8492,7 +8493,7 @@ void ObsHost::process_save_queue() {
 
   proc_handler_t* handler = obs_output_get_proc_handler(replay_);
   if (!handler) {
-    last_error_ = "the replay buffer has no procedure handler";
+    last_error_ = "the replay buffer would not save a clip";
     return;
   }
   // OBS's own frontend calls "save" with an empty calldata: the output builds the file name from its

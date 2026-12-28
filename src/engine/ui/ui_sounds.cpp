@@ -599,7 +599,7 @@ void sounds_section(ViewEnv& env) {
 
     std::vector<std::string> items;
     items.reserve(sets.size() + 2);
-    for (const SoundSetInfo& info : sets) items.push_back(sound_set_label(info));
+    for (const SoundSetInfo& info : sets) items.push_back(info.name);
     const bool has_file = !leaf.empty();
     if (has_file) items.push_back("File: " + custom_display_name(leaf, key));
     const int own_index = static_cast<int>(items.size());
