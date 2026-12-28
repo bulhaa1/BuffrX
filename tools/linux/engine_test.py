@@ -229,6 +229,26 @@ def main():
                 raw = subprocess.run([ffmpeg, "-v", "error", "-i", str(picture), "-vf", "scale=160:-1:flags=neighbor", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
                 colors = len({raw[i:i + 3] for i in range(0, len(raw), 3)})
             check(reply.get("ok") and colors > 20, f"the interface draws {view}", f"{colors} colours {reply.get('error', '')}")
+
+        # The panel's player: an arrow pressed while the first one still looks for its picture leaves the clip playing.
+        # Its clip has one whole picture in ten seconds, so each step takes a moment.
+        long = clips / "Game/long.mp4"
+        long.parent.mkdir(exist_ok=True)
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=20", "-c:v", "libx264", "-g", "600", "-pix_fmt", "yuv420p", str(long)])
+        wait(10, lambda: long.name in json.dumps(ask("clips.list")))
+        ask("ui.show", {"view": "main"})
+        for step in ({"keys": ["Escape"]}, {"move": [440, 235]}, {"click": [440, 235]}, {"keys": ["Right", "Left"] * 8}):
+            ask("ui.input", step)
+            time.sleep(2)
+        seen = []
+        for number in range(3):
+            picture = pages / f"playing-{number}.png"
+            ask("ui.capture", {"view": "current", "file": str(picture)})
+            middle = [ffmpeg, "-v", "error", "-i", str(picture), "-vf", "crop=iw*0.4:ih*0.3:iw*0.5:ih*0.25", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+            seen.append(subprocess.run(middle, capture_output=True).stdout)
+            time.sleep(0.4)
+        check(all(seen) and len(set(seen)) == 3, "a clip plays in the panel, and goes on after quick steps", f"{len(set(seen))} of 3 pictures differ")
+        ask("ui.input", {"keys": ["Escape"]})
         ask("ui.show", {"view": "hide"})
 
         # The editor is a program of its own. It opens on a clip, and what the screen shows is looked at.

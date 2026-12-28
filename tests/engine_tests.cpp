@@ -2499,6 +2499,10 @@ void test_gamepad_triggers() {
     check(bx::text_offer("hi").find("UTF8_STRING") && *bx::text_offer("hi").find("text/plain;charset=utf-8") == "hi", "text comes in the old names and the new one");
   }
   {
+    // A controller is told from a keyboard by the keys the kernel lists for it (BTN_GAMEPAD is 0x130).
+    check(bx::listed_key("7cdb000000000000 0 0 0 0\n", 0x130), "an Xbox pad lists the gamepad key");
+    check(!bx::listed_key("1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe\n", 0x130), "a keyboard does not");
+    check(!bx::listed_key("", 0x130), "nor does a device that lists nothing");
     // The kernel's controller events in XInput's terms (platform/linux/pad_events.h).
     bx::PadEvents xbox;
     xbox.set_range(0x02, 0, 1023);

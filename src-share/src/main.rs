@@ -110,8 +110,10 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// so the FULL answer arrives before the wait is read as a stalled wire.
 const SLOT_WAIT: Duration = Duration::from_secs(15);
 const SLOT_POLL: Duration = Duration::from_millis(200);
-/// How long a download waits for its next byte before it dials again.
+/// How long a download waits for the first byte of a connection before it dials again.
 const READ_WAIT: Duration = Duration::from_secs(30);
+/// The same once bytes came. The sender's PC, BuffrX or network is gone then, and a new connection goes on where this one was.
+const GAP_WAIT: Duration = Duration::from_secs(10);
 /// The same on a way past a strict router.
 const WAY_WAIT: Duration = Duration::from_secs(8);
 /// How long a transfer that had a direct way may stay on a relay. A PC that moved to another network is sometimes left there for
@@ -1086,8 +1088,8 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
     let mut segment_end = if segments { offset } else { size };
     let mut last_direct = None;
     // iroh moves its own connection to another road when one fails. This one has a single road, so a dead one is left sooner.
-    let patience = if _way.is_some() { WAY_WAIT } else { READ_WAIT };
     while received < size {
+        let patience = if _way.is_some() { WAY_WAIT } else if received > offset { GAP_WAIT } else { READ_WAIT };
         let read = timeout(patience, async {
             if received == segment_end {
                 // Streams are handed over in the order the sharer opened them, which is the file's order.

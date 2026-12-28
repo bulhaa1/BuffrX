@@ -841,6 +841,7 @@ int main(int argc, char** argv) {
   if (!package_smoke) protocol.apply_hotkeys();
 
   host.set_display_recovery_chain(clean.chain);
+  const bool wants_window = config.capture_mode == "window";
   if (restore_display_follow_after_restart(clean.chain, config.capture_mode, config.auto_game_capture, config.timeline_minutes) &&
       !protocol.restore_startup_display_follow(error)) {
     BX_LOG_WARN("could not restore display follow: %s", error.c_str());
@@ -860,6 +861,9 @@ int main(int argc, char** argv) {
     // A packaged build that cannot start libobs is a broken package; report it plainly.
     fatal_notice("BuffrX could not start its capture engine.\n\n" + error);
     return 4;
+  }
+  if (wants_window && config.capture_mode != "window") {
+    startup_notes.emplace_back("Recording the whole screen", "This desktop cannot share a single window.");
   }
   // FFmpeg's messages become the engine's, under one prefix, and its per-file chatter is said once.
   // Installed after libobs starts: the runtime sets its own callback while it loads its modules.

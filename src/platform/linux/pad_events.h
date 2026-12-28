@@ -4,10 +4,24 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <sstream>
+#include <string>
+#include <vector>
 
 #include "../../engine/pad_reader.h"
 
 namespace bx {
+
+// Whether a device has this key, from the list anyone may read (/sys/class/input/event*/device/capabilities/key): hexadecimal words
+// of 64 bits, the highest first. It tells a controller from a keyboard without opening either.
+inline bool listed_key(const std::string& words, size_t bit) {
+  std::istringstream in(words);
+  std::vector<std::string> word;
+  for (std::string one; in >> one;) word.push_back(one);
+  const size_t at = bit / 64;
+  return at < word.size() && ((std::strtoull(word[word.size() - 1 - at].c_str(), nullptr, 16) >> (bit % 64)) & 1);
+}
 
 class PadEvents {
  public:

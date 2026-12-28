@@ -1641,6 +1641,7 @@ struct ClipPlayer::Impl {
   void suspend() {
     if (path_.empty() || suspended_) return;
     if (core_ && clock_started_ && playing_) update_clock(now_us(), true);
+    playing_ = playing();
     suspended_ = true;
     stop_worker(false);
     destroy_audio();
@@ -1725,8 +1726,15 @@ struct ClipPlayer::Impl {
     }
   }
 
+  // What the person chose: a clip that is on its way to another place stands still, and is still playing.
+  bool playing() const { return playing_ || pending_resume_; }
+
   void set_playing(bool playing) {
     if (failed_ || path_.empty()) return;
+    if (seeking_ && !playing_) {  // the picture it waits for starts it, or does not
+      pending_resume_ = playing;
+      return;
+    }
     if (playing_ == playing) return;
     if (!playing) {
       if (clock_started_) update_clock(now_us(), true);
@@ -2100,9 +2108,9 @@ ClipPlayerState ClipPlayer::picture_state() const {
   return impl_->ready_ ? ClipPlayerState::ready : ClipPlayerState::loading;
 }
 
-bool ClipPlayer::playing() const { return impl_->playing_; }
+bool ClipPlayer::playing() const { return impl_->playing(); }
 
-void ClipPlayer::toggle_play() { impl_->set_playing(!impl_->playing_); }
+void ClipPlayer::toggle_play() { impl_->set_playing(!impl_->playing()); }
 void ClipPlayer::set_playing(bool playing) { impl_->set_playing(playing); }
 
 void ClipPlayer::seek_keyframe(double target_ms) {
@@ -2116,12 +2124,12 @@ void ClipPlayer::seek_exact(double target_ms, bool resume_after) {
 void ClipPlayer::seek_relative(double delta_ms) {
   const double span = impl_->duration_ms_;
   const double target = clamp_seek_ms(impl_->position_ms_ + delta_ms, span > 0.0 ? span : std::max(0.0, impl_->position_ms_));
-  impl_->request_seek(target, SeekMode::exact, impl_->playing_);
+  impl_->request_seek(target, SeekMode::exact, impl_->playing());
 }
 
 void ClipPlayer::seek_edge(bool end) {
   const double target = end ? impl_->duration_ms_ : 0.0;
-  impl_->request_seek(target, SeekMode::exact, impl_->playing_);
+  impl_->request_seek(target, SeekMode::exact, impl_->playing());
 }
 
 void ClipPlayer::step_frame(int delta) {

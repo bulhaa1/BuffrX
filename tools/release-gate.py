@@ -37,7 +37,7 @@ GATE = ROOT / "work/gate"
 SOURCE = GATE / "src"
 RUN = GATE / "run"
 LOCK = ROOT / "work/locks/machine.lock"
-STEPS = ("build", "logic", "package", "install", "cases", "soak")
+STEPS = ("build", "logic", "package", "install", "share", "cases", "soak")
 NOT_COVERED = ("frame rate inside a real game", "real AMD and Intel cards", "exclusive fullscreen and anti-cheat games", "a real sleep and wake", "a real driver reset", "HDR displays",
                "several monitors", "hours of running", "Setup over the owner's own install")
 
@@ -290,6 +290,11 @@ class Gate:
         if passed < self.baseline["checks"]["upgrade cases"]:
             raise Failed(f"only {passed} upgrade cases ran")
 
+    def share(self):
+        text = command(sys.executable, "-I", self.tree / "tools/share_e2e.py", self.package, RUN / "share", "--ffmpeg", ROOT / "work/ffmpeg/ffmpeg.exe",
+                       cwd=self.tree, log="share", minutes=10)
+        self.numbers["share checks"] = len(re.findall(r"(?m)^ok ", text))
+
     def cases(self):
         known = self.baseline["cases"]
         names = [n for n in self.args.case.split(",") if n] or sorted(cases.CASES, key=lambda n: -known.get(n, {}).get("took", 999))
@@ -400,7 +405,7 @@ def main():
         shutil.rmtree(RUN, ignore_errors=True)
         RUN.mkdir(parents=True, exist_ok=True)
         steps = [s for s in STEPS if (not only or s in only) and (gate.built or s not in ("build", "logic", "package"))]
-        actions = dict(build=gate.build, logic=gate.logic, package=gate.make_package, install=gate.install, cases=gate.cases, soak=gate.soak)
+        actions = dict(build=gate.build, logic=gate.logic, package=gate.make_package, install=gate.install, share=gate.share, cases=gate.cases, soak=gate.soak)
         print(f"BuffrX {gate.version} {gate.commit[:8] or gate.package}: {', '.join(steps)}", flush=True)
         for step in steps:
             if findings.keys() & {"build", "package"}:

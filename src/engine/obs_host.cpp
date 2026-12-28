@@ -889,7 +889,7 @@ void ObsHost::read_encoder_crashes() {
 // This applies to every ObsHost, not just the instance that loaded modules.
 static std::atomic<bool> process_modules_attempted{false};
 
-bool ObsHost::initialize(const std::string& runtime_root, const std::string& data_root, const Config& config,
+bool ObsHost::initialize(const std::string& runtime_root, const std::string& data_root, Config& config,
                          std::string& error) {
   if (initialized_) return true;
   if (process_modules_attempted.load()) {
@@ -1043,6 +1043,11 @@ bool ObsHost::initialize(const std::string& runtime_root, const std::string& dat
   }
   obs_set_output_source(0, obs_scene_get_source(scene_));
   if (injected("scene")) return fail();
+
+  if (config.capture_mode == "window" && obs_get_source_output_flags(source_type("window_capture")) == 0) {
+    BX_LOG_NOTE("this desktop shares whole screens only: recording the display in place of the chosen window");
+    config.capture_mode = config_.capture_mode = "display";
+  }
 
   initialized_ = true;
   // Where the desktop itself asks the person what to record, it asks when the buffer starts, not when BuffrX does.

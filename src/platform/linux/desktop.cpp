@@ -32,6 +32,17 @@ void keep_awake(bool on) {
   static int held = -1;
   if (held >= 0) ::close(held);
   held = -1;
+  // GNOME's own timer does not look at logind's list, only at what the session was asked. The answer is a number to give back.
+  static guint32 asked = 0;
+  if (GDBusConnection* session = on || asked ? session_bus() : nullptr) {
+    GVariant* said = g_dbus_connection_call_sync(
+        session, "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", on ? "Inhibit" : "UnInhibit",
+        on ? g_variant_new("(ss)", "BuffrX", "A shared clip is on its way") : g_variant_new("(u)", asked), on ? G_VARIANT_TYPE("(u)") : nullptr,
+        G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
+    asked = 0;
+    if (said && on) g_variant_get(said, "(u)", &asked);
+    if (said) g_variant_unref(said);
+  }
   GDBusConnection* bus = on ? system_bus() : nullptr;
   if (!bus) return;
   GUnixFDList* files = nullptr;

@@ -8,6 +8,7 @@ Steps:
   logic    runs buffrx-tests (when --build is given or build/buffrx-tests exists)
   package  verifies SHA256SUMS, GPL-2.0-or-later FFmpeg, required licence texts and no private paths
   update   runs tools/linux/update-test.py (AppImage self-update, bad hash, rollback, package-manager notice)
+  share    runs tools/share_e2e.py: a clip over a link between two engines, with everything on the way broken once (needs the internet)
   cases    runs fault and feature cases in an isolated headless desktop (encoder dies/silent, record dies,
            save burst, killed while saving, wake, Timeline, per-app sound, logout recording, commands)
   distros  runs tools/linux/distro-test.sh in containers for each image in --distros (install, upgrade, remove)
@@ -37,7 +38,7 @@ import traceback
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-STEPS = ("logic", "package", "update", "cases", "distros")
+STEPS = ("logic", "package", "update", "share", "cases", "distros")
 NOT_COVERED = (
     "NVIDIA (NVENC and WebKitGTK)",
     "AMD (VA-API)",
@@ -771,6 +772,17 @@ def step_update(runtime, out_dir):
     return {"update cases": passed}
 
 
+def step_share(runtime, out_dir):
+    log_path = out_dir / "share.log"
+    with open(log_path, "wb") as lf:
+        proc = subprocess.run(["bash", str(ROOT / "tools/linux/headless-desktop.sh"), sys.executable, str(ROOT / "tools/share_e2e.py"), str(runtime), str(out_dir / "share")],
+                              cwd=ROOT, stdout=lf, stderr=subprocess.STDOUT, timeout=900)
+    out = log_path.read_text("utf-8", "replace")
+    if proc.returncode != 0:
+        raise Failed("share_e2e.py failed\n" + ("\n".join(re.findall(r"(?m)^FAIL.*", out)) or out[-1500:]))
+    return {"share checks": len(re.findall(r"(?m)^ok ", out))}
+
+
 def step_distros(packages_dir, distros, out_dir):
     tool = shutil.which("podman") or shutil.which("docker")
     if not tool:
@@ -861,6 +873,8 @@ def main():
                 numbers.update(step_package(packages_dir))
             elif step == "update":
                 numbers.update(step_update(runtime, out_dir))
+            elif step == "share":
+                numbers.update(step_share(runtime, out_dir))
             elif step == "cases":
                 cmd = ["bash", str(ROOT / "tools/linux/headless-desktop.sh"),
                        sys.executable, str(pathlib.Path(__file__).resolve()),

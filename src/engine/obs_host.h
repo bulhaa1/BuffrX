@@ -247,8 +247,9 @@ public:
   ~ObsHost();
 
   // Starts libobs, loads the modules the product needs and creates the scene. `runtime_root` is the
-  // package root that holds bin/64bit, obs-plugins/64bit and data/.
-  bool initialize(const std::string& runtime_root, const std::string& data_root, const Config& config,
+  // package root that holds bin/64bit, obs-plugins/64bit and data/. A `config` that asks for one window on a desktop that shares
+  // whole screens only is changed to the display: BuffrX has to start for anyone to choose something else.
+  bool initialize(const std::string& runtime_root, const std::string& data_root, Config& config,
                   std::string& error);
   void shutdown();
   bool initialized() const { return initialized_; }

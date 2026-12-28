@@ -9,13 +9,14 @@ inline constexpr const char* kWhatsNewVersion = "0.8.0";
 
 inline constexpr const char* kWhatsNew = R"(## Highlights
 - **Linux, in beta.** The same BuffrX for Linux, tested on an Intel laptop. Not yet tested on NVIDIA or AMD cards.
-- **Share links, fixed.** Links no longer give up halfway. A transfer that is cut off goes on from where it stopped.
+- **Share links, fixed.** Links are faster, connect directly on more networks, and a download that is cut off goes on from where it stopped.
 - **Buffering comes back.** After a locked screen or a closed window, the buffer keeps trying until it runs again.
 - **Your own sounds.** Your mix is kept, and you can pick a piece of a longer file.
 
 ## Recording
 - Improved: Performance mode keeps the shape of your screen, and the smaller size or lower frame rate if you chose one. Settings now says what happens to your sound tracks.
-- Improved: ultrawide screens record without black bars at 720p, 1080p and 1440p. Not yet tested on a real ultrawide screen. (#41)
+- Improved: ultrawide, upright and other unusual screens record in their own shape, without black bars. Not yet tested on a real ultrawide screen. (#41)
+- Improved: a 16:9 game on an ultrawide screen is recorded without black bars.
 - Improved: while the buffer waits for a picture, the log says why.
 - Improved: the low memory warning is not repeated each time memory goes up and down.
 - Fixed: the buffer could stay on Starting after you unlocked your PC. (#38)
@@ -33,13 +34,17 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 
 ## Editor
 - Improved: full screen plays much smoother, and opens in one step.
+- Improved: the editor opens in the middle of your screen.
 
 ## Library
 - Improved: the small .buffrx-audio.json files beside your clips are now hidden on Windows. (#22)
 - Fixed: you can keep typing a clip's new name after you switch to another window and back.
 
 ## Sharing
-- Improved: links are faster on poor connections.
+- **New:** a download waits when your friend's PC is off, and goes on after you restart BuffrX. You can hide it while it waits.
+- Improved: two PCs connect directly on more networks, so links are faster there.
+- Improved: links keep their speed on a poor connection.
+- Improved: your PC stays awake while a clip is being sent or received.
 - Improved: the share window shows the speed, and says when it is connecting again.
 - Fixed: a link that lost its connection a few times deleted what had already arrived.
 

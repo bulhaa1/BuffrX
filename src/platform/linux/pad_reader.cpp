@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,13 @@ std::atomic<bool> g_permission_hint{false};
 template <size_t N>
 bool has(const unsigned long (&bits)[N], size_t bit) {
   return (bits[bit / kLongBits] >> (bit % kLongBits)) & 1;
+}
+
+std::string keys_of(const std::string& device) {
+  std::string line;
+  std::ifstream in("/sys/class/input/" + device + "/device/capabilities/key");
+  std::getline(in, line);
+  return line;
 }
 
 struct Pad {
@@ -91,9 +99,12 @@ class EventReader final : public PadReader {
   static void open_pad(const std::string& path, Pad& pad) {
     const int file = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);  // refused for everything that is not ours to read
     if (file < 0) {
-      if ((errno == EACCES || errno == EPERM) && !g_permission_hint.exchange(true))
-        BX_LOG_WARN("controller devices in /dev/input/event* are not readable; add this user to the input group or install a udev "
-                    "rule granting uaccess");
+      // Keyboards and mice are refused too, as they should be: only a controller is worth a word.
+      if ((errno == EACCES || errno == EPERM) &&
+          listed_key(keys_of(path.substr(path.rfind('/') + 1)), BTN_GAMEPAD) &&
+          !g_permission_hint.exchange(true))
+        BX_LOG_WARN("the controller at %s cannot be read: the system gives this user no right to it (a udev rule with uaccess does, such as "
+                    "the ones of the steam-devices package)", path.c_str());
       return;
     }
     unsigned long keys[KEY_CNT / kLongBits + 1] = {}, axes[ABS_CNT / kLongBits + 1] = {};
