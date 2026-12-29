@@ -53,6 +53,14 @@ inline FullscreenVerdict classify_fullscreen(const FullscreenFacts& f) {
     v.exclusive = f.foreground && f.qun_exclusive;
     return v;
   }
+  // Rule 5: a borderless game in the middle of an ultrawide, from the top of the screen to its bottom. 4:3 or wider, so that a
+  // side bar of the desktop is none.
+  if (f.capturable && !f.has_caption && !f.has_thick_frame && f.mon_w > f.mon_h * 2 && std::abs(f.win_y - f.mon_top) <= 2 &&
+      std::abs(f.win_h - f.mon_h) <= 2 && f.client_h >= 480 && f.client_w * 3 >= f.client_h * 4) {
+    v.fullscreen = true;
+    v.exclusive = f.foreground && f.qun_exclusive;
+    return v;
+  }
   if (!f.foreground || !f.capturable) return v;
   // Rule 2 (the existing mode rule): the display mode is smaller than the monitor and the client fills that mode.
   const bool smaller_mode = f.mode_w > 0 && f.mode_h > 0 && (f.mode_w < f.mon_w || f.mode_h < f.mon_h);

@@ -11646,6 +11646,32 @@ void test_fullscreen_classification() {
     expect_fullscreen("a negative client height is never fullscreen", f, false, false);
   }
 
+  // Rule 5: a borderless game in the middle of an ultrawide screen.
+  {
+    bx::FullscreenFacts f = fullscreen_fixture(2560, 1440, 5120, 1440);
+    f.win_x = 1280;
+    expect_fullscreen("a borderless 16:9 game in the middle of 32:9 is fullscreen", f, true, false);
+    f.foreground = false;
+    expect_fullscreen("and still is while another window is in front", f, true, false);
+    f.capturable = false;
+    expect_fullscreen("an overlay's tool window of that size is not", f, false, false);
+    f.capturable = true;
+    f.has_thick_frame = true;
+    expect_fullscreen("a resizable window snapped to half of 32:9 is not", f, false, false);
+    f = fullscreen_fixture(2560, 1392, 5120, 1440);
+    expect_fullscreen("nor one that leaves the taskbar free", f, false, false);
+    f = fullscreen_fixture(3440, 1440, 5120, 1440);
+    f.win_x = 840;
+    expect_fullscreen("a borderless 21:9 game on 32:9 is fullscreen", f, true, false);
+    f = fullscreen_fixture(2560, 1440, 3440, 1440);
+    f.win_x = 440;
+    expect_fullscreen("a borderless 16:9 game on 21:9 is fullscreen", f, true, false);
+    f = fullscreen_fixture(600, 1440, 5120, 1440);
+    expect_fullscreen("a side bar as high as the screen is not", f, false, false);
+    f = fullscreen_fixture(1920, 1440, 2560, 1440);
+    expect_fullscreen("nothing changes on a 16:9 screen", f, false, false);
+  }
+
   // The display modes are read only when they can change the verdict: none for a window that fills its monitor, the current
   // mode for a captioned foreground window, and the desktop's own mode too for a borderless window at another resolution.
   {

@@ -172,6 +172,20 @@ void test_output_on_screen() {
   check(is(picture_shape_of({1080, 1920}, {1920, 1080}), 1920, 1080), "also on an upright screen");
   check(is(picture_shape_of({1080, 1920}, {640, 360}), 1056, 594), "a 16:9 window on an upright screen is as wide as an exact 16:9 allows");
   check(is(picture_shape_of({1024, 768}, {896, 504}), 1024, 576), "and on a 4:3 one");
+  // 32:9: a 21:9 game on it has side bars as a 16:9 one does.
+  check(is(picture_shape_of({5120, 1440}, {5120, 1440}), 5120, 1440), "a 32:9 game keeps the whole 32:9 screen");
+  check(is(picture_shape_of({5120, 1440}, {2560, 1440}), 2560, 1440), "a 16:9 game on a 32:9 desktop gives its own shape");
+  check(is(picture_shape_of({5120, 1440}, {3440, 1440}), 3440, 1440), "and so does a 21:9 one");
+  check(is(picture_shape_of({5120, 1440}, {2560, 1080}), 3328, 1404), "2560x1080 there grows in its exact shape");
+  check(is(picture_shape_of({3840, 1080}, {2560, 1080}), 2560, 1080), "2560x1080 on 3840x1080");
+  check(is(picture_shape_of({7680, 2160}, {5120, 2160}), 5120, 2160), "5120x2160 on 7680x2160");
+  check(is(picture_shape_of({5120, 1440}, {1920, 1440}), 5120, 1440), "a 4:3 one has the desktop's, as on every other screen");
+  check(is(picture_shape_of({5120, 1440}, {2579, 1081}), 5120, 1440), "a window of no exact shape has the desktop's");
+  check(is(picture_shape_of({3440, 1440}, {2560, 1080}), 3440, 1440), "nothing changes for 21:9 on 21:9");
+  check(is(picture_shape_of({2560, 1440}, {2560, 1080}), 2560, 1440), "nor on a 16:9 desktop");
+  check(is(output_on_screen(1920, 1080, 3440, 1440), 2580, 1080) && is(output_on_screen(1920, 1080, 5120, 1440, true), 1920, 540),
+        "a 21:9 game on it at 1080p, and the whole screen in Performance mode");
+  check(!bx::native_canvas_fits({5120, 1440}, {5120, 1440}, {3440, 1440}), "Native: a 21:9 game on a 32:9 canvas has side bars");
   // Native: the canvas is the picture itself.
   using bx::native_canvas_fits;
   check(!native_canvas_fits({3440, 1440}, {3440, 1440}, {2560, 1440}), "Native: a 16:9 game on a 21:9 canvas has side bars");

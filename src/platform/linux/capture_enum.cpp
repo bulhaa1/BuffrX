@@ -293,6 +293,7 @@ bool fills_its_screen(const Look& look) {
   facts.zoomed = look.maximized;
   // Its frame is drawn by the desktop, or by itself and then a maximised window is still no game.
   facts.has_caption = look.maximized;
+  facts.has_thick_frame = true;  // a tile as high as an ultrawide screen is no game
   facts.capturable = look.pickable;
   return classify_fullscreen(facts).fullscreen;
 }

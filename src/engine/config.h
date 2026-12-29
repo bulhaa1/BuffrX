@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdint>
 #include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -607,16 +608,27 @@ inline PictureSize output_on_screen(int width, int height, int screen_width, int
   return {scaled(rows, screen_width, screen_height), rows};
 }
 
-// The size whose shape a chosen height takes: the desktop's, except when what is captured is 16:9 on a desktop that is not -
+// The size whose shape a chosen height takes: the desktop's, except when what is captured is 16:9 on a desktop that is not (or
+// 21:9 on a 32:9 one) -
 // a game's window, or the mode a fullscreen game has set. That picture has no bars at the chosen 16:9 pair, and side bars at
-// the desktop's shape. Nothing changes on a 16:9 desktop, whatever mode a game sets there. The size is the largest 16:9 one the
+// the desktop's shape. Nothing changes on a 16:9 desktop, whatever mode a game sets there. The size is the largest of that shape the
 // desktop holds, not the window's own: a game that opens as a small window and then fills the screen keeps its sharpness.
 inline PictureSize picture_shape_of(PictureSize desk, PictureSize target) {
-  const bool wide_game = desk.width > 0 && desk.height > 0 && same_picture_shape(target.width, target.height, 16, 9);
-  if (!wide_game || same_picture_shape(desk.width, desk.height, 16, 9)) return desk;
-  // Exactly 16:9 in even numbers: half a row too many is a dark line under the picture.
-  const int unit = desk.width / 32 < desk.height / 18 ? desk.width / 32 : desk.height / 18;
-  const PictureSize fit{unit * 32, unit * 18};
+  if (desk.width <= 0 || desk.height <= 0 || target.width <= 0 || target.height <= 0) return desk;
+  if (same_picture_shape(desk.width, desk.height, 16, 9)) return desk;
+  PictureSize shape{32, 18};
+  if (!same_picture_shape(target.width, target.height, 16, 9)) {
+    // A 21:9 game on a 32:9 desktop has side bars just the same. What is sold as 21:9 runs from 2560x1080 (2.37) to 3840x1600 (2.4).
+    const auto is_21_9 = [](PictureSize size) { return size.width * 100 >= size.height * 235 && size.width * 100 <= size.height * 242; };
+    if (!is_21_9(target) || desk.width <= desk.height * 3) return desk;
+    const int step = std::gcd(target.width, target.height);
+    shape = {target.width / step * 2, target.height / step * 2};
+    if (shape.width > desk.width || shape.height > desk.height) return desk;  // no such picture in even numbers
+  }
+  // Exactly the game's shape in even numbers: half a row too many is a dark line under the picture.
+  const int across = desk.width / shape.width, down = desk.height / shape.height;
+  const int unit = across < down ? across : down;
+  const PictureSize fit{unit * shape.width, unit * shape.height};
   return target.height > fit.height ? target : fit;
 }
 

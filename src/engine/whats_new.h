@@ -16,7 +16,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 ## Recording
 - Improved: Performance mode keeps the shape of your screen, and the smaller size or lower frame rate if you chose one. Settings now says what happens to your sound tracks.
 - Improved: ultrawide, upright and other unusual screens record in their own shape, without black bars. Not yet tested on a real ultrawide screen. (#41)
-- Improved: a 16:9 game on an ultrawide screen is recorded without black bars.
+- Improved: a 16:9 game on an ultrawide screen is recorded without black bars, and so is a 21:9 game on a 32:9 screen.
 - Improved: while the buffer waits for a picture, the log says why.
 - Improved: the low memory warning is not repeated each time memory goes up and down.
 - Fixed: Performance mode with Stretch no longer enlarges the picture of a small screen.
@@ -27,6 +27,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 ## Games
 - Fixed: a game that stops giving a picture and is no longer in front gives the recording back.
 - Fixed: Greenshot and T3 Code are no longer taken for a game.
+- Fixed: a borderless game in the middle of an ultrawide screen is now found.
 - Fixed: long game names in other alphabets are no longer cut in the middle of a letter.
 
 ## Timeline

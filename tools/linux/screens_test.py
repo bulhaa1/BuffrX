@@ -3,7 +3,7 @@
 
     BUFFRX_TEST_SCREEN=3440x1440 headless-desktop.sh [--wayland] python3 screens_test.py <runtime prefix> <output folder>
 
-One screen a run. On X11 a 16:9 "game" window on it is recorded as well, and then the desktop
+One screen a run. On X11 a 16:9 "game" window on it is recorded as well (and a 21:9 one on a 32:9 screen), and then the desktop
 moves to another screen while the buffer runs.
 The picture is a moving pattern with a colour in each corner. Exits 0 when every line says ok.
 """
@@ -191,6 +191,18 @@ try:
                 clip(f"{name} right after it", fit, False)
                 time.sleep(75)
                 clip(f"{name} once the window is out of the buffer", expected(screen, 0), False)
+            if screen[0] > screen[1] * 3:
+                # 32:9: a 21:9 game on it has no side bars either.
+                fit = (screen[1] // 36 * 86, screen[1] // 36 * 36)
+                unit = screen[1] // 36 * 8 // 9
+                show((unit * 86, unit * 36), ("-left", "20", "-top", "20"))
+                window = wait(10, lambda: next((w for w in ask("sources.windows").get("data") or [] if w["exe"].startswith("ffplay")), None))
+                ask("config.set", {"capture_mode": "window", "window_id": window["id"], "output_width": 0, "output_height": 0})
+                time.sleep(12)
+                clip(f"a 21:9 window ({unit * 86}x{unit * 36}) on {name} at Native", fit)
+                ask("config.set", {"output_width": 1920, "output_height": 1080})
+                time.sleep(12)
+                clip(f"a 21:9 window on {name} at 1080p", expected(fit, 1080))
         ask("config.set", {"capture_mode": "display"})
         # The desktop moves to another screen while the buffer runs: the clip takes its shape once the buffer holds nothing else.
         # Only the desktop is pretended here: a 16:9 picture on it would rightly be taken for a game's.
