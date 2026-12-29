@@ -145,6 +145,7 @@ class Engine:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("BUFFRX_")}
         self.env.update(BUFFRX_DATA_ROOT=str(self.data), BUFFRX_PIPE=self.pipe_name, BUFFRX_RUNTIME_ROOT=str(self.package),
                         BUFFRX_NO_HOTKEYS="1", BUFFRX_TEST_NO_DIALOGS="1", BUFFRX_UPDATE_FEED="http://127.0.0.1:9/none", BUFFRX_TEST_AUTO_ONLY="buffrx-gate-none.exe",
+                        BUFFRX_TEST_TIMELINE_GAME="0",  # a big window of the person at the PC can pass for a game
                         WEBVIEW2_USER_DATA_FOLDER=str(self.dir / "web"))
         if mic:  # the engine plays this file in place of the microphone device
             self.env["BUFFRX_TEST_MIC_FILE"] = str(tone(self.dir / "mic.wav"))

@@ -14289,6 +14289,7 @@ void test_game_detection() {
   std::printf("game detection\n");
   check(bx::game_process_excluded("chrome.exe"), "a browser is excluded");
   check(bx::game_process_excluded("Code.exe"), "an editor is excluded, case-insensitively");
+  check(bx::game_process_excluded("T3 Code (Beta).exe"), "T3 Code fills the screen when the taskbar hides, and is no game");
   check(bx::game_process_excluded("explorer"), "the shell is excluded");
   check(bx::game_process_excluded("steam.exe"), "a launcher is excluded");
   check(bx::game_process_excluded("msiafterburner.exe"), "a performance overlay is excluded");

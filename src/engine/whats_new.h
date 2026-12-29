@@ -26,7 +26,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 
 ## Games
 - Fixed: a game that stops giving a picture and is no longer in front gives the recording back.
-- Fixed: Greenshot is no longer taken for a game.
+- Fixed: Greenshot and T3 Code are no longer taken for a game.
 - Fixed: long game names in other alphabets are no longer cut in the middle of a letter.
 
 ## Timeline

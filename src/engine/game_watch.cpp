@@ -36,7 +36,7 @@ const char* const kExcluded[] = {
     "atom", "cursor", "zed", "positrond", "vscodium",
     // AI assistants and agents
     "claude", "codex", "opencode", "openchamber", "windsurf", "kiro", "trae", "chatgpt", "mscopilot",
-    "copilotapp", "perplexity", "lmstudio", "ollama",
+    "copilotapp", "perplexity", "lmstudio", "ollama", "t3 code", "t3 code (alpha)", "t3 code (beta)", "t3 code (nightly)",
     // Terminals and shells
     "windowsterminal", "powershell", "pwsh", "cmd", "conhost",
     // Communication
