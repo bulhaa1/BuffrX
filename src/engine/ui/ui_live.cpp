@@ -1531,7 +1531,7 @@ void other_member_row(ViewEnv& env, const Json& member, float width, bool group 
     env.panel.live.audio_hover = true;
     env.panel.live.mixer.activity_at = env.now_ms;
   }
-  tooltip(name + " volume: " + std::to_string(static_cast<int>(std::lround(volume * 100))) + "%");
+  tooltip(i18n::trf("{0} volume: {1}", {name, std::to_string(static_cast<int>(std::lround(volume * 100))) + "%"}));
   if (volume_released) set_audio_prefs(env, key, audio_volume_field(percent / 100.0));
   float ix = pos.x + width - px(20);
   const float iy = pos.y + (row_h - px(20)) / 2;
@@ -2278,8 +2278,8 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     ImGui::SetCursorScreenPos(ImVec2(x0 + icon_w, mid - fonts().strong->LegacySize / 2));
     text_ellipsis(fonts().strong, ink, name, name_w, false);
     if (ImGui::IsMouseHoveringRect(ImVec2(x0, at.y), ImVec2(x0 + icon_w + name_w, at.y + row_h)) && !ImGui::IsAnyItemActive()) {
-      std::string hint = name + "\n" + (fault ? std::string("Not recorded") : closed ? std::string("Not open now") : audio_strip_label(state));
-      if (!row.note.empty()) hint += "\n" + row.note;
+      std::string hint = name + "\n" + (fault ? std::string(i18n::tr("Not recorded")) : closed ? std::string(i18n::tr("Not open now")) : audio_strip_label(state));
+      if (!row.note.empty()) hint += "\n" + i18n::tr(row.note);
       strip_hint(i18n::tr(hint));
     }
     ImGui::SetCursorScreenPos(ImVec2(fader_x, mid - px(8)));

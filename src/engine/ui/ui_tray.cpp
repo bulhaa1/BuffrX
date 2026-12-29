@@ -263,10 +263,10 @@ void draw_tray(ViewEnv& env) {
     const std::string codec = lower_ascii(codec_name(store.config["codec"].as_string("h264")));
     std::string aside = on ? codec + " \xC2\xB7 " + std::to_string(status["capture"]["fps"].as_int()) + " fps" : std::string();
     // The mode is named wherever the buffer is, so a buffer that waits for a game never reads as a switch that does nothing.
-    if (games != buffrx::GameOnlyShow::off) aside = aside.empty() ? "games only" : "games only \xC2\xB7 " + aside;
+    if (games != buffrx::GameOnlyShow::off) aside = aside.empty() ? i18n::tr("games only") : std::string(i18n::tr("games only")) + " · " + aside;
     // The capture method belongs next to the buffer: a game that fell back to a window reads "window", never "hook".
     const std::string method = status["stats"]["capture_method"].as_string();
-    if (on && capture_delivers(method)) aside = aside.empty() ? method : aside + " \xC2\xB7 " + method;
+    if (on && capture_delivers(method)) aside = aside.empty() ? i18n::tr(method) : aside + " · " + i18n::tr(method);
     begin_pane("##buffer", "buffer", ImVec2(-1, 0), zone == 2, aside);
     const float w = ImGui::GetContentRegionAvail().x;
     const double filled = status["stats"]["ring"]["filled"].as_double();

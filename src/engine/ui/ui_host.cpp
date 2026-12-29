@@ -2258,9 +2258,9 @@ void UiHost::frame() {
   }
   time_part(frame_report_, "image uploads", part);
 
-  // The language decides the atlas too: English needs no CJK face (20 MB), Chinese needs the one the
+  // The language decides the atlas too: English needs only the language picker glyphs, Chinese needs the one the
   // library's own names may have already asked for. A revision bump marks both windows for a rebuild;
-  // the library's set is kept apart, so switching back to English drops the CJK face again.
+  // the library's set is kept apart, so switching back to English drops the translated UI glyphs.
   if (i18n::revision() != i18n_revision_) {
     i18n_revision_ = i18n::revision();
     if (main_) main_->fonts_stale = true;
@@ -2517,6 +2517,11 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
       // The interface's words and the library's names share one atlas: a Chinese label may need the CJK
       // face even when no clip name does, and English must not pay for it.
       std::set<ImWchar> atlas_glyphs = glyphs_;
+      // The language picker always shows the native name, even in English.
+      if (!i18n::chinese()) {
+        bool grew = false;
+        collect_glyphs("简体中文", atlas_glyphs, grew);
+      }
       if (i18n::chinese()) {
         for (unsigned codepoint : i18n::glyphs()) {
           if (codepoint >= 0x20 && codepoint <= 0xFFFF) atlas_glyphs.insert(static_cast<ImWchar>(codepoint));

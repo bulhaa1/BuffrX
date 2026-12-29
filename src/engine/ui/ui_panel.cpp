@@ -204,7 +204,7 @@ ImVec2 limit_picker(ViewEnv& env, const char* id, float cell) {
   // The unit rides the field's own centre line, so the whole row keeps one baseline.
   ImGui::SetCursorScreenPos(
       ImVec2(field.x + field_w + px(compact ? 2 : 4), field.y + (px(24) - fonts().small->LegacySize) * 0.5f));
-  text(fonts().small, pal().muted, "s");
+  text(fonts().small, pal().muted, i18n::chinese() ? "秒" : "s");
   ImGui::PopID();
   return ImVec2(field.x, field_w);
 }
@@ -447,10 +447,10 @@ void draw_game_picker(ViewEnv& env, float height) {
     const char* message = panel.game_choices_failed ? "Could not list games. Retrying..."
                           : panel.game_choices.is_null() ? "Looking for games..."
                                                         : "Open a game to see it here.";
-    text(fonts().small, pal().muted, message);
+    text(fonts().small, pal().muted, i18n::tr(message));
   }
   constexpr char action[] = "Capture & remember";
-  const float action_w = unpx(text_width(fonts().strong, action)) + 24;
+  const float action_w = unpx(text_width(fonts().strong, i18n::tr(action))) + 24;
   for (const Json& window : panel.game_choices.items()) {
     const std::string id = window["id"].as_string();
     ImGui::PushID(id.c_str());
@@ -2149,7 +2149,7 @@ void lightbox(ViewEnv& env) {
     if (picture == ClipPicture::failed) {
       const std::string message = i18n::tr("This file could not be shown here.");
       ImGui::SetCursorScreenPos(ImVec2(area_min.x + (area_size.x - text_width(fonts().body, message)) / 2, area_min.y + area_size.y / 2 - px(30)));
-      text(fonts().body, pal().muted, message);
+      text(fonts().body, pal().muted, i18n::tr(message));
       // The panel's page plays what WebView2 decodes. The preview window makes an H.264 copy for
       // anything else, so a format the page refuses still has a way to play inside BuffrX.
       ImGui::SetCursorScreenPos(ImVec2(area_min.x + area_size.x / 2 - px(170), area_min.y + area_size.y / 2));
@@ -2254,7 +2254,7 @@ void lightbox(ViewEnv& env) {
     } else if (failed) {
       const std::string message = i18n::tr("This file could not be shown here.");
       ImGui::SetCursorScreenPos(ImVec2(child_min.x + (area_size.x - text_width(fonts().body, message)) / 2, child_min.y + area_size.y / 2 - px(30)));
-      text(fonts().body, pal().muted, message);
+      text(fonts().body, pal().muted, i18n::tr(message));
       ImGui::SetCursorScreenPos(ImVec2(child_min.x + area_size.x / 2 - px(110), child_min.y + area_size.y / 2));
       if (button("Open in the default app##preview", Variant::normal, "external")) run_media_action(env, "open", item, list);
     } else {

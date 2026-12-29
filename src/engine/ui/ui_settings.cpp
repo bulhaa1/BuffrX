@@ -511,9 +511,9 @@ void capture_section(ViewEnv& env) {
   switch_row(env, "capture_cursor", "Capture the cursor");
   if (env.store.status["game"]["capturing_game"].as_bool()) {
     const std::string target = env.store.status["capture"]["target"].as_string();
-    note("Game selected: " + target + (config["game_only"].as_bool()
-                                          ? ". The buffer waits for the next game when this one closes."
-                                          : ". Capture returns to the display when the game closes."));
+    note(i18n::trf(config["game_only"].as_bool()
+                       ? "Game selected: {0}. The buffer waits for the next game when this one closes."
+                       : "Game selected: {0}. Capture returns to the display when the game closes.", {target}));
   }
   end_section();
 
@@ -706,9 +706,9 @@ void capture_section(ViewEnv& env) {
       const std::string label = remembered ? inclusion_labels[key].as_string(name) : name;
       ImGui::PushID((std::string(rule_key) + name).c_str());
       if (list_row(label, pal().ink, remembered ? "Forget" : "Remove",
-                   remembered ? "Remove " + label + " from the list and stop remembering it automatically."
-                   : tab == 0 ? "Remove exclusion for " + name
-                              : "Remove " + name + " from your never-inject list.")) {
+                   remembered ? i18n::trf("Remove {0} from the list and stop remembering it automatically.", {label})
+                   : tab == 0 ? i18n::trf("Remove exclusion for {0}", {name})
+                              : i18n::trf("Remove {0} from your never-inject list.", {name}))) {
         if (remembered) {
           change_remembered(env.store, key, true);
         } else {
@@ -722,11 +722,11 @@ void capture_section(ViewEnv& env) {
       ImGui::PopID();
     }
     if (own == 0) {
-      list_row(remembered ? "No games remembered yet." : tab == 0 ? "No custom exclusions." : "No games added yet.",
+      list_row(remembered ? i18n::tr("No games remembered yet.") : tab == 0 ? i18n::tr("No custom exclusions.") : i18n::tr("No games added yet."),
                pal().muted, nullptr, std::string());
     }
     if (tab == 0 && builtin > 0) {
-      fold("Built-in exclusions (" + std::to_string(builtin) + ")##builtintoggle", panel.games_builtins_open);
+      fold(i18n::trf("Built-in exclusions ({0})", {std::to_string(builtin)}) + "##builtintoggle", panel.games_builtins_open);
       if (panel.games_builtins_open) {
         for (const Json& entry : entries) {
           if (entry["builtin"].as_bool()) list_row(entry["name"].as_string(), pal().faint, nullptr, std::string());
@@ -734,15 +734,15 @@ void capture_section(ViewEnv& env) {
       }
     } else if (tab == 1) {
       const std::vector<HookOffGame>& games = builtin_hook_off();
-      fold("Preselected anti-cheat games (" + std::to_string(games.size()) + ")##hooktoggle", panel.games_hook_builtins_open);
+      fold(i18n::trf("Preselected anti-cheat games ({0})", {std::to_string(games.size())}) + "##hooktoggle", panel.games_hook_builtins_open);
       if (panel.games_hook_builtins_open) {
         for (const HookOffGame& game : games) {
           const bool blocked = hook_game_blocked(game, off_names, allowed_names);
           ImGui::PushID(game.title);
-          if (list_row(blocked ? std::string(game.title) + " \xC2\xB7 blocked" : std::string(game.title), pal().ink,
+          if (list_row(blocked ? i18n::trf("{0} · blocked", {game.title}) : std::string(game.title), pal().ink,
                        blocked ? "Allow hook" : "Block hook",
-                       blocked ? std::string("Use the game hook for ") + game.title + "."
-                               : std::string("Never inject into ") + game.title + ".")) {
+                       blocked ? i18n::trf("Use the game hook for {0}.", {game.title})
+                               : i18n::trf("Never inject into {0}.", {game.title}))) {
             std::vector<std::string> names = off_names, allowed = allowed_names;
             hook_game_set(game, !blocked, names, allowed);
             Json off_list = Json::array(), allowed_list = Json::array();
@@ -807,13 +807,13 @@ void capture_section(ViewEnv& env) {
       const std::string name = miss["exe"].as_string();
       const bool exclusive = miss["exclusive"].as_bool(false);
       if (exclusive) {
-        begin_row(("Hook missed \xC2\xB7 " + anticheat).c_str(),
-                  "Exclusive fullscreen: set " + (name.empty() ? std::string("this game") : name) +
-                      " to Borderless Windowed. BuffrX did not inject.", pal().warn);
+        begin_row(i18n::trf("Hook missed · {0}", {anticheat}),
+                  i18n::trf("Exclusive fullscreen: set {0} to Borderless Windowed. BuffrX did not inject.",
+                            {name.empty() ? i18n::tr("this game") : name}), pal().warn);
         end_row();
       } else {
-        begin_row(("Hook missed \xC2\xB7 " + anticheat).c_str(),
-                  name + " was captured through its window. BuffrX did not change the game.", pal().warn);
+        begin_row(i18n::trf("Hook missed · {0}", {anticheat}),
+                  i18n::trf("{0} was captured through its window. BuffrX did not change the game.", {name}), pal().warn);
         if (!name.empty() && !game_hook_off(name, off_names, allowed_names) &&
             button("Never inject this game##hook_miss", Variant::normal, nullptr, false, 0, 28)) {
           Json list = Json::array();
@@ -896,10 +896,10 @@ void draw_audio_source_add_popup(ViewEnv& env, const std::string& lock_reason, c
       const ImVec2 head = ImGui::GetCursorScreenPos();
       ImDrawList* draw = ImGui::GetWindowDrawList();
       ImGui::SetCursorScreenPos(ImVec2(head.x, head.y + px(5)));
-      text(fonts().strong, pal().ink, kind == "output" ? "ADD OUTPUT DEVICE" : "ADD MICROPHONE");
+      text(fonts().strong, pal().ink, kind == "output" ? i18n::tr("ADD OUTPUT DEVICE") : i18n::tr("ADD MICROPHONE"));
       ImGui::SetCursorScreenPos(ImVec2(head.x + row_w - px(26), head.y));
       if (icon_button("##newsourcedevicerefresh", "refresh",
-                      env.panel.devices_loading ? "Reading the devices\xE2\x80\xA6" : "Refresh the device list",
+                      env.panel.devices_loading ? i18n::tr("Reading the devices…") : "Refresh the device list",
                       env.panel.devices_loading, 26, 13))
         refresh_audio_devices(env);
       ImGui::SetCursorScreenPos(ImVec2(head.x, head.y + px(34)));
@@ -912,7 +912,7 @@ void draw_audio_source_add_popup(ViewEnv& env, const std::string& lock_reason, c
         const float list_h = std::min<float>(static_cast<float>(shown), 6.0f) * row_h;
         const float item_w = shown > 6 ? row_w - px(10) : row_w;  // a scrolling list keeps its bar clear of the names
         if (env.panel.devices_loading && shown <= 1)
-          text(fonts().small, pal().faint, "Reading the devices\xE2\x80\xA6");
+          text(fonts().small, pal().faint, i18n::tr("Reading the devices…"));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
         ImGui::BeginChild("##newsourcelist", ImVec2(row_w, list_h), ImGuiChildFlags_None, ImGuiWindowFlags_None);
@@ -1226,7 +1226,7 @@ void draw_audio_app_details(ViewEnv& env, const GroupAppRow& row, bool recorded,
   const bool failed = row.state == "failed";
   const bool own = row.track != 3;
   const StripState state = audio_strip_state(true, row.muted, recorded, row.state, capturing);
-  const std::string word = failed ? std::string("Not recorded") : audio_strip_label(state);
+  const std::string word = failed ? std::string(i18n::tr("Not recorded")) : audio_strip_label(state);
   const ImU32 word_color = failed ? pal().danger : state == StripState::recording ? pal().accent : pal().muted;
   ImGui::PushID(("app" + row.key).c_str());
   begin_row(row.name.empty() ? program_name(row.exe) : row.name, word, word_color);
@@ -1238,9 +1238,9 @@ void draw_audio_app_details(ViewEnv& env, const GroupAppRow& row, bool recorded,
   ImGui::PushID("track");
   const std::string holder = row.game ? std::string() : audio_own_holder(prefs, row.key);
   const std::string hint = !row.capturable ? (row.note.empty() ? std::string("This app can't have a track of its own.") : row.note)
-                           : !holder.empty() ? "Shared track: heard with Desktop sounds.\nOwn track: alone in your clips, editable by itself. "
-                                               "Only one app at a time; " + holder + " goes back to the shared track."
-                                             : std::string("Shared track: heard with Desktop sounds.\nOwn track: alone in your clips, editable by itself.");
+                           : !holder.empty() ? i18n::trf("Shared track: heard with Desktop sounds.\nOwn track: alone in your clips, editable by itself. "
+                                                      "Only one app at a time; {0} goes back to the shared track.", {holder})
+                                             : std::string(i18n::tr("Shared track: heard with Desktop sounds.\nOwn track: alone in your clips, editable by itself."));
   begin_row("Track", hint);
   int pick = own ? 1 : 0;
   ImGui::BeginDisabled(!row.capturable && !own);
@@ -1281,7 +1281,7 @@ void draw_audio_app_details(ViewEnv& env, const GroupAppRow& row, bool recorded,
 // The apps taken out of the recording, each with Record again.
 void draw_audio_removed_details(ViewEnv& env, const Json& removed) {
   UiStore& store = env.store;
-  begin_row("Not recorded", "Apps you chose not to record.", pal().muted);
+  begin_row(i18n::tr("Not recorded"), "Apps you chose not to record.", pal().muted);
   if (button("Record all##recordall", Variant::ghost, "undo", false, 0, 26))
     store.set_config(audio_restore_excluded_patch(store.config["audio_app_prefs"]));
   end_row();
@@ -1400,7 +1400,7 @@ void draw_audio_source_group(ViewEnv& env, const Json& source, const Json& sourc
     }
     ImGui::SameLine(0, px(6));
     if (icon_button("##sourcedevicerefresh", "refresh",
-                    panel.devices_loading ? "Reading the devices\xE2\x80\xA6" : "Refresh audio devices",
+                    panel.devices_loading ? i18n::tr("Reading the devices…") : "Refresh audio devices",
                     panel.devices_loading, kAudioTrailW, 13))
       refresh_audio_devices(env);
     end_row();
@@ -1512,12 +1512,12 @@ void draw_audio_source_group(ViewEnv& env, const Json& source, const Json& sourc
     const std::vector<AutoWarning> uncaptured = audio_uncaptured_warnings(audio_status, 4);
     for (const AutoWarning& warning : uncaptured) {
       ImGui::PushID(++line);
-      begin_row(warning.name, "Not recorded \xC2\xB7 " + warning.reason, pal().danger);
+      begin_row(warning.name, i18n::trf("Not recorded · {0}", {i18n::tr(warning.reason)}), pal().danger);
       end_row();
       ImGui::PopID();
     }
     if (audio_uncaptured_total(audio_status) > uncaptured.size())
-      note(std::to_string(audio_uncaptured_total(audio_status) - uncaptured.size()) + " more apps are not recorded.",
+      note(i18n::trf("{0} more apps are not being recorded.", {std::to_string(audio_uncaptured_total(audio_status) - uncaptured.size())}),
            true);
   }
   if (kind != "desktop") {
@@ -2163,7 +2163,7 @@ std::string relief_difference(const PanelState& panel, const char* key, const ch
     }
     return text;
   };
-  return std::string(label) + " " + words((*property)["value"]) + " instead of " + words(*chosen);
+  return i18n::trf("{0} {1} instead of {2}", {i18n::tr(label), i18n::tr(words((*property)["value"])), i18n::tr(words(*chosen))});
 }
 
 void curated_apply(ViewEnv& env, const std::string& name, Json value) {
@@ -2203,7 +2203,7 @@ void curated_list_row(ViewEnv& env, const Json& property, const std::function<st
 std::string preset_words(const std::string& value) {
   static const char* const words[] = {"Fastest", "Faster", "Fast", "Medium", "Slow", "Slower", "Slowest"};
   if (value.size() == 2 && value[0] == 'p' && value[1] >= '1' && value[1] <= '7') {
-    return std::string(i18n::tr(words[value[1] - '1'])) + " (" + value + ")";
+    return std::string(i18n::tr(words[value[1] - '1'])) + (i18n::chinese() ? "（" + value + "）" : " (" + value + ")");
   }
   return std::string();
 }
@@ -2338,10 +2338,10 @@ void encoder_section(ViewEnv& env) {
     // The encoder falling behind is the one thing here that makes clips stutter while the game is smooth.
     if (status["stats"]["encoder_behind"].as_bool(false)) {
       const int percent = static_cast<int>(std::lround(status["stats"]["encoder_ratio"].as_double(1.0) * 100.0));
-      const std::string behind = "Only " + std::to_string(percent) + " of every 100 frames are reaching your clips, so they play too fast. ";
+      const std::string behind = i18n::trf("Only {0} of every 100 frames are reaching your clips, so they play too fast.", {std::to_string(percent)}) + " ";
       const int lower_fps = fps > 60 ? 60 : 30;
       auto use_lower_rate = [&] {
-        if (button(("Use " + std::to_string(lower_fps) + " fps##lowerrate").c_str(), Variant::primary, nullptr, false, 0, 32)) {
+        if (button((i18n::trf("Use {0} fps", {std::to_string(lower_fps)}) + "##lowerrate").c_str(), Variant::primary, nullptr, false, 0, 32)) {
           set(env, "capture_fps", Json(lower_fps));
           panel.encoder = Json();
         }
@@ -2423,7 +2423,7 @@ void encoder_section(ViewEnv& env) {
         bool present = false;
         for (const Json& have : hardware["available_codecs"].items()) present = present || have.as_string() == codecs[i];
         unavailable[static_cast<size_t>(i)] = !present;
-        if (!present) codec_hints[static_cast<size_t>(i)] = "This GPU has no " + label[i] + " encoder";
+        if (!present) codec_hints[static_cast<size_t>(i)] = i18n::trf("This GPU has no {0} encoder", {label[i]});
       }
     }
     if (const std::string locked = hardware["h264_locked"].as_string(); !locked.empty()) {
@@ -2643,8 +2643,8 @@ void encoder_section(ViewEnv& env) {
         if (!difference.empty()) lighter += (lighter.empty() ? "" : ", ") + difference;
       }
       if (!lighter.empty()) {
-        note("While the GPU is behind, BuffrX runs lighter than your settings: " + lighter + ". Your settings stay saved. "
-             "Changing a row starts the relief again from your settings, and it steps down again if the GPU is still behind.");
+        note(i18n::trf("While the GPU is behind, BuffrX runs lighter than your settings: {0}. Your settings stay saved. "
+                       "Changing a row starts the relief again from your settings, and it steps down again if the GPU is still behind.", {lighter}));
       }
       // No Tuning row: NVENC always runs its high-quality tune (obs_host.cpp). Ultra high quality is far heavier and the
       // low-latency tunes cost 5-55% more bits for the same picture, so there is nothing to choose.
@@ -2702,12 +2702,12 @@ void encoder_section(ViewEnv& env) {
   const auto words = [](const std::string& label, const std::string& description, float width,
                         const std::vector<std::string>& state) {
     ImGui::BeginGroup();
-    text(fonts().strong, pal().ink, label);
+    text(fonts().strong, pal().ink, i18n::tr(label));
     ImGui::Dummy(ImVec2(0, px(4)));
-    text_wrapped(fonts().small, pal().muted, description, width);
+    text_wrapped(fonts().small, pal().muted, i18n::tr(description), width);
     for (const std::string& line : state) {
       ImGui::Dummy(ImVec2(0, px(3)));
-      text_wrapped(fonts().small, pal().muted, line, width);
+      text_wrapped(fonts().small, pal().muted, i18n::tr(line), width);
     }
     ImGui::EndGroup();
     return ImGui::GetCursorScreenPos().y;
@@ -2727,7 +2727,7 @@ void encoder_section(ViewEnv& env) {
   std::vector<std::string> state;
   if (mode_games && !active) state.push_back("Waiting for a listed game.");
   else if (active && reason == "always") state.push_back("On in every game.");
-  else if (active && !detected_name.empty()) state.push_back("On now for " + detected_display + ".");
+  else if (active && !detected_name.empty()) state.push_back(i18n::trf("On now for {0}.", {detected_display}));
   else if (active) state.push_back("On now.");
   if (deferred) state.push_back("Turns off when the recording ends.");
   if (mode_games && !auto_capture) state.push_back("Automatic mode needs Games + display or Games only in Capture.");
@@ -2813,7 +2813,7 @@ void encoder_section(ViewEnv& env) {
 
   // Row 2 â€” the games. The count is the row's label and its description reads under it, as in row 1.
   const float games_full = ImGui::GetContentRegionAvail().x;
-  words("Games (" + std::to_string(listed.size()) + ")",
+  words(i18n::trf("Games ({0})", {std::to_string(listed.size())}),
         "Performance mode turns on automatically for these games.", games_full, {});
   ImGui::Dummy(ImVec2(0, px(19)));
 
@@ -2822,8 +2822,8 @@ void encoder_section(ViewEnv& env) {
     ImGui::BeginChild("##performance_empty", ImVec2(0, 0),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
     const float inner = ImGui::GetContentRegionAvail().x;
-    const char* empty_title = "No games yet";
-    const char* empty_hint = "Choose the game's .exe file in Explorer. It turns Performance mode on while that game runs.";
+    const char* empty_title = i18n::tr("No games yet");
+    const char* empty_hint = i18n::tr("Choose the game's .exe file in Explorer. It turns Performance mode on while that game runs.");
     // Centred like the reference: the title, the one line under it and the button share the middle of the box.
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
                          std::max(0.0f, (inner - text_width(fonts().strong, empty_title)) * 0.5f));
@@ -3130,9 +3130,8 @@ void storage_section(ViewEnv& env) {
       used += bytes;
       begin_row(row.first);
       ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (px(26) - fonts().body->LegacySize) / 2);  // centred on the label beside it
-      text(fonts().body, pal().muted, std::to_string(usage[std::string(row.second) + "_count"].as_int()) +
-                                       (std::string(row.second) == "sessions" ? " sessions \xC2\xB7 " : " files \xC2\xB7 ") +
-                                       format_bytes(bytes));
+      text(fonts().body, pal().muted, i18n::trf(std::string(row.second) == "sessions" ? "{0} sessions · {1}" : "{0} files · {1}",
+                                                 {std::to_string(usage[std::string(row.second) + "_count"].as_int()), format_bytes(bytes)}));
       end_row();
     }
     begin_row("Free space", "On the drive holding your clips.");
@@ -3142,7 +3141,7 @@ void storage_section(ViewEnv& env) {
     level_bar(160, static_cast<float>(used / std::max(1.0, used + free_bytes)), 6);
     ImGui::SameLine(0, px(10));
     ImGui::SetCursorPosY(line_top + (px(26) - fonts().body->LegacySize) / 2);
-    text(fonts().body, pal().muted, format_bytes(free_bytes) + " free");
+    text(fonts().body, pal().muted, i18n::trf("{0} free", {format_bytes(free_bytes)}));
     end_row();
   }
   end_section();
@@ -3338,9 +3337,8 @@ void hotkeys_section(ViewEnv& env) {
                                                 static_cast<int>(store.config["buffer_seconds"].as_int(60)));
   const std::string quick_hint =
       quick_row.selected >= 0
-          ? "Keeps only the last " + format_span(quick_row.values[static_cast<size_t>(quick_row.selected)])
-          : "Does nothing: the buffer must be longer than " +
-                std::to_string(kQuickClipChoices[0]) + " seconds";
+          ? i18n::trf("Keeps only the last {0}", {format_span(quick_row.values[static_cast<size_t>(quick_row.selected)])})
+          : i18n::trf("Does nothing: the buffer must be longer than {0} seconds", {std::to_string(kQuickClipChoices[0])});
   for (const HotkeyDefault& row : kHotkeyDefaults) {
     const char* action = row.action;
     const std::string problem = store.hotkeys["problems"][action].as_string();
@@ -3348,7 +3346,7 @@ void hotkeys_section(ViewEnv& env) {
     const std::string pad_chord = store.chord(action, true);
     ImGui::PushID(action);
     // What each key does, so the page explains the difference between Save clip and Quick clip.
-    const std::string what = std::string(action) == "save_replay" ? "Keeps the whole buffer, the last " + format_span(store.config["buffer_seconds"].as_double(60))
+    const std::string what = std::string(action) == "save_replay" ? i18n::trf("Keeps the whole buffer, the last {0}", {format_span(store.config["buffer_seconds"].as_double(60))})
                            : std::string(action) == "quick_clip" ? quick_hint
                            : std::string(action) == "screenshot" ? "A still of what is being captured"
                            : std::string(action) == "toggle_record" ? "A full recording, beside the buffer"
@@ -3356,8 +3354,8 @@ void hotkeys_section(ViewEnv& env) {
                            : std::string(action) == "view_clip" ? "Opens the Timeline viewer over your game"
                            : std::string(action) == "add_marker" ? "Marks this moment on the Timeline"
                                                                  : "Bound to this action";
-    const std::string hint = !problem.empty() ? "Not active: " + problem
-                            : !pad_problem.empty() ? "Not active: " + pad_problem
+    const std::string hint = !problem.empty() ? i18n::trf("Not active: {0}", {i18n::tr(problem)})
+                            : !pad_problem.empty() ? i18n::trf("Not active: {0}", {i18n::tr(pad_problem)})
                                                    : what;
     begin_row(hotkey_label(action), hint, (problem.empty() && pad_problem.empty()) ? 0 : pal().warn);
     // Two columns pinned to the pane's right seam, so every row lines up whether a pad chord is set or not:
@@ -3371,7 +3369,7 @@ void hotkeys_section(ViewEnv& env) {
                          std::max(0.0f, ImGui::GetContentRegionAvail().x - (key_column + column_gap + widest_chip)));
     const float group_x = ImGui::GetCursorScreenPos().x;
     ImGui::SetCursorScreenPos(ImVec2(group_x + std::max(0.0f, key_column - chord_w), row_y));
-    if (chord_button("##chord", store.chord(action), "Change the keyboard hotkey: " + hotkey_label(action), true, 24)) {
+    if (chord_button("##chord", store.chord(action), i18n::trf("Change the keyboard hotkey: {0}", {i18n::tr(hotkey_label(action))}), true, 24)) {
       env.panel.recording = action;
       env.panel.recorder_controller = false;
     }
@@ -3379,7 +3377,7 @@ void hotkeys_section(ViewEnv& env) {
     // the same on every row, so the chips centre on one axis.
     ImGui::SameLine(0.0f, column_gap);
     ImGui::SetCursorScreenPos(ImVec2(group_x + key_column + column_gap, row_y));
-    if (pad_chord_control("##pad", pad_chord, "Change the controller hotkey: " + hotkey_label(action),
+    if (pad_chord_control("##pad", pad_chord, i18n::trf("Change the controller hotkey: {0}", {i18n::tr(hotkey_label(action))}),
                           !pad_problem.empty(), widest_chip)) {
       env.panel.recording = action;
       env.panel.recorder_controller = true;
@@ -3389,9 +3387,10 @@ void hotkeys_section(ViewEnv& env) {
   }
   end_section();
   const int controllers = static_cast<int>(store.hotkeys["controllers"].as_int(0));
-  note("Hotkeys work everywhere, in games too. Click one to change it. " +
-       (controllers > 0 ? std::to_string(controllers) + (controllers == 1 ? " controller connected." : " controllers connected.")
-                        : std::string("Connect a controller to set its buttons.")));
+  const std::string controller_hint = controllers > 0
+      ? i18n::trf(controllers == 1 ? "{0} controller connected." : "{0} controllers connected.", {std::to_string(controllers)})
+      : i18n::tr("Connect a controller to set its buttons.");
+  note(i18n::trf("Hotkeys work everywhere, in games too. Click one to change it. {0}", {controller_hint}));
   ImGui::Dummy(ImVec2(0, px(4)));
   // A mouse action only: keeping it out of keyboard navigation stops the focus ring from sitting on it after a click.
   ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
@@ -3453,7 +3452,7 @@ void sharing_section(ViewEnv& env) {
   for (const Json& hook : store.webhook["webhooks"].items()) {
     const std::string id = hook["id"].as_string();
     ImGui::PushID(id.c_str());
-    begin_row(hook["name"].as_string(), hook["hint"].as_string() + ". Posts go to the channel configured in Discord.", pal().muted);
+    begin_row(hook["name"].as_string(), i18n::trf("{0}. Posts go to the channel configured in Discord.", {hook["hint"].as_string()}), pal().muted);
     if (button("Remove##webhook", Variant::ghost, "trash", panel.webhook_busy)) {
       panel.webhook_busy = true;
       panel.webhook_problem.clear();
@@ -3512,8 +3511,8 @@ void sharing_section(ViewEnv& env) {
     }
   }
   end_row();
-  if (!store.webhook["error"].as_string().empty()) text(fonts().small, pal().danger, store.webhook["error"].as_string());
-  if (!panel.webhook_problem.empty()) text(fonts().small, pal().danger, panel.webhook_problem);
+  if (!store.webhook["error"].as_string().empty()) text(fonts().small, pal().danger, i18n::tr(store.webhook["error"].as_string()));
+  if (!panel.webhook_problem.empty()) text(fonts().small, pal().danger, i18n::tr(panel.webhook_problem));
   end_section();
   ImGui::Dummy(ImVec2(0, px(6)));
   begin_section("##links", "BuffrX links");
@@ -3525,7 +3524,7 @@ void sharing_section(ViewEnv& env) {
     const std::string name = store.config["share_sender_name"].as_string();
     begin_row("Your name on links",
               name.empty() ? "Left empty, a link says only that a friend sent it. Set it and the page shows \"Shared by\" and the name."
-                           : "A link says \"Shared by " + name + "\". Anyone who has the link sees it.",
+                           : i18n::trf("A link says \"Shared by {0}\". Anyone who has the link sees it.", {name}),
               panel.link_sender_problem.empty() ? pal().muted : pal().danger);
     if (panel.link_sender_text.empty() && !name.empty() && !ImGui::IsAnyItemActive()) panel.link_sender_text = name;
     text_field("##linksender", panel.link_sender_text, 230, "e.g. your name", 32);
@@ -3542,7 +3541,7 @@ void sharing_section(ViewEnv& env) {
       }
     }
     end_row();
-    if (!panel.link_sender_problem.empty()) text(fonts().small, pal().danger, panel.link_sender_problem);
+    if (!panel.link_sender_problem.empty()) text(fonts().small, pal().danger, i18n::tr(panel.link_sender_problem));
   }
   begin_row("Link upload speed", "Unlimited sends a clip as fast as your connection allows. A cap keeps a share from using all of your upload.");
   {
@@ -3571,7 +3570,7 @@ void sharing_section(ViewEnv& env) {
     for (const Json& link : links) {
       ImGui::PushID(link["id"].as_string().c_str());
       const int64_t left = link["expires"].as_int() - static_cast<int64_t>(std::time(nullptr));
-      begin_row(link["name"].as_string(), std::to_string(link["viewers"].as_int()) + " downloads \xC2\xB7 " + link_expiry(left), pal().muted);
+      begin_row(link["name"].as_string(), i18n::trf("{0} downloads · {1}", {std::to_string(link["viewers"].as_int()), link_expiry(left)}), pal().muted);
       if (button("Stop##live", Variant::ghost, "close", false)) {
         Json args = Json::object();
         args.set("id", link["id"]);
@@ -3910,23 +3909,24 @@ void about_section(ViewEnv& env) {
   } else if (state == "installing") {
     line = i18n::trf("Installing {0}…", {to}), dot = pal().accent;
   } else if (state == "failed") {
-    line = update["error"].as_string("The update did not download"), dot = pal().danger, brief = "Download failed";
+    line = update["error"].as_string("The update did not download"), dot = pal().danger, brief = i18n::tr("Download failed");
   } else if (state == "manual" && !update["error"].as_string().empty()) {
-    line = update["error"].as_string(), dot = pal().warn, brief = "Update by hand";
+    line = update["error"].as_string(), dot = pal().warn, brief = i18n::tr("Update by hand");
   } else if (panel.update_checking) {
-    line = "Checking for updates\xE2\x80\xA6";
+    line = i18n::tr("Checking for updates…");
   } else if (!panel.update_error.empty()) {
-    line = panel.update_error, dot = pal().danger, brief = "Could not check";
+    line = panel.update_error, dot = pal().danger, brief = i18n::tr("Could not check");
   } else if (newer) {
     line = i18n::trf("Update {0} available", {update_version_text(panel.update_latest)}), dot = pal().accent;
   } else if (!panel.update_latest.empty()) {
-    line = "Up to date", dot = pal().ok;
+    line = i18n::tr("Up to date"), dot = pal().ok;
   } else {
-    line = "Not checked yet";
+    line = i18n::tr("Not checked yet");
   }
+  line = i18n::tr(line);
   std::string full = line;
-  if (!panel.update_checking && (state.empty() || state == "idle") && line != "Not checked yet" && panel.update_checked_ms > 0) {
-    full += std::string(" \xC2\xB7 checked ") + format_ago(panel.update_checked_ms / 1000, static_cast<int64_t>(std::time(nullptr)));
+  if (!panel.update_checking && (state.empty() || state == "idle") && line != i18n::tr("Not checked yet") && panel.update_checked_ms > 0) {
+    full = i18n::trf("{0} · checked {1}", {line, format_ago(panel.update_checked_ms / 1000, static_cast<int64_t>(std::time(nullptr)))});
   }
 
   const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -3979,7 +3979,7 @@ void about_section(ViewEnv& env) {
   const AboutFrame play = about_frame(panel.about, now, anim_enabled());
   if (play.moving) anim_touch();
   draw->AddText(fonts().display, fonts().display->LegacySize, ImVec2(origin.x + px(16), origin.y + name_top), ink, "BuffrX");
-  const std::string version_line = hello.is_null() ? std::string("Connecting\xE2\x80\xA6") : "Version " + version;
+  const std::string version_line = hello.is_null() ? std::string(i18n::tr("Connecting…")) : i18n::trf("Version {0}", {version});
   draw->AddText(tiny, tiny->LegacySize, ImVec2(origin.x + px(16), origin.y + name_top + fonts().display->LegacySize + px(6)), muted,
                 version_line.c_str());
   const ImVec2 love(origin.x + px(16), origin.y + love_top);
@@ -4008,12 +4008,12 @@ void about_section(ViewEnv& env) {
   const float links = origin.y + body - 3 * px(kAboutLink);
   about_link(env, "##about_github", "github", "GitHub", kGithubUrl, ImVec2(origin.x, links), aside);
   about_link(env, "##about_discord", "discord", "Discord", kDiscordUrl, ImVec2(origin.x, links + px(kAboutLink)), aside);
-  about_link(env, "##about_site", "globe", "Website", kSiteUrl, ImVec2(origin.x, links + 2 * px(kAboutLink)), aside);
+  about_link(env, "##about_site", "globe", i18n::tr("Website"), kSiteUrl, ImVec2(origin.x, links + 2 * px(kAboutLink)), aside);
 
   // Why it was built.
   const ImVec2 head(right + pad, origin.y + pad);
-  draw->AddText(title, title->LegacySize, head, ink, "Why I built it");
-  draw->AddText(title, title->LegacySize, ImVec2(head.x + text_width(title, "Why I built it "), head.y), accent, "//");
+  draw->AddText(title, title->LegacySize, head, ink, i18n::tr("Why I built it"));
+  draw->AddText(title, title->LegacySize, ImVec2(head.x + text_width(title, std::string(i18n::tr("Why I built it")) + " "), head.y), accent, "//");
   about_story(panel.about_story, ImVec2(right + pad, origin.y + story_top), column - 2 * pad, true);
   ImGui::SetCursorScreenPos(ImVec2(right + pad, origin.y + toggle_top));
   if (button(panel.about_story ? "Show less##about_story" : "Read the full story##about_story",
@@ -4056,8 +4056,8 @@ void about_section(ViewEnv& env) {
   draw->AddText(strong, tiny->LegacySize, ImVec2(origin.x + px(16), legal_y), ink, owner);
   draw->AddText(tiny, tiny->LegacySize,
                 ImVec2(origin.x + px(16) + strong->CalcTextSizeA(tiny->LegacySize, FLT_MAX, 0, owner).x, legal_y), ink,
-                " \xC2\xB7 Free and open source");
-  const char* license = "GNU GPL v2.0 or later";
+                i18n::tr(" · Free and open source"));
+  const char* license = i18n::tr("GNU GPL v2.0 or later");
   const ImVec2 size = tiny->CalcTextSizeA(tiny->LegacySize, FLT_MAX, 0, license);
   const ImVec2 at(origin.x + width - px(32) - size.x, legal_y);
   ImGui::SetCursorScreenPos(at);

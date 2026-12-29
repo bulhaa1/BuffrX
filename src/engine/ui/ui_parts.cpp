@@ -456,7 +456,7 @@ bool update_badge(ViewEnv& env, bool compact, bool with_label) {
   const ImU32 accent = pal().accent;
   // In the titlebar the words and the icon are one button, filled once the update only waits for a restart.
   const float side = px(compact ? 22 : 28), tile = px(compact ? 17 : 22), glyph = px(compact ? 12 : 16);
-  const float words = with_label ? text_width(fonts().label, downloading ? "GETTING UPDATE 100%" : label) + px(10) : 0.0f;
+  const float words = with_label ? text_width(fonts().label, downloading ? std::string(i18n::tr("GETTING UPDATE")) + " 100%" : label) + px(10) : 0.0f;
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const bool pressed = ImGui::InvisibleButton("##update", ImVec2(words + side, side), ImGuiButtonFlags_EnableNav);
   const bool visible = ImGui::IsItemVisible();
@@ -1115,7 +1115,7 @@ void media_menu(ViewEnv& env, const char* popup_id, const UiMedia& item, const s
     };
     float menu_width = px(150);
     for (const Entry& entry : entries) {
-      menu_width = std::max(menu_width, text_width(fonts().body, entry.label) + px(28) + px(12));
+      menu_width = std::max(menu_width, text_width(fonts().body, i18n::tr(entry.label)) + px(28) + px(12));
     }
     for (const Entry& entry : entries) {
       const ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -1176,7 +1176,7 @@ void session_menu(ViewEnv& env, const char* popup_id, bool armed, const std::fun
     };
     float menu_width = px(armed ? 215 : 150);
     for (const Entry& entry : entries) {
-      menu_width = std::max(menu_width, text_width(fonts().body, entry.label) + px(28) + px(12));
+      menu_width = std::max(menu_width, text_width(fonts().body, i18n::tr(entry.label)) + px(28) + px(12));
     }
     for (const Entry& entry : entries) {
       const ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -2719,7 +2719,7 @@ void media_dialogs(ViewEnv& env) {
     if (ImGui::IsItemEdited()) panel.rename_problem_text = rename_problem(panel.rename_text);
     ImGui::SameLine();
     text(fonts().body, pal().faint, extension);
-    if (!panel.rename_problem_text.empty()) text(fonts().small, pal().danger, panel.rename_problem_text);
+    if (!panel.rename_problem_text.empty()) text(fonts().small, pal().danger, i18n::tr(panel.rename_problem_text));
     align_right(px(180));
     if (dialog_button("Cancel##rename", Variant::ghost) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       panel.rename_open = false;
