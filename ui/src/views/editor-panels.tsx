@@ -402,14 +402,14 @@ export function Transport({ playing, fullscreen, compare, time, total, scope, ha
       </div>
       <div className="flex flex-1 items-center justify-center gap-1">
         <IconButton icon="skipBack" label={t("Previous clip (Up)")} onPress={onPrev} />
-        <IconButton size={20} className="!h-9 !w-11" icon={playing ? 'pause' : 'play'} label={playing ? 'Pause (Space)' : 'Play (Space)'} onPress={onToggle} instant />
+        <IconButton size={20} className="!h-9 !w-11" icon={playing ? 'pause' : 'play'} label={t(playing ? 'Pause (Space)' : 'Play (Space)')} onPress={onToggle} instant />
         <IconButton icon="skipForward" label={t("Next clip (Down)")} isDisabled={!hasNext} onPress={onNext} />
       </div>
       {fullscreen && <Slider label={t("Seek")} value={Math.round(Math.min(time, total) * 10)} min={0} max={Math.max(1, Math.round(total * 10))} step={1} onChange={(value) => onSeek(value / 10)} onCommit={(value) => onSeek(value / 10)} instant className="flex-[6]" />}
       <div className="flex min-w-[120px] items-center justify-end gap-0.5">
-        <IconButton icon="eye" label={compare ? 'Showing the original (V)' : 'Compare with the original (V)'} active={compare} onPress={onCompare} />
+        <IconButton icon="eye" label={t(compare ? 'Showing the original (V)' : 'Compare with the original (V)')} active={compare} onPress={onCompare} />
         <IconButton icon="camera" label={t("Save this frame as a screenshot (P)")} onPress={onSnapshot} />
-        <IconButton icon={fullscreen ? 'compact' : 'expand'} label={fullscreen ? 'Leave full screen (Esc)' : 'Full screen (F)'} onPress={onFullscreen} />
+        <IconButton icon={fullscreen ? 'compact' : 'expand'} label={t(fullscreen ? 'Leave full screen (Esc)' : 'Full screen (F)')} onPress={onFullscreen} />
       </div>
     </div>
   )

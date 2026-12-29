@@ -186,6 +186,8 @@ export const zh: Record<string, string> = {
   'Close anyway': '仍然关闭',
   'Stop export and close': '停止导出并关闭',
   'Discard changes': '放弃更改',
+  'Changes that were not saved are lost.': '未保存的更改将丢失。',
+  'Its changes were not saved.': '这张截图的更改尚未保存。',
   'One clip has an edit in progress.': '有 1 个片段正在编辑中。',
   '{0} clips have edits in progress.': '有 {0} 个片段正在编辑中。',
   'Your original files stay as they are.': '原始文件保持原样。',

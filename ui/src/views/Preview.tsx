@@ -1119,7 +1119,7 @@ export function Preview({ onEdit }: { onEdit: (files: string[]) => void }) {
       {current.kind === 'screenshot' && (
         <IconButton
           icon={fullscreen ? 'compact' : 'expand'}
-          label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          label={t(fullscreen ? 'Exit fullscreen' : 'Fullscreen')}
           onPress={() => void flip()}
         />
       )}

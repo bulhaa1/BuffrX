@@ -662,7 +662,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
             </div>
           )}
           {sizeKey && (
-            <Slider label={sizeKey === 'strength' ? 'Strength' : 'Size'} value={sizeOf()} min={sizeRange[0]} max={sizeRange[1]} step={1} onChange={(v) => setSize(v, false)} onCommit={(v) => setSize(v, true)} format={String} className="w-[180px]" />
+            <Slider label={t(sizeKey === 'strength' ? 'Strength' : 'Size')} value={sizeOf()} min={sizeRange[0]} max={sizeRange[1]} step={1} onChange={(v) => setSize(v, false)} onCommit={(v) => setSize(v, true)} format={String} className="w-[180px]" />
           )}
           {!hidden && !chosen && tool === 'hide' && area === 'brush' && (
             <Slider label={t("Brush size")} value={sizes.brush} min={8} max={160} step={1} onChange={(v) => setSizes((s) => ({ ...s, brush: v }))} onCommit={(v) => setSizes((s) => ({ ...s, brush: v }))} format={String} className="w-[180px]" />

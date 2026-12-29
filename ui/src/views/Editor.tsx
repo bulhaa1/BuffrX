@@ -401,7 +401,7 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
           </>
         }
       >
-        {(sequenceDirty || shotDirty) && <> Changes that were not saved are lost. Your original files stay as they are.</>}
+        {(sequenceDirty || shotDirty) && <> {t('Changes that were not saved are lost.')} {t('Your original files stay as they are.')}</>}
         {exporting && <> {t("An export is still running; closing stops it and removes its partial file.")}</>}
       </DialogBox>
       <DialogBox
@@ -415,7 +415,7 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
           </>
         }
       >
-        Its changes were not saved.
+        {t('Its changes were not saved.')}
       </DialogBox>
     </div>
   )

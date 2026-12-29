@@ -504,7 +504,7 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
                     key={`${edge}-${index}`}
                     role="slider"
                     tabIndex={0}
-                    aria-label={`${edge === 'in' ? 'Start' : 'End'} of part ${index + 1}`}
+                    aria-label={tf('{0} of part {1}', { 0: t(edge === 'in' ? 'Start' : 'End'), 1: index + 1 })}
                     aria-valuemin={0}
                     aria-valuemax={length}
                     aria-valuenow={at}
