@@ -29,6 +29,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 - Fixed: long game names in other alphabets are no longer cut in the middle of a letter.
 
 ## Timeline
+- **New:** press Screen share in the Timeline and your friends can see it when you share your screen on Discord. It is off every time you open the Timeline.
 - Fixed: footage of a single game now carries the game's name, and clips you save from it go to that game's folder instead of Desktop.
 - Fixed: footage that is in use while you delete it no longer goes missing from the list and stays on your disk.
 - Fixed: stopping at the wrong moment no longer leaves an empty piece at the end of the Timeline.

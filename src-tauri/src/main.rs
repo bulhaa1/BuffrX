@@ -925,7 +925,7 @@ fn run_timeline(launch: Launch) {
     let shared = Arc::new(Shared { data_root: data.clone(), launch: launch.clone(), exports: Arc::new(media::Exports::default()) });
     let builder = tauri::Builder::default()
         .manage(shared.clone())
-        .invoke_handler(tauri::generate_handler![engine_request, get_launch, timeline_log, timeline_exit, timeline_height, timeline_hide, timeline_ready, timeline_fade, timeline_leave, timeline_backdrop, preview_proxy, timeline_preview_proxy, timeline_live_copy, media_run, media_read_cancel, media_cancel]);
+        .invoke_handler(tauri::generate_handler![engine_request, get_launch, timeline_log, timeline_exit, timeline_height, timeline_hide, timeline_ready, timeline_fade, timeline_leave, timeline_backdrop, timeline_share_screen, preview_proxy, timeline_preview_proxy, timeline_live_copy, media_run, media_read_cancel, media_cancel]);
     let result = with_media_schemes(builder, media_root, thumbnail_root)
         .on_window_event(|window, event| {
             // The process ends with its window, and takes the player with it.
@@ -1047,6 +1047,21 @@ async fn timeline_backdrop() -> Option<String> {
     return timeline_window::backdrop();
     #[cfg(not(windows))]
     None
+}
+
+/// Lets a screen share see the Timeline, or hides it again. Answers whether it is visible to one now.
+#[tauri::command]
+fn timeline_share_screen(window: tauri::WebviewWindow, on: bool) -> bool {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        if timeline_window::set_shared(hwnd.0 as isize, on) {
+            let _ = window.set_skip_taskbar(!on);
+            return on;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = &window;
+    !on
 }
 
 /// The page has its first frame ready: the window is shown now (it was created hidden so no unpainted frame ever reaches the screen).

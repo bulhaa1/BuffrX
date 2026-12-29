@@ -296,7 +296,9 @@ body.arriving #stage { animation: stage-arrive 480ms 90ms cubic-bezier(0.22, 0.9
 }
 #tools button:hover { border-color: var(--bx-acc); }
 #tools #close { border-color: var(--bx-acc); color: var(--bx-acc); }
+#sharescreen[aria-pressed='true'],
 #viewclips[aria-pressed='true'] { border-color: var(--bx-acc); color: var(--bx-acc); }
+#sharescreen[aria-pressed='true']::after { content: '\00a0on'; }
 
 /* ---- the deck: clock | transport | clip, the track, the tools ---- */
 #deck {

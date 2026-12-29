@@ -29,6 +29,7 @@ user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize
 user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
 user32.MonitorFromWindow.restype = wintypes.HMONITOR
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+user32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 
 
@@ -723,17 +724,34 @@ def editor_fullscreen(bench):
     return dict(encoders=[], notices=[], errors=[], refused=e.refused, exits=e.exits, clips=1, seconds=0, problems=e.problems)
 
 
+def watch_timelines(seen):
+    """Adds how each Timeline window stands to seen[window], when that changed: kept out of captures, kept out of the window list, size."""
+    for handle, _ in windows():
+        window, title = wintypes.HWND(handle), ctypes.create_unicode_buffer(32)
+        user32.GetWindowTextW(window, title, 32)
+        if title.value == "BuffrX Timeline" and user32.IsWindowVisible(window):
+            hidden, box = wintypes.DWORD(), wintypes.RECT()
+            user32.GetWindowDisplayAffinity(window, ctypes.byref(hidden))
+            user32.GetWindowRect(window, ctypes.byref(box))
+            now = (hidden.value == 0x11, bool(user32.GetWindowLongPtrW(window, -20) & 0x80), box.right - box.left, box.bottom - box.top)
+            if seen.setdefault(handle, [now])[-1] != now:
+                seen[handle].append(now)
+
+
 def timeline_page(e, port, seconds, *more):
     """timeline.mjs on the open Timeline, while this side keeps reading: the engine drops a client that stops."""
+    seen = e.timelines = {}
     out = e.dir / "page.txt"
     with out.open("w", encoding="utf-8") as sink:
         page = subprocess.Popen(["node", str(HERE / "timeline.mjs"), str(port), str(e.dir), *more], stdout=sink, stderr=sink, creationflags=NO_WINDOW)
         began = time.monotonic()
         while page.poll() is None and time.monotonic() - began < seconds:
             e.watch(1)
+            watch_timelines(seen)
         late = page.poll() is None
         if late:
             page.kill()
+    e.trace.append(f"windows {seen}")
     report = out.read_text("utf-8", "replace") + (f"\nFAIL the Timeline check took over {seconds} s" if late else "")
     e.trace.append(report)
     e.problems.extend(l for l in report.splitlines() if l.startswith("FAIL"))
@@ -743,11 +761,14 @@ def timeline_page(e, port, seconds, *more):
 
 
 def timeline_reopened(e, port, report):
-    """Opens the Timeline as the hotkey does, with no session named: it must go back to the place the page was closed at."""
+    """Opens the Timeline as the hotkey does, with no session named: it must go back to the place the page was closed at.
+    Then the Screen share button: a screen share sees the window only between its two presses."""
     if place := next((l.split()[1] for l in report.splitlines() if l.startswith("PLACE ")), ""):
         e.watch(4)
         e.do("timeline.open", {})
         timeline_page(e, port, 90, place)
+        if not any([s[:2] for s in stood] == [(True, True), (False, False), (True, True)] and len({s[2:] for s in stood}) == 1 for stood in e.timelines.values()):
+            e.problems.append(f"the Screen share button: the window stood as {e.timelines}")
     else:
         e.problems.append("the Timeline check left no place to reopen at")
 

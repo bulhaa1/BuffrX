@@ -111,6 +111,18 @@ if (place && place !== 'live') {
   await sleep(5000)
   const at = Number(await page(`document.getElementById('bar').getAttribute('aria-valuenow')`))
   ok(Math.abs(at - Number(place)) < 1500, 'reopening goes back to the moment being reviewed', `closed at ${place}, opened at ${at}`)
+  // Screen share on for longer than two turns of the copy of the screen behind the page, then off. cases.py watches the window.
+  const behind = () => page(`getComputedStyle(document.getElementById('backdrop')).backgroundImage`)
+  const pressed = () => page(`document.getElementById('sharescreen').getAttribute('aria-pressed')`)
+  ok((await pressed()) === 'false', 'every opening starts hidden from a screen share')
+  await clickId('sharescreen')
+  await sleep(1000)
+  const [on, copy] = [await pressed(), await behind()]
+  await sleep(7000)
+  ok(on === 'true' && copy.startsWith('url(') && copy === (await behind()), 'the page takes no copy of the screen while a screen share can see it', `pressed ${on}, copy of ${copy.length}`)
+  await clickId('sharescreen')
+  await sleep(4500)
+  ok((await pressed()) === 'false' && !pageErrors.length, 'the button hides it again', pageErrors.slice(0, 3).join(' | '))
   console.log(bad ? `TIMELINE FAIL ${bad}` : 'TIMELINE PASS')
   process.exit(0)
 }

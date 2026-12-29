@@ -95,12 +95,9 @@ pub fn apply_preview_window(hwnd: isize) {
             work.width, work.height, work.x, work.y, bounds.width, bounds.height, bounds.x, bounds.y
         ));
 
-        // WDA_EXCLUDEFROMCAPTURE: Windows leaves this window out of every screenshot and recording,
-        // BuffrX's included, so the preview never ends up inside a clip of the game it is covering.
-        // BUFFRX_TIMELINE_CAPTURABLE=1 leaves it in, so a test can see it.
-        const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
-        let capturable = std::env::var_os("BUFFRX_TIMELINE_CAPTURABLE").is_some();
-        let excluded = !capturable && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+        // Out of every screenshot and recording, BuffrX's included, so the preview never ends up inside a clip of the game
+        // it is covering. BUFFRX_TIMELINE_CAPTURABLE=1 leaves it in, so a test can see it.
+        let excluded = std::env::var_os("BUFFRX_TIMELINE_CAPTURABLE").is_none() && exclude_from_capture(hwnd, true);
         log(&format!("timeline window: display affinity excluded={excluded}"));
 
         // Placed and topmost but NOT shown: a window shown before its page has painted flashes whatever the browser has at that
@@ -135,6 +132,39 @@ pub fn apply_preview_window(hwnd: isize) {
             fade_in(hwnd);
         });
     }
+}
+
+/// WDA_EXCLUDEFROMCAPTURE, or WDA_NONE: whether Windows leaves this window out of what other programs capture.
+#[cfg(windows)]
+unsafe fn exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
+    SetWindowDisplayAffinity(hwnd, if exclude { 0x0000_0011 } else { 0 }) != 0
+}
+
+/// The Screen share button. On: other programs can capture the preview, and it is an ordinary window (listed among the open
+/// windows, not on top), so a program like Discord can offer it and can be put in front of it. Off: as it opened. False when
+/// Windows refused, and then nothing has changed.
+#[cfg(windows)]
+pub fn set_shared(hwnd: isize, on: bool) -> bool {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    unsafe {
+        let done = exclude_from_capture(hwnd, !on);
+        log(&format!("timeline window: screen share {on}, done={done}"));
+        if !done {
+            return false;
+        }
+        let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { extended & !WS_EX_TOOLWINDOW } else { extended | WS_EX_TOOLWINDOW });
+        let order = if test_strip() { SWP_NOZORDER } else { 0 };
+        let after = if on { -2 } else { -1 }; // HWND_NOTOPMOST, HWND_TOPMOST
+        SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | order);
+    }
+    true
 }
 
 static PREFETCH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);

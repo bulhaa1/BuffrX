@@ -314,14 +314,16 @@ async function main() {
   let backdropBusy = false
   let lastBackdrop = ''
   let backdropFailures = 0
+  // While a screen share can see this window, so would the copy: the last one stays.
+  let shared = false
   const refreshBackdrop = async () => {
     // Not while hidden, except the first copy: the window is shown only after it, so the page is hidden until then.
-    if (backdropBusy || (document.hidden && lastBackdrop)) return
+    if (shared || backdropBusy || (document.hidden && lastBackdrop)) return
     backdropBusy = true
     try {
       const url = await invoke<string | null>('timeline_backdrop')
       backdropFailures = 0
-      if (url && url !== lastBackdrop) {
+      if (url && !shared && url !== lastBackdrop) {
         lastBackdrop = url
         backdrop.style.backgroundImage = `url(${url})`
       }
@@ -351,6 +353,26 @@ async function main() {
     backdrop.classList.remove('on')
     void panel.offsetWidth // a reflow, so the animation starts over instead of finding itself finished
     startArrival()
+  })
+
+  // Screen share: Windows hides this window from every capture, a call's screen share included, until this is pressed.
+  // Every opening starts hidden. Linux never hides it, so there is no button there.
+  const shareScreen = $<HTMLButtonElement>('sharescreen')
+  shareScreen.hidden = !navigator.userAgent.includes('Windows')
+  const showShared = (on: boolean) => {
+    shareScreen.setAttribute('aria-pressed', String(on))
+    shareScreen.title = on
+      ? 'A screen share can see the Timeline. So can clips of your whole screen. Press to hide it again.'
+      : 'Let Discord and other screen shares see the Timeline'
+  }
+  showShared(false)
+  shareScreen.addEventListener('click', async () => {
+    const on = !shared
+    shared = true // before the window can be seen, and until it no longer can
+    shareScreen.disabled = true
+    shared = await invoke<boolean>('timeline_share_screen', { on }).catch(() => !on)
+    shareScreen.disabled = false
+    showShared(shared)
   })
 
   // Live: the newest footage, played as the writer flushes it. Any other movement leaves it, so the
