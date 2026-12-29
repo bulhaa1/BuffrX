@@ -249,6 +249,29 @@ bool put_window_back(uintptr_t hwnd) {
   return true;
 }
 
+bool uncover_window(uint32_t pid) {
+  struct Search {
+    DWORD pid;
+    HWND found = nullptr;
+  } search{pid};
+  EnumWindows(
+      [](HWND window, LPARAM param) -> BOOL {
+        auto& state = *reinterpret_cast<Search*>(param);
+        DWORD owner = 0;
+        GetWindowThreadProcessId(window, &owner);
+        if (owner != state.pid || !IsWindowVisible(window) || GetWindow(window, GW_OWNER) ||
+            (GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) != 0) {
+          return TRUE;
+        }
+        state.found = window;
+        return FALSE;
+      },
+      reinterpret_cast<LPARAM>(&search));
+  if (!search.found || search.found == GetForegroundWindow()) return false;
+  if (IsIconic(search.found)) ShowWindowAsync(search.found, SW_RESTORE);
+  return SetForegroundWindow(search.found) != FALSE;  // refused: the caller closes it, as it always did
+}
+
 std::string process_image_path(uint32_t pid) {
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!process) return std::string();

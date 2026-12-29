@@ -4,6 +4,10 @@
 
 #include <thread>
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+
 #include <commdlg.h>
 #include <dpapi.h>
 #include <psapi.h>
@@ -1295,65 +1299,38 @@ std::vector<std::string> window_process_paths() {
   return paths;
 }
 
-namespace {
-
-struct WinNetWatchState {
-  void (*on_change)(void*) = nullptr;
-  void* context = nullptr;
-};
-
-using WinNetChangeCb = void(__stdcall*)(void* context, void* row, unsigned long notification_type);
-using WinNotifyIpFn = unsigned long(__stdcall*)(unsigned short family, WinNetChangeCb callback, void* context,
-                                                unsigned char initial, void** handle);
-using WinCancelMibFn = unsigned long(__stdcall*)(void* handle);
-
-void __stdcall on_win_ip_interface_change(void* context, void*, unsigned long) {
-  const auto* state = static_cast<WinNetWatchState*>(context);
-  if (state && state->on_change) state->on_change(state->context);
-}
-
-}  // namespace
-
-void NetworkChangeWatch::start(void (*on_change)(void*), void* context) {
-  stop();
-  if (!on_change) return;
-  HMODULE mod = LoadLibraryA("iphlpapi.dll");
-  if (!mod) return;
-  auto notify_fn = reinterpret_cast<WinNotifyIpFn>(GetProcAddress(mod, "NotifyIpInterfaceChange"));
-  auto cancel_fn = reinterpret_cast<WinCancelMibFn>(GetProcAddress(mod, "CancelMibChangeNotify2"));
-  if (!notify_fn || !cancel_fn) {
-    FreeLibrary(mod);
-    return;
+uint64_t network_signature() {
+  // This also covers a pulled cable: an address goes when its adapter goes down.
+  std::vector<unsigned char> buffer(16 * 1024);
+  ULONG size = static_cast<ULONG>(buffer.size());
+  constexpr ULONG kFlags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
+  const auto list = [&] { return reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); };
+  ULONG result = GetAdaptersAddresses(AF_UNSPEC, kFlags, nullptr, list(), &size);
+  if (result == ERROR_BUFFER_OVERFLOW) {
+    buffer.resize(size);
+    result = GetAdaptersAddresses(AF_UNSPEC, kFlags, nullptr, list(), &size);
   }
-  auto* state = new WinNetWatchState{on_change, context};
-  void* handle = nullptr;
-  if (notify_fn(0 /* AF_UNSPEC */, &on_win_ip_interface_change, state, 0, &handle) == 0 && handle) {
-    module_ = mod;
-    handle_ = handle;
-    cancel_ = reinterpret_cast<void*>(cancel_fn);
-    state_ = state;
-  } else {
-    delete state;
-    FreeLibrary(mod);
+  if (result == ERROR_NO_DATA) return 1;
+  if (result != ERROR_SUCCESS) return 0;
+  uint64_t sum = 1;  // the order Windows lists them in says nothing
+  for (const IP_ADAPTER_ADDRESSES* adapter = list(); adapter; adapter = adapter->Next) {
+    if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    for (const IP_ADAPTER_UNICAST_ADDRESS* at = adapter->FirstUnicastAddress; at; at = at->Next) {
+      uint64_t hash = 1469598103934665603ULL ^ adapter->Luid.Value;
+      const auto mix = [&hash](const auto& address) {
+        for (const unsigned char byte : reinterpret_cast<const unsigned char(&)[sizeof(address)]>(address)) hash = (hash ^ byte) * 1099511628211ULL;
+      };
+      if (at->Address.lpSockaddr->sa_family == AF_INET) {
+        mix(reinterpret_cast<const sockaddr_in*>(at->Address.lpSockaddr)->sin_addr);
+      } else {
+        const IN6_ADDR& address = reinterpret_cast<const sockaddr_in6*>(at->Address.lpSockaddr)->sin6_addr;
+        if (IN6_IS_ADDR_LINKLOCAL(&address)) continue;
+        mix(address);
+      }
+      sum += hash;
+    }
   }
-}
-
-bool NetworkChangeWatch::poll_changed() { return false; }
-
-void NetworkChangeWatch::stop() {
-  if (handle_ && cancel_) {
-    reinterpret_cast<WinCancelMibFn>(cancel_)(handle_);
-    handle_ = nullptr;
-    cancel_ = nullptr;
-  }
-  if (state_) {
-    delete static_cast<WinNetWatchState*>(state_);
-    state_ = nullptr;
-  }
-  if (module_) {
-    FreeLibrary(static_cast<HMODULE>(module_));
-    module_ = nullptr;
-  }
+  return sum ? sum : 1;
 }
 
 }  // namespace bx

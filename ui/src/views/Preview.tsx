@@ -669,7 +669,7 @@ export function ClipView({ path, kind, details, actions, counter, siblings, cont
 }
 
 /** The Timeline's temporary footage, played from its chunks: temporary by design, so the header says so. */
-function SessionView({ id, fullscreen, onFullscreen }: { id: string; fullscreen: boolean; onFullscreen: (want?: boolean) => Promise<void> }) {
+function SessionView({ id, opened, fullscreen, onFullscreen }: { id: string; opened: number; fullscreen: boolean; onFullscreen: (want?: boolean) => Promise<void> }) {
   const [footage, setFootage] = useState<TimelineFootage | null>(null)
   const [error, setError] = useState('')
   const [state, setState] = useState<PlayerState>('buffering')
@@ -691,16 +691,16 @@ function SessionView({ id, fullscreen, onFullscreen }: { id: string; fullscreen:
 
   useEffect(() => {
     let live = true
-    setFootage(null)
     setError('')
+    // Opened again while it is up: a session still recording has more footage by now, and one that has not plays on.
     void engine
       .timeline(id)
-      .then((data) => live && setFootage(data))
+      .then((data) => live && setFootage((old) => (old?.availableEndMs === data.availableEndMs ? old : data)))
       .catch((reason: unknown) => live && setError(reason instanceof Error ? reason.message : String(reason)))
     return () => {
       live = false
     }
-  }, [id])
+  }, [id, opened])
 
   const start = footage?.availableStartMs ?? 0
   const span = footage ? footage.availableEndMs - footage.availableStartMs : 0
@@ -981,6 +981,7 @@ function SessionView({ id, fullscreen, onFullscreen }: { id: string; fullscreen:
 export function Preview({ onEdit }: { onEdit: (files: string[]) => void }) {
   const [files, setFiles] = useState<string[]>([])
   const [index, setIndex] = useState(0)
+  const [opened, setOpened] = useState(0)
   const [info, setInfo] = useState<Record<string, Info | 'failed'>>({})
   const [fullscreen, setFullscreenState] = useState(false)
   const control = useRef<Control | null>(null)
@@ -1000,6 +1001,7 @@ export function Preview({ onEdit }: { onEdit: (files: string[]) => void }) {
       if (Array.isArray(list) && list.length) {
         setFiles(list as string[])
         setIndex(0)
+        setOpened((times) => times + 1)
       }
     })
     // "Trim in editor" from the panel while the preview is open: become the editor with it.
@@ -1074,7 +1076,7 @@ export function Preview({ onEdit }: { onEdit: (files: string[]) => void }) {
   }, [current, flip, fullscreen, step])
 
   if (path && session) {
-    return <SessionView key={session} id={session} fullscreen={fullscreen} onFullscreen={flip} />
+    return <SessionView key={session} id={session} opened={opened} fullscreen={fullscreen} onFullscreen={flip} />
   }
 
   if (!current) {

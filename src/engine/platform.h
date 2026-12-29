@@ -124,30 +124,9 @@ class ProcessExitWatch {
   void* handle_ = nullptr;
 };
 
-// Watches OS network interface/address changes (Wi-Fi <-> Ethernet, VPN, hotspot) so sharing can
-// re-probe paths immediately instead of waiting for timeouts. Calls `on_change` on Windows via
-// NotifyIpInterfaceChange; on Linux `poll_changed()` checks the active interface address fingerprint.
-class NetworkChangeWatch {
- public:
-  NetworkChangeWatch() = default;
-  NetworkChangeWatch(const NetworkChangeWatch&) = delete;
-  NetworkChangeWatch& operator=(const NetworkChangeWatch&) = delete;
-  ~NetworkChangeWatch() { stop(); }
-
-  void start(void (*on_change)(void*), void* context);
-  bool poll_changed();
-  void stop();
-
- private:
-#ifdef _WIN32
-  void* module_ = nullptr;
-  void* handle_ = nullptr;
-  void* cancel_ = nullptr;
-  void* state_ = nullptr;
-#else
-  uint64_t signature_ = 0;
-#endif
-};
+// A number that stands for this PC's addresses on its networks, so a change of Wi-Fi, cable or VPN is a change of the number.
+// 0 when they could not be read.
+uint64_t network_signature();
 
 inline constexpr unsigned long kElevationStarted = 0, kElevationDeclined = 1223;  // ERROR_SUCCESS, ERROR_CANCELLED
 // Ask Windows to start this executable with its original arguments and an administrator token.

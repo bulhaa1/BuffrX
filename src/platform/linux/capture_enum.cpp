@@ -657,6 +657,8 @@ bool window_left_screen(uintptr_t window) {
   return desktop().open() && look_at(static_cast<xcb_window_t>(window), look) && look.minimized;
 }
 
+bool uncover_window(uint32_t) { return false; }  // the Timeline is full screen here, shared or not
+
 bool put_window_back(uintptr_t window) {
   if (game_layer_is_window_handle(window) || is_wayland_window_id(window) || !window_left_screen(window)) return false;
   std::lock_guard<std::mutex> lock(g_mutex);

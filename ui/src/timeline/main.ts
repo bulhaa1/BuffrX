@@ -373,6 +373,8 @@ async function main() {
     shared = await invoke<boolean>('timeline_share_screen', { on }).catch(() => !on)
     shareScreen.disabled = false
     showShared(shared)
+    if (shared && on) say('Now pick BuffrX Timeline in Discord')
+    else if (on) say('Windows did not allow it', 'problem')
   })
 
   // Live: the newest footage, played as the writer flushes it. Any other movement leaves it, so the

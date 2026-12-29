@@ -1622,6 +1622,9 @@ async fn main() {
                     emit(json!({"ev": "failed", "id": id, "reason": "bad_link"}));
                     continue;
                 };
+                if command["fresh"].as_bool() == Some(true) {
+                    state.failed_knocks.lock().unwrap().remove(&endpoint_id);
+                }
                 let relay = command["relay"].as_str().filter(|r| !r.is_empty()).and_then(|r| r.parse::<RelayUrl>().ok());
                 let (answer_tx, answer_rx) = oneshot::channel();
                 let cancel = Arc::new(Notify::new());

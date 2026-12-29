@@ -230,9 +230,7 @@ std::string executable_path() {
 
 std::string executable_directory() { return fs::executable_dir(); }
 
-namespace {
-
-uint64_t linux_network_signature() {
+uint64_t network_signature() {
   struct ifaddrs* list = nullptr;
   if (::getifaddrs(&list) != 0 || !list) return 0;
   uint64_t hash = 1469598103934665603ULL;
@@ -261,19 +259,5 @@ uint64_t linux_network_signature() {
   ::freeifaddrs(list);
   return hash ? hash : 1;
 }
-
-}  // namespace
-
-void NetworkChangeWatch::start(void (*)(void*), void*) { signature_ = linux_network_signature(); }
-
-bool NetworkChangeWatch::poll_changed() {
-  const uint64_t sig = linux_network_signature();
-  if (sig == 0) return false;
-  const bool changed = signature_ != 0 && sig != signature_;
-  signature_ = sig;
-  return changed;
-}
-
-void NetworkChangeWatch::stop() { signature_ = 0; }
 
 }  // namespace bx

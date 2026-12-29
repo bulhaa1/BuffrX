@@ -4500,6 +4500,14 @@ void test_links() {
           "filing onto another volume still reserves the whole clip plus reserve");
     check(bx::receive_space_needed(1000, 1500, true) == kSpare, "have_bytes past total never underflows");
   }
+  {
+    bx::NetworkLook look;
+    const uint64_t here = bx::network_signature();
+    check(here != 0 && here == bx::network_signature(), "the network reads the same twice");
+    check(!look.changed(5) && !look.changed(5) && !look.changed(0), "a network that stays, or cannot be read, is no change");
+    check(!look.changed(1) && !look.changed(7) && look.changed(7) && !look.changed(7), "a new network counts once, when it stands still");
+    check(!look.changed(8) && !look.changed(7) && !look.changed(7), "one that comes straight back does not count");
+  }
   check(bx::ui::link_speed(0, 100).empty() && bx::ui::link_speed(1048576, 10 * 1048576).find("11 s left") != std::string::npos &&
             bx::ui::link_speed(1048576, 90 * 1048576).find("2 min left") != std::string::npos,
         "the receive sheet says how fast and how long");

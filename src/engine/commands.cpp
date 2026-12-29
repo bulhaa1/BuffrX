@@ -2589,6 +2589,8 @@ bool Protocol::open_timeline_preview(const std::string& session, std::string& er
 
 void Protocol::timeline_pressed() {
   if (timeline_press_action(timeline_process_ != nullptr) == TimelinePress::close_preview) {
+    // Shown to a screen share it is an ordinary window, and Discord or the game may cover it: the press brings it back first.
+    if (uncover_window(timeline_preview_pid_)) return;
     ask_timeline_preview_to_close();
     return;
   }

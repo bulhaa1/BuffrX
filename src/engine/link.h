@@ -30,7 +30,6 @@
 #include "../shared/json.h"
 #include "link_idle.h"
 #include "child_process.h"
-#include "platform.h"
 
 namespace bx {
 
@@ -56,6 +55,21 @@ uint64_t receive_backoff_ms(int attempt);
 // part file. The part file's own volume needs only the remaining bytes plus reserve; a destination on another
 // volume needs the full file size plus reserve for the copy.
 int64_t receive_space_needed(int64_t total_size, int64_t have_bytes, bool same_volume);
+// Tells the helper about a changed network once, and only when the new one has stood still from one look to the next: a
+// change of Wi-Fi takes its addresses away and brings others over a few seconds. Fed with network_signature().
+struct NetworkLook {
+  uint64_t told = 0;
+  uint64_t seen = 0;
+  bool changed(uint64_t now) {
+    if (now == 0) return false;
+    const bool settled = now == seen;
+    seen = now;
+    if (told == 0) told = now;
+    if (!settled || now == told) return false;
+    told = now;
+    return true;
+  }
+};
 // Folder where a download's .part file is staged: a hidden folder on the clips volume so filing
 // a finished clip is an instant atomic rename rather than a cross-drive copy, falling back to
 // <data_root>/incoming when clips_dir is unavailable.
@@ -127,7 +141,6 @@ public:
   // One line of the helper's own protocol, as the reader thread hands it over. Public so a test can drive
   // the events that end a link - the helper's own "expired" - without a real helper.
   void on_event(const Json& event);
-  void note_network_change();
   void shutdown();
 
 private:
@@ -251,9 +264,8 @@ private:
   bool restart_pending_ = false;
   uint64_t next_id_ = 0;
   bool awake_held_ = false;  // keep_awake's last word
-  std::atomic<uint64_t> net_changed_at_{0};
-  uint64_t last_net_poll_ = 0;
-  NetworkChangeWatch net_watch_;
+  uint64_t last_net_look_ = 0;
+  NetworkLook net_look_;
   std::map<std::string, Link> links_;
   std::map<std::string, CachedHash> hash_cache_;
   // links.json entries this run did not bring back because they cannot be served right now: a file on a

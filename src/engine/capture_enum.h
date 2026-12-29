@@ -81,6 +81,8 @@ uint32_t window_pid(uintptr_t hwnd);  // 0 when it is gone
 bool window_left_screen(uintptr_t hwnd);
 // Puts a window that left the screen back in front. False when it had not left, or is gone.
 bool put_window_back(uintptr_t hwnd);
+// Brings a process's ordinary window in front of the one that covers it. False when it has none, or it is in front already.
+bool uncover_window(uint32_t pid);
 // Where a process's program lives, from the least access the system has: enough to read the path, never its memory. Empty when it
 // cannot be read.
 std::string process_image_path(uint32_t pid);

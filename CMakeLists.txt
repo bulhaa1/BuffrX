@@ -213,7 +213,7 @@ target_link_libraries(buffrx-engine PRIVATE
   buffrx-imgui
   avformat avcodec avutil swscale avfilter
   user32 gdi32 shell32 advapi32 ole32 oleaut32 uuid comdlg32 shlwapi windowscodecs psapi wtsapi32 dxgi mmdevapi
-  d2d1 dwrite winmm crypt32 winhttp bcrypt wintrust version avrt
+  d2d1 dwrite winmm crypt32 winhttp bcrypt wintrust version avrt iphlpapi
 )
 # The engine is a console binary on purpose: --capture-smoke-test and --package-smoke-test print
 # machine-readable results, and the launcher starts it with CREATE_NO_WINDOW so no console flashes.
@@ -288,7 +288,7 @@ target_include_directories(buffrx-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 # The tests read ui/src/themes.css to hold the editor page to the engine's theme table.
 target_compile_definitions(buffrx-tests PRIVATE BUFFRX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" BUFFRX_TEST_HOOKS)
 if(WIN32)
-  target_link_libraries(buffrx-tests PRIVATE user32 gdi32 shell32 advapi32 ole32 comdlg32 wtsapi32 dxgi d2d1 dwrite winmm crypt32 bcrypt winhttp)
+  target_link_libraries(buffrx-tests PRIVATE user32 gdi32 shell32 advapi32 ole32 comdlg32 wtsapi32 dxgi d2d1 dwrite winmm crypt32 bcrypt winhttp iphlpapi)
 else()
   find_package(Threads REQUIRED)
   find_package(CURL REQUIRED)
@@ -441,7 +441,7 @@ endif()
 add_executable(buffrx-fuzz tests/buffrx_fuzz.cpp ${BUFFRX_TEST_SOURCES})
 target_include_directories(buffrx-fuzz PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_compile_definitions(buffrx-fuzz PRIVATE BUFFRX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" BUFFRX_TEST_HOOKS)
-target_link_libraries(buffrx-fuzz PRIVATE user32 gdi32 shell32 advapi32 ole32 comdlg32 wtsapi32 dxgi d2d1 dwrite winmm crypt32 bcrypt winhttp)
+target_link_libraries(buffrx-fuzz PRIVATE user32 gdi32 shell32 advapi32 ole32 comdlg32 wtsapi32 dxgi d2d1 dwrite winmm crypt32 bcrypt winhttp iphlpapi)
 
 # ---------------------------------------------------------------- launcher stubs
 # The package entry: tools/package.ps1 copies it to the package root as BuffrX.exe. It checks the package and

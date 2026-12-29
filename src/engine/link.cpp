@@ -269,7 +269,6 @@ LinkService::LinkService(std::string data_root, std::string helper_exe)
     : data_root_(std::move(data_root)), helper_exe_(std::move(helper_exe)) {
   link_receive_self_check();
   load();
-  net_watch_.start([](void* ctx) { static_cast<LinkService*>(ctx)->note_network_change(); }, this);
   ticker_ = std::thread([this] {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopping_) {
@@ -328,12 +327,6 @@ bool seal_carried_field(Json& item, const char* field, bool fragment) {
 
 }  // namespace
 
-void LinkService::note_network_change() {
-  const uint64_t now = uptime_ms();
-  net_changed_at_.store(now ? now : 1, std::memory_order_release);
-  ticker_cv_.notify_one();
-}
-
 void LinkService::cleanup_incoming_dir_locked(const std::string& dir) {
   if (dir.empty() || !fs::is_dir(dir)) return;
   std::vector<fs::Entry> entries;
@@ -370,7 +363,10 @@ void LinkService::load() {
       if (std::find(extra_dirs.begin(), extra_dirs.end(), dir) == extra_dirs.end()) extra_dirs.push_back(dir);
     }
   }
-  for (const std::string& dir : extra_dirs) cleanup_incoming_dir_locked(dir);
+  for (const std::string& dir : extra_dirs) {
+    cleanup_incoming_dir_locked(dir);
+    if (receives_.empty()) fs::remove_dir(dir);  // only when empty: no hidden folder stays among the clips for nothing
+  }
   // A file an older build wrote holds the short link and its ticket in the clear. Opening one is not a
   // failure: it works as it is, and one write below seals every entry that is kept.
   bool migrated = false;
@@ -1550,6 +1546,10 @@ void LinkService::send_fetch_locked(Receive& receive) {
   // and the helper starts it again when not. Events from an earlier attempt carry its helper id, which
   // no longer matches, so a late "done" from it is never filed.
   if (receive.tag.empty()) fs::remove_file(receive.part);
+  // A download can wait for hours, and its folder can be gone by then: it is made again, or the other one is taken.
+  if (!fs::is_dir(receive.part.substr(0, receive.part.find_last_of("\\/")))) {
+    receive.part = receive_incoming_dir(receive.clips_dir, data_root_) + fs::kSep + receive.id + ".part";
+  }
   ++receive.attempt;
   receive.helper_id = receive.id + "-" + std::to_string(receive.attempt);
   Json command = Json::object();
@@ -1563,6 +1563,7 @@ void LinkService::send_fetch_locked(Receive& receive) {
   command.set("max_bytes", Json(kMaxBytes));
   command.set("auto_bytes", Json(receive.accepted ? kMaxBytes : kAskAbove));
   command.set("resume_tag", Json(receive.tag));
+  command.set("fresh", Json(receive.tries == 0));  // asked for by the person, not a retry of our own
   const uint64_t now = uptime_ms();
   receive.progress = now;
   receive.retry_at = 0;
@@ -1669,14 +1670,11 @@ void LinkService::tick() {
         send_locked(command);
       }
     }
-    if (child_ && (last_net_poll_ == 0 || clock - last_net_poll_ >= 3000)) {
-      last_net_poll_ = clock;
-      if (net_watch_.poll_changed()) net_changed_at_.store(clock ? clock : 1, std::memory_order_release);
-    }
-    const uint64_t changed_at = net_changed_at_.load(std::memory_order_acquire);
-    if (changed_at != 0 && clock >= changed_at && clock - changed_at >= 1000) {
-      net_changed_at_.store(0, std::memory_order_release);
-      if (child_) {
+    if (!child_) {
+      net_look_ = {};
+    } else if (clock - last_net_look_ >= 3000) {
+      last_net_look_ = clock;
+      if (net_look_.changed(network_signature())) {
         BX_LOG_NOTE("sharing: the network changed; looking for paths again");
         Json command = Json::object();
         command.set("op", Json("network"));
@@ -1794,7 +1792,6 @@ void LinkService::shutdown() {
   }
   ticker_cv_.notify_all();
   ready_cv_.notify_all();  // a share or retry waiting for a helper must not sit out its 25 s at quit
-  net_watch_.stop();
   if (ticker_.joinable()) ticker_.join();
   stop_helper();
   if (reader_.joinable()) reader_.join();
