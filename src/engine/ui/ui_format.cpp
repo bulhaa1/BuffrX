@@ -17,6 +17,7 @@
 #include <ctime>
 
 #include "../platform.h"
+#include "../../shared/i18n.h"
 
 namespace bx::ui {
 
@@ -38,13 +39,18 @@ std::string performance_summary(int out_height, int fps, int peak_kbps) {
   std::string line = std::to_string(out_height) + "p \xC2\xB7 " + std::to_string(fps) + " fps \xC2\xB7 H.264";
   if (peak_kbps > 0) {
     const int mb = static_cast<int>(std::lround(static_cast<double>(peak_kbps) * 60.0 / 8.0 / 1024.0));
-    line += " \xC2\xB7 about " + std::to_string(mb) + " MB a minute";
+    line += " \xC2\xB7 " + i18n::trf("about {0} MB a minute", {std::to_string(mb)});
   }
   return line;
 }
 
 std::string format_span(double seconds) {
   const long long s = std::max(0LL, std::llround(seconds));
+  if (i18n::chinese()) {
+    if (s < 60) return std::to_string(s) + "秒";
+    const long long minutes = s / 60, rest = s % 60;
+    return rest ? std::to_string(minutes) + "分" + std::to_string(rest) + "秒" : std::to_string(minutes) + "分";
+  }
   if (s < 60) return std::to_string(s) + "s";
   const long long minutes = s / 60, rest = s % 60;
   return rest ? std::to_string(minutes) + "m " + std::to_string(rest) + "s" : std::to_string(minutes) + "m";
@@ -55,12 +61,17 @@ bool capture_delivers(const std::string& method) { return !method.empty() && met
 std::string format_ago(int64_t unix_seconds, int64_t now_unix_seconds) {
   if (unix_seconds <= 0) return {};
   const int64_t elapsed = now_unix_seconds > unix_seconds ? now_unix_seconds - unix_seconds : 0;
-  struct Unit { int64_t seconds; const char* name; };
-  static const Unit units[] = {{365 * 86400LL, "year"}, {30 * 86400LL, "month"}, {86400, "day"},
-                               {3600, "hour"}, {60, "minute"}, {1, "second"}};
+  struct Unit {
+    int64_t seconds;
+    const char* name;
+    const char* chinese;
+  };
+  static const Unit units[] = {{365 * 86400LL, "year", "年"}, {30 * 86400LL, "month", "个月"}, {86400, "day", "天"},
+                               {3600, "hour", "小时"}, {60, "minute", "分钟"}, {1, "second", "秒"}};
   for (const Unit& unit : units) {
     if (elapsed >= unit.seconds || unit.seconds == 1) {
       const int64_t count = elapsed / unit.seconds;
+      if (i18n::chinese()) return std::to_string(count) + unit.chinese + "前";
       return std::to_string(count) + " " + unit.name + (count == 1 ? " ago" : "s ago");
     }
   }
@@ -125,14 +136,17 @@ std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds, bool wit
     return text;
   };
   if (same_day(at, today)) return time_of_day();
-  const std::string tail = with_time ? ", " + time_of_day() : std::string();
+  const std::string tail = with_time ? (i18n::chinese() ? " " : ", ") + time_of_day() : std::string();
   std::tm yesterday = today;
   yesterday.tm_mday -= 1;
   yesterday.tm_isdst = -1;
   std::time_t yesterday_time = std::mktime(&yesterday);
   std::tm yesterday_local{};
   localtime_s(&yesterday_local, &yesterday_time);
-  if (same_day(at, yesterday_local)) return "Yesterday" + std::string(tail);
+  if (same_day(at, yesterday_local)) return i18n::tr("Yesterday") + tail;
+  if (i18n::chinese()) {
+    return std::to_string(at.tm_mon + 1) + "月" + std::to_string(at.tm_mday) + "日" + tail;
+  }
   static const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
   return std::string(months[at.tm_mon]) + " " + std::to_string(at.tm_mday) + tail;
 }
@@ -196,11 +210,11 @@ std::string file_stem(const std::string& path) {
 }
 
 std::string quality_label(const std::string& level) {
-  if (level == "low") return "Low";
-  if (level == "standard" || level == "performance") return "Standard";
-  if (level == "high" || level == "balanced") return "High";
-  if (level == "highest" || level == "quality") return "Highest";
-  if (level == "custom") return "Custom";
+  if (level == "low") return i18n::tr("Low");
+  if (level == "standard" || level == "performance") return i18n::tr("Standard");
+  if (level == "high" || level == "balanced") return i18n::tr("High");
+  if (level == "highest" || level == "quality") return i18n::tr("Highest");
+  if (level == "custom") return i18n::tr("Custom");
   return level;
 }
 
@@ -219,35 +233,35 @@ std::string codec_name(const std::string& codec) {
 
 std::string share_size_line(double source_bytes, double out_bytes, int height) {
   const std::string picture = std::to_string(std::max(0, height)) + "p";
-  if (out_bytes >= source_bytes) return format_bytes(source_bytes) + " \xC2\xB7 " + picture + " \xC2\xB7 sent as it is";
+  if (out_bytes >= source_bytes) return format_bytes(source_bytes) + " \xC2\xB7 " + picture + " \xC2\xB7 " + i18n::tr("sent as it is");
   return format_bytes(source_bytes) + " \xE2\x86\x92 " + format_bytes(out_bytes) + " \xC2\xB7 " + picture;
 }
 
 std::string link_failure(const std::string& reason) {
-  if (reason == "unreachable") return "Couldn't reach your friend's PC. It may be off, asleep or offline - ask them to check BuffrX is running.";
-  if (reason == "expired") return "This link has expired. Ask for a new one.";
-  if (reason == "full") return "Too many people are watching this clip right now. Try again in a minute.";
-  if (reason == "refused" || reason == "bad_link") return "This link doesn't work any more - it may have been stopped. Ask for a new one.";
-  if (reason == "busy") return "Your friend's PC is busy. Try again in a minute.";
-  if (reason == "stalled" || reason == "protocol") return "The clip stopped arriving part-way. Try the link again.";
-  if (reason == "too_large") return "That clip is larger than BuffrX accepts (4 GB).";
-  if (reason == "not_a_clip") return "What arrived is not a clip BuffrX can play, so it was not kept.";
-  if (reason == "gone") return "That clip is no longer on your friend's PC. Ask them for a new link.";
-  if (reason == "no_space") return "There isn't enough free space for this clip.";
-  if (reason == "io") return "The clip could not be saved to your clips folder.";
-  if (reason == "helper") return "Sharing stopped unexpectedly. Try the link again.";
-  if (reason.empty()) return "The clip did not arrive.";
+  if (reason == "unreachable") return i18n::tr("Couldn't reach your friend's PC. It may be off, asleep or offline - ask them to check BuffrX is running.");
+  if (reason == "expired") return i18n::tr("This link has expired. Ask for a new one.");
+  if (reason == "full") return i18n::tr("Too many people are watching this clip right now. Try again in a minute.");
+  if (reason == "refused" || reason == "bad_link") return i18n::tr("This link doesn't work any more - it may have been stopped. Ask for a new one.");
+  if (reason == "busy") return i18n::tr("Your friend's PC is busy. Try again in a minute.");
+  if (reason == "stalled" || reason == "protocol") return i18n::tr("The clip stopped arriving part-way. Try the link again.");
+  if (reason == "too_large") return i18n::tr("That clip is larger than BuffrX accepts (4 GB).");
+  if (reason == "not_a_clip") return i18n::tr("What arrived is not a clip BuffrX can play, so it was not kept.");
+  if (reason == "gone") return i18n::tr("That clip is no longer on your friend's PC. Ask them for a new link.");
+  if (reason == "no_space") return i18n::tr("There isn't enough free space for this clip.");
+  if (reason == "io") return i18n::tr("The clip could not be saved to your clips folder.");
+  if (reason == "helper") return i18n::tr("Sharing stopped unexpectedly. Try the link again.");
+  if (reason.empty()) return i18n::tr("The clip did not arrive.");
   // A reason with no space in it is a code, not a sentence: it never reaches the person as one.
-  if (reason.find_first_of(" ") == std::string::npos) return "The clip did not arrive. Try the link again.";
-  return reason;  // already a sentence
+  if (reason.find_first_of(" ") == std::string::npos) return i18n::tr("The clip did not arrive. Try the link again.");
+  return i18n::tr(reason);  // already a sentence
 }
 
 std::string link_expiry(int64_t seconds_left) {
-  if (seconds_left <= 0) return "expired";
+  if (seconds_left <= 0) return i18n::tr("expired");
   // Never more time than is left, and never "0 min" while the link still works.
   const int64_t minutes = std::max<int64_t>(1, seconds_left / 60);
-  if (minutes < 60) return "expires in " + std::to_string(minutes) + " min";
-  return "expires in " + std::to_string((minutes + 30) / 60) + " h";
+  if (minutes < 60) return i18n::trf("expires in {0} min", {std::to_string(minutes)});
+  return i18n::trf("expires in {0} h", {std::to_string((minutes + 30) / 60)});
 }
 
 // What a person can act on while a link is live, in the order it matters: a cap they set themselves,
@@ -256,11 +270,11 @@ std::string link_expiry(int64_t seconds_left) {
 std::string link_advice(bool watching, const std::string& via, int upload_kbps) {
   std::vector<std::string> parts;
   if (upload_kbps > 0) {
-    parts.push_back("capped at " + std::to_string((upload_kbps + 500) / 1000) + " Mbit/s - raise it in Settings");
+    parts.push_back(i18n::trf("capped at {0} Mbit/s - raise it in Settings", {std::to_string((upload_kbps + 500) / 1000)}));
   }
-  if (via == "relay") parts.push_back(watching ? "through a relay - slower" : "last send went through a relay");
-  else if (watching) parts.push_back("direct");
-  else if (parts.empty()) parts.push_back("nobody has opened it yet");
+  if (via == "relay") parts.push_back(i18n::tr(watching ? "through a relay - slower" : "last send went through a relay"));
+  else if (watching) parts.push_back(i18n::tr("direct"));
+  else if (parts.empty()) parts.push_back(i18n::tr("nobody has opened it yet"));
   std::string out;
   for (const std::string& part : parts) {
     if (!out.empty()) out += " \xC2\xB7 ";
@@ -271,10 +285,10 @@ std::string link_advice(bool watching, const std::string& via, int upload_kbps) 
 
 std::string share_quality(bool copy, double kept) {  // The share of the source's bits per pixel the fitted file keeps. Above about two thirds a game
   // clip is hard to tell apart; below a quarter the blocks show in every fast pan.
-  if (copy) return "Original quality";
-  if (kept >= 0.6) return "Close to the original";
-  if (kept >= 0.25) return "Softer in fast motion";
-  return "Visibly compressed";
+  if (copy) return i18n::tr("Original quality");
+  if (kept >= 0.6) return i18n::tr("Close to the original");
+  if (kept >= 0.25) return i18n::tr("Softer in fast motion");
+  return i18n::tr("Visibly compressed");
 }
 
 std::string codec_size_note(const std::string& codec, int width, int height, int fps, const std::string& tier) {
@@ -287,12 +301,12 @@ std::string codec_size_note(const std::string& codec, int width, int height, int
   // half, and the number is the whole reason the codec is on the page.
   const int saved = static_cast<int>(std::lround((h264 - here) * 100.0 / static_cast<double>(h264)));
   // The saving is the reason to choose the codec; the absolute rate is what actually gets encoded.
-  return std::to_string(saved) + "% smaller than H.264 at the same quality \xE2\x80\x94 about " + format_bitrate(here) +
-         " instead of " + format_bitrate(h264);
+  return i18n::trf("{0}% smaller than H.264 at the same quality \xE2\x80\x94 about {1} instead of {2}",
+                   {std::to_string(saved), format_bitrate(here), format_bitrate(h264)});
 }
 
 std::string encoder_name(const std::string& id) {
-  if (id.empty()) return "Encoder starting";
+  if (id.empty()) return i18n::tr("Encoder starting");
   auto has = [&](const char* part) { return id.find(part) != std::string::npos; };
   const std::string vendor = has("nvenc")                ? "NVIDIA NVENC"
                              : has("amf") || has("amd")  ? "AMD AMF"
@@ -307,7 +321,7 @@ StatusLine status_line(const Json& status, bool connected) {
   StatusLine line;
   if (!connected || !status.is_object() || !status.has("buffer_state")) {
     line.tone = Tone::busy;
-    line.text = "Connecting to the engine\xE2\x80\xA6";
+    line.text = i18n::tr("Connecting to the engine\xE2\x80\xA6");
     return line;
   }
   const std::string state = status["buffer_state"].as_string("off");
@@ -316,28 +330,28 @@ StatusLine status_line(const Json& status, bool connected) {
     line.tone = Tone::bad;
     // A code with no space in it is not a sentence: say what it means and where to go next.
     line.text = error.find(' ') == std::string::npos
-                    ? "The buffer stopped. Start it again, or open Settings, System, and restart the engine."
-                    : error;
+                    ? i18n::tr("The buffer stopped. Start it again, or open Settings, System, and restart the engine.")
+                    : i18n::tr(error);
     return line;
   }
   if (state == "on") {
     const Json& ring = status["stats"]["ring"];
     line.tone = Tone::ok;
     // The ring always keeps the length asked for, so this is the whole story.
-    line.text = format_span(ring["filled"].as_double()) + " of " + format_span(ring["seconds"].as_double()) + " buffered";
+    line.text = i18n::trf("{0} of {1} buffered", {format_span(ring["filled"].as_double()), format_span(ring["seconds"].as_double())});
   } else if (state == "starting") {
     line.tone = Tone::busy;
-    line.text = status["capture"]["mode"].as_string() == "game" ? "Waiting for the game to draw a frame\xE2\x80\xA6"
-                                                                 : "Starting the buffer\xE2\x80\xA6";
+    line.text = status["capture"]["mode"].as_string() == "game" ? i18n::tr("Waiting for the game to draw a frame\xE2\x80\xA6")
+                                                                 : i18n::tr("Starting the buffer\xE2\x80\xA6");
   } else if (state == "stopping") {
     line.tone = Tone::busy;
-    line.text = "Stopping the buffer\xE2\x80\xA6";
+    line.text = i18n::tr("Stopping the buffer\xE2\x80\xA6");
   } else if (status["game_wait"].as_bool()) {
     line.tone = Tone::idle;
     line.text = "Games only: waiting for a game";
   } else {
     line.tone = Tone::idle;
-    line.text = "Buffer paused";
+    line.text = i18n::tr("Buffer paused");
   }
   return line;
 }
@@ -351,10 +365,10 @@ buffrx::GameOnlyShow game_only_state(const Json& status, const Json& config) {
 std::string rename_problem(const std::string& name) {
   size_t first = name.find_first_not_of(" \t");
   size_t last = name.find_last_not_of(" \t");
-  if (first == std::string::npos) return "A name is needed";
+  if (first == std::string::npos) return i18n::tr("A name is needed");
   const std::string trimmed = name.substr(first, last - first + 1);
-  if (trimmed.find_first_of("<>:\"/\\|?*") != std::string::npos) return "Names cannot contain < > : \" / \\ | ? *";
-  if (trimmed.back() == '.') return "A name cannot end with a dot";
+  if (trimmed.find_first_of("<>:\"/\\|?*") != std::string::npos) return i18n::tr("Names cannot contain < > : \" / \\ | ? *");
+  if (trimmed.back() == '.') return i18n::tr("A name cannot end with a dot");
   std::string lower;
   for (char c : trimmed) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   static const char* reserved[] = {"con", "prn", "aux", "nul"};
@@ -364,8 +378,8 @@ std::string rename_problem(const std::string& name) {
       lower[3] <= '9') {
     is_reserved = true;
   }
-  if (is_reserved) return "Windows reserves that name";
-  if (trimmed.size() > 100) return "At most 100 characters";
+  if (is_reserved) return i18n::tr("Windows reserves that name");
+  if (trimmed.size() > 100) return i18n::tr("At most 100 characters");
   return std::string();
 }
 
@@ -417,11 +431,11 @@ ChordCapture capture_chord(bool ctrl, bool alt, bool shift, bool win, unsigned v
   // Three parts at most: Ctrl, Alt and the key. A fourth modifier turns a hotkey into a contortion.
   const int parts = 1 + (ctrl ? 1 : 0) + (alt ? 1 : 0) + (shift ? 1 : 0) + (win ? 1 : 0);
   if (capture.chord.find('?') != std::string::npos) {
-    capture.problem = "That key cannot be a hotkey";
+    capture.problem = i18n::tr("That key cannot be a hotkey");
   } else if (parts > 3) {
-    capture.problem = "Up to 3 keys: Ctrl, Alt and the key";
+    capture.problem = i18n::tr("Up to 3 keys: Ctrl, Alt and the key");
   } else if (modifiers == 0 && !lone_key_allowed(virtual_key)) {
-    capture.problem = "Add Ctrl, Alt or Shift";
+    capture.problem = i18n::tr("Add Ctrl, Alt or Shift");
   }
   return capture;
 }
@@ -430,12 +444,12 @@ std::string lone_key_warning(unsigned virtual_key) {
   // One short line on what this key costs. Every lone key fires in every app, so that part is the lead; the rest
   // is only what this kind of key takes with it.
   switch (lone_key_kind(virtual_key)) {
-    case LoneKeyKind::function: return "Works in every app. Some games use F-keys.";
-    case LoneKeyKind::idle: return "Works in every app, games too.";
-    case LoneKeyKind::insert: return "Works in every app. Insert stops toggling overwrite.";
-    case LoneKeyKind::editing: return "Works in every app. This key stops editing text.";
-    case LoneKeyKind::keypad: return "Works in every app. This keypad key stops typing.";
-    case LoneKeyKind::character: return "Works in every app. You can no longer type this character.";
+    case LoneKeyKind::function: return i18n::tr("Works in every app. Some games use F-keys.");
+    case LoneKeyKind::idle: return i18n::tr("Works in every app, games too.");
+    case LoneKeyKind::insert: return i18n::tr("Works in every app. Insert stops toggling overwrite.");
+    case LoneKeyKind::editing: return i18n::tr("Works in every app. This key stops editing text.");
+    case LoneKeyKind::keypad: return i18n::tr("Works in every app. This keypad key stops typing.");
+    case LoneKeyKind::character: return i18n::tr("Works in every app. You can no longer type this character.");
     default: return "";
   }
 }
@@ -486,61 +500,62 @@ int timeline_length_index(int minutes) {
 
 std::string timeline_length_label(int minutes) {
   switch (minutes) {
-    case 30: return "30 MIN";
-    case 60: return "1 H";
-    case 120: return "2 H";
-    default: return "OFF";
+    case 30: return i18n::tr("30 MIN");
+    case 60: return i18n::tr("1 H");
+    case 120: return i18n::tr("2 H");
+    default: return i18n::tr("OFF");
   }
 }
 
 std::string timeline_disclosure() {
   // One line for what it keeps, one for what survives: enough to consent, short enough to read at a glance.
-  return "Keeps the last stretch of play on disk while a game runs, desktop and microphone included unless muted. It "
-         "stays after BuffrX closes.";
+  return i18n::tr("Keeps the last stretch of play on disk while a game runs, desktop and microphone included unless muted. It "
+                  "stays after BuffrX closes.");
 }
 
 std::string timeline_hover() {
   // The hover says what it is for; the Help sheet carries the detail.
-  return "Keeps recent play so you can save a moment after it happens.";
+  return i18n::tr("Keeps recent play so you can save a moment after it happens.");
 }
 
 std::string timeline_state_note(const std::string& state) {
-  if (state == "stopped") return "Stopped: the buffer is off, and Timeline writes only beside it.";
-  if (state == "writing") return "Writing footage to the disk.";
-  if (state == "paused_manual") return "Paused: a recording is running.";
-  if (state == "paused_rebuild") return "Paused: the settings are being applied.";
-  if (state == "paused_disk") return "Stopped: free space on the clip drive is low.";
-  if (state == "paused_no_game") return "Waiting for a game.";
-  if (state == "paused_idle") return "Paused: no keyboard or mouse for a while. It writes again when you are back.";
-  return "Off.";
+  if (state == "stopped") return i18n::tr("Stopped: the buffer is off, and Timeline writes only beside it.");
+  if (state == "writing") return i18n::tr("Writing footage to the disk.");
+  if (state == "paused_manual") return i18n::tr("Paused: a recording is running.");
+  if (state == "paused_rebuild") return i18n::tr("Paused: the settings are being applied.");
+  if (state == "paused_disk") return i18n::tr("Stopped: free space on the clip drive is low.");
+  if (state == "paused_no_game") return i18n::tr("Waiting for a game.");
+  if (state == "paused_idle") return i18n::tr("Paused: no keyboard or mouse for a while. It writes again when you are back.");
+  return i18n::tr("Off.");
 }
 
 TimelineStatus timeline_status(const std::string& state, const std::string& game, bool everywhere, int minutes) {
   TimelineStatus status;
-  const std::string kept = minutes > 0 ? "the last " + timeline_length_label(minutes) : "recent play";
+  const std::string kept = minutes > 0 ? i18n::trf("the last {0}", {timeline_length_label(minutes)}) : i18n::tr("recent play");
   if (state == "writing") {
     status.tone = 1;
     status.headline = game.empty() ? "Recording the desktop" : "Recording " + game;
     status.detail = "Keeping " + kept + " on the disk. Sound and microphone are included unless muted.";
   } else if (state == "paused_no_game") {
     status.tone = 2;
-    status.headline = "Waiting for a game";
-    status.detail = everywhere ? "Nothing is recording yet." : "Games only: the desktop is not recorded. Choose Everywhere to record it too.";
+    status.headline = i18n::tr("Waiting for a game");
+    status.detail = everywhere ? i18n::tr("Nothing is recording yet.") : i18n::tr("Games only: the desktop is not recorded. Choose Everywhere to record it too.");
   } else if (state == "paused_idle") {
     status.tone = 2;
-    status.headline = "Idle";
-    status.detail = "No keyboard or mouse for a while. It records again as soon as you are back.";
+    status.headline = i18n::tr("Idle");
+    status.detail = i18n::tr("No keyboard or mouse for a while. It records again as soon as you are back.");
   } else if (state == "off" || state.empty()) {
-    status.headline = "Timeline is off";
-    status.detail = "Choose a length below to keep the last stretch of play on the disk.";
+    status.headline = i18n::tr("Timeline is off");
+    status.detail = i18n::tr("Choose a length below to keep the last stretch of play on the disk.");
   } else {
     status.tone = state == "stopped" ? 0 : 2;
-    status.headline = state == "stopped" ? "Stopped" : "Paused";
+    status.headline = state == "stopped" ? i18n::tr("Stopped") : i18n::tr("Paused");
     // The note starts with the word the headline already says ("Paused: the settings are being applied.").
     status.detail = timeline_state_note(state);
-    const size_t colon = status.detail.find(": ");
+    const size_t colon = status.detail.find_first_of(":：");
     if (colon != std::string::npos && colon < 10) {
-      status.detail = status.detail.substr(colon + 2);
+      // ':' is one byte, the full-width '：' three: the rest of the sentence starts after either.
+      status.detail = status.detail.substr(colon + (status.detail[colon] == ':' ? 2 : 3));
       if (!status.detail.empty()) status.detail[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(status.detail[0])));
     }
   }
@@ -549,11 +564,11 @@ TimelineStatus timeline_status(const std::string& state, const std::string& game
 
 std::vector<int> timeline_idle_choices() { return {0, 5, 15, 30, 60}; }
 
-std::string timeline_idle_label(int minutes) { return minutes <= 0 ? "Never" : std::to_string(minutes) + " min"; }
+std::string timeline_idle_label(int minutes) { return minutes <= 0 ? i18n::tr("Never") : i18n::trf("{0} min", {std::to_string(minutes)}); }
 
 std::string record_label(bool manual_active) {
   // The key's meaning is the engine's rule (recording_watch.h), so the label cannot drift from what the press does.
-  return buffrx::record_action(manual_active) == buffrx::RecordAction::ManualStop ? "STOP RECORDING" : "RECORD";
+  return buffrx::record_action(manual_active) == buffrx::RecordAction::ManualStop ? i18n::tr("STOP RECORDING") : i18n::tr("RECORD");
 }
 
 std::string record_icon(bool manual_active) {
@@ -562,7 +577,7 @@ std::string record_icon(bool manual_active) {
 
 std::string record_hint(bool manual_active) {
   return buffrx::record_action(manual_active) == buffrx::RecordAction::ManualStop
-             ? "Stops the recording and saves it." : "Starts a recording. It runs until you stop it.";
+             ? i18n::tr("Stops the recording and saves it.") : i18n::tr("Starts a recording. It runs until you stop it.");
 }
 
 std::vector<int> share_limit_choices() { return {20, 50, 100, 500}; }
@@ -592,8 +607,8 @@ QuickClipPress quick_clip_press(int quick_clip_seconds, int buffer_seconds) {
   if (press.seconds <= 0) {
     // 0 is not a length to save: the engine reads it as the whole buffer. Say why, and name the action that does keep
     // everything on purpose.
-    press.refusal = "The buffer must be longer than " + std::to_string(kQuickClipChoices[0]) +
-                    " seconds for a quick clip. Use Save clip to keep the whole buffer.";
+    press.refusal = i18n::trf("The buffer must be longer than {0} seconds for a quick clip. Use Save clip to keep the whole buffer.",
+                              {std::to_string(kQuickClipChoices[0])});
   }
   return press;
 }

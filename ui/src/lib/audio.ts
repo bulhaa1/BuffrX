@@ -1,3 +1,4 @@
+import { t } from './i18n.core.ts'
 // What a clip's audio tracks are, and how the preview and the export treat them.
 //
 // The engine reads a recording's own sidecar (`<file>.buffrx-audio.json`) and reports each track's role
@@ -251,7 +252,7 @@ export function trackIsLocked(layout: AudioLayout): boolean {
 /** Why an aggregate mix cannot be levelled, shown where the lock is, or '' when it is not locked. */
 export function mixLockReason(layout: AudioLayout): string {
   return trackIsLocked(layout)
-    ? "Levels are locked for this file: its mix holds sound no single track carries. Record it with separate tracks to mix it here. Playing and saving still work."
+    ? t('Levels are locked for this file: its mix holds sound no single track carries. Record it with separate tracks to mix it here. Playing and saving still work.')
     : ''
 }
 
@@ -374,9 +375,9 @@ export function whenPlayable(source: PlayableSource, timeoutMs = 12000, signal?:
       else resolve()
     }
     const ready = () => finish()
-    const failed = () => finish(source.error?.message || 'the track could not be played')
-    const cancelled = () => finish('the readiness wait was cancelled')
-    const timer = setTimeout(() => finish('the track did not become playable in time'), timeoutMs)
+    const failed = () => finish(source.error?.message || t('the track could not be played'))
+    const cancelled = () => finish(t('the readiness wait was cancelled'))
+    const timer = setTimeout(() => finish(t('the track did not become playable in time')), timeoutMs)
     source.addEventListener('canplay', ready)
     source.addEventListener('error', failed)
     signal?.addEventListener('abort', cancelled)

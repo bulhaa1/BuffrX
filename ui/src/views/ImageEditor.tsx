@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n'
 // The screenshot editor: a rail of tools, the picture, and crop and colour beside it with the saves under them. What is
 // drawn stays a mark that can be picked up again (lib/image_ops.ts); colour and crop sit on top and are applied when the
 // picture is saved or copied. Nothing is kept until it is saved: a copy beside the picture, or over the original after a
@@ -392,7 +393,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
   // The panel draws the sheet; the editor leaves only after the engine accepted the file, so a refused share
   // does not take the person away from the picture.
   const shareFile = useCallback((file: string) => {
-    void attempt('The share sheet did not open',
+    void attempt(t('The share sheet did not open'),
                  () => shareThenLeave(() => engine.share(file), () => onShared?.()))
   }, [onShared])
 
@@ -435,10 +436,10 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
         next.src = `data:image/${jpeg ? 'jpeg' : 'png'};base64,${data}`
       } else if (share) {
         if (canShareSaved(at, current, true)) shareFile(target)
-        else toast('info', 'Image saved', 'Your edit changed while saving. Save it again to share the latest version.')
+        else toast('info', t('Image saved'), t('Your edit changed while saving. Save it again to share the latest version.'))
       }
     } catch (error) {
-      toast('error', 'The image was not saved', error instanceof Error ? error.message : String(error))
+      toast('error', t('The image was not saved'), error instanceof Error ? error.message : String(error))
     } finally {
       saving.current = false
       setBusy(false)
@@ -449,11 +450,11 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
   const copy = async () => {
     if (!picture) return
     try {
-      const blob = new Promise<Blob>((resolve, reject) => render().toBlob((b) => (b ? resolve(b) : reject(new Error('the image could not be encoded'))), 'image/png'))
+      const blob = new Promise<Blob>((resolve, reject) => render().toBlob((b) => (b ? resolve(b) : reject(new Error(t('the image could not be encoded')))), 'image/png'))
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
-      toast('success', 'Picture copied')
+      toast('success', t('Picture copied'))
     } catch (error) {
-      toast('error', 'The picture was not copied', error instanceof Error ? error.message : String(error))
+      toast('error', t('The picture was not copied'), error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -569,21 +570,21 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
 
   const cropTab = (
     <div className="editor-sections">
-      <Section title="Crop" aside={<span className="num text-[12px] text-muted">{cropping ? `${crop.width}×${crop.height}` : `${natural.width}×${natural.height}`}</span>}>
+      <Section title={t("Crop")} aside={<span className="num text-[12px] text-muted">{cropping ? `${crop.width}×${crop.height}` : `${natural.width}×${natural.height}`}</span>}>
         <Tiles
-          label="Crop shape"
+          label={t("Crop shape")}
           value={aspect}
           onChange={shape}
-          options={ASPECTS.map((a) => ({ value: a.value, label: a.label, art: <Shape ratio={a.ratio ?? (natural.width / natural.height || 16 / 9)} dashed={a.ratio === null} /> }))}
+          options={ASPECTS.map((a) => ({ value: a.value, label: t(a.label), art: <Shape ratio={a.ratio ?? (natural.width / natural.height || 16 / 9)} dashed={a.ratio === null} /> }))}
         />
         {cropOn && <div className="mt-2 text-[12px] text-muted">Drag the frame on the picture.</div>}
       </Section>
-      <Section title="Turn">
+      <Section title={t("Turn")}>
         <div className="grid grid-cols-4 gap-1.5">
           {TURNS.map((entry) => (
-            <button type="button" key={entry.turn} title={entry.title} aria-label={entry.title} disabled={!picture} className="editor-tile" onClick={() => transform(entry.turn)}>
+            <button type="button" key={entry.turn} title={t(entry.title)} aria-label={t(entry.title)} disabled={!picture} className="editor-tile" onClick={() => transform(entry.turn)}>
               <span className="grid h-7 place-items-center"><Icon name={entry.icon} size={18} /></span>
-              <b>{entry.label}</b>
+              <b>{t(entry.label)}</b>
             </button>
           ))}
         </div>
@@ -593,7 +594,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
 
   const colorTab = (
     <div className="editor-sections">
-      <Section title="Color" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!graded} onPress={() => commit({ ...doc, adjust: FLAT })}>Reset</Button>}>
+      <Section title={t("Color")} aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!graded} onPress={() => commit({ ...doc, adjust: FLAT })}>{t("Reset")}</Button>}>
         <div className="flex flex-col gap-2.5">
           {ADJUST.map(({ key, label, track }) => {
             const off = adjust[key] - 100
@@ -601,10 +602,10 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
             return (
               <div key={key} onDoubleClick={() => commit(set(100))}>
                 <div className="flex items-baseline justify-between">
-                  <span className={clsx('text-[12px] font-bold', off ? 'text-ink' : 'text-muted')}>{label}</span>
+                  <span className={clsx('text-[12px] font-bold', off ? 'text-ink' : 'text-muted')}>{t(label)}</span>
                   <span className={clsx('num text-[12px] font-bold', off ? 'text-accent' : 'text-faint')}>{off > 0 ? `+${off}` : off}</span>
                 </div>
-                <Slider label={label} value={adjust[key]} min={0} max={200} step={5} centred track={track} onChange={(value) => preview(set(value))} onCommit={(value) => commit(set(value))} />
+                <Slider label={t(label)} value={adjust[key]} min={0} max={200} step={5} centred track={track} onChange={(value) => preview(set(value))} onCommit={(value) => commit(set(value))} />
               </div>
             )
           })}
@@ -620,29 +621,29 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
 
   return (
     <div inert={replacing} onMouseDown={keepKeys} onClickCapture={releaseTab} className="editor-workspace shot-shell h-full min-h-0">
-      <div className="pane flex min-h-0 flex-col items-stretch gap-0.5 overflow-y-auto px-1 pb-1 pt-3" role="toolbar" aria-label="Drawing tools" aria-orientation="vertical">
+      <div className="pane flex min-h-0 flex-col items-stretch gap-0.5 overflow-y-auto px-1 pb-1 pt-3" role="toolbar" aria-label={t("Drawing tools")} aria-orientation="vertical">
         {TOOLS.map((entry) => (
           <button
             type="button"
             key={entry.id}
-            title={`${entry.label} (${entry.key.toUpperCase()})`}
+            title={`${t(entry.label)} (${entry.key.toUpperCase()})`}
             aria-pressed={tool === entry.id}
             onClick={() => pickTool(entry.id)}
             className={clsx('flex shrink-0 flex-col items-center gap-1 py-1.5 text-[10px] font-bold', tool === entry.id ? 'bg-accent text-on-accent' : 'text-muted hover:bg-raised hover:text-ink')}
           >
             <Icon name={entry.icon} size={16} />
-            {entry.label}
+            {t(entry.label)}
           </button>
         ))}
       </div>
 
       <div data-drop className={clsx('pane flex min-h-0 min-w-0 flex-col pt-3', hover && 'is-focused')}>
-        <h3 className="pane-title">screenshot</h3>
+        <h3 className="pane-title">{t("screenshot")}</h3>
         <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line px-3 py-1">
           {showEffect && (
             <>
-              <Segmented label="Hide with" size="sm" className="editor-words" value={currentEffect} onChange={pickEffect} options={EFFECTS} />
-              {!hidden && <Segmented label="Area" size="sm" className="editor-words" value={area} onChange={setArea} options={[{ value: 'box', label: 'Box' }, { value: 'brush', label: 'Brush' }]} />}
+              <Segmented label={t("Hide with")} size="sm" className="editor-words" value={currentEffect} onChange={pickEffect} options={EFFECTS} />
+              {!hidden && <Segmented label={t("Area")} size="sm" className="editor-words" value={area} onChange={setArea} options={[{ value: 'box', label: 'Box' }, { value: 'brush', label: 'Brush' }]} />}
             </>
           )}
           {showColor && (
@@ -664,12 +665,12 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
             <Slider label={sizeKey === 'strength' ? 'Strength' : 'Size'} value={sizeOf()} min={sizeRange[0]} max={sizeRange[1]} step={1} onChange={(v) => setSize(v, false)} onCommit={(v) => setSize(v, true)} format={String} className="w-[180px]" />
           )}
           {!hidden && !chosen && tool === 'hide' && area === 'brush' && (
-            <Slider label="Brush size" value={sizes.brush} min={8} max={160} step={1} onChange={(v) => setSizes((s) => ({ ...s, brush: v }))} onCommit={(v) => setSizes((s) => ({ ...s, brush: v }))} format={String} className="w-[180px]" />
+            <Slider label={t("Brush size")} value={sizes.brush} min={8} max={160} step={1} onChange={(v) => setSizes((s) => ({ ...s, brush: v }))} onCommit={(v) => setSizes((s) => ({ ...s, brush: v }))} format={String} className="w-[180px]" />
           )}
           {chosen?.kind === 'text' && selected !== null && (
             <input
               className="field min-w-[160px]"
-              aria-label="Text of the selected mark"
+              aria-label={t("Text of the selected mark")}
               value={chosen.text}
               onChange={(event) => preview(withMark(selected, { ...chosen, text: event.target.value }))}
               onBlur={() => before.current && commit(doc)}
@@ -677,19 +678,19 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
             />
           )}
           {chosen ? (
-            <button type="button" className="editor-tool" title="Delete this mark (Delete)" onClick={remove}><Icon name="trash" size={15} />Delete</button>
+            <button type="button" className="editor-tool" title={t("Delete this mark (Delete)")} onClick={remove}><Icon name="trash" size={15} />{t("Delete")}</button>
           ) : (
-            !showColor && !showEffect && <span className="text-[12px] text-muted">{TOOLS.find((entry) => entry.id === tool)?.hint}</span>
+            !showColor && !showEffect && <span className="text-[12px] text-muted">{t(TOOLS.find((entry) => entry.id === tool)?.hint ?? '')}</span>
           )}
           <div className="flex-1" />
           <div className="flex items-center gap-0.5">
-            <IconButton icon="zoomOut" label="Zoom out (-)" isDisabled={!picture || view.zoom <= MIN_ZOOM} onPress={() => zoomBy(0.8)} />
-            <button type="button" title="Fit the picture (0)" onClick={() => zoomBy('fit')} className="num h-7 min-w-[52px] px-1 text-[13px] font-bold text-ink hover:bg-raised">{percent}%</button>
-            <IconButton icon="zoomIn" label="Zoom in (+)" isDisabled={!picture || view.zoom >= MAX_ZOOM} onPress={() => zoomBy(1.25)} />
-            <button type="button" title="Actual size, one picture pixel to a screen pixel (1)" onClick={() => zoomBy('actual')} className="num h-7 px-1.5 text-[13px] text-muted hover:bg-raised hover:text-ink">1:1</button>
+            <IconButton icon="zoomOut" label={t("Zoom out (-)")} isDisabled={!picture || view.zoom <= MIN_ZOOM} onPress={() => zoomBy(0.8)} />
+            <button type="button" title={t("Fit the picture (0)")} onClick={() => zoomBy('fit')} className="num h-7 min-w-[52px] px-1 text-[13px] font-bold text-ink hover:bg-raised">{percent}%</button>
+            <IconButton icon="zoomIn" label={t("Zoom in (+)")} isDisabled={!picture || view.zoom >= MAX_ZOOM} onPress={() => zoomBy(1.25)} />
+            <button type="button" title={t("Actual size, one picture pixel to a screen pixel (1)")} onClick={() => zoomBy('actual')} className="num h-7 px-1.5 text-[13px] text-muted hover:bg-raised hover:text-ink">1:1</button>
           </div>
-          <button type="button" className="editor-tool" title="Close the screenshot and return to the clips" onClick={onBack}>
-            <Icon name="chevronLeft" size={15} />{clips > 0 ? `Back to clips (${clips})` : 'Back'}
+          <button type="button" className="editor-tool" title={t("Close the screenshot and return to the clips")} onClick={onBack}>
+            <Icon name="chevronLeft" size={15} />{clips > 0 ? `Back to clips (${clips})` : t('Back')}
           </button>
         </div>
         <div
@@ -715,7 +716,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
           }}
         >
           {failed ? (
-            <div className="grid h-full w-full place-items-center text-muted">This image could not be shown.</div>
+            <div className="grid h-full w-full place-items-center text-muted">{t('This image could not be shown.')}</div>
           ) : (
             <div
               className="absolute left-1/2 top-1/2"
@@ -748,8 +749,8 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
                 <input
                   ref={typingInput}
                   value={typing.value}
-                  aria-label="Text to place"
-                  placeholder="Type, then Enter"
+                  aria-label={t('Text to place')}
+                  placeholder={t('Type, then Enter')}
                   onChange={(event) => setTyping({ ...typing, value: event.target.value })}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter') finishText(true)
@@ -770,7 +771,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
       <aside className="pane editor-inspector flex min-h-0 shrink-0 flex-col">
         <h3 className="pane-title">picture</h3>
         <Tabs
-          label="Picture tools"
+          label={t("Picture tools")}
           value={tab}
           onChange={setTab}
           className="mt-1"
@@ -780,13 +781,13 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
           ]}
         />
         <div className="editor-actions flex shrink-0 flex-col gap-2 border-t border-line p-4">
-          <button type="button" className="editor-save justify-center" title="Save a copy (Ctrl+S)" disabled={!changed || busy || !clipsDir} onClick={() => void save(false)}><Icon name="save" size={15} />{busy ? 'Saving…' : 'Save a copy'}</button>
-          <button type="button" className="editor-tool is-outline justify-center" title="Save a copy and share it (Ctrl+Shift+S)" disabled={!changed || busy || !clipsDir} onClick={() => void save(false, true)}><Icon name="share" size={15} />Save &amp; share</button>
+          <button type="button" className="editor-save justify-center" title={t("Save a copy (Ctrl+S)")} disabled={!changed || busy || !clipsDir} onClick={() => void save(false)}><Icon name="save" size={15} />{busy ? t('Saving…') : t('Save a copy')}</button>
+          <button type="button" className="editor-tool is-outline justify-center" title={t("Save a copy and share it (Ctrl+Shift+S)")} disabled={!changed || busy || !clipsDir} onClick={() => void save(false, true)}><Icon name="share" size={15} />{t('Save & share')}</button>
           {saved && savedSignature === signature && saved !== path && (
-            <Button icon="share" onPress={() => shareFile(saved)}>Share saved image</Button>
+            <Button icon="share" onPress={() => shareFile(saved)}>{t("Share saved image")}</Button>
           )}
-          <Button variant="ghost" isDisabled={!changed || busy} onPress={() => setConfirmReplace(true)}>Replace original…</Button>
-          {!clipsDir && <div className="text-[13px] text-warn">The clips folder is unavailable. Check the engine connection.</div>}
+          <Button variant="ghost" isDisabled={!changed || busy} onPress={() => setConfirmReplace(true)}>{t("Replace original…")}</Button>
+          {!clipsDir && <div className="text-[13px] text-warn">{t("The clips folder is unavailable. Check the engine connection.")}</div>}
         </div>
       </aside>
 
@@ -797,10 +798,10 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
           </span>
           <div className="flex-1" />
           <div className="editor-group">
-            <IconButton icon="undo" label="Undo (Ctrl+Z)" isDisabled={!history.past.length || replacing} onPress={undo} />
-            <IconButton icon="undo" label="Redo (Ctrl+Y)" className="-scale-x-100" isDisabled={!history.future.length || replacing} onPress={redo} />
+            <IconButton icon="undo" label={t("Undo (Ctrl+Z)")} isDisabled={!history.past.length || replacing} onPress={undo} />
+            <IconButton icon="undo" label={t("Redo (Ctrl+Y)")} className="-scale-x-100" isDisabled={!history.future.length || replacing} onPress={redo} />
           </div>
-          <button type="button" className="editor-tool" title="Copy the picture (Ctrl+C)" disabled={!picture} onClick={() => void copy()}><Icon name="copy" size={15} />Copy</button>
+          <button type="button" className="editor-tool" title={t("Copy the picture (Ctrl+C)")} disabled={!picture} onClick={() => void copy()}><Icon name="copy" size={15} />{t("Copy")}</button>
         </>,
         header,
       )}
@@ -808,15 +809,15 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
       <DialogBox
         isOpen={confirmReplace}
         onClose={() => setConfirmReplace(false)}
-        title="Replace the original?"
+        title={t('Replace the original?')}
         actions={
           <>
-            <Button variant="ghost" onPress={() => setConfirmReplace(false)}>Cancel</Button>
-            <Button variant="danger" onPress={() => { setConfirmReplace(false); void save(true) }}>Replace</Button>
+            <Button variant="ghost" onPress={() => setConfirmReplace(false)}>{t('Cancel')}</Button>
+            <Button variant="danger" onPress={() => { setConfirmReplace(false); void save(true) }}>{t('Replace')}</Button>
           </>
         }
       >
-        The screenshot is overwritten with this edit. This cannot be undone.
+        {t('The screenshot is overwritten with this edit. This cannot be undone.')}
       </DialogBox>
     </div>
   )

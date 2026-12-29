@@ -6,6 +6,8 @@
 // or stalled source read can never hold back a release, and a closing window can go without waiting for it.
 // Two proofs can be outstanding at once, so each carries the attempt and the link it was sent for.
 
+import { t } from './i18n.core.ts'
+
 /**
  * How long a closing window waits for its releases. A pin still on its way keeps the release queued behind
  * it for as long as that request lives (the pipe's own timeout is a minute), and a person who closed the
@@ -131,7 +133,7 @@ async function verifyLease(book: LeaseBook, id: string, ports: LeasePorts, proof
     const source = await ports.source(id)
     const present = new Set(source.chunks.map((chunk) => chunk.file.toLowerCase()))
     if (source.session !== id || files.some((file) => !present.has(file)))
-      throw new Error('Timeline footage is no longer available')
+      throw new Error(t('Timeline footage is no longer available'))
     if (live() && !book.offline) book.failures.delete(id)
   } catch (error) {
     if (live()) book.failures.add(id)

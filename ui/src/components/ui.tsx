@@ -28,6 +28,7 @@ import {
   type Key,
 } from 'react-aria-components'
 import { Icon, type IconName } from './icons'
+import { t } from '../lib/i18n'
 
 export function Button({ children, variant = 'default', className, onPress, isDisabled, icon, title, type }: {
   children?: ReactNode
@@ -333,7 +334,7 @@ export function Spinner({ size = 14 }: { size?: number }) {
   const cell = Math.max(2, Math.round(size / 4))
   const at = [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [0, 1]]
   return (
-    <span className="relative inline-block" style={{ width: cell * 3 + 2, height: cell * 3 + 2 }} role="status" aria-label="Working">
+    <span className="relative inline-block" style={{ width: cell * 3 + 2, height: cell * 3 + 2 }} role="status" aria-label={t('Working')}>
       {at.map(([x, y], i) => (
         <span
           key={i}

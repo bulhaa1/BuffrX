@@ -1,3 +1,4 @@
+import { t } from './i18n.core.ts'
 import type { TimelineChunk } from './timeline/model'
 import type { SequenceClip } from './sequence'
 import type { Part } from './segments'
@@ -21,7 +22,7 @@ export function timelineEditorChunks(chunks: TimelineChunk[]): { chunks: Timelin
     const key = chunk.file.toLowerCase()
     if (!chunk.published || !chunk.file || !Number.isFinite(chunk.startMs) ||
         !Number.isFinite(chunk.endMs) || chunk.endMs <= chunk.startMs || seen.has(key)) {
-      throw new Error('The Timeline footage has an invalid chunk.')
+      throw new Error(t('The Timeline footage has an invalid chunk.'))
     }
     seen.add(key)
     if (i > 0) {
@@ -29,7 +30,7 @@ export function timelineEditorChunks(chunks: TimelineChunk[]): { chunks: Timelin
       changed ||= chunk.epoch !== ordered[i - 1].epoch
     }
   }
-  if (!ordered.length) throw new Error('That Timeline session has no footage left.')
+  if (!ordered.length) throw new Error(t('That Timeline session has no footage left.'))
   return { chunks: ordered, hasGap, changed }
 }
 

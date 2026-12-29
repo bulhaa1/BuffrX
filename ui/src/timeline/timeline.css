@@ -93,7 +93,7 @@ html { background: var(--bx-ground); }
 body {
   background: var(--bx-ground);
   color: var(--bx-fg);
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: 'JetBrains Mono', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', ui-monospace, monospace;
   font-size: clamp(12px, 0.55vw, 14px);
   font-weight: 700;
   font-variant-numeric: tabular-nums;

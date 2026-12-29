@@ -11,6 +11,13 @@
 #include <cstdlib>
 #include <string>
 
+#include "../shared/files.h"
+#include "../shared/i18n.h"
+
+// The launcher is outside bx, where the engine's helpers live: name them once here.
+namespace i18n = bx::i18n;
+using bx::wide_path;
+
 namespace {
 
 std::string own_directory() {
@@ -33,6 +40,12 @@ bool msvc_runtime_present() {
 }
 
 std::string quote(const std::string& value) { return "\"" + value + "\""; }
+
+// A box the whole launcher shares: the message is UTF-8 and the box is Unicode, so it reads the same on a
+// Chinese Windows as on an English one, with no dependence on the system's ANSI code page.
+int notice(const std::string& text, const std::string& title, UINT flags) {
+  return MessageBoxW(nullptr, wide_path(text).c_str(), wide_path(title).c_str(), flags);
+}
 
 std::string narrow(const wchar_t* value) {
   // The launcher's manifest makes every ANSI call UTF-8 (launcher.manifest), so paths stay whole on a
@@ -107,7 +120,7 @@ int supervise_update(const std::string& directory, const std::string& data_root,
     const bool recorded = failure && std::fclose(failure) == 0;
     DeleteFileA((update + "\\apply").c_str());
     if (!recorded)
-      MessageBoxA(nullptr, "The update could not be installed. Open BuffrX to try again.", "BuffrX update", MB_ICONWARNING);
+      notice(i18n::tr("The update could not be installed. Open BuffrX to try again."), i18n::tr("BuffrX update"), MB_ICONWARNING);
   }
   const std::string restart = quote(directory + "\\BuffrX.exe") + " --update-resume" +
                               (autostart ? " --autostart" : "");
@@ -115,14 +128,17 @@ int supervise_update(const std::string& directory, const std::string& data_root,
   ReleaseMutex(mutex);
   CloseHandle(mutex);
   if (!started)
-    MessageBoxA(nullptr, "BuffrX could not reopen after the update. Open it again from its installation folder.",
-                "BuffrX update", MB_ICONERROR);
+    notice(i18n::tr("BuffrX could not reopen after the update. Open it again from its installation folder."),
+           i18n::tr("BuffrX update"), MB_ICONERROR);
   return started ? 0 : 1;
 }
 
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR command_line, int) {
+  // Before the package is checked, so even a broken install explains itself in the language the person
+  // reads. The engine later follows the saved setting; the launcher has no config to read this early.
+  i18n::initialise("auto");
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   if (argv && argc == 6 && std::wstring(argv[1]) == L"--update-supervisor") {
@@ -148,20 +164,17 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR command_line, int) {
                                       directory + "\\obs-plugins\\64bit\\win-capture.dll",
                                       directory + "\\data\\libobs"}) {
     if (!exists(required)) {
-      MessageBoxA(nullptr,
-                  ("Some of the BuffrX files did not arrive.\n\nUnzip the whole download again, then open BuffrX.\n\nMissing:\n" +
-                   required)
-                      .c_str(),
-                  "BuffrX", MB_ICONERROR);
+      notice(i18n::trf("Some of the BuffrX files did not arrive.\n\nUnzip the whole download again, then open BuffrX.\n\nMissing:\n{0}",
+                       {required}),
+             "BuffrX", MB_ICONERROR);
       return 1;
     }
   }
 
   if (!msvc_runtime_present()) {
-    if (MessageBoxA(nullptr,
-                    "BuffrX needs a free Microsoft part called Visual C++ 2015-2022, and this PC does not have it.\n\n"
-                    "Open the download page?",
-                    "BuffrX", MB_ICONWARNING | MB_YESNO) == IDYES) {
+    if (notice(i18n::tr("BuffrX needs a free Microsoft part called Visual C++ 2015-2022, and this PC does not have it.\n\n"
+                        "Open the download page?"),
+               "BuffrX", MB_ICONWARNING | MB_YESNO) == IDYES) {
       ShellExecuteA(nullptr, "open", "https://aka.ms/vs/17/release/vc_redist.x64.exe", nullptr, nullptr, SW_SHOWNORMAL);
     }
     return 2;
@@ -179,7 +192,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR command_line, int) {
 
   // The engine reads its own config and asks for elevation if needed, whichever entry point starts it.
   if (!start_process(quote(engine) + engine_arguments, CREATE_NO_WINDOW)) {
-    MessageBoxA(nullptr, "BuffrX could not start its engine.", "BuffrX", MB_ICONERROR);
+    notice(i18n::tr("BuffrX could not start its engine."), "BuffrX", MB_ICONERROR);
     return 3;
   }
   return 0;

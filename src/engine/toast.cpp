@@ -20,6 +20,7 @@
 
 #include "../shared/files.h"
 #include "../shared/log.h"
+#include "../shared/i18n.h"
 #include "capture_enum.h"
 #include "themes.h"
 
@@ -296,8 +297,9 @@ bool Toast::create(std::function<void()> on_click, const std::string& font_dir) 
   window_class.hCursor = LoadCursorW(nullptr, IDC_HAND);
   window_class.lpszClassName = L"BuffrX.Toast";
   RegisterClassExW(&window_class);
+  const std::wstring caption = wide_path(i18n::tr("BuffrX notification"));
   window_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"BuffrX.Toast",
-                            L"BuffrX notification", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+                            caption.c_str(), WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
                             window_class.hInstance, this);
   if (!window_) return false;
   // The card is on the screen, not in the clip: Windows leaves it out of every capture, the display one
@@ -518,14 +520,17 @@ bool Toast::render(const Card& card) {
   IDWriteInlineObject* ellipsis = nullptr;
   if (ok) {
     target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
-    // The interface's face; Consolas from Windows when the runtime's files could not be read.
-    IDWriteFontCollection* mono = mono_collection(font_dir_);
-    const wchar_t* family = mono ? L"JetBrains Mono NL" : L"Consolas";
+    // The interface's face; Consolas from Windows when the runtime's files could not be read. In Chinese the
+    // monospaced face has no ideographs and its private collection would stop DirectWrite's own fallback, so
+    // the system UI face is used directly.
+    IDWriteFontCollection* mono = i18n::chinese() ? nullptr : mono_collection(font_dir_);
+    const wchar_t* family = i18n::chinese() ? L"Microsoft YaHei UI" : mono ? L"JetBrains Mono NL" : L"Consolas";
+    const wchar_t* locale = i18n::chinese() ? L"zh-CN" : L"en-us";
     ok = SUCCEEDED(target->CreateSolidColorBrush(color(card.colors.surface), &brush)) &&
          SUCCEEDED(writer->CreateTextFormat(family, mono, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                            DWRITE_FONT_STRETCH_NORMAL, 13.5f, L"en-us", &title_format)) &&
+                                            DWRITE_FONT_STRETCH_NORMAL, 13.5f, locale, &title_format)) &&
          SUCCEEDED(writer->CreateTextFormat(family, mono, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
-                                            DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-us", &detail_format));
+                                            DWRITE_FONT_STRETCH_NORMAL, 11.5f, locale, &detail_format));
   }
   if (ok) {
     // One line each, cut with an ellipsis rather than wrapped out of the card.
@@ -547,29 +552,39 @@ bool Toast::render(const Card& card) {
     target->FillRectangle(D2D1::RectF(0, 0, card_width, card_height), brush);
     brush->SetColor(color(tone));
     target->DrawRectangle(D2D1::RectF(1.0f, 1.0f, card_width - 1.0f, card_height - 1.0f), brush, 2.0f);
-    const wchar_t* tag = card.kind == ToastKind::success   ? L"DONE"
-                         : card.kind == ToastKind::warning ? L"ALERT"
-                         : card.kind == ToastKind::update  ? L"NEW"
-                                                           : L"INFO";
+    const std::wstring tag_text = wide_path(i18n::tr(card.kind == ToastKind::success   ? "DONE"
+                         : card.kind == ToastKind::warning ? "ALERT"
+                         : card.kind == ToastKind::update  ? "NEW"
+                                                           : "INFO"));
     const D2D1_RECT_F tag_box = D2D1::RectF(16.0f, card_height / 2.0f - 11.0f, 60.0f, card_height / 2.0f + 11.0f);
     target->FillRectangle(tag_box, brush);
     detail_format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     detail_format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     brush->SetColor(color(card.kind == ToastKind::warning ? 0x000000 : card.colors.on_accent));
-    target->DrawText(tag, static_cast<UINT32>(wcslen(tag)), detail_format, tag_box, brush);
+    target->DrawText(tag_text.c_str(), static_cast<UINT32>(tag_text.size()), detail_format, tag_box, brush);
     detail_format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     detail_format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
     // Every letter is a capital, here as in the panel (decided with the user, 2026-10-25).
-    std::wstring title = wide_path(card.title);
-    std::wstring detail = wide_path(card.detail);
+    std::wstring title = wide_path(i18n::tr(card.title));
+    std::wstring detail = wide_path(i18n::tr(card.detail));
     CharUpperBuffW(title.data(), static_cast<DWORD>(title.size()));
     CharUpperBuffW(detail.data(), static_cast<DWORD>(detail.size()));
     const float text_left = 76.0f;
     const float text_right = card_width - 16.0f;
     brush->SetColor(color(card.colors.ink));
-    // One line of detail sits low enough to look centred; two lines need the whole card. 37 characters is one line at this size.
-    const bool short_detail = detail.size() <= 37;
+    // How many lines the detail really needs, measured in the face it is drawn in: a character count put a
+    // Chinese line of 24 characters on one row where it took two, and the second line was cut off.
+    bool short_detail = true;
+    if (!detail.empty()) {
+      IDWriteTextLayout* layout = nullptr;
+      if (SUCCEEDED(writer->CreateTextLayout(detail.c_str(), static_cast<UINT32>(detail.size()), detail_format,
+                                             text_right - text_left, 100.0f, &layout))) {
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(layout->GetMetrics(&metrics))) short_detail = metrics.lineCount <= 1;
+        layout->Release();
+      }
+    }
     const float title_top = detail.empty() ? (card_height - 20.0f) / 2.0f : short_detail ? 26.0f : 16.0f;
     target->DrawText(title.c_str(), static_cast<UINT32>(title.size()), title_format,
                      D2D1::RectF(text_left, title_top, text_right, title_top + 20.0f), brush);

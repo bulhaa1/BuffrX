@@ -78,6 +78,8 @@ export interface Config {
   screenshotsDir: string
   recordingsDir: string
   theme: string  // a themes.ts id; anything else paints the main theme
+  language: string  // "auto" follows Windows; "en" and "zh-CN" are the two dictionaries
+  effectiveLanguage?: 'en' | 'zh-CN'
   container: 'mp4' | 'mkv'
   notifications: boolean
   notificationSound: boolean

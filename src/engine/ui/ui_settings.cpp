@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "imgui_internal.h"
+#include "../../shared/i18n.h"
 #include "../update_math.h"
 #include "../update_policy.h"
 #include "../../version.h"
@@ -138,7 +139,7 @@ void timeline_status_card(ViewEnv& env, const TimelineStatus& status, const std:
       list.push(Json(recorded));
       set(env, "game_exclusions", list);
     }
-    tooltip("Timeline took this for a game. If it is not one, it stops, and is never taken for one again.");
+    tooltip(i18n::tr("Timeline took this for a game. If it is not one, it stops, and is never taken for one again."));
   }
   ImGui::SetCursorScreenPos(ImVec2(min.x, min.y + h));
   ImGui::Dummy(ImVec2(0, px(8)));
@@ -193,7 +194,7 @@ void timeline_settings(ViewEnv& env) {
   end_row();
   if (!on || !everywhere) ImGui::EndDisabled();
   if (!on) ImGui::EndDisabled();
-  note("What is on the disk, Erase, and when old footage is deleted are under Storage.");
+  note(i18n::tr("What is on the disk, Erase, and when old footage is deleted are under Storage."));
   end_section();
 }
 
@@ -250,7 +251,7 @@ void capture_section(ViewEnv& env) {
     const std::string method = env.store.status["stats"]["capture_method"].as_string();
     const std::string why = env.store.status["stats"]["fallback_reason"].as_string();
     if (!why.empty() || capture_delivers(method)) {
-      begin_row("Capture method", why.empty() ? "The " + method + " source is delivering the picture." : why,
+      begin_row("Capture method", why.empty() ? i18n::trf("The {0} source is delivering the picture.", {i18n::tr(method)}) : why,
                 why.empty() ? pal().muted : pal().warn);
       end_row();
     }
@@ -355,7 +356,7 @@ void capture_section(ViewEnv& env) {
       draw->AddRectFilled(min, ImVec2(min.x + card_w, min.y + card_h), chosen ? pal().raised : pal().canvas);
       draw->AddRect(min, ImVec2(min.x + card_w, min.y + card_h), chosen ? pal().accent : (hovered ? pal().muted : pal().line), 0, 0, chosen ? px(2) : 1.0f);
       draw_icon(draw, "monitor", ImVec2(min.x + px(12), min.y + (card_h - px(20)) / 2), px(20), chosen ? pal().accent : pal().faint);
-      const std::string name = display["primary"].as_bool() ? "Primary display" : "Display " + std::to_string(id + 1);
+      const std::string name = display["primary"].as_bool() ? i18n::tr("Primary display") : i18n::trf("Display {0}", {std::to_string(id + 1)});
       tooltip(display["name"].as_string() + "\n" + display["device"].as_string());
       // The name ends in an ellipsis at the card's edge, never under it.
       ImGui::SetCursorScreenPos(ImVec2(min.x + px(42), min.y + px(9)));
@@ -402,7 +403,7 @@ void capture_section(ViewEnv& env) {
       spinner(ImGui::GetWindowDrawList(), ImVec2(pos.x + ImGui::GetContentRegionAvail().x / 2, pos.y + px(24)), px(8), pal().accent);
       ImGui::Dummy(ImVec2(0, px(48)));
     } else if (panel.windows.items().empty()) {
-      text(fonts().small, pal().faint, "No windows found. Open the app, then refresh.");
+      text(fonts().small, pal().faint, i18n::tr("No windows found. Open the app, then refresh."));
     } else {
       // One row a window, its title on the left and its executable on the right. The rows take the list's own gap, and
       // the box is told the height they really need: it used to be told 38 px a row while the rows took 44, so a
@@ -540,7 +541,7 @@ void capture_section(ViewEnv& env) {
             quick_any ? 0 : pal().muted);
   {
     std::vector<std::string> labels;
-    for (int value : quick.values) labels.push_back(std::to_string(value) + " seconds");
+    for (int value : quick.values) labels.push_back(i18n::trf("{0} seconds", {std::to_string(value)}));
     int selected = quick.selected;
     if (select("##quickclip", labels, selected, 160, !quick_any, {}, false, {}, false, quick.unavailable)) {
       set(env, "quick_clip_seconds", Json(quick.values[static_cast<size_t>(selected)]));
@@ -595,7 +596,7 @@ void capture_section(ViewEnv& env) {
         list.push(Json(detected));
         set(env, "game_exclusions", list);
       }
-      tooltip(in_exclusions ? "Already never treated as a game." : "Never treat this app as a game.");
+      tooltip(in_exclusions ? i18n::tr("Already never treated as a game.") : "Never treat this app as a game.");
       ImGui::SameLine(0, px(8));
       if (button("Never inject##hookoff_detected", Variant::normal, nullptr, in_hook_off, 0, 28)) {
         Json list = Json::array();
@@ -604,7 +605,7 @@ void capture_section(ViewEnv& env) {
         set(env, "hook_off_games", list);
         if (hook_builtin_game(detected)) panel.games_hook_builtins_open = true;
       }
-      tooltip(in_hook_off ? "Already never injected into." : "Still record this game, but capture its window and never inject the hook.");
+      tooltip(in_hook_off ? i18n::tr("Already never injected into.") : "Still record this game, but capture its window and never inject the hook.");
       end_row();
     }
 
@@ -633,7 +634,7 @@ void capture_section(ViewEnv& env) {
       ImFont* font = fonts().small;
       const float y = at.y + (rule_height - font->LegacySize) / 2;
       draw->AddText(font, font->LegacySize, ImVec2(at.x + px(8), y),
-                    selected ? pal().accent : pal().ink, rule_labels[i]);
+                    selected ? pal().accent : pal().ink, i18n::tr(rule_labels[i]));
       const float count_x = end.x - px(8) - text_width(font, rule_counts[i]);
       draw->AddText(font, font->LegacySize, ImVec2(count_x, y), pal().muted, rule_counts[i].c_str());
       tooltip(tab_hints[i]);
@@ -655,7 +656,7 @@ void capture_section(ViewEnv& env) {
     const float gutter = ImGui::GetStyle().ScrollbarSize + box_pad;  // the same inset left and right
     const float column_right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - gutter;
     const float action_width =
-        std::max(text_width(fonts().strong, "Add exclusion"), text_width(fonts().strong, "Allow hook")) + px(24);
+        std::max(text_width(fonts().strong, i18n::tr("Add exclusion")), text_width(fonts().strong, i18n::tr("Allow hook"))) + px(24);
     const float inset = ImGui::GetStyle().FramePadding.x;
     const float row_h = std::max(ImGui::GetTextLineHeight(), px(28));
     const float row_gap = px(2);
@@ -773,7 +774,7 @@ void capture_section(ViewEnv& env) {
       ImGui::PushID(tab);
       const bool committed = text_field("##games_add", add_text,
                                         unpx(field_width), panel.games_tab == 0 ? "myapp.exe" : "mygame.exe");
-      tooltip("Enter the executable name, with or without .exe.");
+      tooltip(i18n::tr("Enter the executable name, with or without .exe."));
       ImGui::SameLine(0, gap);
       if (button("Browse##games_browse", Variant::normal, "folder", !env.store.connected, unpx(browse_width),
                  unpx(field_height))) {
@@ -782,7 +783,7 @@ void capture_section(ViewEnv& env) {
                          add_game_rule(store, panel, rule, path);
                        });
       }
-      tooltip("Pick the .exe in Explorer");
+      tooltip(i18n::tr("Pick the .exe in Explorer"));
       ImGui::SameLine(0, gap);
       const bool clicked = button(add_label, Variant::normal, nullptr, normalized_exe_name(add_text).empty(),
                                   unpx(action_width), unpx(field_height));
@@ -1060,7 +1061,7 @@ void draw_audio_settings_app_picker(ViewEnv& env, const std::string& lock_reason
           store.dirty = true;
         });
       }
-      tooltip("Pick the program's .exe, even when it isn't open");
+      tooltip(i18n::tr("Pick the program's .exe, even when it isn't open"));
     }
   }
   end_row();
@@ -1326,7 +1327,7 @@ void draw_audio_source_group(ViewEnv& env, const Json& source, const Json& sourc
       else set_audio_sources(env, audio_sources_with_field(latest, sid, "enabled", Json(true)));
     }
   }
-  tooltip(enabled ? "Turn this source off" : !enable_block.empty() ? enable_block : "Turn this source on");
+  tooltip(enabled ? i18n::tr("Turn this source off") : !enable_block.empty() ? enable_block : "Turn this source on");
   audio_trail_slot();  // the switch ends where the rows below end
   end_row();
 
@@ -1415,7 +1416,7 @@ void draw_audio_source_group(ViewEnv& env, const Json& source, const Json& sourc
       panel.audio_search.clear();
       panel.audio_programs_first = panel.audio_programs.is_null();
     }
-    tooltip(source_lock.empty() ? "Pick another application" : source_lock);
+    tooltip(source_lock.empty() ? i18n::tr("Pick another application") : source_lock);
     audio_trail_slot();
     end_row();
     ImGui::PopID();
@@ -1620,7 +1621,7 @@ void audio_section(ViewEnv& env) {
   }
 
   if (!source_lock.empty()) note(source_lock, true);
-  if (performance_on) note("Performance mode is on: it records one mixed track until it ends.");
+  if (performance_on) note(i18n::tr("Performance mode is on: it records one mixed track until it ends."));
   const auto seam_between_sources = [&](size_t index) {
     if (index == 0) return;
     // Between two sources: room, a full seam, room. Inside one, rows sit tight with no seam.
@@ -1701,7 +1702,7 @@ void audio_section(ViewEnv& env) {
         }
         const float font = fonts().strong->LegacySize;
         draw->PushClipRect(at, ImVec2(at.x + list_w - px(6), at.y + item_h), true);
-        std::string shown = label;
+        std::string shown = key.rfind("app:", 0) == 0 ? label : i18n::tr(label);
         const float room = at.x + list_w - px(6) - dot_pad - x;
         if (text_width(fonts().strong, shown) > room) {
           while (!shown.empty() && text_width(fonts().strong, shown + "\xE2\x80\xA6") > room) {
@@ -1771,7 +1772,7 @@ void audio_section(ViewEnv& env) {
         if (!any) {
           const bool unsupported = audio_status["auto"]["unsupported"].as_bool();
           ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x + px(30), ImGui::GetCursorScreenPos().y + px(2)));
-          text(fonts().small, pal().faint, unsupported ? "Whole desktop only" : capturing ? "Apps show when they play" : "Apps show while recording");
+          text(fonts().small, pal().faint, i18n::tr(unsupported ? "Whole desktop only" : capturing ? "Apps show when they play" : "Apps show while recording"));
           if (unsupported) tooltip(audio_status["auto"]["error"].as_string());
           ImGui::SetCursorScreenPos(ImVec2(top.x, ImGui::GetCursorScreenPos().y + px(4)));
         }
@@ -1851,7 +1852,7 @@ void audio_section(ViewEnv& env) {
           panel.audio_search.clear();
           panel.audio_programs_first = panel.audio_programs.is_null();
         }
-        tooltip("Keep a program listed, even when it isn't open");
+        tooltip(i18n::tr("Keep a program listed, even when it isn't open"));
         const ImVec2 anchor(top.x, foot_y - px(4));
         draw_audio_source_add_popup(env, source_lock, &anchor);
       }
@@ -1868,7 +1869,7 @@ void audio_section(ViewEnv& env) {
     } else {
       group("##audiovoice", "Voice", 0, voices);
       group("##audiosound", "Sound", voices, ordered.size());
-      if (sources.items().empty()) note("No audio sources yet. Add one to record sound.");
+      if (sources.items().empty()) note(i18n::tr("No audio sources yet. Add one to record sound."));
 
       // Add sits under the groups, the width of the page, as the mixer's own add tile does.
       bool can_add = false;
@@ -1880,7 +1881,7 @@ void audio_section(ViewEnv& env) {
         panel.audio_add_kind.clear();
         ImGui::OpenPopup("##audiosourceadd");
       }
-      tooltip(source_lock.empty() ? (can_add ? "A microphone, an output device, an application, the current game or Automatic applications."
+      tooltip(source_lock.empty() ? (can_add ? i18n::tr("A microphone, an output device, an application, the current game or Automatic applications.")
                                              : "No more sources can be added. Remove or turn one off first.")
                                   : source_lock);
       draw_audio_source_add_popup(env, source_lock);
@@ -1901,7 +1902,7 @@ void audio_section(ViewEnv& env) {
         ImGui::Dummy(ImVec2(0, px(6)));
       }
     } else if (!sources.items().empty()) {
-      text(fonts().small, pal().muted, "Tracks");
+      text(fonts().small, pal().muted, i18n::tr("Tracks"));
       text_wrapped(fonts().small, pal().faint, audio_tracks_note(), ImGui::GetContentRegionAvail().x);
       ImGui::Dummy(ImVec2(0, px(4)));
       for (const Json& source : sources.items()) {
@@ -1949,7 +1950,7 @@ void audio_section(ViewEnv& env) {
       }
     }
     end_row();
-    if (status["recording"].as_bool()) note("A recording is running: audio quality changes after it ends.", true);
+    if (status["recording"].as_bool()) note(i18n::tr("A recording is running: audio quality changes after it ends."), true);
     end_section();
   }
 }
@@ -1982,7 +1983,7 @@ void timeline_storage_refresh_button(ViewEnv& env) {
     timeline_store_data = Json();
     timeline_store_read(env.store);
   }
-  tooltip("Read Timeline storage again.");
+  tooltip(i18n::tr("Read Timeline storage again."));
 }
 
 void timeline_storage(ViewEnv& env) {
@@ -2027,7 +2028,7 @@ void timeline_storage(ViewEnv& env) {
         });
       }
     }
-    tooltip(all_armed ? "Press again to erase every Timeline session from the disk. It cannot be undone."
+    tooltip(all_armed ? i18n::tr("Press again to erase every Timeline session from the disk. It cannot be undone.")
                       : "Erase every Timeline session from the disk.");
   }
   end_row();
@@ -2039,7 +2040,7 @@ void timeline_storage(ViewEnv& env) {
   }
   const std::vector<Json>& sessions = timeline_store_data["sessions"].items();
   if (sessions.empty()) {
-    text(fonts().small, pal().muted, "Nothing on the disk yet. Turn Timeline on under Capture and it starts recording.");
+    text(fonts().small, pal().muted, i18n::tr("Nothing on the disk yet. Turn Timeline on under Capture and it starts recording."));
     return;
   }
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
@@ -2202,7 +2203,7 @@ void curated_list_row(ViewEnv& env, const Json& property, const std::function<st
 std::string preset_words(const std::string& value) {
   static const char* const words[] = {"Fastest", "Faster", "Fast", "Medium", "Slow", "Slower", "Slowest"};
   if (value.size() == 2 && value[0] == 'p' && value[1] >= '1' && value[1] <= '7') {
-    return std::string(words[value[1] - '1']) + " (" + value + ")";
+    return std::string(i18n::tr(words[value[1] - '1'])) + " (" + value + ")";
   }
   return std::string();
 }
@@ -2246,7 +2247,7 @@ void encoder_section(ViewEnv& env) {
   };
 
   // Order of the page (decided with the user, 2026-11-04): the quality first, then the picture it applies to.
-  note("Changing the picture, the codec or the quality restarts the encoder and empties the buffer.");
+  note(i18n::tr("Changing the picture, the codec or the quality restarts the encoder and empties the buffer."));
   ImGui::Dummy(ImVec2(0, px(6)));
   // ---- Quality: one choice for the whole encoder. The four levels set the quality, an automatic bitrate and Auto
   // effort together (encoder_settings.h video_preset_patch); Custom is the only place the rate is the user's own.
@@ -2325,7 +2326,7 @@ void encoder_section(ViewEnv& env) {
       }
     }
     if (const int fallback = static_cast<int>(status["encoder_control"]["fallback"].as_int(0)); fallback > 0) {
-      note(fallback >= 3 ? "The encoder you chose kept failing, so BuffrX records on the processor."
+      note(fallback >= 3 ? i18n::tr("The encoder you chose kept failing, so BuffrX records on the processor.")
                          : "The encoder you chose kept failing, so BuffrX uses another one.");
       if (button("Try my encoder again##resetladder", Variant::normal, nullptr, false, 0, 32)) {
         Json patch = Json::object();
@@ -2346,12 +2347,12 @@ void encoder_section(ViewEnv& env) {
         }
       };
       if (speed_step < speed_levels) {
-        note(behind + "BuffrX is lowering quality by itself to fix it.", true);
+        note(behind + i18n::tr("BuffrX is lowering quality by itself to fix it."), true);
       } else if (locked_by_performance) {
-        note(behind + "Performance mode already uses the lightest settings, so the frame rate is what is left.", true);
+        note(behind + i18n::tr("Performance mode already uses the lightest settings, so the frame rate is what is left."), true);
         if (fps > 30) use_lower_rate();
       } else {
-        note(behind + "Quality is already as low as it goes, so the frame rate is what is left.", true);
+        note(behind + i18n::tr("Quality is already as low as it goes, so the frame rate is what is left."), true);
         if (fps > 30) use_lower_rate();
       }
     }
@@ -2442,7 +2443,7 @@ void encoder_section(ViewEnv& env) {
     if (hdr_row_hidden(status_present, hdr["display_supported"].as_bool(true))) {
       begin_row("Dynamic range");
       end_row();
-      note("This display does not support HDR.");
+      note(i18n::tr("This display does not support HDR."));
     } else {
       begin_row("Dynamic range", lock_hint("Changing it restarts the buffer, like a resolution change."));
       int choice = hdr_choice_index(dynamic_range);
@@ -2456,7 +2457,7 @@ void encoder_section(ViewEnv& env) {
       end_row();
       const bool codec_note = hdr_needs_codec_note(dynamic_range, codec);
       if (codec_note) {
-        note("HDR needs HEVC or AV1. With H.264 BuffrX records SDR.", true);
+        note(i18n::tr("HDR needs HEVC or AV1. With H.264 BuffrX records SDR."), true);
         if (button("Use HEVC##hdrcodec", Variant::normal, nullptr, false, 0, 32)) {
           set(env, "codec", Json("hevc"));
           panel.encoder = Json();
@@ -2474,7 +2475,8 @@ void encoder_section(ViewEnv& env) {
     // Read through a const view: the non-const Json::operator[] turns a null into an empty object, which made
     // ensure_encoder_properties think the reply had arrived and never ask again (the Advanced rows vanished).
     const std::string shown_encoder = std::as_const(panel.encoder)["id"].as_string(status["encoder"].as_string());
-    std::string state = std::string(status["asleep"].as_bool() ? "Next: " : "Running: ") + encoder_name(shown_encoder);
+    std::string state = i18n::trf(status["asleep"].as_bool() ? "Next: {0}" : "Running: {0}",
+                                  {encoder_name(shown_encoder)});
     const Json& card = std::as_const(panel.encoder)["hardware"];
     if (card.is_object() && !card["gpu"].as_string().empty()) {
       std::string codecs_text;
@@ -2482,7 +2484,7 @@ void encoder_section(ViewEnv& env) {
         const std::string id = have.as_string();
         codecs_text += (codecs_text.empty() ? "" : " \xC2\xB7 ") + std::string(id == "av1" ? "AV1" : id == "hevc" ? "HEVC" : "H.264");
       }
-      if (codecs_text.empty()) codecs_text = "no hardware encoder";
+      if (codecs_text.empty()) codecs_text = i18n::tr("no hardware encoder");
       state += "\n" + card["gpu"].as_string() + ": " + codecs_text;
       for (const Json& note : card["driver_notes"].items()) {
         const std::string message = note["message"].as_string();
@@ -2520,7 +2522,7 @@ void encoder_section(ViewEnv& env) {
       set(env, "encoder", Json(encoders[selected]));
       panel.encoder = Json();
     }
-    tooltip(lock_hint("Automatic picks your GPU's encoder and falls back to the CPU if it cannot start."));
+    tooltip(lock_hint(i18n::tr("Automatic picks your GPU's encoder and falls back to the CPU if it cannot start.")));
   }
   end_row();
   if (locked_by_performance) ImGui::EndDisabled();
@@ -2575,7 +2577,7 @@ void encoder_section(ViewEnv& env) {
       end_row();
     }
     if (panel.encoder_failed) {
-      note("The encoder's own settings could not be read.", true);
+      note(i18n::tr("The encoder's own settings could not be read."), true);
     } else if (panel.encoder.is_null()) {
       const ImVec2 pos = ImGui::GetCursorScreenPos();
       spinner(ImGui::GetWindowDrawList(), ImVec2(pos.x + px(12), pos.y + px(12)), px(7), pal().accent);
@@ -2855,12 +2857,12 @@ void encoder_section(ViewEnv& env) {
       const bool running = !detected_name.empty() && detected_name == name;
       ImGui::PushID(name.c_str());
       const float right = row_h + ImGui::GetStyle().ItemSpacing.x * 2 +
-                          (running ? text_width(fonts().small, "RUNNING") + ImGui::GetStyle().ItemSpacing.x : 0.0f);
+                          (running ? text_width(fonts().small, i18n::tr("RUNNING")) + ImGui::GetStyle().ItemSpacing.x : 0.0f);
       text_ellipsis(fonts().body, pal().ink, display,
                     std::max(px(48), ImGui::GetContentRegionAvail().x - right));
       if (running) {
         ImGui::SameLine();
-        text(fonts().small, pal().accent, "RUNNING");
+        text(fonts().small, pal().accent, i18n::tr("RUNNING"));
       }
       ImGui::SameLine();
       if (icon_button("##removeperf", "trash", "Stop using Performance mode for " + display, false, row_h, row_h)) {
@@ -2909,7 +2911,7 @@ void encoder_section(ViewEnv& env) {
   }
   ImGui::SameLine(0, px(10));
   if (button("Browse##performance_browse", Variant::normal, "folder", !env.store.connected, unpx(add_browse), 30)) pick_game();
-  tooltip("Pick the game's .exe in Explorer");
+  tooltip(i18n::tr("Pick the game's .exe in Explorer"));
   ImGui::SameLine(0, px(10));
   const bool can_add = !typed.empty() && !duplicate;
   if (button("ADD##performance_add_button", Variant::normal, nullptr, !can_add, unpx(add_button), 30) &&
@@ -2924,13 +2926,13 @@ void encoder_section(ViewEnv& env) {
   ImGui::SetCursorScreenPos(ImVec2(add_x, std::max(add_left_bottom, add_right_bottom)));
   if (duplicate) {
     ImGui::Dummy(ImVec2(0, px(6)));
-    note("Already in the list.", true);
+    note(i18n::tr("Already in the list."), true);
   }
   if (active) {
     ImGui::Dummy(ImVec2(0, px(6)));
     // In the words column, never across the seam: the line is short enough to stay under the description.
     ImGui::SetCursorScreenPos(ImVec2(add_x, ImGui::GetCursorScreenPos().y));
-    text_wrapped(fonts().small, pal().muted, "Your own settings come back when it stops.", add_left);
+    text_wrapped(fonts().small, pal().muted, i18n::tr("Your own settings come back when it stops."), add_left);
   }
   ImGui::PopStyleVar();  // this pane's rows
   ImGui::PopStyleVar();  // begin_section's own, which this card replaced
@@ -2942,7 +2944,7 @@ void encoder_section(ViewEnv& env) {
 
 void profiles_section(ViewEnv& env) {
   UiStore& store = env.store;
-  note("Up to four profiles: buffer length, frame rate and quality together. Switch with the 1-4 chips on the panel.");
+  note(i18n::tr("Up to four profiles: buffer length, frame rate and quality together. Switch with the 1-4 chips on the panel."));
   ImGui::Dummy(ImVec2(0, px(4)));
   auto reload = [&store](const Json&) {
     store.refresh_profiles();
@@ -3026,7 +3028,7 @@ void profiles_section(ViewEnv& env) {
     if (button("##remove", Variant::ghost, "trash", on || store.profiles.size() <= 1, 0, control_h)) {
       store.attempt("profiles.remove", index_args, "Not removed", reload);
     }
-    tooltip("Remove");
+    tooltip(i18n::tr("Remove"));
     if (profile.index == 0) row_left = pos.x;
     row_w = std::max(row_w, ImGui::GetItemRectMax().x - row_left);
     ImGui::PopID();
@@ -3155,7 +3157,7 @@ void storage_section(ViewEnv& env) {
     }
   }
   end_row();
-  note("Clips and screenshots are never deleted automatically. Timeline footage expires on its own window (Capture > Timeline).");
+  note(i18n::tr("Clips and screenshots are never deleted automatically. Timeline footage expires on its own window (Capture > Timeline)."));
   end_section();
 
   // ---- Timeline footage on the disk. Its settings (how long, where it records, idle, old footage) are on the Capture page
@@ -3179,7 +3181,7 @@ void storage_section(ViewEnv& env) {
   }
   end_row();
   timeline_storage(env);
-  note("How long it keeps footage, and where it records, are set under Capture > Timeline.");
+  note(i18n::tr("How long it keeps footage, and where it records, are set under Capture > Timeline."));
   end_section();
 
   ImGui::Dummy(ImVec2(0, px(6)));
@@ -3563,7 +3565,7 @@ void sharing_section(ViewEnv& env) {
     if (links.empty()) {
       begin_row("Live links", "None. Make one from a clip's Share sheet.");
       ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (px(26) - fonts().body->LegacySize) / 2);
-      text(fonts().body, pal().muted, "None");
+      text(fonts().body, pal().muted, i18n::tr("None"));
       end_row();
     }
     for (const Json& link : links) {
@@ -3580,7 +3582,7 @@ void sharing_section(ViewEnv& env) {
     }
   }
   end_section();
-  note("Nothing leaves this PC unless you share. The network is used only when you press it.");
+  note(i18n::tr("Nothing leaves this PC unless you share. The network is used only when you press it."));
 }
 
 // ---------------------------------------------------------------- system
@@ -3618,7 +3620,7 @@ void theme_grid(ViewEnv& env) {
     // theme's own text colours.
     draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(pane_min.x + px(6), pane_min.y + px(4)), color(t.fg), t.name);
     // A hint too long for the tile breaks after its comma instead of running under the edge.
-    std::string first = t.hint, second;
+    std::string first = i18n::tr(t.hint), second;
     if (text_width(fonts().label, first) > pane_max.x - pane_min.x - px(14)) {
       const size_t comma = first.find(", ");
       if (comma != std::string::npos) {
@@ -3643,7 +3645,7 @@ void theme_grid(ViewEnv& env) {
   const int rows = static_cast<int>((all.size() + columns - 1) / columns);
   ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + rows * (h + gap)));
   ImGui::Dummy(ImVec2(avail, 0));
-  note("Clutch is the main theme. The editor and the notification card follow the one chosen here.");
+  note(i18n::tr("Clutch is the main theme. The editor and the notification card follow the one chosen here."));
 }
 
 // About is one sheet in two columns (picked by the owner from mocks, 2026-12-23): the left one says what this is and holds
@@ -3658,6 +3660,16 @@ using StoryRuns = std::vector<std::pair<const char*, ImU32>>;
 float story_paragraph(const StoryRuns& runs, ImVec2 at, float width, bool draw) {
   ImFont* font = fonts().reading;
   const float size = font->LegacySize, line = std::round(size * 1.55f);
+  if (i18n::chinese()) {
+    float y = 0;
+    for (const auto& [words, color] : runs) {
+      const char* translated = i18n::tr(words);
+      const float height = font->CalcTextSizeA(size, FLT_MAX, width, translated).y;
+      if (draw) ImGui::GetWindowDrawList()->AddText(font, size, ImVec2(at.x, at.y + y), color, translated, nullptr, width);
+      y += height;
+    }
+    return y;
+  }
   const float space = font->CalcTextSizeA(size, FLT_MAX, 0, " ").x;
   float x = 0, y = 0;
   for (const auto& [words, color] : runs) {
@@ -3846,9 +3858,9 @@ void about_cursor(const AboutPlay& play, const AboutFrame& f) {
 
 // The easter egg's prize, at the right above `sheet_max`, or above the foot of what is on screen.
 void about_toast(ImDrawList* draw, ImVec2 sheet_max, float risen) {
-  const char* head = "Achievement unlocked";
-  const char* name = "Professional logo bully";
-  const std::string clicks = std::to_string(kAboutBreak) + " clicks. Clips saved by doing this: 0.";
+  const char* head = i18n::tr("Achievement unlocked");
+  const char* name = i18n::tr("Professional logo bully");
+  const std::string clicks = i18n::trf("{0} clicks. Clips saved by doing this: 0.", {std::to_string(kAboutBreak)});
   const char* line = clicks.c_str();
   ImFont* strong = fonts().strong;
   ImFont* tiny = fonts().tiny;
@@ -3892,11 +3904,11 @@ void about_section(ViewEnv& env) {
   const char* brief = nullptr;  // what a failure says when its own words do not fit
   ImU32 dot = pal().muted;
   if (state == "downloading") {
-    line = "Getting " + to + " \xC2\xB7 " + std::to_string(update["percent"].as_int(0)) + "%", dot = pal().accent;
+    line = i18n::trf("Getting {0} · {1}%", {to, std::to_string(update["percent"].as_int(0))}), dot = pal().accent;
   } else if (ready) {
-    line = to + " is ready", dot = pal().accent;
+    line = i18n::trf("{0} is ready", {to}), dot = pal().accent;
   } else if (state == "installing") {
-    line = "Installing " + to + "\xE2\x80\xA6", dot = pal().accent;
+    line = i18n::trf("Installing {0}…", {to}), dot = pal().accent;
   } else if (state == "failed") {
     line = update["error"].as_string("The update did not download"), dot = pal().danger, brief = "Download failed";
   } else if (state == "manual" && !update["error"].as_string().empty()) {
@@ -3906,7 +3918,7 @@ void about_section(ViewEnv& env) {
   } else if (!panel.update_error.empty()) {
     line = panel.update_error, dot = pal().danger, brief = "Could not check";
   } else if (newer) {
-    line = "Update " + update_version_text(panel.update_latest) + " available", dot = pal().accent;
+    line = i18n::trf("Update {0} available", {update_version_text(panel.update_latest)}), dot = pal().accent;
   } else if (!panel.update_latest.empty()) {
     line = "Up to date", dot = pal().ok;
   } else {
@@ -4065,6 +4077,15 @@ void about_section(ViewEnv& env) {
 }
 
 void theme_section(ViewEnv& env) {
+  begin_section("##language", "Language");
+  begin_row("Language", "Follow Windows uses the display language. The panel, tray, notifications and editor all use this choice.");
+  int language = i18n::mode() == i18n::Mode::automatic ? 0 : i18n::chinese() ? 2 : 1;
+  if (segmented("##language", {"Follow Windows", "English", "简体中文"}, language)) {
+    set(env, "language", Json(language == 0 ? "auto" : language == 1 ? "en" : "zh-CN"));
+  }
+  end_row();
+  end_section();
+  ImGui::Dummy(ImVec2(0, px(6)));
   begin_section("##uiscale", "Interface size");
   begin_row("UI scale", "Changes the panel and quick panel. The panel scales down if needed to fit the screen.");
   int scale = static_cast<int>(env.store.config["ui_scale_percent"].as_int(100));
@@ -4207,7 +4228,7 @@ void system_section(ViewEnv& env) {
         });
       }
     }
-    tooltip(reset_armed ? "Press again to reset every setting. It cannot be undone."
+    tooltip(reset_armed ? i18n::tr("Press again to reset every setting. It cannot be undone.")
                         : "Put every setting back to its default.");
   }
   end_row();
@@ -4272,9 +4293,9 @@ void draw_settings(ViewEnv& env, float height) {
       summary = "Reading settings\xE2\x80\xA6";
       if (config.is_object()) {
         // The encoder line above already names the codec.
-        summary = lower_ascii(quality_label(config["quality"].as_string("high"))) + " quality \xC2\xB7 " +
-                  std::to_string(config["capture_fps"].as_int()) + " fps \xC2\xB7 " + format_span(config["buffer_seconds"].as_double()) +
-                  " buffer";
+        summary = i18n::trf("{0} quality · {1} fps · {2} buffer",
+                            {lower_ascii(quality_label(config["quality"].as_string("high"))),
+                             std::to_string(config["capture_fps"].as_int()), format_span(config["buffer_seconds"].as_double())});
       }
     }
     const float summary_h = px(15) * 2 + fonts().strong->LegacySize + px(18) +
@@ -4301,7 +4322,7 @@ void draw_settings(ViewEnv& env, float height) {
       const float glyph = px(15);
       draw_icon(draw, icon, ImVec2(pos.x + px(8), pos.y + (h - glyph) / 2), glyph, fg);
       draw->AddText(on ? fonts().strong : fonts().body, fonts().body->LegacySize, ImVec2(pos.x + px(32), pos.y + (h - fonts().body->LegacySize) / 2),
-                    on ? pal().on_accent : hovered ? pal().ink : pal().ink, name.c_str());
+                    on ? pal().on_accent : hovered ? pal().ink : pal().ink, i18n::tr(name).c_str());
       if (key) {
         draw->AddText(fonts().label, fonts().label->LegacySize,
                       ImVec2(pos.x + w - px(8) - text_width(fonts().label, key), pos.y + (h - fonts().label->LegacySize) / 2), fg, key);
@@ -4355,7 +4376,7 @@ void draw_settings(ViewEnv& env, float height) {
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     spinner(ImGui::GetWindowDrawList(), ImVec2(pos.x + std::min(avail, max_width) / 2, pos.y + px(100)), px(10), pal().accent);
   } else {
-    text(fonts().display, pal().ink, kSections[at].label);
+    text(fonts().display, pal().ink, i18n::tr(kSections[at].label));
     ImGui::Dummy(ImVec2(0, px(4) + section_lift));
     ImGui::BeginChild("##sectionbody", ImVec2(std::min(avail, max_width), 0), ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar);
     kSections[at].draw(env);

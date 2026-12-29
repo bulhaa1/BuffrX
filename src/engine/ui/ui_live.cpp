@@ -14,6 +14,7 @@
 #include <set>
 
 #include "../audio_routing.h"
+#include "../../shared/i18n.h"
 #include "ui_audio_math.h"
 #include "ui_parts.h"
 #include "ui_window_math.h"
@@ -196,10 +197,10 @@ void save_range(ViewEnv& env) {
   store.bridge_call("timeline.save", args, [&strip, &store, seconds](bool ok, const Json&, const std::string& error) {
     strip.saving = false;
     if (!ok) {
-      store.toast(UiToast::error, "Clip not saved", error);
+      store.toast(UiToast::error, i18n::tr("Clip not saved"), error);
       return;
     }
-    store.toast(UiToast::success, "Clip saved", clip_saved_detail(std::string(), format_duration(seconds)));
+    store.toast(UiToast::success, i18n::tr("Clip saved"), clip_saved_detail(std::string(), format_duration(seconds)));
     store.refresh_library(0);
   });
 }
@@ -237,7 +238,7 @@ bool save_chip(float width, bool busy) {
   const bool hovered = ImGui::IsItemHovered() && !busy;
   ImGui::EndDisabled();
   const float hover = anim_item(hovered ? 1.0f : 0.0f, kRateHover);
-  tooltip("Save the chosen range as a clip");
+  tooltip(i18n::tr("Save the chosen range as a clip"));
   ImDrawList* draw = ImGui::GetWindowDrawList();
   draw->AddRectFilled(a, b, mix(pal().accent, mix(pal().accent, pal().ink, 0.22f), hover));
   const float icon = px(13);
@@ -268,7 +269,7 @@ bool save_chip(float width, bool busy) {
     draw_icon(draw, "save", ImVec2(a.x + px(8), a.y + (h - icon) / 2), icon, pal().on_accent, 1.7f);
   }
   draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(a.x + px(8) + icon + px(6), a.y + (h - fonts().strong->LegacySize) / 2),
-                pal().on_accent, just_saved ? "saved" : "save");
+                pal().on_accent, i18n::tr(just_saved ? "saved" : "save"));
   return pressed && !busy;
 }
 
@@ -319,9 +320,9 @@ void draw_live_timeline(ViewEnv& env) {
   }
   std::string aside;
   if (footage) {
-    aside = at_label(strip.range.start_ms) + " - " + at_label(strip.range.end_ms) + " (" +
-            format_span(static_cast<double>(strip.range.end_ms - strip.range.start_ms) / 1000.0) + ")";
-    if (!writing) aside += strip.live ? " paused" : " ended";
+    aside = i18n::trf(writing ? "{0} - {1} ({2})" : strip.live ? "{0} - {1} ({2}) paused" : "{0} - {1} ({2}) ended",
+                      {at_label(strip.range.start_ms), at_label(strip.range.end_ms),
+                       format_span(static_cast<double>(strip.range.end_ms - strip.range.start_ms) / 1000.0)});
   }
   if (state == "paused_no_game") aside = "waiting for a game";
   if (state == "paused_idle") aside = "idle";
@@ -346,7 +347,11 @@ void draw_live_timeline(ViewEnv& env) {
   const float chips_end = ImGui::GetItemRectMax().x;
   if (!footage) {
     // What the strip would show, at the row's right.
-    const std::string note = !enabled ? "nothing kept" : state == "paused_no_game" ? "waiting for a game" : state == "paused_idle" ? "idle" : !store.buffer_on() && strip.session.empty() ? "start the buffer" : "waiting for footage";
+    const std::string note = !enabled ? std::string(i18n::tr("nothing kept"))
+                             : state == "paused_no_game" ? std::string(i18n::tr("waiting for a game"))
+                             : state == "paused_idle" ? std::string(i18n::tr("idle"))
+                             : !store.buffer_on() && strip.session.empty() ? std::string(i18n::tr("start the buffer"))
+                                                                           : std::string(i18n::tr("waiting for footage"));
     const float note_w = text_width(fonts().small, note);
     if (note != aside && origin.x + w - note_w > chips_end + px(12)) {
       draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(origin.x + w - note_w, origin.y + (row_h - fonts().small->LegacySize) / 2),
@@ -413,7 +418,8 @@ void draw_live_timeline(ViewEnv& env) {
   const auto pin = [&](int64_t end) { return end >= edge - 250; };  // a range ending at the live edge keeps riding it
 
   // ---- the tools, right-aligned on the chips' row: pause / live, zoom out and in, the full Timeline, Save
-  const float save_w = px(8) + px(13) + px(6) + text_width(fonts().strong, "save") + px(10);
+  const std::string save_word = i18n::tr("save");
+  const float save_w = px(8) + px(13) + px(6) + text_width(fonts().strong, save_word) + px(10);
   const float tool_step = px(24) + px(4);
   // A narrow deck gives up the zoom buttons first (the wheel still zooms).
   const bool zoom_tools = origin.x + w - save_w - px(6) - tool_step * 4 >= chips_end + px(8);
@@ -444,7 +450,8 @@ void draw_live_timeline(ViewEnv& env) {
     if (tool("##livezoomin", "plus", nullptr, "Zoom in on the range")) zoom(-1);
   }
   place();
-  if (tool("##liveopen", "expand", nullptr, "Open the full Timeline on this footage")) session_command(env, "timeline.open", "The Timeline did not open");
+  if (tool("##liveopen", "expand", nullptr, "Open the full Timeline on this footage"))
+    session_command(env, "timeline.open", i18n::tr("The Timeline did not open"));
   ImGui::SetCursorScreenPos(ImVec2(origin.x + w - save_w, origin.y));
   if (save_chip(save_w, strip.saving)) save_range(env);
 
@@ -604,7 +611,9 @@ void draw_live_timeline(ViewEnv& env) {
       if (moment >= 0) draw_icon(tip, "film", ImVec2(at.x + (size.x - px(22)) / 2, at.y + (size.y - px(22)) / 2), px(22), pal().line_strong);
     }
     ImGui::Dummy(size);
-    const std::string when = at_label(mt) + (moment < 0 ? (mt > strip.hi ? "  being written" : "  no footage") : "");
+    const std::string when = moment >= 0 ? at_label(mt)
+                             : mt > strip.hi ? i18n::trf("{0}  being written", {at_label(mt)})
+                                             : i18n::trf("{0}  no footage", {at_label(mt)});
     text(fonts().small, pal().ink, when);
     ImGui::EndTooltip();
     ImGui::PopStyleColor(2);
@@ -741,16 +750,16 @@ bool lane_muted(const Json& config, const Json& lane) {
 // no encoder detail: this surface is the person's own.
 std::string lane_state_text(const Json& lane, bool capturing) {
   const std::string state = lane["state"].as_string();
-  if (state == "failed") return "Audio capture failed";
-  if (state == "waiting") return "Waiting for this app to play sound";
-  if (state == "covered") return "Shared with another app's capture";
-  return capturing ? "Recording on its own track" : "Ready when the buffer or a recording runs";
+  if (state == "failed") return i18n::tr("Audio capture failed");
+  if (state == "waiting") return i18n::tr("Waiting for this app to play sound");
+  if (state == "covered") return i18n::tr("Shared with another app's capture");
+  return i18n::tr(capturing ? "Recording on its own track" : "Ready when the buffer or a recording runs");
 }
 
 // The marks a lane's row and strip say after its state.
 std::string lane_marks(bool muted) {
   std::string out;
-  if (muted) out += " \xC2\xB7 muted";
+  if (muted) out += i18n::tr(" \xC2\xB7 muted");
   return out;
 }
 
@@ -1193,7 +1202,7 @@ void expanded_strip(ViewEnv& env, StripView& strip, float w, float h) {
           menu->AddLine(ImVec2(rule.x + px(4), rule.y), ImVec2(rule.x + row_w - px(4), rule.y), pal().line);
           ImGui::Dummy(ImVec2(row_w, px(4)));
           ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(8));
-          text(fonts().small, pal().faint, is_input ? "Other microphones" : "Other outputs");
+          text(fonts().small, pal().faint, is_input ? i18n::tr("Other microphones") : "Other outputs");
           for (const AudioExtraSource& extra : strip.extras) {
             ImGui::PushID(extra.id.c_str());
             const std::string block = extra.enabled ? std::string() : audio_source_enable_block_reason(latest, extra.id);
@@ -1418,11 +1427,15 @@ void draw_audio_picker(ViewEnv& env, const Json& sources, float width, float hei
                     ImVec2(min.x + px(22), min.y + (row_h - fonts().strong->LegacySize) / 2), pal().ink,
                     program_name(exe).c_str());
       draw->PopClipRect();
-      const char* mark = structural_blocked ? "" : replacing_this ? "Current" : chosen ? "In use" : selectable ? "" : "Full";
+      const std::string mark = structural_blocked ? std::string()
+                               : replacing_this  ? std::string(i18n::tr("Current"))
+                               : chosen          ? std::string(i18n::tr("In use"))
+                               : selectable      ? std::string()
+                                                 : std::string(i18n::tr("Full"));
       const float mark_w = text_width(fonts().small, mark);
       draw->AddText(fonts().small, fonts().small->LegacySize,
                     ImVec2(min.x + row_w - px(10) - mark_w, min.y + (row_h - fonts().small->LegacySize) / 2),
-                    replacing_this ? pal().accent : chosen ? pal().muted : pal().faint, mark);
+                    replacing_this ? pal().accent : chosen ? pal().muted : pal().faint, mark.c_str());
       if (hovered) {
         const float peak = program_peak(mixer.sessions, exe);
         std::string tip = exe + "\n" + window["name"].as_string();
@@ -1454,7 +1467,8 @@ void draw_audio_picker(ViewEnv& env, const Json& sources, float width, float hei
     }
     if (drawn == 0) {
       text(fonts().small, pal().faint,
-           mixer.order.empty() ? "No application windows found. Open the app, then try again." : "No app matches that search.");
+           i18n::tr(mixer.order.empty() ? "No application windows found. Open the app, then try again."
+                                        : "No app matches that search."));
     }
   }
   ImGui::EndChild();
@@ -1569,7 +1583,7 @@ void other_member_row(ViewEnv& env, const Json& member, float width, bool group 
           env.store.set_config(audio_pin_patch(key, !pinned));
           ImGui::CloseCurrentPopup();
         }
-        tooltip("Keep listed when closed");
+        tooltip(i18n::tr("Keep listed when closed"));
       }
       if (button("Don't record##memberremove", Variant::ghost, nullptr, false, 170, 28)) {
         env.store.set_config(audio_remove_patch(key));
@@ -1727,7 +1741,7 @@ void draw_auto_mixer(ViewEnv& env, float width) {
   const std::vector<std::string> excluded = audio_excluded(prefs);
   if (uncaptured > 0) {
     ImGui::SetCursorScreenPos(ImVec2(start.x, y));
-    text(fonts().strong, pal().danger, "NOT RECORDED");
+    text(fonts().strong, pal().danger, i18n::tr("NOT RECORDED"));
     y += px(kAutoWarningLine);
     for (const AutoWarning& warning : warnings) {
       ImGui::SetCursorScreenPos(ImVec2(start.x, y));
@@ -1741,7 +1755,7 @@ void draw_auto_mixer(ViewEnv& env, float width) {
     if (uncaptured > warnings.size()) {
       ImGui::SetCursorScreenPos(ImVec2(start.x, y));
       text_ellipsis(fonts().small, pal().muted,
-                    "+" + std::to_string(uncaptured - warnings.size()) + " more apps are not recorded", width);
+                    i18n::trf("+{0} more apps are not recorded", {std::to_string(uncaptured - warnings.size())}), width);
       y += px(kAutoWarningLine);
     }
     y += px(4);
@@ -1762,7 +1776,7 @@ void draw_auto_mixer(ViewEnv& env, float width) {
     draw->AddText(fonts().small, fonts().small->LegacySize,
                   ImVec2(start.x + width - px(8) - count_w, y + (head_h - fonts().small->LegacySize) / 2), pal().muted,
                   count.c_str());
-    tooltip(group ? "Apps in Sound play on its track. Set each app's level here."
+    tooltip(group ? i18n::tr("Apps in Sound play on its track. Set each app's level here.")
                   : "Apps without a track of their own share one editable track. Set each app's level here.");
     if (pressed) mixer.other_open = !mixer.other_open;
     y += head_h + px(2);
@@ -1813,13 +1827,13 @@ void draw_auto_mixer(ViewEnv& env, float width) {
     if (button(label.c_str(), Variant::ghost, "undo", false, 0, 24)) store.set_config(audio_restore_excluded_patch(prefs));
     std::string names;
     for (const std::string& exe : excluded) names += (names.empty() ? "" : "\n") + program_name(exe);
-    tooltip("Bring these apps back:\n" + names);
+    tooltip(i18n::trf(i18n::tr("Bring these apps back:\n{0}"), {names}));
     y += px(26);
   }
   if (audio_status["auto"]["performance_override"].as_bool()) {
     ImGui::SetCursorScreenPos(ImVec2(start.x, y));
     text_wrapped(fonts().small, pal().muted,
-                 "Performance mode is on: app audio is recorded as one mix until it ends. Its lanes return after.",
+                 i18n::tr("Performance mode is on: app audio is recorded as one mix until it ends. Its lanes return after."),
                  width);
     y = ImGui::GetCursorScreenPos().y + px(4);
   }
@@ -2023,7 +2037,7 @@ void draw_audio_mixer(ViewEnv& env, float width, float height) {
     const ImU32 ink = structural_blocked ? pal().faint : mix(pal().muted, pal().accent, hover);
     const float glyph = px(16), mid_y = cell_min.y + strip_h / 2;
     draw_icon(draw, "plus", ImVec2(cell_min.x + (strip_w - glyph) / 2, mid_y - glyph - px(6)), glyph, ink);
-    const char* add_label = group_mode ? "ADD MIC" : "ADD SOURCE";
+    const char* add_label = i18n::tr(group_mode ? "ADD MIC" : "ADD SOURCE");
     draw->AddText(fonts().strong, fonts().strong->LegacySize,
                   ImVec2(cell_min.x + (strip_w - text_width(fonts().strong, add_label)) / 2, mid_y + px(2)), ink, add_label);
     tooltip(structural_blocked ? lock_reason
@@ -2037,12 +2051,12 @@ void draw_audio_mixer(ViewEnv& env, float width, float height) {
   float y = ImGui::GetCursorScreenPos().y;
   if (sources.items().empty()) {
     ImGui::SetCursorScreenPos(ImVec2(start.x, y));
-    text_wrapped(fonts().small, pal().muted, "No audio sources yet. Use ADD SOURCE to add sound to the recording.", width);
+    text_wrapped(fonts().small, pal().muted, i18n::tr("No audio sources yet. Use ADD SOURCE to add sound to the recording."), width);
     y = ImGui::GetCursorScreenPos().y + px(4);
   }
   if (status["performance"]["active"].as_bool()) {
     ImGui::SetCursorScreenPos(ImVec2(start.x, y));
-    text_wrapped(fonts().small, pal().muted, "Performance mode is on: it records one mixed track until it ends.", width);
+    text_wrapped(fonts().small, pal().muted, i18n::tr("Performance mode is on: it records one mixed track until it ends."), width);
     y = ImGui::GetCursorScreenPos().y + px(4);
   }
   if (structural_blocked) {
@@ -2073,12 +2087,13 @@ bool audio_caption(const char* id, const char* label, float width, const std::st
   ImDrawList* draw = ImGui::GetWindowDrawList();
   const float font = fonts().small->LegacySize;
   const float add_w = add_tip.empty() ? 0.0f : px(22);
+  label = i18n::tr(label);
   const float label_w = text_width(fonts().small, label);
   draw->AddText(fonts().small, font, ImVec2(at.x, mid - font / 2), pal().muted, label);
   // A faint word at the right end says what the group means (one shared track, one track each), when it fits.
   if (note && label_w + text_width(fonts().small, note) + add_w + px(24) > width) note = nullptr;
   const float note_w = note ? text_width(fonts().small, note) + px(8) : 0.0f;
-  if (note) draw->AddText(fonts().small, font, ImVec2(at.x + width - add_w - note_w + px(8), mid - font / 2), pal().faint, note);
+  if (note) draw->AddText(fonts().small, font, ImVec2(at.x + width - add_w - note_w + px(8), mid - font / 2), pal().faint, i18n::tr(note));
   const float line_x0 = at.x + label_w + px(8), line_x1 = at.x + width - add_w - note_w;
   if (line_x1 > line_x0) draw->AddLine(ImVec2(line_x0, mid), ImVec2(line_x1, mid), pal().line);
   bool pressed = false;
@@ -2137,7 +2152,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     strip.structural_block = lock_reason;
     strip.compact = true;
     if (kind == "input" || kind == "desktop") {
-      strip.header = kind == "input" ? "Mic" : "Out";
+      strip.header = i18n::tr(kind == "input" ? "Mic" : "Out");
       strip.device_pick = true;
       strip.device_id = audio_source_device_id(source);
       strip.device_line = audio_device_line(env.panel.devices, kind == "input", strip.device_id);
@@ -2202,7 +2217,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     draw_icon(draw, "mic", ImVec2(mx + (master_w - px(16)) / 2, mid - px(18)), px(16), ink, 1.5f);
     const char* none = "No mic";
     draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(mx + (master_w - text_width(fonts().small, none)) / 2, mid + px(4)), ink, none);
-    tooltip(mic_block.empty() ? "Add microphone" : mic_block);
+    tooltip(mic_block.empty() ? i18n::tr("Add microphone") : mic_block);
     if (pressed && mic_block.empty()) add_live_source(env, "input");
     ImGui::PopID();
     mx += master_w + master_gap;
@@ -2265,7 +2280,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     if (ImGui::IsMouseHoveringRect(ImVec2(x0, at.y), ImVec2(x0 + icon_w + name_w, at.y + row_h)) && !ImGui::IsAnyItemActive()) {
       std::string hint = name + "\n" + (fault ? std::string("Not recorded") : closed ? std::string("Not open now") : audio_strip_label(state));
       if (!row.note.empty()) hint += "\n" + row.note;
-      strip_hint(hint);
+      strip_hint(i18n::tr(hint));
     }
     ImGui::SetCursorScreenPos(ImVec2(fader_x, mid - px(8)));
     float volume = static_cast<float>(row.volume);
@@ -2304,7 +2319,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     const float mid = at.y + row_h / 2;
     ImFont* font = fonts().small;
     draw_icon(draw, glyph, ImVec2(at.x + indent + px(2), mid - px(6)), px(12), pal().faint);
-    draw->AddText(font, font->LegacySize, ImVec2(at.x + indent + icon_w, mid - font->LegacySize / 2), pal().faint, note);
+    draw->AddText(font, font->LegacySize, ImVec2(at.x + indent + icon_w, mid - font->LegacySize / 2), pal().faint, i18n::tr(note));
     ImGui::Dummy(ImVec2(inner_w, row_h));
   };
   const auto track_has_device = [&](int track) {
@@ -2320,9 +2335,9 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const float head_h = px(16);
     ImFont* font = fonts().tiny;
-    draw->AddText(font, font->LegacySize, ImVec2(top.x + indent, top.y + (head_h - font->LegacySize) / 2 + px(1)), color, title);
+    draw->AddText(font, font->LegacySize, ImVec2(top.x + indent, top.y + (head_h - font->LegacySize) / 2 + px(1)), color, i18n::tr(title));
     ImGui::Dummy(ImVec2(inner_w, head_h));
-    if (ImGui::IsItemHovered() && !ImGui::IsAnyItemActive()) strip_hint(hint);
+    if (ImGui::IsItemHovered() && !ImGui::IsAnyItemActive()) strip_hint(i18n::tr(hint));
     body();
     draw->AddRectFilled(top, ImVec2(top.x + px(2), ImGui::GetCursorScreenPos().y), color);
     ImGui::Dummy(ImVec2(0, px(track == 5 ? 0 : 6)));
@@ -2523,7 +2538,7 @@ void draw_audio(ViewEnv& env, ImVec2 size) {
         text(fonts().strong, pal().ink, mixer.pick_replace_id.empty() ? "ADD AN APPLICATION" : "CHANGE APPLICATION");
       } else {
         ImGui::SetCursorScreenPos(ImVec2(pop.x + px(12), pop.y + px(10) + (px(22) - fonts().strong->LegacySize) / 2));
-        text(fonts().strong, pal().ink, "AUDIO MIXER");
+        text(fonts().strong, pal().ink, i18n::tr("AUDIO MIXER"));
         ImGui::SetCursorScreenPos(ImVec2(pop.x + px(12) + content.x - px(48), pop.y + px(10)));
         if (icon_button("##audiosettings", "settings", "Audio settings: sources, devices, filters and tracks", false, 22, 13)) {
           env.panel.settings = "audio";

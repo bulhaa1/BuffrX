@@ -1,3 +1,4 @@
+import { t, tf } from '../lib/i18n'
 // The sequence editor, all of it on one screen: the picture under the playhead, the clips' own settings beside it, and
 // across the bottom the one timeline with its mixer. Playback runs from one clip into the next; the export is one job.
 // With no clip in the edit the same panes stand empty, and the picture area is the drop target.
@@ -90,7 +91,7 @@ function DropNotice() {
     <div className="drop-zone bx-fade-in pointer-events-none absolute inset-0 z-10 grid place-items-center border-2 border-dashed border-accent bg-canvas/85 transition-colors">
       <span className="flex items-center gap-2 bg-accent px-3 py-1.5 text-[14px] font-extrabold text-on-accent">
         <Icon name="plus" size={16} />
-        Drop to add
+        {t('Drop to add')}
       </span>
     </div>
   )
@@ -758,7 +759,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   // The panel draws the sheet; the editor leaves only after the engine accepted the file, so a refused share
   // does not take the person away from the edit. Save & share and the saved card's Share both end here.
   const shareFile = useCallback((file: string) => {
-    void attempt('The share sheet did not open',
+    void attempt(t('The share sheet did not open'),
                  () => shareThenLeave(() => engine.share(file), () => onShared?.()))
   }, [onShared])
 
@@ -771,16 +772,16 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       setDone(result.output)
       setDoneSignature(saveSignature.current)
       setDoneShareable(shareIsCopy.current)
-      toast('success', 'Saved', `${fileName(result.output)}${result.encoder === 'copy' ? ' · lossless copy' : ''}`)
+      toast('success', t('Saved'), result.encoder === 'copy' ? tf('{0} · lossless copy', { 0: fileName(result.output) }) : fileName(result.output))
       // A save that goes straight to the Share sheet does not also open Explorer: the sheet is the destination.
-      if (!shareAfter.current) void attempt('Not shown', () => engine.reveal({ file: result.output, kind: 'clip' } as MediaItem))
+      if (!shareAfter.current) void attempt(t('Not shown'), () => engine.reveal({ file: result.output, kind: 'clip' } as MediaItem))
       void engine.notifyLibrary().catch(() => undefined)
       if (wasReplacing) {
         // The source has changed on disk. Reset its edit only if nothing arrived or changed while saving.
         const signature = saveSignature.current
         void loadDetails(result.output).then((details) => {
           if (!details.ok || signatureRef.current !== signature) {
-            toast('info', 'Original replaced', 'Reopen the video before making further edits.')
+            toast('info', t('Original replaced'), t('Reopen the video before making further edits.'))
             return
           }
           mediaWork.forget(result.output)
@@ -807,13 +808,13 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
           // against, so the old card would immediately claim the edit changed. Start clean.
           setDone(null)
           players.forEach((ref) => ref.current?.load())
-        }).catch(() => toast('info', 'Original replaced', 'Reopen the video before making further edits.'))
+        }).catch(() => toast('info', t('Original replaced'), t('Reopen the video before making further edits.')))
       }
       if (shareAfter.current && canShareSaved(shareSignature.current, signatureRef.current, shareIsCopy.current))
         shareFile(result.output)
-      else if (shareAfter.current) toast('info', 'Clip saved', 'Your edit changed while saving. Save it again to share the latest version.')
+      else if (shareAfter.current) toast('info', t('Clip saved'), t('Your edit changed while saving. Save it again to share the latest version.'))
     } else if (result.error !== 'cancelled') {
-      toast('error', 'The export failed', result.error)
+      toast('error', t('The export failed'), result.error)
     }
     shareAfter.current = false
   }, [sequence.reset, onExportingChange, shareFile])
@@ -840,7 +841,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
     if (exportBusy || !exportable || (replace && !canReplace)) return
     const chosen = exportFileName(exportName)
     if (!replace && chosen.error) {
-      toast('error', 'The copy needs a name', chosen.error)
+      toast('error', t('The copy needs a name'), chosen.error)
       return
     }
     setTab('export')
@@ -862,7 +863,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
     if (target === undefined) { setExportBusy(false); onExportingChange?.(false); replacingRef.current = false; setReplacing(false); return }
     const { size, ...fit } = exportShape(makeFor, clips, outSize, frame)
     if (fit.video_kbps !== undefined && fit.video_kbps < 200) {
-      toast('error', 'Too long for Discord', 'Shorten the edit, or make it for Original and share a link.')
+      toast('error', t('Too long for Discord'), t('Shorten the edit, or make it for Original and share a link.'))
       setExportBusy(false); onExportingChange?.(false); replacingRef.current = false; setReplacing(false)
       return
     }
@@ -929,7 +930,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
   const snapshot = async () => {
     const element = players[activeSlot].current
     const folder = screenshotsDir || (clipsDir ? `${clipsDir}\\Screenshots` : '')
-    if (!element?.videoWidth || !folder) return toast('info', 'No frame to save', 'The picture is not ready yet.')
+    if (!element?.videoWidth || !folder) return toast('info', t('No frame to save'), t('The picture is not ready yet.'))
     // A preview copy can be smaller than the file: the crop is taken as the same share of what is shown.
     const k = element.videoWidth / (clip.width || element.videoWidth)
     const whole = clip.aspect === 'off' || !clip.crop.width
@@ -948,7 +949,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       const bytes = await blobBase64(canvas, 'image/png')
       const stamp = new Date().toLocaleString('sv').replace(/:/g, '-')
       const path = await shell<string>('write_image', { path: `${folder}\\Screenshot ${stamp}.png`, bytesBase64: bytes, replace: false })
-      toast('success', 'Screenshot saved', fileName(path))
+      toast('success', t('Screenshot saved'), fileName(path))
       void engine.notifyLibrary().catch(() => undefined)
     })
   }
@@ -973,18 +974,18 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
     const block = blockOf(menu.index, menu.part)
     const blocks = blockOf(clips.length, 0)
     return [
-      ...(target.parts.length > 1 ? [{ id: 'part', label: 'Delete this part', onAction: () => {
+      ...(target.parts.length > 1 ? [{ id: 'part', label: t('Delete this part'), onAction: () => {
         if (menu.index === index) return deletePartAt(menu.part)
         rewrite((entry) => {
           const result = remove(entry.parts, menu.part)
           return result ? { ...entry, parts: result.parts, active: result.active } : entry
         })
       } }] : []),
-      { id: 'earlier', label: 'Move earlier', isDisabled: block === 0, onAction: () => moveTo(block, block - 1) },
-      { id: 'later', label: 'Move later', isDisabled: block === blocks - 1, onAction: () => moveTo(block, block + 1) },
+      { id: 'earlier', label: t('Move earlier'), isDisabled: block === 0, onAction: () => moveTo(block, block - 1) },
+      { id: 'later', label: t('Move later'), isDisabled: block === blocks - 1, onAction: () => moveTo(block, block + 1) },
       {
         id: 'reset',
-        label: 'Reset the trim',
+        label: t('Reset the trim'),
         isDisabled: whole,
         onAction: () => {
           rewrite((entry) => ({ ...entry, parts: [[0, entry.duration]], active: 0 }))
@@ -993,10 +994,10 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       },
       {
         id: 'fresh',
-        label: 'Start this clip over',
+        label: t('Start this clip over'),
         onAction: () => rewrite(startOver),
       },
-      { id: 'remove', label: 'Remove clip', onAction: () => takeOut(target.id) },
+      { id: 'remove', label: t('Remove clip'), onAction: () => takeOut(target.id) },
     ]
   })()
   const frameStep = 1 / (clip.fps || 60)
@@ -1174,7 +1175,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
     <div ref={shellRef} onMouseDown={keepKeys} onClickCapture={releaseTab} className="editor-workspace editor-shell h-full min-h-0" style={{ '--floor': `clamp(320px, calc(100vh - 334px), ${ceiling}px)`, '--ceiling': `${ceiling}px` } as React.CSSProperties}>
       {/* the picture, and the transport under it */}
       <div inert={replacing} data-drop className={clsx('pane area-stage flex min-h-0 flex-col', (focus === 'preview' || droppable) && 'is-focused')} style={{ viewTransitionName: 'clip-pane' }} data-full={fullscreen || undefined} onPointerDown={() => setFocus('preview')}>
-        <h3 className="pane-title">preview</h3>
+        <h3 className="pane-title">{t("preview")}</h3>
         <div ref={stage} className="relative min-h-0 flex-1 overflow-hidden bg-black p-2">
           {empty ? (
             <EmptyStage hover={droppable} onBrowse={onBrowse} />
@@ -1212,19 +1213,19 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
               </div>
               {failed && proxying.has(clip.path) && (
                 <div className="absolute inset-0 grid place-items-center border border-line bg-surface text-center text-[14px] text-muted">
-                  <div className="flex items-center gap-2"><Spinner />Preparing preview… {Math.round((proxying.get(clip.path) ?? 0) * 100)}%</div>
+                  <div className="flex items-center gap-2"><Spinner />{t("Preparing preview…")} {Math.round((proxying.get(clip.path) ?? 0) * 100)}%</div>
                 </div>
               )}
               {failed && !proxying.has(clip.path) && (
                 <div className="absolute inset-0 grid place-items-center border border-line bg-surface text-center text-[14px] text-muted">
-                  <div><Icon name="alert" size={22} className="mx-auto mb-2 text-warn" />Preview unavailable for this file. Trimming and exporting still work.</div>
+                  <div><Icon name="alert" size={22} className="mx-auto mb-2 text-warn" />{t('Preview unavailable for this file. Trimming and exporting still work.')}</div>
                 </div>
               )}
               {cropping && <CropOverlay frame={{ width: clip.width, height: clip.height }} crop={clip.crop} onCrop={(crop) => look({ crop })} ratio={cropRatio} />}
             </div>
             </div>
           )}
-          {compare && !empty && <span className="absolute left-3 top-3 bg-ink px-2 text-[12px] font-bold text-canvas">Original</span>}
+          {compare && !empty && <span className="absolute left-3 top-3 bg-ink px-2 text-[12px] font-bold text-canvas">{t("Original")}</span>}
           {droppable && !empty && <DropNotice />}
         </div>
         {!empty && (
@@ -1249,19 +1250,19 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
 
       {/* the clips' look, then how the sequence is saved */}
       <aside className="pane area-inspector flex flex-col">
-        <h3 className="pane-title">{empty ? 'clip' : `clip ${String(index + 1).padStart(2, '0')}`}</h3>
+        <h3 className="pane-title">{empty ? t('clip') : tf('clip {0}', { 0: String(index + 1).padStart(2, '0') })}</h3>
         <Tabs
-          label="Editor tools"
+          label={t('Editor tools')}
           value={tab}
           onChange={setTab}
           className="mt-1"
           tabs={[
-            { id: 'edit', label: 'Edit', icon: 'scissors', content: editPanel(<EditTab clip={clip} look={look} update={update} />) },
-            { id: 'color', label: 'Color', icon: 'palette', content: editPanel(<ColorTab clip={clip} look={look} scope={scope} onScope={setScope} />) },
-            { id: 'effects', label: 'Effects', icon: 'wand', content: editPanel(<EffectsTab clip={clip} look={look} scope={scope} onScope={setScope} />) },
+            { id: 'edit', label: t('Edit'), icon: 'scissors', content: editPanel(<EditTab clip={clip} look={look} update={update} />) },
+            { id: 'color', label: t('Color'), icon: 'palette', content: editPanel(<ColorTab clip={clip} look={look} scope={scope} onScope={setScope} />) },
+            { id: 'effects', label: t('Effects'), icon: 'wand', content: editPanel(<EffectsTab clip={clip} look={look} scope={scope} onScope={setScope} />) },
             {
               id: 'export',
-              label: 'Export',
+              label: t('Export'),
               icon: 'share',
               content: empty ? <NothingToEdit /> : (
                 <ExportTab
@@ -1302,8 +1303,8 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
                   doneShareable={doneShareable}
                   shareable={canShareSaved(doneSignature, exportSignature, doneShareable)}
                   onShare={() => done && shareFile(done)}
-                  onShow={() => done && void attempt('Not shown', () => engine.reveal({ file: done, kind: 'clip' } as MediaItem))}
-                  onCopy={() => done && void attempt('Not copied', () => engine.copy([done])).then((result) => result !== undefined && toast('success', 'Copied'))}
+                  onShow={() => done && void attempt(t('Not shown'), () => engine.reveal({ file: done, kind: 'clip' } as MediaItem))}
+                  onCopy={() => done && void attempt(t('Not copied'), () => engine.copy([done])).then((result) => result !== undefined && toast('success', t('Copied')))}
                 />
               ),
             },
@@ -1313,29 +1314,29 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
 
       {/* the timeline: its toolbar, then the sequence on one time axis */}
       <div inert={replacing} data-drop className={clsx('pane area-timeline flex min-h-0 flex-col', focus === 'trim' && 'is-focused')} onPointerDown={() => setFocus('trim')}>
-        <span className="pane-title num !left-auto right-[10px]">{duration(total)} total</span>
+        <span className="pane-title num !left-auto right-[10px]">{tf('{0} total', { 0: duration(total) })}</span>
         {empty ? (
-          <div className="m-3 grid flex-1 place-items-center text-[13px] text-faint">Added clips appear here.</div>
+          <div className="m-3 grid flex-1 place-items-center text-[13px] text-faint">{t("Added clips appear here.")}</div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col gap-1.5 px-3 pb-2 pt-2">
             <ZoomedTimeline
               handle={zoom}
               tools={<>
-              <button type="button" className="editor-tool" title="Cut at the playhead (S or C)" disabled={!canSplit} onClick={splitHere}><Icon name="scissors" size={15} />Split</button>
-              <button type="button" className="editor-tool" title="Delete the selected part, or the clip when it is the only one (Delete)" onClick={() => (canDelete ? deletePart() : takeOut(clip.id))}><Icon name="trash" size={15} />Remove</button>
-              <button type="button" className="editor-tool" title="Add files from your computer (Ctrl+O)" onClick={onBrowse}><Icon name="plus" size={15} />Add clip</button>
+              <button type="button" className="editor-tool" title={t("Cut at the playhead (S or C)")} disabled={!canSplit} onClick={splitHere}><Icon name="scissors" size={15} />{t("Split")}</button>
+              <button type="button" className="editor-tool" title={t("Delete the selected part, or the clip when it is the only one (Delete)")} onClick={() => (canDelete ? deletePart() : takeOut(clip.id))}><Icon name="trash" size={15} />{t("Remove")}</button>
+              <button type="button" className="editor-tool" title={t("Add files from your computer (Ctrl+O)")} onClick={onBrowse}><Icon name="plus" size={15} />{t("Add clip")}</button>
               {clip.timelineSession && (
                 <>
-                  <button type="button" className="editor-tool" title="Trim the Timeline footage to start at the playhead" disabled={!!sourceProblem} onClick={() => trimTimeline('from')}>Keep from here</button>
-                  <button type="button" className="editor-tool" title="Trim the Timeline footage to end at the playhead" disabled={!!sourceProblem} onClick={() => trimTimeline('to')}>Keep to here</button>
+                  <button type="button" className="editor-tool" title={t("Trim the Timeline footage to start at the playhead")} disabled={!!sourceProblem} onClick={() => trimTimeline('from')}>{t("Keep from here")}</button>
+                  <button type="button" className="editor-tool" title={t("Trim the Timeline footage to end at the playhead")} disabled={!!sourceProblem} onClick={() => trimTimeline('to')}>{t("Keep to here")}</button>
                 </>
               )}
               <div className="flex-1" />
               {(clips.length > 1 || clip.parts.length > 1) && (
-                <span title="Preview the selected part, or everything">
+                <span title={t("Preview the selected part, or everything")}>
                   <Segmented
                     size="sm"
-                    label="Preview scope"
+                    label={t("Preview scope")}
                     className="editor-words"
                     value={span ? 'selection' : 'sequence'}
                     onChange={(next) => {
@@ -1345,7 +1346,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
                       setSelectedClip(next === 'selection' && clip.parts.length ? clip.id : null)
                       pausePreview()
                     }}
-                    options={[{ value: 'selection', label: 'Part' }, { value: 'sequence', label: 'All' }]}
+                    options={[{ value: 'selection', label: t('Part') }, { value: 'sequence', label: t('All') }]}
                   />
                 </span>
               )}
@@ -1389,7 +1390,7 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
       <div inert={replacing} className="contents">
         <Mixer
           clip={clip}
-          title={empty ? '' : `clip ${String(index + 1).padStart(2, '0')}`}
+          title={empty ? '' : tf('clip {0}', { 0: String(index + 1).padStart(2, '0') })}
           preparing={preparing}
           audioEdit={editAudio}
           selectedTrack={selectedTrack}
@@ -1406,25 +1407,25 @@ export function SequenceEditor({ sequence, hover, dragging, suspended, clipsDir,
         <>
           {!empty && (
             <span className="min-w-0 truncate text-[12px] text-muted" title={clip.path}>
-              <b className="text-ink">{stem(clip.path)}</b> <span className="num ml-2">{clip.width}×{clip.height} · {Math.round(clip.fps)} fps</span>
+              <b className="text-ink">{stem(clip.path)}</b> <span className="num ml-2">{tf('{0} · {1} fps', { 0: `${clip.width}×${clip.height}`, 1: Math.round(clip.fps) })}</span>
             </span>
           )}
           <div className="flex-1" />
           <div className="editor-group">
-            <IconButton icon="undo" label="Undo (Ctrl+Z)" isDisabled={!sequence.canUndo || replacing} onPress={undo} />
-            <IconButton icon="undo" label="Redo (Ctrl+Y)" className="-scale-x-100" isDisabled={!sequence.canRedo || replacing} onPress={redo} />
-            <IconButton icon="keyboard" label="Keyboard shortcuts (?)" onPress={() => setHelp(true)} />
+            <IconButton icon="undo" label={t("Undo (Ctrl+Z)")} isDisabled={!sequence.canUndo || replacing} onPress={undo} />
+            <IconButton icon="undo" label={t("Redo (Ctrl+Y)")} className="-scale-x-100" isDisabled={!sequence.canRedo || replacing} onPress={redo} />
+            <IconButton icon="keyboard" label={t("Keyboard shortcuts (?)")} onPress={() => setHelp(true)} />
           </div>
         </>,
         header,
       )}
 
-      <DialogBox isOpen={confirmReplace} onClose={() => setConfirmReplace(false)} title="Replace the original?"
-        actions={<><Button variant="ghost" onPress={() => setConfirmReplace(false)}>Cancel</Button>
-          <Button variant="danger" onPress={() => { setConfirmReplace(false); void runExport(false, true) }}>Replace</Button></>}>
-        This replaces the original video with your edit. The old file is sent to the Recycle Bin when possible. Replace works only inside BuffrX folders.
+      <DialogBox isOpen={confirmReplace} onClose={() => setConfirmReplace(false)} title={t("Replace the original?")}
+        actions={<><Button variant="ghost" onPress={() => setConfirmReplace(false)}>{t("Cancel")}</Button>
+          <Button variant="danger" onPress={() => { setConfirmReplace(false); void runExport(false, true) }}>{t("Replace")}</Button></>}>
+        {t("This replaces the original video with your edit. The old file is sent to the Recycle Bin when possible. Replace works only inside BuffrX folders.")}
       </DialogBox>
-      <ContextMenu at={menu ? { x: menu.x, y: menu.y } : null} label="Clip" items={menuItems} onClose={() => setMenu(null)} />
+      <ContextMenu at={menu ? { x: menu.x, y: menu.y } : null} label={t("Clip")} items={menuItems} onClose={() => setMenu(null)} />
       <ShortcutsDialog isOpen={help} onClose={() => setHelp(false)} />
     </div>
   )

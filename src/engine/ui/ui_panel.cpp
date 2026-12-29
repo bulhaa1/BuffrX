@@ -1,4 +1,4 @@
-﻿// The panel: Rewind's two columns (the buffer, actions and options on the left, the library on the
+// The panel: Rewind's two columns (the buffer, actions and options on the left, the library on the
 // right) over one status strip, Settings in the same window, the screenshot preview. Every area is a
 // pane on the ground, with the gaps between them showing; the buffer's pane holds the focus border.
 // The quick panel is the tray panel: there is one small interface, not two.
@@ -13,6 +13,7 @@
 #include <set>
 
 #include "../themes.h"
+#include "../../shared/i18n.h"
 #include "imgui_internal.h"
 #include "ui_library_math.h"
 #include "ui_widgets.h"
@@ -131,18 +132,20 @@ void action_row(ViewEnv& env, const char* id, const std::string& icon, const std
   } else {
     draw_icon(draw, icon, icon_at, glyph, fg, 1.7f, icon == "stop" || icon == "play");
   }
+  const std::string shown_title = i18n::tr(title), shown_detail = i18n::tr(detail);
   const float tx = pos.x + px(36);
-  const float detail_w = text_width(fonts().small, detail);
-  const float detail_x = std::max(tx + text_width(fonts().strong, title) + px(16), pos.x + button_w - detail_w);
+  const float detail_w = text_width(fonts().small, shown_detail);
+  const float detail_x = std::max(tx + text_width(fonts().strong, shown_title) + px(16), pos.x + button_w - detail_w);
   draw->PushClipRect(ImVec2(tx, pos.y), ImVec2(pos.x + button_w, pos.y + h), true);
-  draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(tx, pos.y + (h - fonts().strong->LegacySize) / 2), fg, title.c_str());
+  draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(tx, pos.y + (h - fonts().strong->LegacySize) / 2), fg,
+                shown_title.c_str());
   draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(detail_x, pos.y + (h - fonts().small->LegacySize) / 2), sub,
-                detail.c_str());
+                shown_detail.c_str());
   draw->PopClipRect();
   if (!hotkey_action.empty()) {
     ImGui::SetCursorScreenPos(ImVec2(pos.x + w - chord_w - px(8), pos.y + (h - px(20)) / 2));
-    const std::string tip = pad_only ? "Change the controller hotkey: " + hotkey_label(hotkey_action)
-                                     : "Change the hotkey: " + hotkey_label(hotkey_action);
+    const std::string tip = i18n::trf(pad_only ? "Change the controller hotkey: {0}" : "Change the hotkey: {0}",
+                                      {hotkey_label(hotkey_action)});
     if (chord_button("##chord", chord, tip, true, 20, primary)) {
       env.panel.recording = hotkey_action;
       // Open on the input the chip shows: a row bound only on a pad should not ask for a key first.
@@ -197,7 +200,7 @@ ImVec2 limit_picker(ViewEnv& env, const char* id, float cell) {
   ImGui::PopStyleVar();
   ImGui::PopStyleColor();
   ImGui::PopFont();
-  tooltip("Custom buffer length in seconds. Up and Down step by five.");
+  tooltip(i18n::tr("Custom buffer length in seconds. Up and Down step by five."));
   // The unit rides the field's own centre line, so the whole row keeps one baseline.
   ImGui::SetCursorScreenPos(
       ImVec2(field.x + field_w + px(compact ? 2 : 4), field.y + (px(24) - fonts().small->LegacySize) * 0.5f));
@@ -215,12 +218,12 @@ void info_card(const char* title, const char* body, float wrap = px(270)) {
   ImGui::PushStyleColor(ImGuiCol_Border, pal().line_strong);
   ImGui::BeginTooltip();
   ImGui::PushFont(fonts().strong);
-  ImGui::TextUnformatted(title);
+  ImGui::TextUnformatted(i18n::tr(title));
   ImGui::PopFont();
   ImGui::PushStyleColor(ImGuiCol_Text, pal().muted);
   ImGui::PushFont(fonts().small);
   ImGui::PushTextWrapPos(wrap);
-  ImGui::TextUnformatted(body);
+  ImGui::TextUnformatted(i18n::tr(body));
   ImGui::PopTextWrapPos();
   ImGui::PopFont();
   ImGui::PopStyleColor();
@@ -231,9 +234,10 @@ void info_card(const char* title, const char* body, float wrap = px(270)) {
 
 // Performance mode's switch, drawn as the quick panel's buffer switch: three cells, OFF, AUTO and ON, the live one
 // filled. The heading's info icon says what the modes do; the switch itself says only why it is locked.
-float performance_cell_width(const char* label) { return text_width(fonts().label, label) + px(16); }
+float performance_cell_width(const std::string& label) { return text_width(fonts().label, label) + px(16); }
 float performance_switch_width() {
-  return performance_cell_width("off") + performance_cell_width("auto") + performance_cell_width("on");
+  return performance_cell_width(i18n::tr("off")) + performance_cell_width(i18n::tr("auto")) +
+         performance_cell_width(i18n::tr("on"));
 }
 
 void performance_control(ViewEnv& env) {
@@ -242,7 +246,8 @@ void performance_control(ViewEnv& env) {
   const int chosen = when == "games" ? 1 : when == "always" ? 2 : 0;
   const Palette& p = pal();
   const float cell_h = px(22);
-  const float widths[3] = {performance_cell_width("off"), performance_cell_width("auto"), performance_cell_width("on")};
+  const float widths[3] = {performance_cell_width(i18n::tr("off")), performance_cell_width(i18n::tr("auto")),
+                           performance_cell_width(i18n::tr("on"))};
   const float w = widths[0] + widths[1] + widths[2];
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImGui::PushID("performance");
@@ -253,7 +258,7 @@ void performance_control(ViewEnv& env) {
   const bool hovered = ImGui::IsItemHovered();
   ImGui::EndDisabled();
   ImDrawList* draw = ImGui::GetWindowDrawList();
-  const char* labels[3] = {"off", "auto", "on"};
+  const std::string labels[3] = {i18n::tr("off"), i18n::tr("auto"), i18n::tr("on")};
   float x = at.x;
   int hit = -1;
   for (int i = 0; i < 3; ++i) {
@@ -262,11 +267,11 @@ void performance_control(ViewEnv& env) {
     draw->AddRectFilled(ImVec2(x, at.y), ImVec2(x1, at.y + cell_h), chosen == i ? p.accent : p.canvas);
     if (i > 0) draw->AddLine(ImVec2(x, at.y), ImVec2(x, at.y + cell_h), p.line);
     draw->AddText(fonts().label, fonts().label->LegacySize, ImVec2(x + px(8), at.y + (cell_h - fonts().label->LegacySize) / 2),
-                  chosen == i ? p.on_accent : p.muted, labels[i]);
+                  chosen == i ? p.on_accent : p.muted, labels[i].c_str());
     x = x1;
   }
   draw->AddRect(at, ImVec2(at.x + w, at.y + cell_h), hovered ? p.muted : p.line);
-  if (status["recording"].as_bool(false)) tooltip("Stop the recording to change this: the encoder is rebuilt, which would cut the recording in two.");
+  if (status["recording"].as_bool(false)) tooltip(i18n::tr("Stop the recording to change this: the encoder is rebuilt, which would cut the recording in two."));
   if (pressed && !locked && hit >= 0 && hit != chosen)
     set(env, "performance_when", Json(hit == 0 ? "off" : hit == 1 ? "games" : "always"));
   ImGui::PopID();
@@ -288,17 +293,18 @@ void quick_picker(ViewEnv& env, float width = 132.0f, bool strong = false) {
   // below the buffer (the engine does that once, so the hotkey and the tray say the same).
   const QuickClipRow row = quick_clip_row(configured, buffer);
   std::vector<std::string> labels;
-  for (int value : row.values) labels.push_back(std::to_string(value) + " seconds");
+  for (int value : row.values) labels.push_back(i18n::trf("{0} seconds", {std::to_string(value)}));
   const bool any = std::find(row.unavailable.begin(), row.unavailable.end(), false) != row.unavailable.end();
   int selected = row.selected;
   if (select("##quick", labels, selected, width, !any, {}, strong, {}, false, row.unavailable)) {
     set(env, "quick_clip_seconds", Json(row.values[static_cast<size_t>(selected)]));
   }
   // The length only: the action and its chord live on the row above and in Settings > Hotkeys.
-  tooltip(row.selected >= 0 ? "Saves the last " + std::to_string(quick_seconds_now(env)) + " seconds of play."
-                            : any ? "Choose how much of the buffer a quick clip keeps."
-                                  : "The buffer must be longer than " +
-                                        std::to_string(row.values.front()) + " seconds for a quick clip.");
+  tooltip(row.selected >= 0
+              ? i18n::trf("Saves the last {0} seconds of play.", {std::to_string(quick_seconds_now(env))})
+              : any ? i18n::tr("Choose how much of the buffer a quick clip keeps.")
+                    : i18n::trf("The buffer must be longer than {0} seconds for a quick clip.",
+                                {std::to_string(row.values.front())}));
 }
 
 void welcome(ViewEnv& env) {
@@ -313,25 +319,35 @@ void welcome(ViewEnv& env) {
   auto keys_of = [&](const char* action, const char* fallback) {
     std::string keys = env.store.chord(action);
     for (size_t at = keys.find('+'); at != std::string::npos; at = keys.find('+', at + 3)) keys.replace(at, 1, " + ");
-    return keys.empty() ? std::string(fallback) : keys;
+    return keys.empty() ? std::string(i18n::tr(fallback)) : keys;
   };
   const std::string folder = env.store.config["clips_dir"].as_string("Videos\\BuffrX");
   const std::string length = format_span(static_cast<int>(env.store.config["buffer_seconds"].as_double(60)));
   // Two lines of what it is and who it is for, then one step per control. Each fits four lines of the small face.
   const std::vector<std::pair<std::string, std::string>> steps = {
-      {"What BuffrX does", "It keeps the last few minutes of your screen in memory. When something great happens, you save it after the fact."},
-      {"Who it is for", "Players who never hit record in time. No account, no upload, nothing leaves your PC unless you share it."},
-      {"Save a clip", "Press " + keys_of("save_replay", "the save hotkey") + " any time, in any game, to keep the last " + length +
-                          ". Clips are filed by game in " + (file_name(folder).empty() ? folder : file_name(folder)) + "."},
-      {"Record and screenshot", keys_of("toggle_record", "the record key") + " starts and stops a full recording. " + keys_of("screenshot", "the screenshot key") +
-                                    " takes a screenshot. Both land in the library."},
-      {"Timeline", keys_of("view_clip", "the Timeline key") + " opens Timeline over your game: scrub back through recent footage and save any moment."},
-      {"Edit, share, tune", "Click a clip to play it; Trim opens the editor. Its menu shares or renames it. 1-4 switch profiles, the gear opens Settings."},
-      {"Keep learning", "Press F1 or ? any time for Help: a fuller guide to every part, with steps and tips."}};
+      {i18n::tr("What BuffrX does"),
+       i18n::tr("It keeps the last few minutes of your screen in memory. When something great happens, you save it after the fact.")},
+      {i18n::tr("Who it is for"),
+       i18n::tr("Players who never hit record in time. No account, no upload, nothing leaves your PC unless you share it.")},
+      {i18n::tr("Save a clip"),
+       i18n::trf("Press {0} any time, in any game, to keep the last {1}. Clips are filed by game in {2}.",
+                 {keys_of("save_replay", "the save hotkey"), length,
+                  file_name(folder).empty() ? folder : file_name(folder)})},
+      {i18n::tr("Record and screenshot"),
+       i18n::trf("{0} starts and stops a full recording. {1} takes a screenshot. Both land in the library.",
+                 {keys_of("toggle_record", "the record key"), keys_of("screenshot", "the screenshot key")})},
+      {i18n::tr("Timeline"),
+       i18n::trf("{0} opens Timeline over your game: scrub back through recent footage and save any moment.",
+                 {keys_of("view_clip", "the Timeline key")})},
+      {i18n::tr("Edit, share, tune"),
+       i18n::tr("Click a clip to play it; Trim opens the editor. Its menu shares or renames it. 1-4 switch profiles, the gear opens Settings.")},
+      {i18n::tr("Keep learning"),
+       i18n::tr("Press F1 or ? any time for Help: a fuller guide to every part, with steps and tips.")}};
   const int last = static_cast<int>(steps.size()) - 1;
   int& step = env.panel.guide_step;
   step = std::clamp(step, 0, last);
-  begin_pane("welcome", "guide " + std::to_string(step + 1) + " / " + std::to_string(steps.size()), ImVec2(-1, 0));
+  begin_pane("welcome", i18n::trf("guide {0} / {1}", {std::to_string(step + 1), std::to_string(steps.size())}),
+             ImVec2(-1, 0));
   // V11: a step slides 12 px in the direction of travel and fades in when the step changes (Next or Back).
   static int shown_step = -1;
   static int travel = 1;
@@ -483,7 +499,7 @@ void buffer_pane(ViewEnv& env, float height) {
   // Start while the buffer is off, Stop while it runs: the one switch, at the tape's top right.
   if (!config.is_null()) {
     const bool on = state == "on" || state == "starting" || status["game_wait"].as_bool();
-    const char* word = on ? "stop" : "start";
+    const std::string word = i18n::tr(on ? "stop" : "start");
     const float icon = px(12), chip_h = px(24);
     const float chip_w = px(7) + icon + px(6) + text_width(fonts().strong, word) + px(9);
     ImDrawList* draw = ImGui::GetWindowDrawList();
@@ -499,7 +515,8 @@ void buffer_pane(ViewEnv& env, float height) {
     const float flipped = appear(ImGui::GetID(on ? "##bufon" : "##bufoff"), kDurBase);
     const int chip_v = draw->VtxBuffer.Size;
     draw_icon(draw, on ? "stop" : "play", ImVec2(a.x + px(7), a.y + (chip_h - icon) / 2), icon, fg, 1.7f, true);
-    draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(a.x + px(7) + icon + px(6), a.y + (chip_h - fonts().strong->LegacySize) / 2), fg, word);
+    draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(a.x + px(7) + icon + px(6), a.y + (chip_h - fonts().strong->LegacySize) / 2), fg,
+                  word.c_str());
     fade_since(draw, chip_v, flipped);
     // No tooltip of its own: the chip sits on the tape, whose tooltip already says the same words, and two hovered items
     // draw two cards.
@@ -583,7 +600,7 @@ void deck(ViewEnv& env, float width, float height) {
              env.panel.saving && env.now_ms < env.panel.saving_until, "save_replay", [&] { save_clip(env); },
              env.panel.deck_cursor == 0);
   const int quick_now = quick_seconds_now(env);
-  action_row(env, "quick", "history", "Quick clip", quick_now > 0 ? "last " + format_span(quick_now) : "",
+  action_row(env, "quick", "history", "Quick clip", quick_now > 0 ? i18n::trf("last {0}", {format_span(quick_now)}) : "",
              "", false, "quick_clip", [&] { quick_clip(env); }, env.panel.deck_cursor == 1);
   action_row(env, "record", record_icon(recording), record_label(recording),
              recording ? format_duration(status["recording_seconds"].as_double()) : "",
@@ -771,25 +788,25 @@ void run_session_action(ViewEnv& env, const std::string& action, const std::stri
     for (const UiSession& session : env.store.sessions) {
       if (session.id == id) { live = session.live; break; }
     }
-    env.store.attempt(live ? "timeline.open" : "timeline.preview", args, "The footage did not open");
+    env.store.attempt(live ? "timeline.open" : "timeline.preview", args, i18n::tr("The footage did not open"));
   } else if (action == "trim") {
     for (const UiSession& session : env.store.sessions) {
       if (session.id == id && session.live) {
-        env.store.toast(UiToast::info, "Live footage is not editable yet",
-                        "Trim it in Timeline and save a clip.");
+        env.store.toast(UiToast::info, i18n::tr("Live footage is not editable yet"),
+                        i18n::tr("Trim it in Timeline and save a clip."));
         return;
       }
     }
-    env.store.attempt("timeline.edit", args, "The editor did not open");
+    env.store.attempt("timeline.edit", args, i18n::tr("The editor did not open"));
   } else if (action == "erase") {
     env.panel.timeline_erase.clear();
-    env.store.attempt("timeline.erase", args, "The footage was not erased", [&store = env.store](const Json&) { store.refresh_sessions(0); });
+    env.store.attempt("timeline.erase", args, i18n::tr("The footage was not erased"), [&store = env.store](const Json&) { store.refresh_sessions(0); });
   } else if (action == "arm") {
     env.panel.timeline_erase = id;
     env.panel.timeline_erase_until = env.now_ms + 4000;
   } else if (action == "folder") {
     args.set("kind", Json("timeline"));
-    env.store.attempt("app.open_folder", args, "The folder did not open");
+    env.store.attempt("app.open_folder", args, i18n::tr("The folder did not open"));
   }
 }
 
@@ -853,7 +870,7 @@ void last_saved(ViewEnv& env) {
   const float title_y = pos.y + (content - strong_h) * 0.5f;
   draw_icon(draw, "monitor", ImVec2(text_x, title_y + (strong_h - px(13)) * 0.5f), px(13), pal().muted, 1.5f);
   ImGui::SetCursorScreenPos(ImVec2(text_x + px(18), title_y));
-  text_ellipsis(fonts().strong, pal().ink, item.folder.empty() ? "Clips" : item.folder, text_w - px(18));
+  text_ellipsis(fonts().strong, pal().ink, item.folder.empty() ? i18n::tr("Clips") : item.folder, text_w - px(18));
   // One band at the pane's right, centred like the text: the size framed, then Edit, Share and the menu.
   const float icon_y = pos.y + (content - side) * 0.5f;
   if (room_for_size) {
@@ -1074,7 +1091,7 @@ void rail(ViewEnv& env, float width, float height) {
         {3, "timeline", "timeline", std::to_string(store.sessions.size())},
         {4, "shared", "shared", std::to_string(shared.size())},
     };
-    auto label_of = [&](const RailTabSpec& spec, bool compact) { return compact ? spec.compact : spec.label; };
+    auto label_of = [&](const RailTabSpec& spec, bool compact) { return i18n::tr(compact ? spec.compact : spec.label); };
     auto tab_width = [&](const RailTabSpec& spec, bool compact) {
       return text_width(fonts().small, label_of(spec, compact)) + px(4) + text_width(fonts().small, spec.count) + tab_pad * 2;
     };
@@ -1185,11 +1202,11 @@ void rail(ViewEnv& env, float width, float height) {
     const float rail_gap = px(6);
     const float avail = ImGui::GetContentRegionAvail().x;
     const float star_size = px(14);
-    const float fav_full = px(9) + star_size + px(6) + text_width(fonts().small, "favorites") + px(5) +
+    const float fav_full = px(9) + star_size + px(6) + text_width(fonts().small, i18n::tr("favorites")) + px(5) +
                            text_width(fonts().small, favorite_number) + px(10);
     const float fav_compact = px(7) + star_size + px(4) + text_width(fonts().small, favorite_number) + px(8);
     const float game_full = px(124), game_mid = px(90);
-    const float sort_full = std::max(px(132), text_width(fonts().body, "newest first") + px(44));
+    const float sort_full = std::max(px(132), text_width(fonts().body, i18n::tr("newest first")) + px(44));
     const float sort_mid = std::max(px(90), text_width(fonts().body, "newest") + px(38));
     const float min_search = px(56);
     bool one_row = true, compact_filter = false;
@@ -1257,12 +1274,12 @@ void rail(ViewEnv& env, float width, float height) {
                     ImVec2(row1_min.x + px(8) + star_size + px(4), fav_text_y), fav_ink, favorite_number.c_str());
     } else {
       draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(row1_min.x + px(8) + star_size + px(6), fav_text_y),
-                    fav_ink, "favorites");
+                    fav_ink, i18n::tr("favorites"));
       draw->AddText(fonts().small, fonts().small->LegacySize,
-                    ImVec2(row1_min.x + px(8) + star_size + px(6) + text_width(fonts().small, "favorites") + px(5), fav_text_y),
+                    ImVec2(row1_min.x + px(8) + star_size + px(6) + text_width(fonts().small, i18n::tr("favorites")) + px(5), fav_text_y),
                     panel.favorites_only ? pal().accent : pal().muted, favorite_number.c_str());
     }
-    if (fav_hovered) tooltip(panel.favorites_only ? "Show every file" : "Show favorites only");
+    if (fav_hovered) tooltip(panel.favorites_only ? i18n::tr("Show every file") : "Show favorites only");
     if (fav_pressed) {
       panel.favorites_only = !panel.favorites_only;
       store.dirty = true;
@@ -1304,7 +1321,7 @@ void rail(ViewEnv& env, float width, float height) {
       ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), (rail_h - fonts().body->LegacySize) * 0.5f));
       const LibrarySort sorts[] = {LibrarySort::newest, LibrarySort::oldest, LibrarySort::largest, LibrarySort::longest,
                                    LibrarySort::name};
-      const bool short_names = w < text_width(fonts().body, "newest first") + px(44);
+      const bool short_names = w < text_width(fonts().body, i18n::tr("newest first")) + px(44);
       std::vector<std::string> sort_labels;
       for (LibrarySort sort : sorts) sort_labels.emplace_back(short_names ? library_sort_compact_label(sort) : library_sort_label(sort));
       int sort_index = static_cast<int>(store.library_sort);
@@ -1439,7 +1456,7 @@ void rail(ViewEnv& env, float width, float height) {
   const Palette& p = pal();
   // Said over the list as well as on an empty one: the footage is temporary whether or not something is kept now.
   if (panel.rail_tab == 3) {
-    text_ellipsis(fonts().small, p.faint, "Temporary footage: the oldest deletes itself. Trim a part in the editor to keep it.",
+    text_ellipsis(fonts().small, p.faint, i18n::tr("Temporary footage: the oldest deletes itself. Trim a part in the editor to keep it."),
                   ImGui::GetContentRegionAvail().x);
     ImGui::Dummy(ImVec2(0, px(6)));
   }
@@ -1448,7 +1465,7 @@ void rail(ViewEnv& env, float width, float height) {
     const float w = ImGui::GetContentRegionAvail().x;
     spinner(ImGui::GetWindowDrawList(), ImVec2(pos.x + w / 2, pos.y + px(60)), px(9), p.accent);
     // A word under it: on a slow disk the round spinner alone reads as a frozen list.
-    const std::string waiting = "Reading the library\xE2\x80\xA6";
+    const std::string waiting = i18n::tr("Reading the library\xE2\x80\xA6");
     ImGui::SetCursorScreenPos(ImVec2(pos.x + (w - text_width(fonts().small, waiting)) / 2, pos.y + px(76)));
     text(fonts().small, p.muted, waiting);
   } else if (panel.rail_tab == 3 && store.sessions.empty()) {
@@ -1461,18 +1478,20 @@ void rail(ViewEnv& env, float width, float height) {
     draw_icon(draw, "film", ImVec2(pos.x + w / 2 - px(10), pos.y + px(14)), px(20), p.muted);
     ImGui::Dummy(ImVec2(0, px(62)));
     // The footage is the engine's, not the person's: it is here only while it is kept, and that is said where it is seen.
-    const std::string title = "No footage kept yet";
-    const std::string body = "Timeline records gameplay on disk while it is on. Footage older than the window deletes itself.";
+    const std::string title = i18n::tr("No footage kept yet");
+    const std::string body =
+        i18n::tr("Timeline records gameplay on disk while it is on. Footage older than the window deletes itself.");
+    const std::string keep = i18n::tr("Save a clip from the footage to keep it for good.");
     ImGui::SetCursorPosX((w - text_width(fonts().strong, title)) / 2);
     text(fonts().strong, p.ink, title);
     ImGui::SetCursorPosX(std::max(0.0f, (w - text_width(fonts().small, body)) / 2));
     text(fonts().small, p.muted, body);
-    ImGui::SetCursorPosX(std::max(0.0f, (w - text_width(fonts().small, "Save a clip from the footage to keep it for good.")) / 2));
-    text(fonts().small, p.muted, "Save a clip from the footage to keep it for good.");
+    ImGui::SetCursorPosX(std::max(0.0f, (w - text_width(fonts().small, keep)) / 2));
+    text(fonts().small, p.muted, keep);
     // The deck's Timeline row opens the viewer over a game; this tab is only the list of what is kept.
     const std::string key = store.chord("view_clip");
     if (!key.empty()) {
-      const std::string hint = key + " opens it over your game.";
+      const std::string hint = i18n::trf("{0} opens it over your game.", {key});
       ImGui::SetCursorPosX(std::max(0.0f, (w - text_width(fonts().small, hint)) / 2));
       text(fonts().small, p.muted, hint);
     }
@@ -1539,7 +1558,7 @@ void rail(ViewEnv& env, float width, float height) {
       if (item.live) {
         // The writer is on this session now: the recording mark's dot, with its word, on a chip the poster cannot
         // eat. A bare dot in the corner reads as a speck of the picture.
-        const std::string word = "live";
+        const std::string word = i18n::tr("live");
         const float cw = text_width(fonts().small, word) + px(20);
         const float ch = fonts().small->LegacySize + px(6);
         const ImVec2 chip(thumb_min.x + thumb_w - px(6) - cw, thumb_min.y + px(6));
@@ -1584,7 +1603,7 @@ void rail(ViewEnv& env, float width, float height) {
       if (show_when) draw->AddLine(ImVec2(when_x0, foot_top), ImVec2(when_x0, max.y - 1), p.line, 1.0f);
       ImGui::SetCursorScreenPos(ImVec2(name_x0, small_y));
       // A session with no game marker is a desktop one: its card says so, where its own tab's name would say nothing.
-      text_ellipsis(fonts().small, p.ink, item.title.empty() ? "Desktop" : item.title, name_w);
+      text_ellipsis(fonts().small, p.ink, item.title.empty() ? i18n::tr("Desktop") : item.title, name_w);
       if (show_when)
         draw->AddText(fonts().small, fonts().small->LegacySize,
                       ImVec2(when_x0 + (when_cell - text_width(fonts().small, when)) * 0.5f, small_y), p.muted, when.c_str());
@@ -1592,7 +1611,9 @@ void rail(ViewEnv& env, float width, float height) {
                     ImVec2(size_x0 + (size_cell - text_width(fonts().small, size)) * 0.5f, small_y), p.muted, size.c_str());
       ImGui::SetCursorScreenPos(ImVec2(menu_x0 + (menu_cell - px(24)) * 0.5f, foot_top + (foot_h - px(24)) * 0.5f));
       if (icon_button("##menu", "dots", "More", false, 24, 14) || menu) ImGui::OpenPopup("##sessionmenu");
-      if (hovered) tooltip((item.title.empty() ? std::string("Desktop") : item.title) + ": temporary footage, deleted when its retention window passes.");
+      if (hovered)
+        tooltip(i18n::trf(i18n::tr("{0}: temporary footage, deleted when its retention window passes."),
+                          {item.title.empty() ? std::string(i18n::tr("Desktop")) : item.title}));
       const bool armed = panel.timeline_erase == item.id && static_cast<int32_t>(env.now_ms - panel.timeline_erase_until) < 0;
       session_menu(env, "##sessionmenu", armed, [&env, id = item.id](const char* action) { run_session_action(env, action, id); });
       ImGui::SetCursorScreenPos(min);
@@ -1652,13 +1673,15 @@ void rail(ViewEnv& env, float width, float height) {
     } else if (panel.rail_tab == 4) {
       body = "Clips, recordings and screenshots shared with you appear here.";
     } else if (panel.rail_tab == 1) {
-      body = "Press Record, or " + (record_chord.empty() ? std::string("the record hotkey") : record_chord) +
-             ", and finished recordings land here.";
+      body = i18n::trf("Press Record, or {0}, and finished recordings land here.",
+                       {record_chord.empty() ? i18n::tr("the record hotkey") : record_chord});
     } else if (panel.rail_tab == 2) {
-      body = "Press Screenshot, or " + (shot_chord.empty() ? std::string("its hotkey") : shot_chord) + ", and it lands here.";
+      body = i18n::trf("Press Screenshot, or {0}, and it lands here.", {shot_chord.empty() ? i18n::tr("its hotkey") : shot_chord});
     } else {
       body = "Press Save clip and the last moment lands here.";
     }
+    title = i18n::tr(title);
+    body = i18n::tr(body);
     ImGui::SetCursorPosX((w - text_width(fonts().strong, title)) / 2);
     text(fonts().strong, p.ink, title);
     ImGui::SetCursorPosX(std::max(0.0f, (w - text_width(fonts().small, body)) / 2));
@@ -1888,21 +1911,26 @@ void status_strip(ViewEnv& env) {
   {
     // The way to the guide: always at the right end of the strip, and a button.
     // One font for both words: the keycap and its label share a baseline instead of sitting at two heights.
-    const float hint_w = text_width(small, "F1") + px(6) + text_width(small, "help");
+    const std::string help_word = i18n::tr("help");
+    const float hint_w = text_width(small, "F1") + px(6) + text_width(small, help_word);
     right -= hint_w;
     ImGui::SetCursorScreenPos(ImVec2(right - px(4), pos.y));
     if (ImGui::InvisibleButton("##keyshint", ImVec2(hint_w + px(8), h))) env.panel.keys_open = true;
     const bool over = ImGui::IsItemHovered();
     draw->AddText(small, small->LegacySize, ImVec2(right, text_y), pal().accent, "F1");
-    draw->AddText(small, small->LegacySize, ImVec2(right + text_width(small, "F1") + px(6), text_y), over ? pal().ink : pal().muted, "help");
+    draw->AddText(small, small->LegacySize, ImVec2(right + text_width(small, "F1") + px(6), text_y), over ? pal().ink : pal().muted,
+                  help_word.c_str());
     ImGui::SetCursorScreenPos(pos);
     right -= px(12);
   }
+  const std::string buffering_text = i18n::tr("buffering");
+  const std::string paused_text = i18n::tr("paused");
   float limit = right;
   if (status["recording"].as_bool()) {
-    const std::string recording = "rec " + format_duration(status["recording_seconds"].as_double());
+    const std::string recording = i18n::trf("rec {0}", {format_duration(status["recording_seconds"].as_double())});
     const float rw = text_width(fonts().strong, recording) + px(24);
-    const float text_end = std::min(x + text_width(small, line.tone == Tone::ok ? std::string("buffering") : line.text), limit - rw - px(16));
+    const float text_end =
+        std::min(x + text_width(small, line.tone == Tone::ok ? buffering_text : line.text), limit - rw - px(16));
     const bool lit = (env.now_ms / 500) % 2 == 0;  // the same beat animation_reason asks frames on
     const ImVec2 tag(text_end + px(16), pos.y + px(4));
     draw->AddRectFilled(tag, ImVec2(tag.x + rw, pos.y + h - px(4)), lit ? pal().rec : with_alpha(pal().rec, 0.55f));
@@ -1915,10 +1943,11 @@ void status_strip(ViewEnv& env) {
   std::string state_text = line.tone == Tone::ok ? "buffering"
                            : line.tone == Tone::idle ? (status["game_wait"].as_bool() ? "waiting for a game" : "paused")
                                                      : line.text;
+  state_text = i18n::tr(state_text);
   // What the encoder controller is doing, in the person's words ("effort -1", "120 -> 60 fps"): nothing at full speed (plan 008).
   if (line.tone == Tone::ok) {
     const std::string running = status["encoder_control"]["label"].as_string("");
-    if (!running.empty()) state_text += " - " + running;
+    if (!running.empty()) state_text = i18n::trf("{0} - {1}", {state_text, running});
   }
   const float stripe_start = x + text_width(small, state_text) + px(20);
   if (!status["recording"].as_bool() && stripe_start + px(56) < limit) {
@@ -1963,7 +1992,8 @@ void lightbox(ViewEnv& env) {
     // It was moved, renamed in Explorer or deleted: say so instead of the picture just vanishing.
     const bool others = panel.preview_files.size() > 1;
     panel.preview_files.erase(panel.preview_files.begin() + panel.preview_index);
-    if (others) env.store.toast(UiToast::info, "That file is gone", "It was moved or deleted, so the preview moved on.");
+    if (others) env.store.toast(UiToast::info, i18n::tr("That file is gone"),
+                                i18n::tr("It was moved or deleted, so the preview moved on."));
     if (panel.preview_files.empty()) {
       panel.preview_open = false;
       panel.preview_fullscreen = false;
@@ -2040,7 +2070,7 @@ void lightbox(ViewEnv& env) {
   // Beside the HDR mark the line starts at its dot: the space would widen the gap on that side only.
   const std::string rest = std::string(hdr ? "" : " ") + "\xC2\xB7 " + when + " \xC2\xB7 " + format_bytes(static_cast<double>(item.size)) +
                            (kind.empty() ? std::string() : " \xC2\xB7 " + kind);
-  const std::string shared_notice = "Shared by a friend";
+  const std::string shared_notice = i18n::tr("Shared by a friend");
   const float notice_width = received ? text_width(fonts().small, shared_notice) : 0.0f;
   const float info_at_x = head_min.x + px(14);
   const float notice = received ? notice_width + px(12) : 0.0f;
@@ -2099,7 +2129,7 @@ void lightbox(ViewEnv& env) {
   }
   ImGui::SameLine(0, px(8));
   if (button("Back##preview", Variant::ghost, nullptr, false, 56, 28)) leave();
-  tooltip("Back (Esc)");
+  tooltip(i18n::tr("Back (Esc)"));
 
   // The picture: a clip is the page's own, a screenshot is fitted here and zooms with the wheel (middle button moves it).
   const ImVec2 area_min(gap, head_max.y + gap);
@@ -2117,7 +2147,7 @@ void lightbox(ViewEnv& env) {
     const ClipPicture picture = env.shell.clip_picture(item.file, place, sheet_up);
     if (picture == ClipPicture::playing) g_opening.set = false;  // 6.6: the card's sweep ends when the picture answers
     if (picture == ClipPicture::failed) {
-      const std::string message = "This file could not be shown here.";
+      const std::string message = i18n::tr("This file could not be shown here.");
       ImGui::SetCursorScreenPos(ImVec2(area_min.x + (area_size.x - text_width(fonts().body, message)) / 2, area_min.y + area_size.y / 2 - px(30)));
       text(fonts().body, pal().muted, message);
       // The panel's page plays what WebView2 decodes. The preview window makes an H.264 copy for
@@ -2129,12 +2159,12 @@ void lightbox(ViewEnv& env) {
         Json args = Json::object();
         args.set("files", files);
         args.set("preview", Json(true));
-        env.store.attempt("editor.open", args, "The preview did not open");
+        env.store.attempt("editor.open", args, i18n::tr("The preview did not open"));
       }
-      tooltip("Opens the preview window, which can make this format play");
+      tooltip(i18n::tr("Opens the preview window, which can make this format play"));
       ImGui::SameLine(0, px(6));
       if (button("Open file##preview", Variant::normal, "external")) run_media_action(env, "open", item, list);
-      tooltip("Open in the default app");
+      tooltip(i18n::tr("Open in the default app"));
     } else if (picture != ClipPicture::playing) {
       spinner(ImGui::GetWindowDrawList(), ImVec2(area_min.x + area_size.x / 2, area_min.y + area_size.y / 2), px(12), pal().accent);
     }
@@ -2208,20 +2238,21 @@ void lightbox(ViewEnv& env) {
       }
       if (panel.preview_zoom) {
         // What the wheel has done, and the way back; nothing is drawn over a picture that is simply fitted.
-        char level[64];
-        std::snprintf(level, sizeof(level), "%.1fx  \xC2\xB7  double click to fit", static_cast<double>(z));
+        char zoom_text[16];
+        std::snprintf(zoom_text, sizeof(zoom_text), "%.1f", static_cast<double>(z));
+        const std::string level = i18n::trf("{0}x  \xC2\xB7  double click to fit", {zoom_text});
         const float tag_w = text_width(fonts().small, level) + px(16), tag_h = px(24);
         const ImVec2 tag_min(child_min.x + px(10), child_max.y - tag_h - px(10));
         ImDrawList* over = ImGui::GetWindowDrawList();
         over->AddRectFilled(tag_min, ImVec2(tag_min.x + tag_w, tag_min.y + tag_h), with_alpha(pal().canvas, 0.82f));
         over->AddRect(tag_min, ImVec2(tag_min.x + tag_w, tag_min.y + tag_h), pal().line_strong);
         over->AddText(fonts().small, fonts().small->LegacySize, ImVec2(tag_min.x + px(8), tag_min.y + (tag_h - fonts().small->LegacySize) / 2),
-                      pal().ink, level);
+                      pal().ink, level.c_str());
       } else {
-        tooltip("Scroll to zoom, middle-drag to move");
+        tooltip(i18n::tr("Scroll to zoom, middle-drag to move"));
       }
     } else if (failed) {
-      const std::string message = "This file could not be shown here.";
+      const std::string message = i18n::tr("This file could not be shown here.");
       ImGui::SetCursorScreenPos(ImVec2(child_min.x + (area_size.x - text_width(fonts().body, message)) / 2, child_min.y + area_size.y / 2 - px(30)));
       text(fonts().body, pal().muted, message);
       ImGui::SetCursorScreenPos(ImVec2(child_min.x + area_size.x / 2 - px(110), child_min.y + area_size.y / 2));
@@ -2271,7 +2302,7 @@ void draw_panel(ViewEnv& env) {
   // After a rebind, say so when Windows refused the chord.
   if (!panel.check_hotkey.empty() && env.store.hotkeys_version > panel.check_hotkey_version) {
     const std::string problem = env.store.hotkeys["problems"][panel.check_hotkey].as_string();
-    if (!problem.empty()) env.store.toast(UiToast::error, "Saved, but Windows refused it", problem);
+    if (!problem.empty()) env.store.toast(UiToast::error, i18n::tr("Saved, but Windows refused it"), problem);
     panel.check_hotkey.clear();
   }
   // The panel's keys first: while Settings is open they read nothing, so the Escape below only leaves Settings. Read the

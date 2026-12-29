@@ -228,6 +228,9 @@ struct Config {
   // The theme the interface paints, one of the ids in themes.h. An older config's cockpit (auto, green,
   // red, blue) is kept as written and paints the main theme.
   std::string theme = "clutch";
+  // The interface language: "auto" follows Windows' display language, "en" is English and "zh-CN" is
+  // Simplified Chinese. The key is shared by the native panel, notifications and the editor page.
+  std::string language = "auto";
   int ui_scale_percent = 100;  // native panel and quick panel, relative to their existing DPI-aware size
   // mp4 | mkv. MP4 by default: it is what Discord, browsers and phones play. A replay save is written
   // in one go from the ring, so MKV's crash safety buys nothing for clips.

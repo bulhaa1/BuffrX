@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { Toasts } from './components/chrome'
 import { launchView, transport } from './lib/bridge'
+import { t, useLanguage } from './lib/i18n'
 import { initialise } from './lib/store'
 import './index.css'
 
@@ -23,6 +24,7 @@ if (view === 'preview') void loadEditor()
 if (transport === 'tauri') window.addEventListener('contextmenu', (event) => event.preventDefault())
 
 function App() {
+  const activeLanguage = useLanguage()
   const [mode, setMode] = useState<{ view: 'editor' | 'preview'; files?: string[] }>({ view: view === 'preview' ? 'preview' : 'editor' })
   useEffect(() => {
     void initialise()
@@ -47,22 +49,34 @@ function App() {
   useEffect(() => {
     if (transport !== 'tauri') return
     void import('@tauri-apps/api/window').then(({ getCurrentWindow }) =>
-      getCurrentWindow().setTitle(mode.view === 'preview' ? 'BuffrX Preview' : 'BuffrX Editor'),
+      getCurrentWindow().setTitle(mode.view === 'preview' ? t('BuffrX Preview') : t('BuffrX Editor')),
     )
-  }, [mode.view])
+  }, [mode.view, activeLanguage])
   return (
-    <>
+    // Keep the editor mounted: its unsaved sequence and undo history live in this window.
+    <React.Fragment>
       <Suspense fallback={null}>
         {mode.view === 'preview' ? <Preview onEdit={edit} /> : <Editor initialFiles={mode.files} />}
       </Suspense>
       <Toasts />
-    </>
+    </React.Fragment>
   )
 }
 
 // The panel's clip page (`?view=panel`, the engine's WebView2) plays one clip and has none of the window's chrome.
+function ClipPage() {
+  const activeLanguage = useLanguage()
+  return (
+    <React.Fragment key={activeLanguage}>
+      <Suspense fallback={null}>
+        <PanelClip />
+      </Suspense>
+    </React.Fragment>
+  )
+}
+
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    {view === 'panel' ? <Suspense fallback={null}><PanelClip /></Suspense> : <App />}
+    {view === 'panel' ? <ClipPage /> : <App />}
   </React.StrictMode>,
 )

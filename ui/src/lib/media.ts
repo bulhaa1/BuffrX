@@ -2,13 +2,14 @@
 // line is the answer (src/engine/media_export.cpp).
 
 import { shell } from './bridge'
+import { t } from './i18n.core.ts'
 import { createMediaWork } from './media_queue'
 
 /** One engine run. `id` names the process, so a read the editor has left can be ended before it finishes. */
 export async function runEngine(args: string[], id?: string): Promise<unknown> {
   const text = await shell<string>('media_run', { args, id: id ?? null })
   const line = text.trim().split(/\r?\n/).filter((l) => l.startsWith('{')).pop()
-  if (!line) throw new Error('the engine gave no answer')
+  if (!line) throw new Error(t('the engine gave no answer'))
   return JSON.parse(line)
 }
 

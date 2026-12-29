@@ -10,6 +10,7 @@
 #include <ctime>
 
 #include "imgui_internal.h"
+#include "../../shared/i18n.h"
 #include "ui_parts.h"
 #include "ui_window_math.h"
 
@@ -110,7 +111,7 @@ void recent_row(ViewEnv& env, const UiMedia& item, int index, float w, float row
     open_save(env, item);
   }
   if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-  tooltip("Play");
+  tooltip(i18n::tr("Play"));
   thumbnail(env, item, min, thumb_size, 0);
   const bool lit = hovered || current || item.file == store.newest;
   const float lit_t = anim_to(ImGui::GetID("lit"), lit ? 1.0f : 0.0f, kRateState);
@@ -164,7 +165,7 @@ constexpr int kSaveHintCount = static_cast<int>(sizeof(kSaveHints) / sizeof(Tray
 float hint_key_width(const TrayHint& hint) {
   return text_width(fonts().strong, hint.key) * fonts().small->LegacySize / fonts().strong->LegacySize;
 }
-float hint_width(const TrayHint& hint) { return hint_key_width(hint) + px(5) + text_width(fonts().small, hint.word); }
+float hint_width(const TrayHint& hint) { return hint_key_width(hint) + px(5) + text_width(fonts().small, i18n::tr(hint.word)); }
 // The gap between hints at this width: the widest list always stays on one line, so a narrow window closes the gaps (to a floor)
 // instead of wrapping or dropping a hint.
 float hint_gap(const TrayHint* hints, int count, float available) {
@@ -272,10 +273,10 @@ void draw_tray(ViewEnv& env) {
     const double seconds = store.config["buffer_seconds"].as_double(status["stats"]["ring"]["seconds"].as_double(60));
     const ImVec2 at = ImGui::GetCursorScreenPos();
     ImDrawList* pane = ImGui::GetWindowDrawList();
-    const std::string big = on ? format_span(filled) : state == "starting" ? "..." : waiting ? "waiting" : "off";
+    const std::string big = on ? format_span(filled) : state == "starting" ? "..." : i18n::tr(waiting ? "waiting" : "off");
     // The switch as two cells, on and off, the live one filled; the seconds end where it begins.
     const float cell_h = px(22);
-    const float on_w = text_width(fonts().label, "on") + px(16), off_w = text_width(fonts().label, "off") + px(16);
+    const float on_w = text_width(fonts().label, i18n::tr("on")) + px(16), off_w = text_width(fonts().label, i18n::tr("off")) + px(16);
     const ImVec2 min(at.x + w - on_w - off_w, at.y + (fonts().big->LegacySize - cell_h) / 2);
     const bool show_mic = on || recording;
     pane->PushClipRect(at, ImVec2(min.x - px(show_mic ? 42 : 6), at.y + fonts().big->LegacySize + px(6)), true);
@@ -303,16 +304,16 @@ void draw_tray(ViewEnv& env) {
       const bool hovered = ImGui::IsItemHovered();
       ImGui::EndDisabled();
       const bool lit = on || state == "starting" || waiting;
-      tooltip(waiting ? "Waiting for a game. Press to stop."
+      tooltip(waiting ? i18n::tr("Waiting for a game. Press to stop.")
               : state == "starting" ? "Starting. Press to stop."
               : on ? "Stop the buffer" : "Start the buffer");
       pane->AddRectFilled(min, ImVec2(min.x + on_w, min.y + cell_h), lit ? p.accent : 0);
       pane->AddRectFilled(ImVec2(min.x + on_w, min.y), ImVec2(min.x + on_w + off_w, min.y + cell_h), lit ? 0 : p.raised);
       pane->AddRect(min, ImVec2(min.x + on_w + off_w, min.y + cell_h), hovered ? p.muted : p.line);
       pane->AddText(fonts().label, fonts().label->LegacySize, ImVec2(min.x + px(8), min.y + (cell_h - fonts().label->LegacySize) / 2),
-                    lit ? p.on_accent : p.muted, "on");
+                    lit ? p.on_accent : p.muted, i18n::tr("on"));
       pane->AddText(fonts().label, fonts().label->LegacySize,
-                    ImVec2(min.x + on_w + px(8), min.y + (cell_h - fonts().label->LegacySize) / 2), lit ? p.muted : p.ink, "off");
+                    ImVec2(min.x + on_w + px(8), min.y + (cell_h - fonts().label->LegacySize) / 2), lit ? p.muted : p.ink, i18n::tr("off"));
       if (pressed && !busy) toggle_buffer(env);
     }
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + fonts().big->LegacySize + px(8)));
@@ -325,13 +326,13 @@ void draw_tray(ViewEnv& env) {
   const double running = recording ? status["recording_seconds"].as_double() : 0.0;
   const int item_count = 5;
   const RunItem items[item_count] = {
-      {"save", "save", "Save clip", "", "", "save_replay", false},
-      {"quick", "history", "Quick clip", "", "", "quick_clip", false},
-      {"shot", "camera", "Screenshot", "", "", "screenshot", false},
+      {"save", "save", i18n::tr("Save clip"), "", "", "save_replay", false},
+      {"quick", "history", i18n::tr("Quick clip"), "", "", "quick_clip", false},
+      {"shot", "camera", i18n::tr("Screenshot"), "", "", "screenshot", false},
       {"record", record_icon(recording), record_label(recording),
        recording ? format_duration(running) : "", record_hint(recording),
        "toggle_record", recording},
-      {"timeline", "film", "Timeline", "", "", "view_clip", false}};
+      {"timeline", "film", i18n::tr("Timeline"), "", "", "view_clip", false}};
   ImGuiStorage* storage = ImGui::GetStateStorage();
   const ImGuiID selected_id = ImGui::GetID("##selected");
   int selected = storage->GetInt(selected_id, 0);
@@ -422,17 +423,17 @@ void draw_tray(ViewEnv& env) {
     // Clips, recordings and screenshots apart, each with its count, in the smallest cells the panel has; shorter words
     // only when the window is too narrow for them.
     {
-      const std::string clips = "Clips " + std::to_string(saves_of(store, 0).size());
-      std::string recordings = "Recordings " + std::to_string(saves_of(store, 1).size());
-      std::string shots = "Screenshots " + std::to_string(saves_of(store, 2).size());
+      const std::string clips = i18n::trf("Clips {0}", {std::to_string(saves_of(store, 0).size())});
+      std::string recordings = i18n::trf("Recordings {0}", {std::to_string(saves_of(store, 1).size())});
+      std::string shots = i18n::trf("Screenshots {0}", {std::to_string(saves_of(store, 2).size())});
       const float avail = ImGui::GetContentRegionAvail().x;
       const auto fit = [&] {
         return text_width(fonts().small, clips) + text_width(fonts().small, recordings) + text_width(fonts().small, shots) +
                    px(48) <=
                avail;
       };
-      if (!fit()) shots = "Shots " + std::to_string(saves_of(store, 2).size());
-      if (!fit()) recordings = "Recs " + std::to_string(saves_of(store, 1).size());
+      if (!fit()) shots = i18n::trf("Shots {0}", {std::to_string(saves_of(store, 2).size())});
+      if (!fit()) recordings = i18n::trf("Recs {0}", {std::to_string(saves_of(store, 1).size())});
       int chosen = saves_tab;
       if (segmented("##savestab", {clips, recordings, shots}, chosen, 0.0f, 24, fonts().small, 8) && chosen != saves_tab) {
         saves_tab = chosen;
@@ -458,7 +459,7 @@ void draw_tray(ViewEnv& env) {
               : (saves_tab == 0   ? "No clips yet. Save clip keeps the last moments."
                  : saves_tab == 1 ? "No recordings yet. Record saves one."
                                   : "No screenshots yet. Screenshot takes one.");
-      text_wrapped(fonts().small, p.muted, message, area.x);
+      text_wrapped(fonts().small, p.muted, i18n::tr(message), area.x);
       fade_since(tab_draw, tab_vertex, tab_t);
       shift_since(tab_draw, tab_vertex, px(6) * (1.0f - tab_t) * tab_direction, 0.0f);
     } else {
@@ -572,8 +573,8 @@ void draw_tray(ViewEnv& env) {
     const TrayHint& hint = hints[h];
     draw->AddText(fonts().strong, fonts().small->LegacySize, ImVec2(x, ty), p.accent, hint.key);
     x += hint_key_width(hint) + px(5);
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(x, ty), p.muted, hint.word);
-    x += text_width(fonts().small, hint.word) + hint_step;
+    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(x, ty), p.muted, i18n::tr(hint.word));
+    x += text_width(fonts().small, i18n::tr(hint.word)) + hint_step;
   }
   // The update badge lives in the bottom-right corner of the quick panel, so it stays put at every size and
   // never competes with the window buttons.

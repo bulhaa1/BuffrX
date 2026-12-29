@@ -55,6 +55,7 @@ static std::string source_root() {
 }
 
 #include "../src/shared/files.h"
+#include "../src/shared/i18n.h"
 #include "../src/engine/benchmark.h"
 #include "../src/engine/audio_meter.h"
 #include "../src/engine/audio_health.h"
@@ -7366,7 +7367,7 @@ void test_window_thread_routes() {
   const size_t quit = main_source.find("case PlatformWindow::kMenuQuit:");
   const size_t quit_end = quit == std::string::npos ? std::string::npos : main_source.find("case PlatformWindow::kMenuQuitNow:", quit);
   const std::string quit_route = quit == std::string::npos ? std::string() : main_source.substr(quit, quit_end - quit);
-  const size_t asked = quit_route.find("MessageBoxA");
+  const size_t asked = quit_route.find("MessageBoxW");
   const size_t queued = quit_route.find("queue_action(\"quit_now\")");
   check(asked != std::string::npos && queued != std::string::npos && asked < queued,
         "Quit asks on the window thread, then queues the stop");
@@ -17805,6 +17806,29 @@ void test_support_fixes() {
   check(!bad.ok && bad.line == "Failed: hevc_nvenc.", "an encoder of this card that cannot be read back is named");
 }
 
+void test_i18n() {
+  using namespace bx::i18n;
+  // English is the key: with the dictionary off, a call is the string it was given, and that is what a
+  // new upstream string shows until it is translated.
+  set("en");
+  check(!chinese() && std::string(tr("Language")) == "Language", "English returns its own key");
+  // Chinese resolves through the table; a placeholder pattern keeps its argument and may reorder it.
+  set("zh-CN");
+  check(chinese(), "zh-CN resolves to Chinese");
+  const auto now = static_cast<int64_t>(std::time(nullptr));
+  check(bx::ui::format_when(now - 86400 * 7, now).find("月") != std::string::npos, "older dates use Chinese months");
+  check(std::string(tr("Language")) != "Language", "a translated key differs from its English key");
+  check(std::string(tr("A string no dictionary has")) == "A string no dictionary has", "an unknown key falls back to English");
+  const std::string display = trf("Display {0}", {std::string("3")});
+  check(display.find("3") != std::string::npos && display != "Display 3", "a placeholder is replaced in the translation");
+  check(!glyphs().empty(), "the Chinese dictionary reports the glyphs the atlas must carry");
+  // "auto" follows Windows, and the setting round-trips as the stored spelling.
+  set("auto");
+  check(std::string(setting()) == "auto", "auto is stored as auto");
+  set("en");
+  check(std::string(code()) == "en" && std::string(setting()) == "en", "the resolved and stored languages agree");
+}
+
 int main(int argc, char** argv) {
   test_media_gate();
   test_support_fixes();
@@ -17827,6 +17851,7 @@ int main(int argc, char** argv) {
   if (helper_length > 0 && helper_length < sizeof(helper_mode)) return link_test_helper(helper_mode);
   std::printf("BuffrX engine tests\n");
   remove_tree(temp_directory());
+  test_i18n();
   test_json();
   test_config();
   test_first_run_audio();
