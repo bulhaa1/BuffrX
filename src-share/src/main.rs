@@ -123,6 +123,8 @@ const RELAY_WAIT: Duration = Duration::from_secs(10);
 const DIRECT_WAIT: Duration = Duration::from_secs(6);
 /// How long the two PCs have to meet by themselves before the receiver asks for a way past a strict router.
 const MEET_WAIT: Duration = Duration::from_secs(2);
+/// How long a failed knock against a peer is remembered so resumed retries do not waste 14-28 s each time.
+const KNOCK_COOLDOWN: Duration = Duration::from_secs(180);
 
 /// How long a serve waits at each of its two waiting points: how long a slot is held while the
 /// receiver's user decides (`idle_hold`), and how long a download that gave its slot back waits for a
@@ -233,9 +235,55 @@ fn expected_sha256(header: &Value) -> Result<Option<&str>, String> {
     }
 }
 
+/// Hashes the first `len` bytes of an existing `.part` file into a fresh `Sha256` so resumed downloads
+/// verify incrementally as the remaining chunks arrive, instead of re-reading the entire file at 100%.
+async fn hash_prefix(path: &std::path::Path, len: u64, id: &str, total: u64) -> std::io::Result<Sha256> {
+    let mut hasher = Sha256::new();
+    if len == 0 {
+        return Ok(hasher);
+    }
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buffer = vec![0u8; CHUNK];
+    let mut remaining = len;
+    let mut read_total = 0u64;
+    let mut last = Instant::now();
+    while remaining > 0 {
+        let want = CHUNK.min(remaining as usize);
+        let read = file.read(&mut buffer[..want]).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "part file shorter than offset"));
+        }
+        hasher.update(&buffer[..read]);
+        remaining -= read as u64;
+        read_total += read as u64;
+        if last.elapsed() >= Duration::from_millis(200) {
+            last = Instant::now();
+            emit(json!({"ev": "progress", "id": id, "bytes": read_total, "size": total, "checking": true}));
+        }
+    }
+    Ok(hasher)
+}
+
+/// Checks an already-computed incremental `Sha256` against the sender's promised hash, deleting the file on mismatch.
+async fn finish_hash(path: &std::path::Path, hasher: Option<Sha256>, expected: Option<&str>) -> Result<(), String> {
+    let (Some(hasher), Some(expected)) = (hasher, expected) else {
+        return Ok(());
+    };
+    let actual = hex::encode(hasher.finalize());
+    if actual.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    let _ = tokio::fs::remove_file(path).await;
+    Err("corrupt".into())
+}
+
+fn valid_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Reads a share's file and fills the hash cache. Run through the share's `HashSlot`, so it happens once
 /// per share however many downloads arrive, and never on the command loop.
-async fn init_hash(state: &State, path: &std::path::Path) -> Result<String, String> {
+async fn init_hash(state: &State, share_hex: Option<&str>, path: &std::path::Path) -> Result<String, String> {
     let before = file_stamp(path);
     let hash = match file_sha256(path, |_| {}).await {
         Ok(hash) => hash,
@@ -253,6 +301,9 @@ async fn init_hash(state: &State, path: &std::path::Path) -> Result<String, Stri
                 cache.clear();
             }
             cache.insert(path.to_path_buf(), (size, modified, hash.clone()));
+            if let Some(id) = share_hex {
+                emit(json!({"ev": "hashed", "share": id, "sha256": hash, "stamp": format!("{size}-{modified}")}));
+            }
         }
     }
     Ok(hash)
@@ -454,6 +505,9 @@ struct State {
     /// Hashes already taken, by path: (size, modification time, hash). The engine re-offers every live
     /// link on each helper start, so without this a restart would read every clip again.
     hashes: Mutex<HashMap<PathBuf, (u64, u128, String)>>,
+    /// Peers whose knock failed recently: resumed downloads skip repeating the 14-28 s knock until the
+    /// cooldown expires or the PC changes networks.
+    failed_knocks: Mutex<HashMap<EndpointId, Instant>>,
     /// The serve side's waiting times: the product's, or a test's shorter ones.
     waits: Waits,
     /// Set once the endpoint is up; the tests of the file protocol run without it.
@@ -595,6 +649,10 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
     if !state.guessing_allowed() {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+    // A receiver asks at most twice per connection (`fetch_inner`). Bounding it here keeps a link holder
+    // from looping `MAGIC_KNOCK` forever on one connection to aim knock packets or exhaust carrier slots.
+    const MAX_KNOCKS_PER_CONNECTION: u8 = 2;
+    let mut knocks = 0u8;
     let ((mut send, mut recv), share_id, token) = loop {
         let (mut send, mut recv) = match timeout(Duration::from_secs(10), connection.accept_bi()).await {
             Ok(Ok(streams)) => streams,
@@ -613,14 +671,25 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
         if &request[..4] == MAGIC {
             break ((send, recv), share_id, token);
         }
-        let known = state.shares.lock().unwrap().get(&share_id).is_some_and(|share| bool::from(share.token.ct_eq(&token)) && now_unix() < share.expires);
-        if &request[..4] != MAGIC_KNOCK || !known {
+        let knock_target = state
+            .shares
+            .lock()
+            .unwrap()
+            .get(&share_id)
+            .filter(|share| bool::from(share.token.ct_eq(&token)) && now_unix() < share.expires)
+            .map(|share| (share.cancel.clone(), share.stopped.clone()));
+        let Some((cancel, stopped)) = knock_target.filter(|_| &request[..4] == MAGIC_KNOCK) else {
             state.strike(peer);
             connection.close(REFUSED.into(), b"refused");
             return Ok(());
+        };
+        if knocks >= MAX_KNOCKS_PER_CONNECTION {
+            connection.close(SLOW_DOWN.into(), b"slow down");
+            return Ok(());
         }
+        knocks += 1;
         match state.net.get() {
-            Some(net) => knock::answer(net, send, recv).await,
+            Some(net) => knock::answer(net, send, recv, cancel, stopped).await,
             None => drop(send.finish()),
         }
     };
@@ -667,7 +736,8 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
     // No header leaves here without a hash. An old helper would have no `sha256` for us to send, but this
     // one always does; a file that cannot be read is not offered at all. GONE is a reason the engine
     // already knows: what the link promised is not there.
-    let hash = match hash.get_or_init(|| init_hash(&state, &path)).await {
+    let share_hex_for_hash = hex::encode(share_id);
+    let hash = match hash.get_or_init(|| init_hash(&state, Some(&share_hex_for_hash), &path)).await {
         Ok(hash) => hash.clone(),
         Err(e) => {
             log(format!("link {}: {e}", hex::encode(share_id)));
@@ -784,10 +854,18 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
     let mut file = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
     file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| e.to_string())?;
     // The two PCs meet over a relay and then open a direct way. The free relays carry about 0.1 MB/s, so a clip
-    // that starts there only gets in the way of the messages that open the direct one.
-    let waited = Instant::now();
-    while via(&connection) == "relay" && waited.elapsed() < DIRECT_WAIT && !stopped.load(Ordering::SeqCst) && connection.close_reason().is_none() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    // that starts there only gets in the way of the messages that open the direct one. If knock already ran and
+    // fell back, or UDP is known-blocked on this network, skip the 6 s wait and start streaming at once.
+    let udp_blocked = state
+        .net
+        .get()
+        .and_then(|net| net.endpoint.net_report().get())
+        .is_some_and(|report| !report.udp_v4 && !report.udp_v6);
+    if knocks == 0 && !udp_blocked {
+        let waited = Instant::now();
+        while via(&connection) == "relay" && waited.elapsed() < DIRECT_WAIT && !stopped.load(Ordering::SeqCst) && connection.close_reason().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     // The route, so the sharer's own sheet can say a relay is why it is slow.
     let via = via(&connection);
@@ -927,7 +1005,7 @@ fn trip(connection: &iroh::endpoint::Connection, bytes: u64, begun: Instant) -> 
 async fn fetch(state: Arc<State>, endpoint: Endpoint, request: FetchRequest, answer: oneshot::Receiver<bool>, cancel: Arc<Notify>) {
     let id = request.id.clone();
     let result = tokio::select! {
-        result = fetch_inner(&endpoint, state.net.get().map(|net| &**net), &request, answer) => result,
+        result = fetch_inner(&endpoint, state.net.get().map(|net| &**net), Some(&state.failed_knocks), &request, answer) => result,
         _ = cancel.notified() => Err("cancelled".to_string()),
     };
     match result {
@@ -938,7 +1016,13 @@ async fn fetch(state: Arc<State>, endpoint: Endpoint, request: FetchRequest, ans
     state.fetches.lock().unwrap().remove(&id);
 }
 
-async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &FetchRequest, answer: oneshot::Receiver<bool>) -> Result<(u64, &'static str), String> {
+async fn fetch_inner(
+    endpoint: &Endpoint,
+    net: Option<&knock::Net>,
+    failed_knocks: Option<&Mutex<HashMap<EndpointId, Instant>>>,
+    request: &FetchRequest,
+    answer: oneshot::Receiver<bool>,
+) -> Result<(u64, &'static str), String> {
     let mut addr = EndpointAddr::new(request.endpoint);
     if let Some(relay) = &request.relay {
         addr = addr.with_relay_url(relay.clone());
@@ -959,22 +1043,45 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
     let mut _way = None;
     let mut connection = connection;
     if let Some(net) = net.filter(|net| connection.alpn() == ALPN && !net.hidden) {
-        let waited = Instant::now();
-        while via(&connection) == "relay" && waited.elapsed() < MEET_WAIT && connection.close_reason().is_none() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        for _ in 0..2 {
-            if via(&connection) != "relay" || connection.close_reason().is_some() {
-                break;
+        let skip_knock = failed_knocks.is_some_and(|map| {
+            map.lock()
+                .unwrap()
+                .get(&request.endpoint)
+                .is_some_and(|at| at.elapsed() < KNOCK_COOLDOWN)
+        });
+        let udp_blocked = net.endpoint.net_report().get().is_some_and(|r| !r.udp_v4 && !r.udp_v6);
+        if !skip_knock && !udp_blocked {
+            let waited = Instant::now();
+            while via(&connection) == "relay" && waited.elapsed() < MEET_WAIT && connection.close_reason().is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            match knock::ask(net, &connection, request.endpoint, &hello(MAGIC_KNOCK), ALPN, transport(SEND_WINDOW)).await {
-                Ok((direct, way)) => {
-                    std::mem::replace(&mut connection, direct).close(0u32.into(), b"moved");
-                    _way = Some(way);
+            let mut tried_knock = false;
+            for _ in 0..2 {
+                if via(&connection) != "relay" || connection.close_reason().is_some() {
                     break;
                 }
-                Err(again) if again => {}
-                Err(_) => break,
+                tried_knock = true;
+                match knock::ask(net, &connection, request.endpoint, &hello(MAGIC_KNOCK), ALPN, transport(SEND_WINDOW)).await {
+                    Ok((direct, way)) => {
+                        std::mem::replace(&mut connection, direct).close(0u32.into(), b"moved");
+                        _way = Some(way);
+                        if let Some(map) = failed_knocks {
+                            map.lock().unwrap().remove(&request.endpoint);
+                        }
+                        break;
+                    }
+                    Err(again) if again => {}
+                    Err(_) => break,
+                }
+            }
+            if tried_knock && _way.is_none() && via(&connection) == "relay" {
+                if let Some(map) = failed_knocks {
+                    let mut guard = map.lock().unwrap();
+                    if guard.len() >= 256 {
+                        guard.retain(|_, at| at.elapsed() < KNOCK_COOLDOWN);
+                    }
+                    guard.insert(request.endpoint, Instant::now());
+                }
             }
         }
     }
@@ -1047,6 +1154,12 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
         let _ = send.finish();
         return Err("declined".into());
     }
+    // What is already here is read before the rest is asked for: nothing would take the bytes from the wire meanwhile.
+    let mut hasher = if expected.is_some() {
+        Some(hash_prefix(&request.dest, offset, &request.id, size).await.map_err(|_| "io".to_string())?)
+    } else {
+        None
+    };
     let mut go = [1u8; 9];
     go[1..9].copy_from_slice(&offset.to_be_bytes());
     send.write_all(&go).await.map_err(|_| "unreachable".to_string())?;
@@ -1113,6 +1226,9 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
             }
             Some(read) => {
                 file.write_all(&buffer[..read]).await.map_err(|_| "io".to_string())?;
+                if let Some(hasher) = hasher.as_mut() {
+                    hasher.update(&buffer[..read]);
+                }
                 received += read as u64;
             }
         }
@@ -1135,9 +1251,10 @@ async fn fetch_inner(endpoint: &Endpoint, net: Option<&knock::Net>, request: &Fe
     if received != size {
         return Err("incomplete".into());
     }
-    // What arrived must be the file the sender promised, or it is deleted and never filed. Progress keeps
-    // the engine's stall watchdog from mistaking the hash for a dead transfer.
-    check_received(&request.dest, expected, &request.id, size).await?;
+    // What arrived must be the file the sender promised, or it is deleted and never filed. Because the
+    // bytes were hashed incrementally as they arrived (and any resumed prefix was hashed once above),
+    // finalising the digest finishes immediately without re-reading gigabytes from disk.
+    finish_hash(&request.dest, hasher, expected).await?;
     let path = via(&connection);
     connection.close(0u32.into(), b"done");
     Ok((received, path))
@@ -1175,17 +1292,65 @@ async fn open_port(endpoint: Endpoint, moved: Arc<Notify>) {
     }
 }
 
-/// One line for the log that says whether friends can reach this PC directly, the first question a slow link raises.
-/// It names no address.
+/// Watches network reports for the life of the helper: logs once per change (naming no IP) and emits a
+/// structured `network` event so the engine can tell the user why a relayed transfer is slow.
 async fn say_network(endpoint: Endpoint) {
-    let Ok(report) = timeout(Duration::from_secs(20), endpoint.net_report().initialized()).await else { return };
-    let v4 = match (report.udp_v4, report.mapping_varies_by_dest_ipv4) {
-        (false, _) => "blocked",
-        (true, Some(true)) => "a strict router (another port for every peer)",
-        (true, Some(false)) => "open to direct connections",
-        (true, None) => "works",
-    };
-    log(&format!("this network: IPv4 {v4}, IPv6 {}", if report.udp_v6 { "works" } else { "none" }));
+    let mut watcher = endpoint.net_report();
+    let mut last: Option<(&'static str, bool, &'static str)> = None;
+    loop {
+        let report = match watcher.get() {
+            Some(report) => report,
+            None => match watcher.updated().await {
+                Ok(Some(report)) => report,
+                Ok(None) => continue,
+                Err(_) => return,
+            },
+        };
+        let v4 = match (report.udp_v4, report.mapping_varies_by_dest_ipv4) {
+            (false, _) => "blocked",
+            (true, Some(true)) => "a strict router (another port for every peer)",
+            (true, Some(false)) => "open to direct connections",
+            (true, None) => "works",
+        };
+        let kind = if !report.udp_v4 && !report.udp_v6 {
+            "udp_blocked"
+        } else if report.udp_v4 && report.mapping_varies_by_dest_ipv4 == Some(true) && !report.udp_v6 {
+            "strict_nat"
+        } else if report.udp_v6 || (report.udp_v4 && report.mapping_varies_by_dest_ipv4 == Some(false)) {
+            "open"
+        } else {
+            "unknown"
+        };
+        let snapshot = (v4, report.udp_v6, kind);
+        if last != Some(snapshot) {
+            last = Some(snapshot);
+            log(format!("this network: IPv4 {v4}, IPv6 {}", if report.udp_v6 { "works" } else { "none" }));
+            emit(json!({"ev": "network", "kind": kind}));
+        }
+        match watcher.updated().await {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// Watches the endpoint's home relay address for the life of the helper so the engine updates newly copied
+/// links whenever a network switch or wake-from-sleep moves this PC to a different relay.
+async fn watch_relay(endpoint: Endpoint, mut last_relay: String) {
+    if last_relay.is_empty() {
+        endpoint.online().await; // an address alone is not a relay that answers
+    }
+    let mut watcher = endpoint.watch_addr();
+    loop {
+        let current = watcher.get().relay_urls().next().map(|u| u.to_string()).unwrap_or_default();
+        if !current.is_empty() && current != last_relay {
+            last_relay = current.clone();
+            emit(json!({"ev": "online", "relay": current}));
+        }
+        if watcher.updated().await.is_err() {
+            return;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- main
@@ -1223,6 +1388,7 @@ async fn main() {
         }),
         fetches: Mutex::new(HashMap::new()),
         hashes: Mutex::new(HashMap::new()),
+        failed_knocks: Mutex::new(HashMap::new()),
         waits: WAITS,
         net: OnceLock::new(),
     });
@@ -1288,16 +1454,9 @@ async fn main() {
     let relay = endpoint.addr().relay_urls().next().map(|u| u.to_string()).unwrap_or_default();
     emit(json!({"ev": "ready", "endpoint": hex::encode(endpoint.id().as_bytes()), "relay": relay, "online": online}));
     if !online {
-        // Fetching still works (it dials the sharer's relay from the link), but a link of this PC's
-        // cannot be found until a relay is: the engine is told the moment one is.
         log("no relay reachable yet");
-        let endpoint = endpoint.clone();
-        tokio::spawn(async move {
-            endpoint.online().await;
-            let relay = endpoint.addr().relay_urls().next().map(|u| u.to_string()).unwrap_or_default();
-            emit(json!({"ev": "online", "relay": relay}));
-        });
     }
+    tokio::spawn(watch_relay(endpoint.clone(), if online { relay } else { String::new() }));
 
     let _ = state.net.set(Arc::new(knock::Net {
         endpoint: endpoint.clone(),
@@ -1305,6 +1464,7 @@ async fn main() {
         builder: Box::new(move || make(None)),
         hidden: relay_only,
         busy: AtomicBool::new(false),
+        carriers: AtomicUsize::new(0),
     }));
     let moved = Arc::new(Notify::new());
     if !relay_only {
@@ -1380,12 +1540,30 @@ async fn main() {
                 // warm-up task below) waits for the one read.
                 let hash: HashSlot = Arc::new(OnceCell::new());
                 let stamp = file_stamp(&path);
-                let cached = stamp.and_then(|(size, modified)| {
-                    let cache = state.hashes.lock().unwrap();
-                    match cache.get(&path) {
-                        Some(entry) if hash_entry_current(Some(entry), size, modified) => Some(entry.2.clone()),
-                        _ => None,
+                let share_hex = hex::encode(id);
+                let preseeded = stamp.and_then(|(size, modified)| {
+                    let expected_stamp = format!("{size}-{modified}");
+                    let given_stamp = command["stamp"].as_str()?;
+                    let given_hash = command["sha256"].as_str()?;
+                    if given_stamp == expected_stamp && valid_sha256_hex(given_hash) {
+                        let mut cache = state.hashes.lock().unwrap();
+                        if cache.len() > 4096 {
+                            cache.clear();
+                        }
+                        cache.insert(path.clone(), (size, modified, given_hash.to_string()));
+                        Some(given_hash.to_string())
+                    } else {
+                        None
                     }
+                });
+                let cached = preseeded.or_else(|| {
+                    stamp.and_then(|(size, modified)| {
+                        let cache = state.hashes.lock().unwrap();
+                        match cache.get(&path) {
+                            Some(entry) if hash_entry_current(Some(entry), size, modified) => Some(entry.2.clone()),
+                            _ => None,
+                        }
+                    })
                 });
                 if let Some(hash_hex) = cached {
                     let _ = hash.set(Ok(hash_hex));
@@ -1396,7 +1574,7 @@ async fn main() {
                     // Through the slot, so a download that arrives mid-read waits for this one read
                     // instead of starting its own.
                     tokio::spawn(async move {
-                        let _ = hashing_slot.get_or_init(|| init_hash(&hashing, &hashing_path)).await;
+                        let _ = hashing_slot.get_or_init(|| init_hash(&hashing, Some(&share_hex), &hashing_path)).await;
                     });
                 }
                 state.shares.lock().unwrap().insert(
@@ -1478,6 +1656,7 @@ async fn main() {
             }
             // The PC woke from sleep or changed networks: look for paths again now, not on the next timer.
             "network" => {
+                state.failed_knocks.lock().unwrap().clear();
                 endpoint.network_change().await;
                 moved.notify_one();
             }
@@ -1686,6 +1865,7 @@ mod tests {
             bucket: Mutex::new(Bucket { per_sec: 0, tokens: 0.0, last: Instant::now() }),
             fetches: Mutex::new(HashMap::new()),
             hashes: Mutex::new(HashMap::new()),
+            failed_knocks: Mutex::new(HashMap::new()),
             waits,
             net: OnceLock::new(),
         }
@@ -1969,7 +2149,7 @@ mod tests {
         let (answer, answer_rx) = oneshot::channel();
         let receiving = tokio::spawn({
             let client = client.clone();
-            async move { fetch_inner(&client, None, &request, answer_rx).await }
+            async move { fetch_inner(&client, None, None, &request, answer_rx).await }
         });
         // Its slot is held while its user decides, and given back before the answer comes.
         until(&state, |share| share.active == 1).await;
@@ -2045,7 +2225,7 @@ mod tests {
         let (answer, answer_rx) = oneshot::channel();
         let receiving = tokio::spawn({
             let client = client.clone();
-            async move { fetch_inner(&client, None, &request, answer_rx).await }
+            async move { fetch_inner(&client, None, None, &request, answer_rx).await }
         });
         until(&state, |share| share.active == 1).await;
         until(&state, |share| share.active == 0).await;
@@ -2111,7 +2291,7 @@ mod tests {
         for at in [0, SEGMENT as usize, SEGMENT as usize + 7, size - 1, size] {
             tokio::fs::write(&dest, &bytes[..at]).await.unwrap();
             let (_answer, answer_rx) = oneshot::channel();
-            let got = timeout(Duration::from_secs(20), fetch_inner(&client, None, &asked(&addr, &dest, tag.clone()), answer_rx)).await;
+            let got = timeout(Duration::from_secs(20), fetch_inner(&client, None, None, &asked(&addr, &dest, tag.clone()), answer_rx)).await;
             assert_eq!(got.expect("it ends"), Ok((size as u64, "direct")), "from byte {at}");
             assert!(tokio::fs::read(&dest).await.unwrap() == bytes, "the same bytes from byte {at}");
         }
@@ -2147,5 +2327,54 @@ mod tests {
         assert_eq!(lost(ReadError::ConnectionLost(ConnectionError::TimedOut)), "stalled");
         assert_eq!(lost(ReadError::ClosedStream), "stalled");
         assert_eq!(reason_for(FULL), "full", "the engine says to try again in a minute");
+    }
+
+    #[tokio::test]
+    async fn a_connection_cannot_loop_knock_requests_forever() {
+        let state = Arc::new(test_state(fast_waits()));
+        offered(&state, scratch("knock-cap"), 1).await;
+        let (client, addr) = link(state.clone()).await;
+        let connection = client.connect(addr, ALPN).await.unwrap();
+        let mut req = Vec::new();
+        req.extend_from_slice(MAGIC_KNOCK);
+        req.extend_from_slice(&SHARE);
+        req.extend_from_slice(&TOKEN);
+        for _ in 0..2 {
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&req).await.unwrap();
+            let _ = timeout(Duration::from_secs(2), recv.read_to_end(16)).await;
+        }
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&req).await.unwrap();
+        let mut buf = [0u8; 8];
+        let err = timeout(Duration::from_secs(2), recv.read(&mut buf)).await.expect("closed").expect_err("third knock refused");
+        assert_eq!(lost(err), "busy", "more than two knocks on one connection are turned away");
+    }
+
+    #[tokio::test]
+    async fn incremental_hash_accepts_clean_resume_and_rejects_corrupt_prefix() {
+        let full = b"first half of the clip -- second half of the clip";
+        let expected = hash_of(full);
+        let split = 22usize;
+
+        let ok_path = scratch("inc-ok");
+        tokio::fs::write(&ok_path, &full[..split]).await.unwrap();
+        let mut hasher = hash_prefix(&ok_path, split as u64, "t", full.len() as u64).await.unwrap();
+        hasher.update(&full[split..]);
+        assert_eq!(finish_hash(&ok_path, Some(hasher), Some(&expected)).await, Ok(()));
+        assert!(ok_path.exists());
+
+        let bad_path = scratch("inc-bad");
+        let mut corrupt_prefix = full[..split].to_vec();
+        corrupt_prefix[0] ^= 0xFF;
+        tokio::fs::write(&bad_path, &corrupt_prefix).await.unwrap();
+        let mut bad_hasher = hash_prefix(&bad_path, split as u64, "t", full.len() as u64).await.unwrap();
+        bad_hasher.update(&full[split..]);
+        assert_eq!(finish_hash(&bad_path, Some(bad_hasher), Some(&expected)).await, Err("corrupt".to_string()));
+        assert!(!bad_path.exists(), "corrupt resumed file is deleted");
+
+        assert!(valid_sha256_hex(&expected));
+        assert!(!valid_sha256_hex("short"));
+        assert!(!valid_sha256_hex(&"z".repeat(64)));
     }
 }

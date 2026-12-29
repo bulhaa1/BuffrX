@@ -1338,10 +1338,12 @@ Config ObsHost::layered_on(const Config& user, int screen_width, int screen_heig
   if (hdr_requested && force_sdr) resolved.dynamic_range = "sdr";
   // Explicit HDR never takes the H.264 performance layer. A live switch that would enable both is
   // refused in apply preflight instead of silently downgrading HDR to SDR.
-  if (user.stretch_mode == "stretch") screen_width = screen_height = 0;  // Stretch fills the chosen 16:9 picture
   if (bx::performance_layer_applies(user.performance_when, performance_game_, hdr_requested, force_sdr))
     return bx::apply_performance_plan(resolved, bx::performance_plan_for(user, screen_width, screen_height));
-  const PictureSize picture = output_on_screen(user.output_width, user.output_height, screen_width, screen_height);
+  // Stretch fills the chosen 16:9 picture; fit/auto follows the screen's shape.
+  const PictureSize picture = user.stretch_mode == "stretch"
+                                  ? PictureSize{user.output_width, user.output_height}
+                                  : output_on_screen(user.output_width, user.output_height, screen_width, screen_height);
   resolved.output_width = picture.width;
   resolved.output_height = picture.height;
   return resolved;

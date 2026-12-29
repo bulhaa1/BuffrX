@@ -163,6 +163,7 @@ void test_output_on_screen() {
   check(is(output_on_screen(1920, 1080, 2560, 1440, true), 1920, 1080), "Performance mode on 16:9");
   check(is(output_on_screen(1920, 1080, 1366, 768, true), 1366, 768), "Performance mode does not scale a small screen up");
   check(is(output_on_screen(1920, 1080, 0, 0, true), 1920, 1080), "Performance mode without a known screen");
+  check(is(output_on_screen(1920, 1080, 5000, 2, true), 1920, 2), "extreme aspect ratios never produce a zero-pixel side");
   // A 16:9 game on another desktop keeps the chosen pair: no side bars. Every other picture has the desktop's shape.
   using bx::picture_shape_of;
   check(is(picture_shape_of({3440, 1440}, {2560, 1440}), 2560, 1440), "a 16:9 game on a 21:9 desktop gives its own shape");

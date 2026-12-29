@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <gnutls/crypto.h>
 #include <gnutls/gnutls.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -227,5 +229,51 @@ std::string executable_path() {
 }
 
 std::string executable_directory() { return fs::executable_dir(); }
+
+namespace {
+
+uint64_t linux_network_signature() {
+  struct ifaddrs* list = nullptr;
+  if (::getifaddrs(&list) != 0 || !list) return 0;
+  uint64_t hash = 1469598103934665603ULL;
+  auto mix = [&](const void* data, size_t len) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i < len; ++i) {
+      hash ^= bytes[i];
+      hash *= 1099511628211ULL;
+    }
+  };
+  for (struct ifaddrs* cur = list; cur != nullptr; cur = cur->ifa_next) {
+    if (!cur->ifa_addr || !cur->ifa_name) continue;
+    const int family = cur->ifa_addr->sa_family;
+    if (family == AF_INET) {
+      const auto* sin = reinterpret_cast<const struct sockaddr_in*>(cur->ifa_addr);
+      if ((ntohl(sin->sin_addr.s_addr) >> 24) == 127) continue;
+      mix(cur->ifa_name, std::strlen(cur->ifa_name));
+      mix(&sin->sin_addr, sizeof(sin->sin_addr));
+    } else if (family == AF_INET6) {
+      const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(cur->ifa_addr);
+      if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) continue;
+      mix(cur->ifa_name, std::strlen(cur->ifa_name));
+      mix(&sin6->sin6_addr, sizeof(sin6->sin6_addr));
+    }
+  }
+  ::freeifaddrs(list);
+  return hash ? hash : 1;
+}
+
+}  // namespace
+
+void NetworkChangeWatch::start(void (*)(void*), void*) { signature_ = linux_network_signature(); }
+
+bool NetworkChangeWatch::poll_changed() {
+  const uint64_t sig = linux_network_signature();
+  if (sig == 0) return false;
+  const bool changed = signature_ != 0 && sig != signature_;
+  signature_ = sig;
+  return changed;
+}
+
+void NetworkChangeWatch::stop() { signature_ = 0; }
 
 }  // namespace bx

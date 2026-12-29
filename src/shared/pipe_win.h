@@ -183,8 +183,12 @@ public:
   //
   // The very first wait does NOT disconnect: the instance was created a moment ago and a client
   // may have connected to it already, and disconnecting then would throw that client away.
-  bool wait_for_client(bool first) {
-    if (!first) DisconnectNamedPipe(pipe_);
+  // Disconnects the departing client under the slot's write lock (no FlushFileBuffers: a dropped client never reads).
+  void disconnect_client() {
+    if (pipe_ != INVALID_HANDLE_VALUE) DisconnectNamedPipe(pipe_);
+  }
+
+  bool wait_for_client(bool) {
     ResetEvent(connect_event_);
     connect_ov_.hEvent = connect_event_;
     if (ConnectNamedPipe(pipe_, &connect_ov_)) return true;

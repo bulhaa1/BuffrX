@@ -247,13 +247,13 @@ private:
     BX_LOG_WARN("the pipe server dropped a client that would not read");
     client.connected = false;
     client.line.drop_client();
-    report_close(client);
+    report_close(client, client.connection.load());
   }
 
   // Tells the engine a connection has ended, once.
-  void report_close(Client& client) {
+  void report_close(Client& client, int connection) {
     if (client.close_reported.exchange(true)) return;
-    if (on_close_) guarded("the pipe's close handler", [&] { on_close_(client.connection.load()); });
+    if (on_close_) guarded("the pipe's close handler", [&] { on_close_(connection); });
   }
 
   // Writes one frame to the connection `connection`, if it is still the one on this slot.
@@ -262,7 +262,7 @@ private:
     // drops the slot - so a broadcast would take the server's own spare capacity away from it.
     if (!target.connected || target.connection.load() != connection) return;
     std::lock_guard<std::mutex> write_lock(target.write_mutex);
-    if (target.closed || target.connection.load() != connection) return;
+    if (target.closed || !target.connected || target.connection.load() != connection) return;
     if (!target.line.write_frame(payload, kWriteTimeoutMs)) {
       drop(target);
     }
@@ -337,13 +337,20 @@ private:
         // client is told the command failed.
         hand_to_worker(client->connection.load(), payload);
       }
-      // The client is gone. The instance goes straight back to waiting for the next one, so a
-      // client that connects while this one was being cleaned up is picked up here rather than
-      // being left with nobody to answer it.
-      client->connected = false;
+      // The client is gone. Clear the connection and disconnect the pipe under `write_mutex` before
+      // re-arming the slot, so no late write for this client can race DisconnectNamedPipe or land on the
+      // next client that takes the slot.
+      int departed = 0;
+      {
+        std::lock_guard<std::mutex> write_lock(client->write_mutex);
+        departed = client->connection.load();
+        client->connected = false;
+        client->connection = 0;
+        client->line.disconnect_client();
+      }
       // Said out loud: the slot is about to serve somebody else, and the engine still thinks of this
       // connection as an editor or an interface until it is told otherwise.
-      report_close(*client);
+      report_close(*client, departed);
       if (client->closed || !running_) break;
     }
     client->closed = true;
@@ -351,13 +358,17 @@ private:
       std::lock_guard<std::mutex> lock(mutex_);
       clients_.erase(client->id);
     }
+    int departed = 0;
     {
       // Under the write lock: a worker may be inside WriteFile on this handle, and closing it there
       // is an access violation on a handle Windows may already have recycled.
       std::lock_guard<std::mutex> write_lock(client->write_mutex);
+      departed = client->connection.load();
+      client->connected = false;
+      client->connection = 0;
       client->line.close();
     }
-    report_close(*client);
+    report_close(*client, departed);
     --active_readers_;
   }
 

@@ -19,6 +19,7 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 - Improved: a 16:9 game on an ultrawide screen is recorded without black bars.
 - Improved: while the buffer waits for a picture, the log says why.
 - Improved: the low memory warning is not repeated each time memory goes up and down.
+- Fixed: Performance mode with Stretch no longer enlarges the picture of a small screen.
 - Fixed: the buffer could stay on Starting after you unlocked your PC. (#38)
 - Fixed: a clip that gets stuck while saving no longer blocks every later save.
 - Fixed: BuffrX stops trying to record a game when your graphics driver is lost, and tells you.
@@ -48,7 +49,10 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 - Improved: links keep their speed on a poor connection.
 - Improved: your PC stays awake while a clip is being sent or received.
 - Improved: the share window shows the speed, and says when it is connecting again.
+- Improved: a clip you receive goes straight to the drive your clips are on, so it needs less free space.
+- Improved: BuffrX looks for a new connection at once when you change Wi-Fi or turn a VPN on or off.
 - Fixed: a link that lost its connection a few times deleted what had already arrived.
+- Fixed: continuing a download could say the disk is full when there was room for the rest.
 
 ## App
 - **New:** Your mix holds the sounds you picked yourself. Trying another set no longer clears them.

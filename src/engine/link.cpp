@@ -128,6 +128,32 @@ uint64_t receive_backoff_ms(int attempt) {
   return attempt < kReceiveTries ? 30000 : 60000;
 }
 
+int64_t receive_space_needed(int64_t total_size, int64_t have_bytes, bool same_volume) {
+  const int64_t clamped_have = std::clamp<int64_t>(have_bytes, 0, std::max<int64_t>(0, total_size));
+  const int64_t remaining = std::max<int64_t>(0, total_size - clamped_have);
+  return (same_volume ? remaining : std::max<int64_t>(0, total_size)) + kSpareSpace;
+}
+
+std::string receive_incoming_dir(const std::string& clips_dir, const std::string& data_root) {
+  if (!clips_dir.empty()) {
+    const std::string same_vol = clips_dir + fs::kSep + ".buffrx-incoming";
+    fs::make_dirs(same_vol);
+    if (fs::is_dir(same_vol)) {
+      fs::hide_file(same_vol);
+#ifndef _WIN32
+      ::chmod(same_vol.c_str(), 0700);
+#endif
+      return same_vol;
+    }
+  }
+  const std::string fallback = data_root + fs::kSep + "incoming";
+  fs::make_dirs(fallback);
+#ifndef _WIN32
+  ::chmod(fallback.c_str(), 0700);
+#endif
+  return fallback;
+}
+
 std::string receive_watchdog(const std::string& state, uint64_t last_progress, uint64_t now) {
   uint64_t limit = 0;
   if (state == "connecting") limit = kConnectLimitMs;
@@ -243,6 +269,7 @@ LinkService::LinkService(std::string data_root, std::string helper_exe)
     : data_root_(std::move(data_root)), helper_exe_(std::move(helper_exe)) {
   link_receive_self_check();
   load();
+  net_watch_.start([](void* ctx) { static_cast<LinkService*>(ctx)->note_network_change(); }, this);
   ticker_ = std::thread([this] {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopping_) {
@@ -301,6 +328,27 @@ bool seal_carried_field(Json& item, const char* field, bool fragment) {
 
 }  // namespace
 
+void LinkService::note_network_change() {
+  const uint64_t now = uptime_ms();
+  net_changed_at_.store(now ? now : 1, std::memory_order_release);
+  ticker_cv_.notify_one();
+}
+
+void LinkService::cleanup_incoming_dir_locked(const std::string& dir) {
+  if (dir.empty() || !fs::is_dir(dir)) return;
+  std::vector<fs::Entry> entries;
+  fs::list(dir, entries);
+  for (const fs::Entry& entry : entries) {
+    if (entry.dir || !(entry.name.ends_with(".part") || entry.name.ends_with(".jpg"))) continue;
+    if (entry.name.ends_with(".part") && receives_.count(entry.name.substr(0, entry.name.size() - 5)) != 0) continue;
+    if (fs::remove_file(dir + fs::kSep + entry.name)) {
+      BX_LOG_NOTE("removed a part file an earlier run left behind: %s", entry.name.c_str());
+    } else {
+      BX_LOG_WARN("a part file an earlier run left behind could not be removed: %s", entry.name.c_str());
+    }
+  }
+}
+
 void LinkService::load() {
   std::lock_guard<std::mutex> lock(mutex_);
   Json stored;
@@ -309,20 +357,20 @@ void LinkService::load() {
   const bool readable = !text.empty() && Json::parse(text, stored, error);
   if (readable) load_receives_locked(stored["receives"]);
   // A part file no download owns any more, and it can be gigabytes. The posters go with them (a frame of a
-  // friend's clip, or of this PC's own, that a killed engine never got to delete). Only the *.part and *.jpg
-  // files directly in that one folder are removed; nothing else there is touched.
-  const std::string incoming = data_root_ + fs::kSep + "incoming";
-  std::vector<fs::Entry> entries;
-  fs::list(incoming, entries);
-  for (const fs::Entry& entry : entries) {
-    if (entry.dir || !(entry.name.ends_with(".part") || entry.name.ends_with(".jpg"))) continue;
-    if (entry.name.ends_with(".part") && receives_.count(entry.name.substr(0, entry.name.size() - 5)) != 0) continue;
-    if (fs::remove_file(incoming + fs::kSep + entry.name)) {
-      BX_LOG_NOTE("removed a part file an earlier run left behind: %s", entry.name.c_str());
-    } else {
-      BX_LOG_WARN("a part file an earlier run left behind could not be removed: %s", entry.name.c_str());
+  // friend's clip, or of this PC's own, that a killed engine never got to delete). Clean both the legacy
+  // data-root incoming folder and any same-volume .buffrx-incoming folders.
+  cleanup_incoming_dir_locked(data_root_ + fs::kSep + "incoming");
+  std::vector<std::string> extra_dirs;
+  LibraryPaths lib_paths;
+  library_paths(lib_paths);
+  if (!lib_paths.clips_dir.empty()) extra_dirs.push_back(lib_paths.clips_dir + fs::kSep + ".buffrx-incoming");
+  for (const auto& [id, receive] : receives_) {
+    if (!receive.clips_dir.empty()) {
+      const std::string dir = receive.clips_dir + fs::kSep + ".buffrx-incoming";
+      if (std::find(extra_dirs.begin(), extra_dirs.end(), dir) == extra_dirs.end()) extra_dirs.push_back(dir);
     }
   }
+  for (const std::string& dir : extra_dirs) cleanup_incoming_dir_locked(dir);
   // A file an older build wrote holds the short link and its ticket in the clear. Opening one is not a
   // failure: it works as it is, and one write below seals every entry that is kept.
   bool migrated = false;
@@ -366,6 +414,15 @@ void LinkService::load() {
         continue;
       }
       links_[link.id] = link;
+    }
+    hash_cache_.clear();
+    if (stored.has("hashes") && stored["hashes"].is_object()) {
+      for (const auto& [key, entry] : stored["hashes"].fields()) {
+        if (hash_cache_.size() >= 64) break;
+        const std::string stamp = entry["stamp"].as_string();
+        const std::string sha = entry["sha256"].as_string();
+        if (!stamp.empty() && sha.size() == 64) hash_cache_[key] = {stamp, sha};
+      }
     }
   }
   if (secret_.empty()) {
@@ -472,6 +529,16 @@ void LinkService::save_locked() {
   }
   stored.set("links", links);
   stored.set("receives", receives_json_locked());
+  if (!hash_cache_.empty()) {
+    Json hashes = Json::object();
+    for (const auto& [key, entry] : hash_cache_) {
+      Json item = Json::object();
+      item.set("stamp", Json(entry.stamp));
+      item.set("sha256", Json(entry.sha256));
+      hashes.set(key, item);
+    }
+    stored.set("hashes", hashes);
+  }
   if (!write_file_atomic(data_root_ + fs::kSep + "links.json", stored.dump(2))) BX_LOG_WARN("links.json could not be written");
 }
 
@@ -518,7 +585,16 @@ void LinkService::load_receives_locked(const Json& stored) {
     receive.size = item["size"].as_int(0);
     receive.tag = item["tag"].as_string();
     receive.accepted = item["accepted"].as_bool();
-    receive.part = data_root_ + fs::kSep + "incoming" + fs::kSep + receive.id + ".part";
+    const std::string legacy_part = data_root_ + fs::kSep + "incoming" + fs::kSep + receive.id + ".part";
+    const std::string same_vol_part =
+        receive.clips_dir.empty() ? std::string() : receive.clips_dir + fs::kSep + ".buffrx-incoming" + fs::kSep + receive.id + ".part";
+    if (!same_vol_part.empty() && fs::exists(same_vol_part)) {
+      receive.part = same_vol_part;
+    } else if (fs::exists(legacy_part)) {
+      receive.part = legacy_part;
+    } else {
+      receive.part = receive_incoming_dir(receive.clips_dir, data_root_) + fs::kSep + receive.id + ".part";
+    }
     if (!receive.tag.empty()) receive.bytes = receive.kept = std::max<int64_t>(0, file_size(receive.part));
     receive.state = "retrying";
     receive.retry_at = uptime_ms() + 3000;
@@ -553,6 +629,11 @@ bool LinkService::serve_locked(const Link& link) {
   if (!link.poster.empty()) command.set("poster", Json(link.poster));
   command.set("max_active", Json(kMaxWatching));
   command.set("max_total", Json(std::max(0, kMaxViewers - link.viewers)));
+  const auto cached = hash_cache_.find(fs::path_key(link.file));
+  if (cached != hash_cache_.end() && cached->second.sha256.size() == 64 && !cached->second.stamp.empty()) {
+    command.set("sha256", Json(cached->second.sha256));
+    command.set("stamp", Json(cached->second.stamp));
+  }
   return send_locked(command);
 }
 
@@ -635,6 +716,7 @@ void LinkService::stop_helper() {
     ready_ = false;
     // The endpoint was this helper's to carry: a link handed out from it would lead nowhere.
     endpoint_.clear();
+    network_hint_.clear();
     online_ = false;
     idle_.reset();
     // The reader is joined after the lock is let go: joining under it deadlocks against on_event.
@@ -738,6 +820,20 @@ void LinkService::on_event(const Json& event) {
       online_ = true;
       save_locked();
       BX_LOG_NOTE("sharing helper reached its relay (%s)", relay_.c_str());
+    } else if (kind == "network") {
+      const std::string net_kind = event["kind"].as_string();
+      if (net_kind == "udp_blocked" || net_kind == "strict_nat" || net_kind == "open" || net_kind == "unknown") {
+        network_hint_ = net_kind;
+      }
+    } else if (kind == "hashed") {
+      const auto found = links_.find(event["share"].as_string());
+      const std::string sha = event["sha256"].as_string();
+      const std::string stamp = event["stamp"].as_string();
+      if (found != links_.end() && sha.size() == 64 && !stamp.empty()) {
+        if (hash_cache_.size() >= 64) hash_cache_.erase(hash_cache_.begin());
+        hash_cache_[fs::path_key(found->second.file)] = {stamp, sha};
+        save_locked();
+      }
     } else if (kind == "viewer") {
       const auto found = links_.find(event["share"].as_string());
       if (found != links_.end()) {
@@ -791,7 +887,7 @@ void LinkService::on_event(const Json& event) {
           // The sender chose these bytes: only a JPEG is kept, or FFmpeg would pick a reader by their content.
           if (base64url_decode(poster, bytes) && bytes.size() > 128 && bytes.size() <= 40000 &&
               received_image_ok("poster.jpg", bytes.data(), bytes.size())) {
-            const std::string shot = data_root_ + fs::kSep + "incoming" + fs::kSep + receive.id + ".jpg";
+            const std::string shot = receive_incoming_dir("", data_root_) + fs::kSep + receive.id + ".jpg";
             if (FILE* out = std::fopen(shot.c_str(), "wb")) {
               const bool written = std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
               if (std::fclose(out) == 0 && written) receive.thumbnail = shot;
@@ -799,18 +895,25 @@ void LinkService::on_event(const Json& event) {
           }
         }
         // The space this needs is the disk the part file lands on, which is not the clips folder's: clips
-        // may sit on D: while the data root (and so incoming) is on C:.
+        // may sit on D: while the data root (and so incoming) is on C:. On a resume, bytes already in the
+        // part file do not need to be reserved a second time on the same volume.
         const size_t slash = receive.part.find_last_of("\\/");
         const std::string part_dir = slash == std::string::npos ? receive.part : receive.part.substr(0, slash);
+        const std::string dest_dir = is_image(receive.name) && !receive.screenshots_dir.empty() ? receive.screenshots_dir : receive.clips_dir;
+        const auto same_volume = [](const std::string& a, const std::string& b) {
+          const std::string ka = fs::path_key(a), kb = fs::path_key(b);
+          if (ka.size() >= 2 && kb.size() >= 2 && ka[1] == ':' && kb[1] == ':') return ka[0] == kb[0];
+          return ka == kb || ka.starts_with(kb + fs::kSep);  // the hidden folder is inside the clips folder
+        };
         // A folder that is not there says nothing about its disk, and is not refused here.
-        auto no_room = [&](const std::string& folder) {
-          return fs::exists(folder) && fs::free_bytes(folder) < receive.size + kSpareSpace;
+        auto no_room = [&](const std::string& folder, int64_t need) {
+          return fs::exists(folder) && fs::free_bytes(folder) < need;
         };
         if (receive.name.empty()) {
           receive_failed_locked(receive, "not_a_clip");
-        } else if (no_room(part_dir)) {
+        } else if (no_room(part_dir, receive_space_needed(receive.size, receive.bytes, true))) {
           receive_failed_locked(receive, "no_space");
-        } else if (no_room(receive.clips_dir)) {
+        } else if (no_room(dest_dir, receive_space_needed(receive.size, receive.bytes, same_volume(part_dir, dest_dir)))) {
           // Where it is filed needs the room too, when that is another disk.
           receive_failed_locked(receive, "no_space");
         } else {
@@ -819,12 +922,17 @@ void LinkService::on_event(const Json& event) {
         }
       } else if (kind == "progress") {
         const int64_t count = event["bytes"].as_int(0);
+        const bool checking = event["checking"].as_bool();
+        receive.checking = checking;
         // Only new bytes move the stall clock, so a progress line cannot keep a dead wire alive.
-        if (receive_clock_moves(receive.bytes, count, event["checking"].as_bool())) receive.progress = uptime_ms();
+        if (receive_clock_moves(receive.bytes, count, checking)) receive.progress = uptime_ms();
         const std::string via = event["via"].as_string();
         if (via == "direct" || via == "relay") receive.via = via;  // it can turn direct on the way
         const uint64_t now = uptime_ms();
-        if (receive.rate_at == 0) {
+        if (checking) {
+          receive.rate = 0;  // reading what is here is not the speed of the line
+          receive.rate_at = 0;
+        } else if (receive.rate_at == 0) {
           receive.rate_at = now;
           receive.rate_from = receive.bytes;
         } else if (now - receive.rate_at >= 1500) {
@@ -894,6 +1002,8 @@ void LinkService::receive_failed_locked(Receive& receive, const std::string& rea
     receive.tag.clear();
   }
   receive.state = "failed";
+  receive.checking = false;
+  receive.filing = false;
   receive.error = reason;
   save_locked();
   BX_LOG_WARN("link receive %s failed: %s (%lld of %lld bytes kept)", receive.id.c_str(), reason.c_str(),
@@ -945,11 +1055,14 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
       return;
     }
     if (found->second.state != "receiving") return;
+    found->second.checking = false;
+    found->second.filing = true;
     part = found->second.part;
     name = found->second.name;
     clips_dir = found->second.clips_dir;
     announced = found->second.size;
   }
+  publish();
   // "Exactly what was announced": a stream that ended early is not a clip, however well it opened.
   const int64_t arrived = file_size(part);
   std::string failure;
@@ -1020,6 +1133,8 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
     } else {
       drop_thumbnail(found->second.thumbnail);
       found->second.state = "done";
+      found->second.checking = false;
+      found->second.filing = false;
       found->second.error.clear();
       found->second.path = target;
       found->second.via = via;
@@ -1089,6 +1204,11 @@ Json LinkService::state_json_locked() {
     if (!receive.via.empty()) item.set("via", Json(receive.via));
     if (!receive.thumbnail.empty()) item.set("thumbnail", Json(receive.thumbnail));
     if (receive.state == "receiving" && receive.rate > 0) item.set("rate", Json(receive.rate));
+    if (receive.state == "receiving") {
+      if (receive.filing) item.set("phase", Json("saving"));
+      else if (receive.checking) item.set("phase", Json("verifying"));
+    }
+    if (receive.via == "relay" && !network_hint_.empty()) item.set("network_hint", Json(network_hint_));
     if (receive.state == "retrying" || (receive.state == "connecting" && receive.tries > 0)) {
       item.set("attempt", Json(receive.tries + 1));
       // The quick tries are used up: the friend's PC is off, asleep or offline, and is asked again now and then.
@@ -1105,6 +1225,7 @@ Json LinkService::state_json_locked() {
   // timer stopped, not the wire; a fresh one means the transfer itself is what stopped.
   if (last_tick_ != 0) state.set("tick_age_ms", Json(static_cast<int64_t>(uptime_ms() - last_tick_)));
   state.set("page_set", Json(!page_.empty()));
+  if (!network_hint_.empty()) state.set("network_hint", Json(network_hint_));
   return state;
 }
 
@@ -1380,9 +1501,12 @@ bool LinkService::open_link(const std::string& url, const std::string& clips_dir
     for (auto& [known, receive] : receives_) {
       if (receive.state != "failed" || receive.peer != peer || receive.share != share || receive.part.empty()) continue;
       receive.tries = 0;
+      receive.faults = 0;
+      receive.kept = receive.bytes;
       receive.token = hex_encode(ticket.token, 16);
       receive.relay = ticket.relay;
       send_fetch_locked(receive);
+      save_locked();
       id = known;
       break;
     }
@@ -1396,11 +1520,7 @@ bool LinkService::open_link(const std::string& url, const std::string& clips_dir
   {
     std::lock_guard<std::mutex> lock(mutex_);
     id = "r" + std::to_string(uptime_ms()) + "-" + std::to_string(++next_id_);
-    const std::string incoming = data_root_ + fs::kSep + "incoming";
-    fs::make_dir(incoming);
-#ifndef _WIN32
-    ::chmod(incoming.c_str(), 0700);
-#endif
+    const std::string incoming = receive_incoming_dir(clips_dir, data_root_);
     Receive receive;
     receive.id = id;
     receive.state = "connecting";
@@ -1446,6 +1566,8 @@ void LinkService::send_fetch_locked(Receive& receive) {
   const uint64_t now = uptime_ms();
   receive.progress = now;
   receive.retry_at = 0;
+  receive.checking = false;
+  receive.filing = false;
   receive.error.clear();
   receive.state = "connecting";
   send_locked(command);
@@ -1542,6 +1664,20 @@ void LinkService::tick() {
       if (slept > 10000) {
         BX_LOG_NOTE("sharing: the PC was asleep for %llu s; looking for the network again",
                     static_cast<unsigned long long>(slept / 1000));
+        Json command = Json::object();
+        command.set("op", Json("network"));
+        send_locked(command);
+      }
+    }
+    if (child_ && (last_net_poll_ == 0 || clock - last_net_poll_ >= 3000)) {
+      last_net_poll_ = clock;
+      if (net_watch_.poll_changed()) net_changed_at_.store(clock ? clock : 1, std::memory_order_release);
+    }
+    const uint64_t changed_at = net_changed_at_.load(std::memory_order_acquire);
+    if (changed_at != 0 && clock >= changed_at && clock - changed_at >= 1000) {
+      net_changed_at_.store(0, std::memory_order_release);
+      if (child_) {
+        BX_LOG_NOTE("sharing: the network changed; looking for paths again");
         Json command = Json::object();
         command.set("op", Json("network"));
         send_locked(command);
@@ -1658,6 +1794,7 @@ void LinkService::shutdown() {
   }
   ticker_cv_.notify_all();
   ready_cv_.notify_all();  // a share or retry waiting for a helper must not sit out its 25 s at quit
+  net_watch_.stop();
   if (ticker_.joinable()) ticker_.join();
   stop_helper();
   if (reader_.joinable()) reader_.join();

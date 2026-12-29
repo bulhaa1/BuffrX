@@ -218,14 +218,15 @@ void request_preview(UiStore* store, SoundEvent event, const std::string& set_id
                      });
 }
 
-void import_sound(UiStore* store, Json args, bool* busy) {
+void import_sound(UiStore* store, Json args, bool* busy, bool close_cut_on_ok = false) {
   *busy = true;
-  store->bridge_call("sounds.import", std::move(args), [store, busy](bool ok, const Json& config, const std::string& error) {
+  store->bridge_call("sounds.import", std::move(args), [store, busy, close_cut_on_ok](bool ok, const Json& config, const std::string& error) {
     *busy = false;
     if (!ok) {
       store->toast(UiToast::error, "The sound was not added", error);
       return;
     }
+    if (close_cut_on_ok) sound_cut().open = false;
     store->config = config;
     store->dirty = true;
   });
@@ -340,19 +341,20 @@ void cut_block(UiStore* store, ImVec2 min, float width, uint32_t now_ms, bool pl
   ImGui::SameLine(0, px(14));
   static const std::vector<std::string> kLengths = {"0.5 s", "1 s", "1.5 s", "2 s", "2.5 s", "3 s"};
   int length = std::clamp(static_cast<int>(std::lround(cut.length * 2.0)) - 1, 0, static_cast<int>(kLengths.size()) - 1);
-  if (slider_steps("##length", length, kLengths, 230)) {
+  const float actions_x = min.x + width - px(160);
+  const float slider_w = std::clamp(unpx(actions_x - ImGui::GetCursorScreenPos().x - px(12)), 90.0f, 230.0f);
+  if (slider_steps("##length", length, kLengths, slider_w)) {
     cut.length = (length + 1) * 0.5;
     clamp_start();
   }
-  ImGui::SetCursorScreenPos(ImVec2(min.x + width - px(160), max.y + px(8)));
+  ImGui::SetCursorScreenPos(ImVec2(actions_x, max.y + px(8)));
   if (button("Cancel##cut", Variant::ghost, nullptr, false, 72, 28)) cut.open = false;
   ImGui::SameLine(0, px(8));
   if (button("Use##cut", Variant::primary, nullptr, *busy, 80, 28)) {
     Json args = Json::object();
     args.set("event", Json(sound_event_key(cut.event)));
     add_piece(args, cut);
-    cut.open = false;
-    import_sound(store, std::move(args), busy);
+    import_sound(store, std::move(args), busy, true);
   }
 }
 

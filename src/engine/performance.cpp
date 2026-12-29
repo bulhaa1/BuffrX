@@ -16,8 +16,18 @@ PerformancePlan performance_plan(int screen_width, int screen_height) {
 }
 
 PerformancePlan performance_plan_for(const Config& user, int screen_width, int screen_height) {
-  PerformancePlan plan = performance_plan(screen_width, screen_height);
-  const PictureSize own = output_on_screen(user.output_width, user.output_height, screen_width, screen_height);
+  const bool stretch = user.stretch_mode == "stretch";
+  PerformancePlan plan = stretch ? performance_plan() : performance_plan(screen_width, screen_height);
+  if (stretch && screen_width > 0 && screen_height > 0 && (screen_width < plan.width || screen_height < plan.height)) {
+    // Stretch fills a 16:9 picture on 1080p+ screens, but Performance mode never scales a smaller screen up.
+    const PictureSize smaller = output_on_screen(plan.width, plan.height, screen_width, screen_height, true);
+    if (int64_t{smaller.width} * smaller.height < int64_t{plan.width} * plan.height) {
+      plan.width = smaller.width;
+      plan.height = smaller.height;
+    }
+  }
+  const PictureSize own = stretch ? PictureSize{user.output_width, user.output_height}
+                                  : output_on_screen(user.output_width, user.output_height, screen_width, screen_height);
   if (own.width > 0 && own.height > 0 && int64_t{own.width} * own.height < int64_t{plan.width} * plan.height) {
     plan.width = own.width;
     plan.height = own.height;

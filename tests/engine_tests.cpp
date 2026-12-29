@@ -3243,6 +3243,12 @@ void test_sound_only_piece() {
   cut.insert(cut.end(), tracks.begin(), tracks.end());
   cut.insert(cut.end(), {0, 0, 0});
   check(!bx::mp4_header_only(file_bytes(cut)), "nor one that goes on with a cut box");
+  Bytes truncated = box("ftyp", {words({0})});
+  truncated.insert(truncated.end(), tracks.begin(), tracks.end());
+  // A box whose header claims 1000 bytes but only 12 bytes are present must not be treated as header-only.
+  const Bytes partial_free = {0, 0, 0x03, 0xE8, 'f', 'r', 'e', 'e', 0, 0, 0, 0};
+  truncated.insert(truncated.end(), partial_free.begin(), partial_free.end());
+  check(!bx::mp4_header_only(file_bytes(truncated)), "nor one with a truncated box past EOF");
   check(!bx::mp4_header_only(temp_directory() + fs::kSep + "not-there.mp4"), "nor one that is not there");
 }
 
@@ -4484,6 +4490,16 @@ void test_links() {
     for (int i = 0; i < 7; ++i) tries = bx::receive_tries_after(tries, 500, kept);
     check(tries == bx::kReceiveTries, "tries without a byte are counted");
   }
+  {
+    // Resuming on the same volume reserves only the remaining bytes + spare, not the whole clip twice.
+    constexpr int64_t kSpare = 512LL * 1024 * 1024;
+    constexpr int64_t kGig = 1024LL * 1024 * 1024;
+    check(bx::receive_space_needed(2 * kGig, 2 * kGig - 100 * 1024 * 1024, true) == 100 * 1024 * 1024 + kSpare,
+          "resuming on the same volume only needs remaining bytes plus reserve");
+    check(bx::receive_space_needed(2 * kGig, 2 * kGig - 100 * 1024 * 1024, false) == 2 * kGig + kSpare,
+          "filing onto another volume still reserves the whole clip plus reserve");
+    check(bx::receive_space_needed(1000, 1500, true) == kSpare, "have_bytes past total never underflows");
+  }
   check(bx::ui::link_speed(0, 100).empty() && bx::ui::link_speed(1048576, 10 * 1048576).find("11 s left") != std::string::npos &&
             bx::ui::link_speed(1048576, 90 * 1048576).find("2 min left") != std::string::npos,
         "the receive sheet says how fast and how long");
@@ -4502,6 +4518,10 @@ void test_links() {
     check(bx::ui::receive_line(receive).find("Waiting for your friend's PC") == 0, "the next ones keep saying what is waited for");
     receive.set("state", bx::Json("receiving"));
     check(bx::ui::receive_line(receive) == "Clip arriving 45%", "a download under way says how far it is");
+    receive.set("phase", bx::Json("verifying"));
+    check(bx::ui::receive_line(receive).find("Verifying clip") == 0, "a hash check says it is verifying");
+    receive.set("phase", bx::Json("saving"));
+    check(bx::ui::receive_line(receive).find("Saving clip") == 0, "filing a clip says it is saving");
   }
 
   // The sharer's PC decides when a link has expired; this PC's clock only turns away what is long gone.
@@ -5142,6 +5162,95 @@ void test_pipe_client_leaves() {
   }
   check(server.client_count() == 0, "nobody is counted once they have all gone");
   server.stop();
+
+  // Rapid disconnect/reconnect under active replies and broadcasts: a departing client's frame must
+  // never land on the next client reusing its slot, and on_close must receive the exact departing id.
+  {
+    const std::string churn_name = "\\\\.\\pipe\\buffrx-tests-churn-" + std::to_string(process_id());
+    std::mutex churn_mutex;
+    std::vector<int> churn_seen;
+    std::vector<int> churn_closed;
+    std::atomic<int> departing_id{0};
+    std::atomic<bool> stop_churn{false};
+    bx::PipeServer churn;
+    check(churn.start(
+              churn_name,
+              [&](int client, const std::string& payload) {
+                {
+                  std::lock_guard<std::mutex> lock(churn_mutex);
+                  churn_seen.push_back(client);
+                }
+                bx::Json req;
+                std::string err;
+                const int round = bx::Json::parse(payload, req, err) ? static_cast<int>(req["round"].as_int(-1)) : -1;
+                churn.send(client, "{\"for\":" + std::to_string(client) + ",\"round\":" + std::to_string(round) + "}");
+              },
+              [&](int client) {
+                std::lock_guard<std::mutex> lock(churn_mutex);
+                churn_closed.push_back(client);
+              }),
+          "the churn pipe server starts");
+    std::thread sender([&] {
+      while (!stop_churn.load()) {
+        const int old = departing_id.load();
+        if (old > 0) churn.send(old, "{\"for\":" + std::to_string(old) + ",\"round\":-1}");
+        churn.broadcast("{\"ping\":1}");
+        sleep_ms(1);
+      }
+    });
+    bool cross_delivered = false;
+    bool zero_closed = false;
+    std::set<int> prior_ids;
+    constexpr int kRounds = 16;
+    for (int round = 0; round < kRounds; ++round) {
+      int my_id = 0;
+      {
+        bx::PipeClient client;
+        if (!client.connect(churn_name, 2000)) {
+          cross_delivered = true;
+          break;
+        }
+        client.send("{\"round\":" + std::to_string(round) + "}");
+        for (int tries = 0; tries < 64; ++tries) {
+          std::string frame;
+          if (!client.receive(frame)) break;
+          bx::Json parsed;
+          std::string err;
+          if (bx::Json::parse(frame, parsed, err) && parsed.has("for")) {
+            const int target = static_cast<int>(parsed["for"].as_int(0));
+            const int reply_round = static_cast<int>(parsed["round"].as_int(-1));
+            if (reply_round != round || prior_ids.count(target) != 0) cross_delivered = true;
+            my_id = target;
+            break;
+          }
+        }
+      }  // client disconnects right as sender begins targeting its id
+      if (my_id > 0) {
+        prior_ids.insert(my_id);
+        departing_id.store(my_id);
+      }
+    }
+    stop_churn.store(true);
+    sender.join();
+    for (int i = 0; i < 150; ++i) {
+      std::lock_guard<std::mutex> lock(churn_mutex);
+      if (churn_closed.size() >= churn_seen.size() && churn_seen.size() == kRounds) break;
+      sleep_ms(20);
+    }
+    {
+      std::lock_guard<std::mutex> lock(churn_mutex);
+      for (int id : churn_closed) {
+        if (id <= 0) zero_closed = true;
+      }
+      const std::set<int> seen_set(churn_seen.begin(), churn_seen.end());
+      const std::set<int> closed_set(churn_closed.begin(), churn_closed.end());
+      check(!cross_delivered, "a reused pipe slot never delivers a departing client's frame to the next client");
+      check(!zero_closed && churn_closed.size() == churn_seen.size() && seen_set == closed_set && seen_set.size() == kRounds,
+            "rapid disconnect/reconnect reports every departing connection id exactly once");
+    }
+    check(churn.client_count() == 0, "churn server has zero clients left after all disconnect");
+    churn.stop();
+  }
 }
 
 #ifndef _WIN32
@@ -5967,6 +6076,86 @@ void test_link_helper_failures() {
       std::fclose(saved);
     }
     check(!kept.empty() && kept.find("buffrx://") == std::string::npos, "the link of a kept download is not written in the clear");
+  }
+  {
+    // Manual Retry of a failed receive resets its fault counter and writes the resumed receive back to links.json.
+    const std::string retry_root = root + fs::kSep + "retry-reset";
+    fs::make_dir(retry_root);
+    bx::LinkTicket ticket;
+    ticket.endpoint[0] = 7;
+    ticket.share[0] = 9;
+    ticket.expires = static_cast<uint32_t>(std::time(nullptr)) + 3600;
+    const std::string url = bx::link_url("", ticket);
+    bx::LinkService service(retry_root, executable);
+    bx::Json first;
+    std::string error;
+    check(service.open(url, paths.clips_dir, paths.screenshots_dir, first, error), "a receive opens before failing");
+    const std::string id = first["id"].as_string();
+    const auto fail_once = [&](const std::string& helper_id, const char* reason) {
+      bx::Json event = bx::Json::object();
+      event.set("ev", bx::Json("failed"));
+      event.set("id", bx::Json(helper_id));
+      event.set("reason", bx::Json(reason));
+      service.on_event(event);
+    };
+    fail_once(id + "-1", "corrupt");
+    const auto state_of = [&](bx::LinkService& svc) {
+      const bx::Json state = svc.list();
+      for (const bx::Json& receive : state["receives"].items()) {
+        if (receive["id"].as_string() == id) return receive["state"].as_string();
+      }
+      return std::string();
+    };
+    check(state_of(service) == "failed", "a settled failure moves the receive to failed");
+    {
+      bx::LinkService reloaded(retry_root, executable);
+      check(reloaded.list()["receives"].items().empty(), "a failed receive is not kept in links.json");
+    }
+    bx::Json retried;
+    check(service.open(url, paths.clips_dir, paths.screenshots_dir, retried, error) && retried["id"].as_string() == id,
+          "retrying a failed receive reuses its entry");
+    {
+      bx::LinkService reloaded(retry_root, executable);
+      check(reloaded.list()["receives"].items().size() == 1, "retrying a failed receive persists it to links.json");
+    }
+    fail_once(id + "-2", "incomplete");
+    check(state_of(service) == "retrying", "retrying a failed receive starts fresh and can retry again");
+
+    // Same-volume .buffrx-incoming directory selection, orphan cleanup, network_hint, verifying phase, and persistent hash cache.
+    const std::string same_vol = bx::receive_incoming_dir(paths.clips_dir, retry_root);
+    check(same_vol == paths.clips_dir + fs::kSep + ".buffrx-incoming" && fs::is_dir(same_vol),
+          "receive_incoming_dir places .part files in a hidden folder on the clips volume");
+    check(bx::receive_incoming_dir("", retry_root) == retry_root + fs::kSep + "incoming",
+          "receive_incoming_dir falls back to data_root/incoming when clips_dir is empty");
+    bx::write_file_atomic(same_vol + fs::kSep + "r999-1.part", "orphan");
+    {
+      bx::LinkService cleaned(retry_root, executable);
+      check(!fs::exists(same_vol + fs::kSep + "r999-1.part"), "startup cleans orphan .part files in .buffrx-incoming");
+    }
+    bx::Json net_ev = bx::Json::object();
+    net_ev.set("ev", bx::Json("network"));
+    net_ev.set("kind", bx::Json("udp_blocked"));
+    service.on_event(net_ev);
+    check(service.list()["network_hint"].as_string() == "udp_blocked", "network event surfaces network_hint in link state");
+
+    bx::Json shared_reply;
+    if (service.share(file, 10, shared_reply, error)) {
+      const std::string share_id = shared_reply["id"].as_string();
+      bx::Json hashed = bx::Json::object();
+      hashed.set("ev", bx::Json("hashed"));
+      hashed.set("share", bx::Json(share_id));
+      hashed.set("sha256", bx::Json(std::string(64, 'f')));
+      hashed.set("stamp", bx::Json("16-999999"));
+      service.on_event(hashed);
+      std::string saved_json;
+      if (FILE* f = std::fopen((retry_root + fs::kSep + "links.json").c_str(), "rb")) {
+        char buf[4096];
+        while (const size_t n = std::fread(buf, 1, sizeof(buf), f)) saved_json.append(buf, n);
+        std::fclose(f);
+      }
+      check(saved_json.find(std::string(64, 'f')) != std::string::npos,
+            "hashed event persists the file's SHA-256 into links.json across restarts");
+    }
   }
   set_env("BUFFRX_LINK_TEST_HELPER", nullptr);
 
@@ -10797,6 +10986,22 @@ void test_performance() {
     const bx::PerformancePlan capped = bx::performance_plan_for(large, 2560, 1440);
     check(capped.width == 1920 && capped.height == 1080 && capped.fps == 60, "a larger picture and a higher rate come down to 1080p60");
     check(bx::performance_plan_for(bx::Config{}, 1280, 720).width == 1280, "Native on a small screen is the screen");
+    bx::Config stretched;
+    stretched.stretch_mode = "stretch";
+    const bx::PerformancePlan stretched_small = bx::performance_plan_for(stretched, 1366, 768);
+    check(stretched_small.width == 1366 && stretched_small.height == 768,
+          "Performance mode with Stretch never upscales a small screen");
+    const bx::PerformancePlan stretched_deck = bx::performance_plan_for(stretched, 1280, 800);
+    check(stretched_deck.width == 1280 && stretched_deck.height == 800,
+          "Performance mode with Stretch keeps a small 16:10 screen within its own size");
+    const bx::PerformancePlan stretched_wide = bx::performance_plan_for(stretched, 3440, 1440);
+    check(stretched_wide.width == 1920 && stretched_wide.height == 1080,
+          "Performance mode with Stretch fills 16:9 on a large ultrawide screen");
+    stretched.output_width = 1280;
+    stretched.output_height = 720;
+    const bx::PerformancePlan stretched_720 = bx::performance_plan_for(stretched, 3440, 1440);
+    check(stretched_720.width == 1280 && stretched_720.height == 720,
+          "Performance mode with Stretch keeps a smaller chosen 16:9 size");
   }
 
   // The layer over the user's settings.

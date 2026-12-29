@@ -1295,4 +1295,65 @@ std::vector<std::string> window_process_paths() {
   return paths;
 }
 
+namespace {
+
+struct WinNetWatchState {
+  void (*on_change)(void*) = nullptr;
+  void* context = nullptr;
+};
+
+using WinNetChangeCb = void(__stdcall*)(void* context, void* row, unsigned long notification_type);
+using WinNotifyIpFn = unsigned long(__stdcall*)(unsigned short family, WinNetChangeCb callback, void* context,
+                                                unsigned char initial, void** handle);
+using WinCancelMibFn = unsigned long(__stdcall*)(void* handle);
+
+void __stdcall on_win_ip_interface_change(void* context, void*, unsigned long) {
+  const auto* state = static_cast<WinNetWatchState*>(context);
+  if (state && state->on_change) state->on_change(state->context);
+}
+
+}  // namespace
+
+void NetworkChangeWatch::start(void (*on_change)(void*), void* context) {
+  stop();
+  if (!on_change) return;
+  HMODULE mod = LoadLibraryA("iphlpapi.dll");
+  if (!mod) return;
+  auto notify_fn = reinterpret_cast<WinNotifyIpFn>(GetProcAddress(mod, "NotifyIpInterfaceChange"));
+  auto cancel_fn = reinterpret_cast<WinCancelMibFn>(GetProcAddress(mod, "CancelMibChangeNotify2"));
+  if (!notify_fn || !cancel_fn) {
+    FreeLibrary(mod);
+    return;
+  }
+  auto* state = new WinNetWatchState{on_change, context};
+  void* handle = nullptr;
+  if (notify_fn(0 /* AF_UNSPEC */, &on_win_ip_interface_change, state, 0, &handle) == 0 && handle) {
+    module_ = mod;
+    handle_ = handle;
+    cancel_ = reinterpret_cast<void*>(cancel_fn);
+    state_ = state;
+  } else {
+    delete state;
+    FreeLibrary(mod);
+  }
+}
+
+bool NetworkChangeWatch::poll_changed() { return false; }
+
+void NetworkChangeWatch::stop() {
+  if (handle_ && cancel_) {
+    reinterpret_cast<WinCancelMibFn>(cancel_)(handle_);
+    handle_ = nullptr;
+    cancel_ = nullptr;
+  }
+  if (state_) {
+    delete static_cast<WinNetWatchState*>(state_);
+    state_ = nullptr;
+  }
+  if (module_) {
+    FreeLibrary(static_cast<HMODULE>(module_));
+    module_ = nullptr;
+  }
+}
+
 }  // namespace bx

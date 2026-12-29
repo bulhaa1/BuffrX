@@ -2112,14 +2112,24 @@ void receive_sheet(ViewEnv& env) {
     if (dialog_button("Download##receive", Variant::primary, nullptr, false, 110)) command("link.answer", true, true);
   } else if (state == "receiving") {
     const double bytes = shown["bytes"].as_double();
+    const std::string phase = shown["phase"].as_string();
     level_bar(unpx(width), size > 0 ? static_cast<float>(bytes / size) : 0.0f);
     // The route is worth saying when it is the slow one: a relay carries a fraction of a direct path.
     const std::string via = shown["via"].as_string();
     const double rate = shown["rate"].as_double();
-    text(fonts().small, pal().faint, format_bytes(bytes) + " of " + format_bytes(size) + link_speed(rate, size - bytes));
-    if (via == "relay") {
-      text_wrapped(fonts().small, pal().warn, "Slow route: your networks block a direct connection.",
-                   width);
+    if (phase == "verifying" || phase == "saving") {
+      text(fonts().small, pal().faint, receive_line(shown));
+    } else {
+      text(fonts().small, pal().faint, format_bytes(bytes) + " of " + format_bytes(size) + link_speed(rate, size - bytes));
+    }
+    if (via == "relay" && phase.empty()) {
+      const std::string hint = shown["network_hint"].as_string();
+      const char* slow_text = hint == "udp_blocked"
+                                  ? "Slow route: your network blocks direct connections (firewall or proxy)."
+                                  : hint == "strict_nat"
+                                        ? "Slow route: strict routers blocked a direct connection."
+                                        : "Slow route: your networks block a direct connection.";
+      text_wrapped(fonts().small, pal().warn, slow_text, width);
     }
     hide_or_cancel();
   } else {

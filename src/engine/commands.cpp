@@ -5226,8 +5226,7 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     Json data = Json::object();
     data.set("seconds", Json(static_cast<double>(samples.size()) / 48000.0));
     Json envelope = Json::array();
-    const std::vector<uint8_t> wav = wav_from_samples(samples, 48000);
-    for (float value : wav_envelope(wav.data(), wav.size(), 120)) envelope.push(Json(static_cast<double>(value)));
+    for (float value : samples_envelope(samples, 120)) envelope.push(Json(static_cast<double>(value)));
     data.set("envelope", envelope);
     return data;
   }

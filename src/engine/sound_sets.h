@@ -119,7 +119,10 @@ inline std::vector<uint8_t> wav_at_volume(std::vector<uint8_t> wav, int percent)
     if (bytes > wav.size() - at - 8) return wav;
     at += 8 + bytes + (bytes & 1u);
   }
-  for (size_t i = at + 8; i + 1 < wav.size(); i += 2) {
+  if (at + 8 > wav.size() || std::memcmp(wav.data() + at, "data", 4) != 0) return wav;
+  const uint32_t data_bytes = wav[at + 4] | (wav[at + 5] << 8) | (wav[at + 6] << 16) | (static_cast<uint32_t>(wav[at + 7]) << 24);
+  const size_t data_end = std::min(wav.size(), at + 8 + static_cast<size_t>(data_bytes));
+  for (size_t i = at + 8; i + 1 < data_end; i += 2) {
     const int sample = static_cast<int16_t>(wav[i] | (wav[i + 1] << 8));
     const int scaled = std::clamp(sample * percent / 100, -32000, 32000);
     wav[i] = static_cast<uint8_t>(scaled & 0xff);
@@ -456,6 +459,25 @@ inline float sound_peak(const std::vector<float>& mono) {
   float peak = 0.0f;
   for (float value : mono) peak = std::max(peak, std::fabs(value));
   return peak;
+}
+
+// Peak shape of decoded mono samples in `buckets` equal spans, 0..1 against the loudest peak.
+// Avoids allocating a full 16-bit WAV copy just to compute the waveform for a long sound file.
+inline std::vector<float> samples_envelope(const std::vector<float>& mono, int buckets) {
+  if (buckets <= 0) return {};
+  std::vector<float> out(static_cast<size_t>(buckets), 0.0f);
+  if (mono.empty()) return out;
+  const float top = sound_peak(mono);
+  if (top <= 0.0f) return out;
+  const size_t frames = mono.size();
+  for (int b = 0; b < buckets; ++b) {
+    const size_t begin = frames * static_cast<size_t>(b) / static_cast<size_t>(buckets);
+    const size_t end = frames * static_cast<size_t>(b + 1) / static_cast<size_t>(buckets);
+    float peak = 0.0f;
+    for (size_t f = begin; f < end; ++f) peak = std::max(peak, std::fabs(mono[f]));
+    out[static_cast<size_t>(b)] = std::clamp(peak / top, 0.0f, 1.0f);
+  }
+  return out;
 }
 
 constexpr double kSoundMaxSeconds = 3.0;    // the longest notice

@@ -597,8 +597,8 @@ inline PictureSize output_on_screen(int width, int height, int screen_width, int
     return {lying.height, lying.width};
   }
   const auto even = [](int64_t value) { return static_cast<int>(value < 2 ? 2 : value & ~int64_t{1}); };
-  // side * by / of, to the nearest even number: an encoder takes no odd side.
-  const auto scaled = [](int64_t side, int64_t by, int64_t of) { return static_cast<int>((side * by + of) / (of * 2) * 2); };
+  // side * by / of, to the nearest even number (at least 2): an encoder takes no odd or zero side.
+  const auto scaled = [&](int64_t side, int64_t by, int64_t of) { return even((side * by + of) / (of * 2) * 2); };
   if (inside && screen_width <= width && screen_height <= height) return {even(screen_width), even(screen_height)};
   if (same_picture_shape(width, height, screen_width, screen_height) || !same_picture_shape(width, height, 16, 9)) return chosen;
   if (inside && static_cast<int64_t>(screen_width) * height > static_cast<int64_t>(screen_height) * width)

@@ -250,6 +250,7 @@ public:
   }
 
   void drop_client() {}              // write_frame has already ended it
+  void disconnect_client() { close(); }
   void cancel() { listener_->cancel(); }
 
   void close() {

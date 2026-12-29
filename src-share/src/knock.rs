@@ -11,7 +11,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -22,7 +22,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Watcher as _,
 };
 use serde_json::{json, Value};
-use tokio::{net::UdpSocket, task::JoinSet, time::timeout};
+use tokio::{net::UdpSocket, sync::Notify, task::JoinSet, time::timeout};
 
 /// Sockets the strict side opens. Knocking on 1,536 of its 64,512 ports then misses all of them once in 450 tries.
 const DOORS: usize = 256;
@@ -36,6 +36,8 @@ const KNOCK_PAUSE: Duration = Duration::from_millis(20);
 const PATIENCE: Duration = Duration::from_secs(14);
 /// A way nothing has used for this long is closed. iroh itself says something every few seconds.
 const QUIET: Duration = Duration::from_secs(60);
+/// Sharer-side carrier tasks allowed at once, matching the server's connection cap so a peer cannot leak sockets.
+const MAX_CARRIERS: usize = 16;
 const NONCE: usize = 16;
 const KNOCK: u8 = 0;
 const ANSWER: u8 = 1;
@@ -48,6 +50,30 @@ pub struct Net {
     /// "Hide my address" is on: no direct way is ever looked for.
     pub hidden: bool,
     pub busy: AtomicBool,
+    pub carriers: AtomicUsize,
+}
+
+struct CarrierSlot(Arc<Net>);
+
+impl CarrierSlot {
+    fn take(net: &Arc<Net>) -> Option<Self> {
+        let mut current = net.carriers.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_CARRIERS {
+                return None;
+            }
+            match net.carriers.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(CarrierSlot(net.clone())),
+                Err(seen) => current = seen,
+            }
+        }
+    }
+}
+
+impl Drop for CarrierSlot {
+    fn drop(&mut self) {
+        self.0.carriers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct Busy<'a>(&'a AtomicBool);
@@ -284,8 +310,8 @@ async fn meet(net: &Net, role: Role, theirs: Ipv4Addr, nonce: [u8; NONCE], send:
     }
 }
 
-/// Carries packets between the friend and iroh's own socket on this PC until the way falls quiet.
-async fn carry(outside: UdpSocket, peer: SocketAddr, inside: UdpSocket, iroh: SocketAddr, nonce: [u8; NONCE]) {
+/// Carries packets between the friend and iroh's own socket on this PC until the way falls quiet or the link stops.
+async fn carry(outside: UdpSocket, peer: SocketAddr, inside: UdpSocket, iroh: SocketAddr, nonce: [u8; NONCE], stop: Option<(Arc<Notify>, Arc<AtomicBool>)>) {
     for socket in [&outside, &inside] {
         let socket = socket2::SockRef::from(socket);
         let _ = socket.set_recv_buffer_size(4 << 20);
@@ -294,9 +320,18 @@ async fn carry(outside: UdpSocket, peer: SocketAddr, inside: UdpSocket, iroh: So
     let (mut from_friend, mut from_iroh) = ([0u8; 2048], [0u8; 2048]);
     let mut used = Instant::now();
     loop {
+        if stop.as_ref().is_some_and(|(_, stopped)| stopped.load(Ordering::SeqCst)) {
+            return;
+        }
         let read = tokio::select! {
             read = outside.recv_from(&mut from_friend) => read.map(|(length, from)| (length, from, true)),
             read = inside.recv_from(&mut from_iroh) => read.map(|(length, from)| (length, from, false)),
+            _ = async {
+                match &stop {
+                    Some((cancel, _)) => cancel.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => return,
             _ = tokio::time::sleep(QUIET) => return,
         };
         match read {
@@ -367,7 +402,7 @@ pub async fn ask(net: &Net, connection: &Connection, sharer: EndpointId, hello: 
         let iroh = endpoint.bound_sockets().into_iter().find(|a| a.is_ipv4())?;
         let inside = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.ok()?;
         let door = inside.local_addr().ok()?;
-        let carrier = tokio::spawn(carry(outside, peer, inside, iroh, nonce)).abort_handle();
+        let carrier = tokio::spawn(carry(outside, peer, inside, iroh, nonce, None)).abort_handle();
         let way = Way { endpoint, carrier };
         hear(&mut recv).await?["ready"].as_bool().filter(|ready| *ready)?;
         let connection = timeout(Duration::from_secs(5), way.endpoint.connect(EndpointAddr::new(sharer).with_ip_addr(door), alpn)).await.ok()?.ok()?;
@@ -380,12 +415,13 @@ pub async fn ask(net: &Net, connection: &Connection, sharer: EndpointId, hello: 
 }
 
 /// The sharer answers, once the token was checked.
-pub async fn answer(net: &Arc<Net>, mut send: SendStream, mut recv: RecvStream) {
+pub async fn answer(net: &Arc<Net>, mut send: SendStream, mut recv: RecvStream, cancel: Arc<Notify>, stopped: Arc<AtomicBool>) {
     let _ = timeout(PATIENCE, async {
         let asked = hear(&mut recv).await?;
         let theirs: Ipv4Addr = asked["v4"].as_str()?.parse().ok().filter(|ip| on_the_internet(*ip))?;
-        let busy = if net.hidden { None } else { Busy::take(&net.busy) };
-        if busy.is_none() {
+        let busy = if net.hidden || stopped.load(Ordering::SeqCst) { None } else { Busy::take(&net.busy) };
+        let slot = busy.as_ref().and_then(|_| CarrierSlot::take(net));
+        if busy.is_none() || slot.is_none() {
             return say(&mut send, json!({})).await;
         }
         let (mine, strict) = network(&net.endpoint).await;
@@ -394,9 +430,16 @@ pub async fn answer(net: &Arc<Net>, mut send: SendStream, mut recv: RecvStream) 
         let role = role(strict, asked["strict"].as_bool())?;
         mine?;
         let (outside, peer) = meet(net, role, theirs, nonce, &mut send, &mut recv).await?;
+        if stopped.load(Ordering::SeqCst) {
+            return None;
+        }
         let iroh = net.endpoint.bound_sockets().into_iter().find(|a| a.is_ipv4())?.port();
         let inside = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.ok()?;
-        tokio::spawn(carry(outside, peer, inside, SocketAddr::from((Ipv4Addr::LOCALHOST, iroh)), nonce));
+        let slot = slot?;
+        tokio::spawn(async move {
+            let _slot = slot;
+            carry(outside, peer, inside, SocketAddr::from((Ipv4Addr::LOCALHOST, iroh)), nonce, Some((cancel, stopped))).await;
+        });
         say(&mut send, json!({"ready": true})).await
     })
     .await;
@@ -478,8 +521,8 @@ mod tests {
         let (left, right) = (UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(), UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
         let (left_in, right_in) = (UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(), UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
         let (left_door, right_door) = (left_in.local_addr().unwrap(), right_in.local_addr().unwrap());
-        tokio::spawn(carry(knocker, peer, left_in, left.local_addr().unwrap(), nonce));
-        tokio::spawn(carry(door, knocker_at, right_in, right.local_addr().unwrap(), nonce));
+        tokio::spawn(carry(knocker, peer, left_in, left.local_addr().unwrap(), nonce, None));
+        tokio::spawn(carry(door, knocker_at, right_in, right.local_addr().unwrap(), nonce, None));
         let mut buffer = [0u8; 2048];
         left.send_to(&[1u8; 1400], left_door).await.unwrap();
         let (length, from) = timeout(Duration::from_secs(2), right.recv_from(&mut buffer)).await.unwrap().unwrap();
@@ -487,5 +530,19 @@ mod tests {
         right.send_to(b"back", right_door).await.unwrap();
         let (length, from) = timeout(Duration::from_secs(2), left.recv_from(&mut buffer)).await.unwrap().unwrap();
         assert_eq!((&buffer[..length], from), (&b"back"[..], left_door));
+    }
+
+    #[tokio::test]
+    async fn stopping_a_link_ends_its_carrier_immediately() {
+        let cancel = Arc::new(Notify::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let outside = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let inside = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer = outside.local_addr().unwrap();
+        let task = tokio::spawn(carry(outside, peer, inside, peer, [3u8; NONCE], Some((cancel.clone(), stopped.clone()))));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stopped.store(true, Ordering::SeqCst);
+        cancel.notify_waiters();
+        timeout(Duration::from_secs(1), task).await.expect("carrier ends when link stops").unwrap();
     }
 }

@@ -30,6 +30,7 @@
 #include "../shared/json.h"
 #include "link_idle.h"
 #include "child_process.h"
+#include "platform.h"
 
 namespace bx {
 
@@ -51,6 +52,14 @@ bool receive_retryable(const std::string& reason);
 bool link_is_over(const std::string& reason);
 // How long to wait before the attempt after `attempt`: 1 s, 3 s, 8 s, 15 s, 30 s, and a minute once it is waiting.
 uint64_t receive_backoff_ms(int attempt);
+// Free space needed on a disk to finish receiving `total_size` bytes when `have_bytes` are already in the
+// part file. The part file's own volume needs only the remaining bytes plus reserve; a destination on another
+// volume needs the full file size plus reserve for the copy.
+int64_t receive_space_needed(int64_t total_size, int64_t have_bytes, bool same_volume);
+// Folder where a download's .part file is staged: a hidden folder on the clips volume so filing
+// a finished clip is an instant atomic rename rather than a cross-drive copy, falling back to
+// <data_root>/incoming when clips_dir is unavailable.
+std::string receive_incoming_dir(const std::string& clips_dir, const std::string& data_root);
 // The watchdog's verdict on a receive under way: "" while it still has time, else the reason to fail
 // with. `last_progress` is when bytes last arrived, or when the attempt started while connecting.
 // "asking" is left alone: that wait is the user's to take.
@@ -118,6 +127,7 @@ public:
   // One line of the helper's own protocol, as the reader thread hands it over. Public so a test can drive
   // the events that end a link - the helper's own "expired" - without a real helper.
   void on_event(const Json& event);
+  void note_network_change();
   void shutdown();
 
 private:
@@ -165,6 +175,12 @@ private:
     // and the helper asks only for the rest when the sharer's file still matches.
     std::string tag;
     bool accepted = false;  // the person said yes to a large clip: a retry does not ask again
+    bool checking = false;  // helper is hashing the file or resumed prefix
+    bool filing = false;    // engine is checking the container and moving the clip into the library
+  };
+  struct CachedHash {
+    std::string stamp;
+    std::string sha256;
   };
 
   // Starts the helper if needed and waits for it to be on the network (up to 35 s).
@@ -191,6 +207,7 @@ private:
   Json receives_json_locked() const;
   void load_receives_locked(const Json& stored);
   void load();
+  void cleanup_incoming_dir_locked(const std::string& dir);
   // Removes a link for good: the active one and every carried links.json entry with its id.
   void drop_link_locked(const std::string& id);
   void save_locked();
@@ -214,6 +231,7 @@ private:
   // do not depend on a helper being up. Whether a link may be handed out again still asks endpoint_.
   std::string identity_;
   std::string relay_;
+  std::string network_hint_;
   bool ready_ = false;
   // A helper being torn down is joined outside the lock; no new helper may start until that join ends,
   // or two reader threads would share `reader_` and the old one's cleanup would clear the new one's state.
@@ -233,7 +251,11 @@ private:
   bool restart_pending_ = false;
   uint64_t next_id_ = 0;
   bool awake_held_ = false;  // keep_awake's last word
+  std::atomic<uint64_t> net_changed_at_{0};
+  uint64_t last_net_poll_ = 0;
+  NetworkChangeWatch net_watch_;
   std::map<std::string, Link> links_;
+  std::map<std::string, CachedHash> hash_cache_;
   // links.json entries this run did not bring back because they cannot be served right now: a file on a
   // drive that is not plugged in, a token or short link sealed to another account. They are not active -
   // nothing serves them and the sheet does not show them - and every write of the file carries them

@@ -358,6 +358,17 @@ void test_sound_sets() {
     check(at(half, 0) == 8000 && at(half, 1) == -8000 && wav_playable(half.data(), half.size()), "half volume");
     check(at(loud, 0) == 32000 && at(loud, 1) == -32000 && at(loud, 2) == 32000, "double volume stops at full scale");
     check(wav_at_volume(wav, 100) == wav, "100% is the sound as made");
+    // Trailing chunks after "data" (e.g. LIST/INFO) must not be modified as audio samples.
+    std::vector<uint8_t> with_meta = wav;
+    with_meta.insert(with_meta.end(), {'L', 'I', 'S', 'T', 4, 0, 0, 0, 'A', 'B', 'C', 'D'});
+    const std::vector<uint8_t> meta_half = wav_at_volume(with_meta, 50);
+    check(meta_half.size() == with_meta.size() &&
+              std::memcmp(meta_half.data() + wav.size(), with_meta.data() + wav.size(), 12) == 0,
+          "volume scaling leaves chunks after data untouched");
+    // Direct sample envelope matches expected normalized peak per bucket without a WAV copy.
+    const std::vector<float> env = samples_envelope({0.25f, -0.5f, 1.0f, 0.0f}, 2);
+    check(env.size() == 2 && std::fabs(env[0] - 0.5f) < 1e-5f && std::fabs(env[1] - 1.0f) < 1e-5f,
+          "samples_envelope computes normalized bucket peaks directly");
   }
   {
     // 0.7.0's picks and files lay over the chosen set: the first start keeps every sound as it was.

@@ -338,11 +338,26 @@ bool mp4_header_only(const std::string& path) {
   const int64_t size = file_size_of(file);
   bool moov = false;
   int64_t at = 0;
-  Box box;
-  while (at + 8 <= size && read_box(file, size, at, box) && box.end > at) {
-    if (box.type == 0x6D6F6F66u || box.type == 0x6D646174u) break;  // moof, mdat: there is footage
-    moov = moov || box.type == 0x6D6F6F76u;
-    at = box.end;
+  while (at + 8 <= size) {
+    uint8_t header[8] = {0};
+    if (file_seek(file, at, SEEK_SET) != 0 || std::fread(header, 1, 8, file) != 8) break;
+    int64_t box_size = (static_cast<int64_t>(header[0]) << 24) | (static_cast<int64_t>(header[1]) << 16) |
+                       (static_cast<int64_t>(header[2]) << 8) | static_cast<int64_t>(header[3]);
+    const uint32_t type = (static_cast<uint32_t>(header[4]) << 24) | (static_cast<uint32_t>(header[5]) << 16) |
+                          (static_cast<uint32_t>(header[6]) << 8) | static_cast<uint32_t>(header[7]);
+    int64_t header_bytes = 8;
+    if (box_size == 1) {
+      uint8_t extended[8] = {0};
+      if (at + 16 > size || std::fread(extended, 1, 8, file) != 8) break;
+      box_size = 0;
+      for (uint8_t byte : extended) box_size = (box_size << 8) | byte;
+      header_bytes = 16;
+    }
+    // Zero-sized (to-EOF) or truncated boxes are never judged as an empty header.
+    if (box_size < header_bytes || box_size > size - at) break;
+    if (type == 0x6D6F6F66u || type == 0x6D646174u) break;  // moof, mdat: there is footage
+    moov = moov || type == 0x6D6F6F76u;
+    at += box_size;
   }
   std::fclose(file);
   return moov && at == size;  // read to the very end: a cut or unknown file is not judged

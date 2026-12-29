@@ -244,7 +244,7 @@ def run(folder, ffmpeg, out):
         under_way(id)
         check(b.ask("link.cancel", id=id).get("ok"), "a download can be cancelled")
         time.sleep(3)
-        check(b.got() == before and not list((b.dir / "data/incoming").glob("*.part")), "nothing is left of it")
+        check(b.got() == before and not list(b.dir.rglob("*.part")), "nothing is left of it")
 
         check(a.ask("link.stop", id=link["id"]).get("ok"), "the link is stopped")
         id = opened()
