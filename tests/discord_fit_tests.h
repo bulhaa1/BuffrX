@@ -9,6 +9,7 @@
 #include "../src/engine/export_job_json.h"
 #include "../src/engine/media_math.h"
 #include "../src/engine/share_math.h"
+#include "../src/engine/share_sites.h"
 #include "../src/shared/json.h"
 
 void test_discord_fit() {
@@ -56,6 +57,34 @@ void test_discord_fit() {
         "a forced fit never plans a zero-rate copy even when the file fits");
   ShareFit impossible = share_fit_reencode(1800.0, 1920, 1080, mib20);
   check(!impossible.fits, "a clip too long for the cap still has no fit plan");
+
+  // The copy for a social site: H.264, 1080p60 at most, and a rate that suits the picture rather than the limit.
+  check(share_site_ready("h264", 1920, 1080, 60.0, false) && share_site_ready("h264", 1080, 1920, 59.94, false),
+        "a 1080p60 H.264 clip goes to a site as it is, upright too");
+  check(!share_site_ready("av1", 1920, 1080, 60.0, false) && !share_site_ready("hevc", 1920, 1080, 60.0, false) &&
+            !share_site_ready("h264", 1920, 1080, 60.0, true) && !share_site_ready("h264", 2560, 1440, 60.0, false) &&
+            !share_site_ready("h264", 1920, 1080, 120.0, false) && !share_site_ready("h264", 0, 0, 60.0, false),
+        "AV1, HEVC, HDR, a larger picture, a higher frame rate and an unread file need a copy");
+  const int64_t site_limit = share_limit_bytes(kShareSiteLimitMib);
+  check(site_limit < 512000000, "a site copy stays under 512 MB however the site counts it");
+  const ShareFit site_short = share_site_fit(30.0, 2560, 1440, site_limit);
+  check(site_short.fits && !site_short.copy && site_short.width == 1920 && site_short.height == 1080 &&
+            site_short.video_kbps == 20736,
+        "a short 1440p clip becomes 1080p at a sensible rate, not the whole limit");
+  const ShareFit site_wide = share_site_fit(30.0, 3440, 1440, site_limit);
+  check(site_wide.width == 1920 && site_wide.height == 804, "an ultrawide clip keeps its shape inside 1920 wide");
+  check(!share_site_ready("h264", 2560, 1080, 60.0, false), "a 2560x1080 clip is too wide to go as it is");
+  const ShareFit site_small = share_site_fit(30.0, 1280, 720, site_limit);
+  check(site_small.width == 1280 && site_small.height == 720, "a small clip is never enlarged");
+  const ShareFit site_long = share_site_fit(1200.0, 1920, 1080, site_limit);
+  check(site_long.fits && (site_long.video_kbps + site_long.audio_kbps) * 1000.0 / 8.0 * 1200.0 < site_limit,
+        "a long clip still fits the limit");
+  check(share_site("youtube") && share_site("youtube")->original && share_site("tiktok") && !share_site("tiktok")->original,
+        "YouTube takes the clip as it is, TikTok takes a copy");
+  check(!share_site("") && !share_site("https://evil.invalid/"), "only the listed sites open");
+  for (const ShareSite& site : kShareSites) {
+    check(std::string(site.url).rfind("https://", 0) == 0, "every site opens over https");
+  }
 
   // #24: the internal job flag is parsed, selected by the device, and acoustic edits are ignored.
   Json spec;

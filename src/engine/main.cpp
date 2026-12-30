@@ -53,6 +53,7 @@
 #include "compat_selftest.h"
 #include "displays.h"
 #include "clean_restart.h"
+#include "import_clips.h"
 #include "library.h"
 #include "lock_watch.h"
 #include "log_policy.h"
@@ -1096,6 +1097,9 @@ int main(int argc, char** argv) {
   auto share = std::make_shared<ShareService>(data_root, executable_path());
   share->emit = [&](const std::string& name, const Json& data) { emit(Protocol::make_event(name, data)); };
   protocol.set_share(share.get());
+  auto import = std::make_shared<ImportService>(data_root, executable_path());
+  import->emit = [&](const std::string& name, const Json& data) { emit(Protocol::make_event(name, data)); };
+  protocol.set_import(import.get());
   // BuffrX links (link.h): app-to-app sharing through buffrx-share.exe, started only while needed.
   LinkService links(data_root, executable_directory() + fs::kSep + kShareHelperName);
   // The poster of a clip still arriving is decoded here, not in link.cpp: that file is linked into the
@@ -2591,6 +2595,8 @@ int main(int argc, char** argv) {
   server.stop();
   protocol.set_share(nullptr);
   share->shutdown();
+  protocol.set_import(nullptr);
+  import->shutdown();
   if (open_link_thread.joinable()) open_link_thread.join();
   protocol.set_links(nullptr);
   links.shutdown();

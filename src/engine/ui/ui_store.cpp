@@ -112,6 +112,14 @@ void UiStore::handle_event(const std::string& name, const Json& data) {
   } else if (name == "share.changed") {
     // Only the sheet's own job: another client's share is none of this window's business.
     if (!data["id"].as_string().empty() && data["id"].as_string() == share["id"].as_string()) share = data;
+  } else if (name == "import.changed") {
+    const std::string before = imports["state"].as_string();
+    imports = data;
+    if (!import_watched && before == "importing" && data["state"].as_string() == "done") {
+      const int added = static_cast<int>(data["added"].as_int());
+      const bool problem = data.has("error") || data["failed"].as_int() > 0;
+      toast(problem ? UiToast::error : UiToast::success, import_result_title(added), import_result_detail(data));
+    }
   } else if (name == "library.changed") {
     refresh_library(400);
   } else if (name == "timeline.changed") {

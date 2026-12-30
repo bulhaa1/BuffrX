@@ -157,6 +157,26 @@ ShareFit share_fit_reencode(double duration_seconds, int source_width, int sourc
   return share_fit(duration_seconds, 0, source_width, source_height, limit_bytes);
 }
 
+bool share_site_ready(const std::string& video_codec, int width, int height, double fps, bool hdr) {
+  return video_codec == "h264" && !hdr && width > 0 && height > 0 && std::min(width, height) <= kShareSiteShortSide &&
+         std::max(width, height) <= kShareSiteLongSide &&
+         fps <= kShareSiteFps + 0.5;
+}
+
+ShareFit share_site_fit(double duration_seconds, int source_width, int source_height, int64_t limit_bytes) {
+  if (source_width <= 0 || source_height <= 0) return {};
+  const double scale = std::min(static_cast<double>(kShareSiteShortSide) / std::min(source_width, source_height),
+                                static_cast<double>(kShareSiteLongSide) / std::max(source_width, source_height));
+  if (scale < 1.0) {
+    source_width = static_cast<int>(std::lround(source_width * scale)) & ~1;
+    source_height = static_cast<int>(std::lround(source_height * scale)) & ~1;
+  }
+  ShareFit fit = share_fit_reencode(duration_seconds, source_width, source_height, limit_bytes);
+  // Without this a short clip would be given the whole limit: 100 Mbps for half a minute.
+  if (fit.fits) fit.video_kbps = std::min(fit.video_kbps, std::max(4000, static_cast<int>(fit.width * static_cast<double>(fit.height) * 0.01)));
+  return fit;
+}
+
 bool share_has_stems(int audio_streams) { return audio_streams > 1; }
 
 bool share_video_copyable(const std::string& video_codec) {

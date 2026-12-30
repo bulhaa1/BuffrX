@@ -240,7 +240,7 @@ export function Editor({ initialFiles }: { initialFiles?: string[] } = {}) {
       if (!paths.length) return
     }
     const fresh = paths.filter((path) => VIDEO.test(path) || IMAGE.test(path))
-    if (fresh.length < paths.length) toast('info', 'Some files were skipped', 'The editor opens MP4, MKV, MOV, WebM, PNG and JPEG.')
+    if (fresh.length < paths.length) toast('info', 'Some files were skipped', 'The editor opens MP4, MKV, MOV, WebM, AVI, PNG and JPEG.')
     const images = fresh.filter((path) => IMAGE.test(path))
     const taken = (path: string) => pending.current.has(pathKey(path)) || clipsRef.current.some((clip) => pathKey(clip.path) === pathKey(path))
     const videos = fresh.filter((path) => VIDEO.test(path) && !taken(path))

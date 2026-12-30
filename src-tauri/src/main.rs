@@ -1340,7 +1340,7 @@ async fn pick_clips(app: AppHandle) -> Result<Vec<String>, String> {
     }
     #[cfg(unix)]
     {
-        pick_files(app, "Choose files", "Videos and pictures", &["mp4", "mkv", "mov", "webm", "m4v", "avi", "png", "jpg", "jpeg"], true).await
+        pick_files(app, "Choose files", "Videos and pictures", &["mp4", "mkv", "mov", "webm", "m4v", "avi", "png", "jpg", "jpeg"], true, media::import_folder(&data_root())).await
     }
 }
 
@@ -1350,7 +1350,7 @@ async fn pick_music(app: AppHandle) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
         let paths = tauri::async_runtime::spawn_blocking(|| {
-            open_dialog("Music\0*.mp3;*.m4a;*.wav;*.ogg;*.flac;*.aac\0All files\0*.*\0\0", "Choose music\0", "Music")
+            open_dialog("Music\0*.mp3;*.m4a;*.wav;*.ogg;*.flac;*.aac\0All files\0*.*\0\0", "Choose music\0", env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Music")))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -1361,13 +1361,13 @@ async fn pick_music(app: AppHandle) -> Result<Option<String>, String> {
     }
     #[cfg(unix)]
     {
-        Ok(pick_files(app, "Choose music", "Music", &["mp3", "m4a", "wav", "ogg", "flac", "aac"], false).await?.into_iter().next())
+        Ok(pick_files(app, "Choose music", "Music", &["mp3", "m4a", "wav", "ogg", "flac", "aac"], false, None).await?.into_iter().next())
     }
 }
 
 /// The desktop's own open dialog. Cancelled: no error and no files.
 #[cfg(unix)]
-async fn pick_files(app: AppHandle, title: &'static str, kind: &'static str, endings: &'static [&'static str], many: bool) -> Result<Vec<String>, String> {
+async fn pick_files(app: AppHandle, title: &'static str, kind: &'static str, endings: &'static [&'static str], many: bool, folder: Option<PathBuf>) -> Result<Vec<String>, String> {
     use gtk::prelude::*;
     let (sender, answer) = tokio::sync::oneshot::channel::<Vec<PathBuf>>();
     app.run_on_main_thread(move || {
@@ -1375,6 +1375,9 @@ async fn pick_files(app: AppHandle, title: &'static str, kind: &'static str, end
             let owner = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).find(|w| w.is_active());
             let dialog = gtk::FileChooserNative::new(Some(title), owner.as_ref(), gtk::FileChooserAction::Open, None, None);
             dialog.set_select_multiple(many);
+            if let Some(folder) = folder {
+                dialog.set_current_folder(folder);
+            }
             let chosen = gtk::FileFilter::new();
             chosen.set_name(Some(kind));
             for ending in endings {
@@ -1430,11 +1433,11 @@ struct OpenFileNameW {
 fn open_clips_dialog() -> Result<Vec<String>, String> {
     // Videos first, because that is what the editor joins; "All files" is there for a container the
     // filter forgot, and the page decides what it can read.
-    open_dialog("Videos and pictures\0*.mp4;*.mkv;*.mov;*.webm;*.m4v;*.avi;*.png;*.jpg;*.jpeg\0All files\0*.*\0\0", "Choose files\0", "Videos")
+    open_dialog("Videos and pictures\0*.mp4;*.mkv;*.mov;*.webm;*.m4v;*.avi;*.png;*.jpg;*.jpeg\0All files\0*.*\0\0", "Choose files\0", media::import_folder(&data_root()))
 }
 
 #[cfg(windows)]
-fn open_dialog(filter: &str, title: &str, folder: &str) -> Result<Vec<String>, String> {
+fn open_dialog(filter: &str, title: &str, folder: Option<PathBuf>) -> Result<Vec<String>, String> {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
@@ -1452,10 +1455,8 @@ fn open_dialog(filter: &str, title: &str, folder: &str) -> Result<Vec<String>, S
     const OFN_HIDEREADONLY: u32 = 0x0000_0004;
     let filter: Vec<u16> = filter.encode_utf16().collect();
     let title: Vec<u16> = title.encode_utf16().collect();
-    // These buttons are for files that are not in BuffrX's library, which the editor already lists: start in the
-    // user's own folder, not wherever the last dialog left off (usually the library's own folder).
-    let start_dir: Option<Vec<u16>> = env::var_os("USERPROFILE")
-        .map(|home| PathBuf::from(home).join(folder))
+    // Start in the folder the person chose for their clips (or their music folder), not wherever the last dialog left off.
+    let start_dir: Option<Vec<u16>> = folder
         .filter(|dir| dir.is_dir())
         .map(|dir| dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect());
     // The dialog writes a folder and then one name a file, so the buffer holds many paths.

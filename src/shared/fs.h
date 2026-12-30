@@ -36,6 +36,10 @@ enum class Move {
 };
 bool move_file(const std::string& from, const std::string& to, Move how);
 bool copy_file(const std::string& from, const std::string& to, bool replace);
+// A second name for the same file, on one volume only. False when `to` exists or the file system has no such thing.
+bool link_file(const std::string& from, const std::string& to);
+bool can_link(const std::string& from_directory, const std::string& to_directory);  // whether link_file can work between them
+bool set_modified(const std::string& path, int64_t modified_ms);
 
 struct Info {
   bool dir = false;

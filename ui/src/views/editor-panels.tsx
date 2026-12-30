@@ -258,7 +258,7 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
       <aside className="pane flex min-h-0 flex-[3] flex-col">
         <div className="flex h-11 shrink-0 items-center justify-between px-3 pt-1">
           <div className="flex items-center gap-2"><h3 className="text-[13px] text-muted">Clips</h3><span className="num bg-raised px-1.5 text-[13px] font-bold leading-[20px] text-accent">{clips?.length ?? 0}</span></div>
-          <Button variant="ghost" icon="folder" className="h-6" title="Choose video files or pictures from your computer" onPress={onBrowse}>Browse</Button>
+          <Button variant="ghost" icon="folder" className="h-6" title="Import videos or pictures from OBS and other apps (Ctrl+O)" onPress={onBrowse}>Import</Button>
         </div>
         <div className="min-h-0 flex-1 select-none overflow-y-auto px-2 pb-2">
           {clips === null && <div className="grid h-[80px] place-items-center"><Spinner size={16} /></div>}
@@ -357,8 +357,8 @@ export function EmptyStage({ hover, onBrowse }: { hover: boolean; onBrowse: () =
         <button
           type="button"
           onClick={onBrowse}
-          title="Choose video files or pictures from your computer"
-          aria-label="Browse for a clip"
+          title="Import videos or pictures from OBS and other apps (Ctrl+O)"
+          aria-label="Import a video"
           className={clsx(
             'mb-4 grid h-14 w-14 cursor-pointer place-items-center transition-[transform,background-color,color] [transition-duration:var(--bx-dur-fast)] [transition-timing-function:var(--bx-ease-out)] hover:scale-105 focus-visible:scale-105',
             hover ? 'scale-105 bg-accent text-on-accent' : 'bg-raised text-accent hover:bg-accent hover:text-on-accent',
@@ -367,7 +367,7 @@ export function EmptyStage({ hover, onBrowse }: { hover: boolean; onBrowse: () =
           <Icon name="plus" size={26} />
         </button>
         <div className="text-[20px] font-extrabold">{hover ? 'Let go to add' : 'Drop clips to edit'}</div>
-        <p className="mt-2 text-[14px] leading-relaxed text-muted">From the library, or click + to browse.</p>
+        <p className="mt-2 text-[14px] leading-relaxed text-muted">From the library, or click + to import from OBS and other apps.</p>
       </div>
     </div>
   )

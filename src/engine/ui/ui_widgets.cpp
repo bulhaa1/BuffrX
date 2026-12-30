@@ -156,7 +156,50 @@ void draw_star(ImDrawList* draw, ImVec2 center, float size, ImU32 color, bool fi
   }
 }
 
+namespace {
+
+// A site's logo in its own colours, faded with `ink`. Its pixels are drawn as runs of one cover, so it needs no texture to
+// make, keep or lose with the graphics device; the cover itself is worked out once for each size.
+void draw_logo(ImDrawList* draw, const BrandLogo& logo, ImVec2 min, float size, ImU32 ink) {
+  static std::map<std::pair<std::string, int>, std::vector<uint8_t>> covers;
+  const int side = std::max(1, static_cast<int>(std::lround(size)));
+  std::vector<uint8_t>& cover = covers[{logo.name, side}];
+  if (cover.empty()) cover = path_coverage(logo.path, side);
+  const float fade = to_vec(ink).w, unit = size / 24.0f;
+  const ImVec2 at(std::round(min.x), std::round(min.y));
+  const auto rgb = [](uint32_t value) { return IM_COL32((value >> 16) & 255, (value >> 8) & 255, value & 255, 255); };
+  const auto paint = [&](float shift, ImU32 top, ImU32 bottom) {
+    for (int y = 0; y < side; ++y) {
+      const ImU32 color = mix(top, bottom, static_cast<float>(y) / static_cast<float>(side));
+      const uint8_t* row = &cover[static_cast<size_t>(y) * static_cast<size_t>(side)];
+      for (int x = 0, end = 0; x < side; x = end) {
+        for (end = x + 1; end < side && row[end] == row[x];) ++end;
+        if (!row[x]) continue;
+        draw->AddRectFilled(ImVec2(at.x + shift + static_cast<float>(x), at.y + shift + static_cast<float>(y)),
+                            ImVec2(at.x + shift + static_cast<float>(end), at.y + shift + static_cast<float>(y + 1)),
+                            with_alpha(color, fade * static_cast<float>(row[x]) / 255.0f));
+      }
+    }
+  };
+  const ImU32 white = with_alpha(IM_COL32_WHITE, fade);
+  if (logo.backing == BrandLogo::Backing::box) {
+    draw->AddRectFilled(ImVec2(at.x + 8 * unit, at.y + 7 * unit), ImVec2(at.x + 17 * unit, at.y + 17 * unit), white);
+  } else if (logo.backing == BrandLogo::Backing::disc) {
+    draw->AddCircleFilled(ImVec2(at.x + 12 * unit, at.y + 12 * unit), 11 * unit, white, 32);
+  }
+  if (logo.fringe) {
+    const float shift = std::max(1.0f, std::round(unit));
+    paint(-shift, rgb(0x25F4EE), rgb(0x25F4EE));
+    paint(shift, rgb(0xFE2C55), rgb(0xFE2C55));
+  }
+  const ImU32 solid = with_alpha(ink, 1.0f);
+  paint(0, logo.top ? rgb(logo.top) : solid, logo.bottom ? rgb(logo.bottom) : solid);
+}
+
+}  // namespace
+
 void draw_icon(ImDrawList* draw, const std::string& name, ImVec2 min, float size, ImU32 color, float stroke, bool fill) {
+  if (const BrandLogo* logo = brand_logo(name)) return draw_logo(draw, *logo, min, size, color);
   const std::vector<PathSegment>& segments = icon_segments(name);
   if (segments.empty()) return;
   const float k = size / 24.0f;

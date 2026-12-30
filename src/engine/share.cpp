@@ -17,8 +17,10 @@
 #include "discord_webhook.h"
 #include "library.h"
 #include "media.h"
+#include "media_export.h"
 #include "platform.h"
 #include "share_math.h"
+#include "share_sites.h"
 
 namespace bx {
 namespace {
@@ -92,6 +94,8 @@ struct ShareService::Job {
   ShareFit fit;       // how it is sent: as it is (copy) or re-encoded to these
   ShareFit plan;      // what "Make it ready for Discord" would do, shown before anything is encoded
   bool fitting = false;  // the user asked for the Discord fit
+  bool site = false;     // the copy is for a social site: H.264 MP4, 1080p60 at most
+  double source_fps = 0.0;
   bool remux = false;    // under-limit multitrack fit: copy video and the mix, dropping the stems
   int expected_audio_streams = 0;  // the fitted file must carry this many audio streams (0 or 1)
   bool used = false;        // copied or posted: the file must outlive the sheet
@@ -145,6 +149,7 @@ Json ShareService::job_json_locked(const Job& job) const {
   json.set("used", Json(job.used));
   // Whether what is sent fits the upload limit, and what the Discord fit would make of it.
   json.set("fitting", Json(job.fitting));
+  json.set("site", Json(job.site));
   json.set("fits_limit", Json(job.fit.copy ? job.source_bytes <= job.limit_bytes : true));
   json.set("plan_possible", Json(job.plan.fits));
   json.set("plan_copy", Json(job.plan.copy));
@@ -168,13 +173,18 @@ std::shared_ptr<ShareService::Job> ShareService::find(const std::string& id) {
   return found == jobs_.end() ? nullptr : found->second;
 }
 
-bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, Json& reply, std::string& error) {
+bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, bool site, Json& reply, std::string& error) {
+  if (site) {
+    fit = true;
+    limit_mib = kShareSiteLimitMib;
+  }
   if (!library_owns_path(file)) {
     error = "that file is not in the BuffrX library";
     return false;
   }
   auto job = std::make_shared<Job>();
   job->source = file;
+  job->site = site;
   job->source_bytes = file_size(file);
   job->limit_bytes = share_limit_bytes(limit_mib);
   if (job->source_bytes <= 0) {
@@ -219,7 +229,20 @@ bool ShareService::prepare(const std::string& file, int limit_mib, bool fit, Jso
       // missing, stale or partial sidecar never makes that safe. Video compatibility decides whether
       // a fitting multitrack file can be remuxed instead of re-encoded. An HDR source is never sent
       // by copy or remux: a Discord fit re-encodes it to SDR.
-      if (hdr_source && fit) {
+      if (site) {
+        job->source_fps = media_details(file).fps;
+        const size_t dot = file.find_last_of('.');
+        const bool mp4 = dot != std::string::npos && (file.substr(dot) == ".mp4" || file.substr(dot) == ".MP4");
+        const bool ready = job->plan.copy && share_site_ready(info.video_codec, info.width, info.height, job->source_fps, hdr_source);
+        if (!ready) {
+          job->plan = share_site_fit(job->duration, job->source_width, job->source_height, job->limit_bytes);
+        } else if (!mp4 || share_has_stems(audio_streams)) {
+          job->plan.copy = false;
+          job->plan.video_kbps = 0;
+          job->plan.audio_kbps = kShareAudioKbps;
+          remux_plan = true;
+        }
+      } else if (hdr_source && fit) {
         job->plan = share_fit_reencode(job->duration, job->source_width, job->source_height, job->limit_bytes);
       } else {
         switch (share_fit_action(job->plan.copy, audio_streams, share_video_copyable(info.video_codec))) {
@@ -324,9 +347,12 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
   double duration = 0.0;
   int source_width = 0, source_height = 0, expected_audio = 0;
   ShareFit fit, plan;
-  bool remux = false;
+  bool remux = false, site = false;
+  double source_fps = 0.0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    site = job->site;
+    source_fps = job->source_fps;
     job_id = job->id;
     source = job->source;
     folder = job->folder;
@@ -363,7 +389,8 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
     job->error = message;
   };
   auto prepare_reencode = [&](const char* why) {
-    const ShareFit reencode = share_fit_reencode(duration, source_width, source_height, limit_bytes);
+    const ShareFit reencode = site ? share_site_fit(duration, source_width, source_height, limit_bytes)
+                                   : share_fit_reencode(duration, source_width, source_height, limit_bytes);
     if (!reencode.fits || reencode.copy || reencode.video_kbps <= 0) return false;
     fit = reencode;
     plan = reencode;
@@ -398,6 +425,7 @@ void ShareService::run_fit(std::shared_ptr<Job> job) {
       spec.set("out_width", Json(fit.width));
       spec.set("out_height", Json(fit.height));
     }
+    if (site && !remux_attempt && source_fps > kShareSiteFps + 0.5) spec.set("fps", Json(kShareSiteFps));
     spec.set("mix_only", Json(true));
     // SDR sources keep today's path; HDR sources are tone-mapped in the share process.
     spec.set("dynamic_range", Json("sdr"));
@@ -559,6 +587,39 @@ bool ShareService::copy(const std::string& id, std::string& error) {
   return true;
 }
 
+bool ShareService::open_site(const std::string& id, const std::string& site_id, std::string& error) {
+  const ShareSite* site = share_site(site_id);
+  if (!site) {
+    error = "no such site";
+    return false;
+  }
+  const std::shared_ptr<Job> job = find(id);
+  std::string path;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!job || (job->state != "ready" && job->state != "posted")) {
+      error = job ? "the clip is not ready yet" : "no such share";
+      return false;
+    }
+    if (share_is_image_path(job->source) ? !site->images : !site->original && !job->site) {
+      error = std::string("this file is not ready for ") + site->name;
+      return false;
+    }
+    path = job->path;
+    job->used = true;  // before the page opens: closing the sheet must not delete the file being dragged
+  }
+  if (read_env("BUFFRX_TEST_NO_DIALOGS", nullptr, 0) == 0) {  // a probe opens no browser on the person's PC
+    if (!open_url(site->url)) {
+      error = "the browser did not open";
+      return false;
+    }
+    reveal_file(path);  // after the page, so the folder is in front of it
+  }
+  BX_LOG_INFO("share %s: opened %s", id.c_str(), site->id);
+  publish(job);
+  return true;
+}
+
 bool ShareService::post_discord(const std::string& id, const std::string& message, const std::string& webhook_id,
                                 Json& reply, std::string& error) {
   std::string url, destination;
@@ -571,7 +632,7 @@ bool ShareService::post_discord(const std::string& id, const std::string& messag
       return false;
     }
     if (job->fit.copy && job->source_bytes > job->limit_bytes) {
-      error = "it is larger than the channel takes - turn on Make it ready for Discord";
+      error = "it is larger than the channel takes";
       return false;
     }
     if (stopped_) {

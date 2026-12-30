@@ -40,6 +40,7 @@
 #include "lock_watch.h"
 #include "log_policy.h"
 #include "anticheat.h"
+#include "import_clips.h"
 #include "library.h"
 #include "../shared/system_words.h"
 #include "media.h"
@@ -806,6 +807,19 @@ std::string Protocol::make_event(const std::string& name, const Json& data) {
 }
 
 Json Protocol::config_json() { return config_to_json(config_); }
+
+void Protocol::set_import(ImportService* import) {
+  import_ = import;
+  if (!import_) return;
+  import_->settings = [this] {
+    ImportService::Settings now;
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    now.clips_dir = config_.clips_dir;
+    now.own_folders = {config_.clips_dir, config_.screenshots_dir, recordings_base_dir(config_), session_store_root(), data_root_};
+    now.min_free_gb = config_.min_free_gb;
+    return now;
+  };
+}
 
 void Protocol::set_links(LinkService* links) {
   links_ = links;
@@ -3351,7 +3365,7 @@ std::string Protocol::handle(const std::string& payload) {
   // cause in the log instead of a guess. A folder picker waits for the person, not the engine.
   const uint32_t waited = locked - asked;
   const uint32_t ran = tick_ms() - locked;
-  if (command != "app.pick_folder" && command != "app.pick_file" && (waited > 750 || (needs_lock && ran > 750) || ran > 5000)) {
+  if (command != "app.pick_folder" && command != "app.pick_file" && command != "import.choose" && (waited > 750 || (needs_lock && ran > 750) || ran > 5000)) {
     BX_LOG_WARN("slow command %s: waited %u ms for the engine, ran %u ms%s", command.c_str(), waited, ran,
                 needs_lock ? " holding it" : "");
   }
@@ -5159,7 +5173,9 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       // The same bounds the stored setting is kept in: a request may ask for a different fit, not for a
       // limit the sheet could never show or one too small to hold any picture.
       if (args.has("limit_mib")) limit = std::clamp(static_cast<int>(args["limit_mib"].as_int(limit)), 5, 500);
-      share_->prepare(args["file"].as_string(), limit, args["fit"].as_bool(false), data, error);
+      share_->prepare(args["file"].as_string(), limit, args["fit"].as_bool(false), args["site"].as_bool(false), data, error);
+    } else if (command == "share.site") {
+      share_->open_site(id, args["site"].as_string(), error);
     } else if (command == "share.get") {
       share_->get(id, data, error);
     } else if (command == "share.copy") {
@@ -5178,6 +5194,32 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
       error = "unknown command: " + command;
     }
     return error.empty() ? data : Json::object();
+  }
+  if (command.rfind("import.", 0) == 0) {
+    // Videos from other clip apps (import_clips.h). Outside the engine lock: it reads folders and writes into the clips one.
+    if (!import_) {
+      error = "importing is not available";
+      return Json::object();
+    }
+    if (command == "import.scan") {
+      import_->scan(error);
+    } else if (command == "import.choose") {
+      // The engine asks for the folder itself, so no client can name one.
+      char chosen[1024];
+      std::string folder;
+      if (read_env("BUFFRX_TEST_PICK_FILE", chosen, sizeof(chosen)) > 0 && read_env("BUFFRX_DATA_ROOT", nullptr, 0) > 0) folder = chosen;
+      else folder = pick_folder("Choose the folder with your videos", "");
+      if (!folder.empty()) import_->choose(args["app"].as_string("folder"), folder, error);
+    } else if (command == "import.start") {
+      std::vector<std::string> keys;
+      for (const Json& key : args["groups"].items()) keys.push_back(key.as_string());
+      import_->start(keys, error);
+    } else if (command == "import.cancel") {
+      import_->cancel();
+    } else if (command != "import.get") {
+      error = "unknown command: " + command;
+    }
+    return error.empty() ? import_->state() : Json::object();
   }
   if (command == "library.notify") {
     // The editor wrote a file into the library: every interface lists it again.

@@ -34,7 +34,7 @@ export interface MediaDetails {
   audio: AudioTrack[]
 }
 
-export const VIDEO = /\.(mp4|mkv|mov|webm|m4v)$/i
+export const VIDEO = /\.(mp4|mkv|mov|webm|m4v|avi)$/i
 export const IMAGE = /\.(png|jpe?g)$/i
 
 /** A path nothing else uses. A failure is an error, never the path that was asked for: that one may exist,

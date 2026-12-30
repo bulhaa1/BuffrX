@@ -37,10 +37,12 @@ public:
 
   // Starts a job for one library file. Without `fit` the job is the file as it is ("ready" at once),
   // with a preview of what the Discord fit would do; with it the file is made to fit `limit_mib`
-  // ("fitting", or "ready" when it already fits).
-  bool prepare(const std::string& file, int limit_mib, bool fit, Json& job, std::string& error);
+  // ("fitting", or "ready" when it already fits). `site` makes the copy the social sites take instead (share_sites.h).
+  bool prepare(const std::string& file, int limit_mib, bool fit, bool site, Json& job, std::string& error);
   bool get(const std::string& id, Json& job, std::string& error);
   bool copy(const std::string& id, std::string& error);
+  // Opens the site's upload page in the browser and shows the job's file in its folder. Nothing is uploaded.
+  bool open_site(const std::string& id, const std::string& site, std::string& error);
   // Posts the job's file to the selected webhook, in the background ("posting", then "posted" or "ready" with an error).
   bool post_discord(const std::string& id, const std::string& message, const std::string& webhook_id, Json& job, std::string& error);
   // The sheet closed: a running fit or post stops, and a file nobody used is deleted.

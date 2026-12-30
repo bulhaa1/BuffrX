@@ -51,7 +51,7 @@ set(BUFFRX_SHARED_SOURCES
 )
 # What the shared code asks of the system, once per system: files and clocks, web requests, hashes, child processes, window lists.
 # src/engine keeps the rules, src/platform/<system> the calls.
-set(BUFFRX_PLATFORM_UNITS fs capture_enum gpu child_process clean_restart crash_log https_upload process_tuning processes ring_disk sha256 update_http update_installer)
+set(BUFFRX_PLATFORM_UNITS fs capture_enum gpu child_process clean_restart crash_log https_upload process_tuning processes import_places ring_disk sha256 update_http update_installer)
 if(WIN32)
   list(TRANSFORM BUFFRX_PLATFORM_UNITS PREPEND "src/platform/win/" OUTPUT_VARIABLE BUFFRX_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_PLATFORM_SOURCES APPEND ".cpp")
@@ -113,6 +113,7 @@ set(BUFFRX_ENGINE_SOURCES
   src/engine/gamepad_poll.cpp
   src/engine/hotkey_chord.cpp
   src/engine/gpu.cpp
+  src/engine/import_clips.cpp
   src/engine/library.cpp
   src/engine/library_layout.cpp
   src/engine/anticheat.cpp
@@ -250,6 +251,7 @@ set(BUFFRX_TEST_SOURCES
   src/engine/gamepad.cpp
   src/engine/hotkey_chord.cpp
   src/engine/gpu.cpp
+  src/engine/import_clips.cpp
   src/engine/library.cpp
   src/engine/library_layout.cpp
   src/engine/anticheat.cpp

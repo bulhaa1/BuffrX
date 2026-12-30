@@ -15,7 +15,7 @@ struct PathSegment {
   float c1x = 0, c1y = 0, c2x = 0, c2y = 0;  // control points of a cubic
 };
 
-// SVG path data: M L H V C A Z, absolute and relative, packed numbers ("1-2.5.5"). Arcs come back as
+// SVG path data: M L H V C S A Z, absolute and relative, packed numbers ("1-2.5.5"). Arcs come back as
 // cubics. An unknown command ends the parse with nothing, so a typo shows no icon rather than a wrong one.
 std::vector<PathSegment> parse_svg_path(const std::string& data);
 
@@ -38,5 +38,20 @@ std::vector<uint8_t> mark_coverage(int size);
 
 // The path data for an icon name ("save", "camera", …), or "" for a name that is not in the set.
 std::string icon_path(const std::string& name);
+
+// A site's own logo (Simple Icons, CC0), a filled 24-unit shape in the brand's colours.
+struct BrandLogo {
+  enum class Backing { none, box, disc };
+  const char* name;
+  const char* path;
+  uint32_t top, bottom;  // 0xRRGGBB, blended down the shape; 0 is the interface's own ink (a black logo on a dark theme)
+  Backing backing;       // white behind the shape's holes: YouTube's triangle, Facebook's f, Reddit's face
+  bool fringe;           // TikTok's cyan and red edges
+};
+const BrandLogo* brand_logo(const std::string& name);
+
+// A filled path's coverage over the 24-unit box, `size` square, one byte per pixel. Non-zero winding, as SVG fills, so holes
+// stay holes: ImGui's own concave fill closes them.
+std::vector<uint8_t> path_coverage(const std::string& path, int size);
 
 }  // namespace bx::ui

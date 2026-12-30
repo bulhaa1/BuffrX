@@ -44,6 +44,17 @@ ShareFit share_fit_smaller(const ShareFit& fit);
 // as share_fit, never its copy shortcut.
 ShareFit share_fit_reencode(double duration_seconds, int source_width, int source_height, int64_t limit_bytes);
 
+// A copy for a social site (share_sites.h). They take an H.264 MP4 of up to 1080p and 60 frames a second; newer codecs,
+// HDR and larger pictures are refused by some of them. 480 MiB stays under X's 512 MB for a free account.
+inline constexpr int kShareSiteLimitMib = 480;
+inline constexpr int kShareSiteShortSide = 1080;
+inline constexpr int kShareSiteLongSide = 1920;  // an ultrawide or upright picture counts by its long side too
+inline constexpr double kShareSiteFps = 60.0;
+// True when the clip's own picture can go to such a site without a new encode. `fps` 0 means it is not known.
+bool share_site_ready(const std::string& video_codec, int width, int height, double fps, bool hdr);
+// The re-encode for a clip that is not ready: share_fit's, never above 1080p nor a rate a 1080p60 game needs.
+ShareFit share_site_fit(double duration_seconds, int source_width, int source_height, int64_t limit_bytes);
+
 // An explicit Discord fit separates the three decisions: whether the bytes fit, whether the file
 // carries stems to drop, and whether its video can be copied into an MP4 without re-encoding.
 // Original bytes are sent unchanged only when the file fits and has at most one audio stream.

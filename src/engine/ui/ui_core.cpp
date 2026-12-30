@@ -535,7 +535,11 @@ void UiCore::prepare_capture(const std::string& view, const std::function<void(b
   }
   panel_.preview_open = false;
   panel_.preview_fullscreen = false;
-  if (view == "share") {
+  panel_.import_open = false;
+  if (view == "import") {
+    panel_.settings.clear();
+    panel_.import_open = true;
+  } else if (view == "share") {
     // The share sheet on the newest clip or recording, as a person would open it from the card's menu.
     panel_.settings.clear();
     const UiMedia* newest = store_.clips.empty() ? nullptr : &store_.clips.front();

@@ -64,6 +64,10 @@ std::string share_quality(bool copy, double kept);
 // which passes through), and "expires in 52 min" / "expires in 3 h" / "expired".
 std::string link_failure(const std::string& reason);
 std::string link_expiry(int64_t seconds_left);
+// The import sheet. An app's line ("123 videos, 4.2 GB"), and what an import did ("12 videos imported" / "3 were in use").
+std::string import_app_line(bool found, int videos, double bytes, int already);
+std::string import_result_title(int added);
+std::string import_result_detail(const Json& result);
 // " · 3.4 MB/s · 12 s left", or nothing while the speed is not known yet.
 std::string link_speed(double bytes_per_second, double left);
 // One line for a clip on its way: arriving, reconnecting, or waiting for a friend's PC that is off.

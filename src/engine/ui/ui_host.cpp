@@ -1241,7 +1241,7 @@ bool UiHost::any_visible() const { return windows_visible_.load(std::memory_orde
 bool UiHost::audio_meter_visible() const {
   const bool visible = main_ && main_->visible;
   const bool minimized = visible && IsIconic(main_->hwnd);
-  const bool view = !editor_mode_ && !panel_.preview_open && !panel_.share_open &&
+  const bool view = !editor_mode_ && !panel_.preview_open && !panel_.share_open && !panel_.import_open &&
                     (panel_.settings.empty() || panel_.settings == "audio");
   return audio_meter_wanted(visible, minimized, view, visible && main_->closing);
 }

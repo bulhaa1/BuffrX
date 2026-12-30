@@ -693,7 +693,7 @@ void deck(ViewEnv& env, float width, float height) {
 // Nothing else wants the keyboard: no dialog, field, popup, Settings or preview. Alt chords are the global hotkeys.
 bool keys_free(const PanelState& panel) {
   const ImGuiIO& io = ImGui::GetIO();
-  return panel.settings.empty() && !panel.preview_open && !panel.share_open && !panel.rename_open && !panel.remove_open && !panel.buffer_stop_open &&
+  return panel.settings.empty() && !panel.preview_open && !panel.share_open && !panel.import_open && !panel.rename_open && !panel.remove_open && !panel.buffer_stop_open &&
          !panel.recorder_open && panel.recording.empty() && panel.link_offer.empty() && !panel.keys_open &&
          !panel.popup_was_open && !io.WantTextInput && !io.KeyAlt && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
 }
@@ -1059,7 +1059,8 @@ void rail(ViewEnv& env, float width, float height) {
     const float tab_h = px(28);
     float tab_pad = px(9);
     const float button_side = px(28);
-    const float buttons_w = button_side * 2 + px(2);
+    const bool can_import = panel.rail_tab == 0;
+    const float buttons_w = button_side * (can_import ? 3 : 2) + px(can_import ? 4 : 2);
     struct RailTabSpec {
       int tab;
       const char* label;
@@ -1127,6 +1128,10 @@ void rail(ViewEnv& env, float width, float height) {
     const float tabs_rows_h = static_cast<float>(row_count) * tab_h;
     const float buttons_y = tabs_origin.y + static_cast<float>(button_row) * tab_h + (tab_h - button_side) * 0.5f;
     ImGui::SetCursorScreenPos(ImVec2(tabs_origin.x + tabs_inner - buttons_w, buttons_y));
+    if (can_import) {
+      if (icon_button("##import", "import", "Import videos from OBS, NVIDIA, Medal and more", false, 28, 14)) open_import(env);
+      ImGui::SameLine(0, px(2));
+    }
     if (icon_button("##refresh", "refresh", "Refresh the library", false, 28, 14)) store.refresh_library(0);
     ImGui::SameLine(0, px(2));
     if (icon_button("##folder", "folder", "Open the folder", false, 28, 14)) {
@@ -1662,6 +1667,11 @@ void rail(ViewEnv& env, float width, float height) {
     text(fonts().strong, p.ink, title);
     ImGui::SetCursorPosX(std::max(0.0f, (w - text_width(fonts().small, body)) / 2));
     text(fonts().small, p.muted, body);
+    if (panel.rail_tab == 0 && !filtered) {
+      ImGui::Dummy(ImVec2(0, px(10)));
+      ImGui::SetCursorPosX((w - px(170)) / 2);
+      if (button("Import videos##empty", Variant::normal, "import", false, 170, 32)) open_import(env);
+    }
   } else {
     const float gap = px(10), min_card = px(190);
     const float avail = ImGui::GetContentRegionAvail().x;
@@ -2127,7 +2137,7 @@ void lightbox(ViewEnv& env) {
     const PixelRect place{static_cast<int>(area_min.x + 1), static_cast<int>(area_min.y + 1), static_cast<int>(area_min.x + area_size.x - 1),
                      static_cast<int>(area_min.y + area_size.y - 1)};
     // A sheet or a popup that the panel draws over the picture (keys_free counts the preview itself, so it is not used here).
-    const bool sheet_up = panel.share_open || panel.rename_open || panel.remove_open || panel.buffer_stop_open || panel.recorder_open ||
+    const bool sheet_up = panel.share_open || panel.import_open || panel.rename_open || panel.remove_open || panel.buffer_stop_open || panel.recorder_open ||
                           panel.keys_open || !panel.recording.empty() || !panel.link_offer.empty() ||
                           ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     const ClipPicture picture = env.shell.clip_picture(item.file, place, sheet_up);
@@ -2375,6 +2385,10 @@ Animation animation_reason(const ViewEnv& env) {
     const std::string state = receive["state"].as_string();
     if (receive["id"].as_string() == env.panel.receive_hidden) continue;  // put away: its line changes with the state alone
     if (state == "connecting" || state == "receiving" || state == "retrying") return {"link_receiving", kSpinnerMs};
+  }
+  if (env.panel.import_open) {                                                                 // the import sheet's spinner and bar
+    const std::string import = env.store.imports["state"].as_string();
+    if (import == "scanning" || import == "importing") return {"import_working", kSpinnerMs};
   }
   if (env.panel.share_open) {                                                                  // the share sheet's spinner
     const std::string share = env.store.share["state"].as_string();

@@ -14,6 +14,7 @@
 #include "../hotkey_chord.h"
 #include "../platform.h"
 #include "../public_links.h"
+#include "../share_sites.h"
 #include "../update_math.h"
 #include "../update_notes.h"
 #include "../update_policy.h"
@@ -24,6 +25,7 @@
 #include "imgui_internal.h"
 #include "misc/cpp/imgui_stdlib.h"
 #include "ui_audio_math.h"
+#include "ui_share_math.h"
 #include "../../shared/fs.h"
 
 namespace bx::ui::parts {
@@ -1604,6 +1606,8 @@ void close_share(UiStore& store, PanelState& panel) {
   panel.share_playing = false;
   panel.share_message.clear();
   panel.share_webhook_id.clear();
+  panel.share_action.clear();
+  panel.share_fit = panel.share_site_copy = false;
 }
 
 namespace {
@@ -1632,10 +1636,74 @@ void share_sheet(ViewEnv& env) {
     if (hooks[i]["id"].as_string() == panel.share_webhook_id) chosen_hook = static_cast<int>(i);
   }
   if (!hooks.empty() && !posting) panel.share_webhook_id = hooks[chosen_hook]["id"].as_string();
+  const int64_t source_bytes = panel.sharing.size > 0 ? panel.sharing.size : job["source_bytes"].as_int();
+  const auto need_of = [&](const std::string& action) {
+    const ShareSite* site = share_site(action);
+    return share_need(action, panel.sharing.clip, source_bytes, panel.share_size, static_cast<int>(store.config["share_limit_mib"].as_int(20)),
+                      site && site->original);
+  };
+  // A press names what is wanted. The file is prepared for it when the one at hand is not right, and it runs once that is ready.
+  const auto press = [&](const char* action) {
+    const ShareNeed need = need_of(action);
+    panel.share_action = action;
+    if (state != "failed" && share_serves(need, panel.share_fit, panel.share_site_copy, panel.share_limit)) return;
+    panel.share_fit = need.fit;
+    panel.share_site_copy = need.site;
+    open_share(env, panel.sharing, need.limit_mib);
+  };
+  bool leave = false;
+  std::string note;
+  ImU32 note_color = pal().faint;
+  if (state == "failed") panel.share_action.clear();
+  if (ready && !panel.share_action.empty() &&
+      share_serves(need_of(panel.share_action), panel.share_fit, panel.share_site_copy, panel.share_limit)) {
+    const std::string action = panel.share_action;
+    panel.share_action.clear();
+    Json args = Json::object();
+    args.set("id", job["id"]);
+    if (action == "copy") {
+      const bool fits = job["fits_limit"].as_bool(true);
+      store.bridge_call("share.copy", args, [&store, &panel, fits](bool ok, const Json&, const std::string& error) {
+        if (!ok) {
+          store.toast(UiToast::error, "Not copied", error);
+          return;
+        }
+        store.toast(UiToast::success, "Ready to paste",
+                    fits ? "Ctrl+V in a Discord chat - it fits the upload limit" : "Ctrl+V into a chat or a folder");
+        close_share(store, panel);
+      });
+    } else if (action == "post" && hook) {
+      args.set("message", Json(panel.share_message));
+      args.set("webhook_id", Json(panel.share_webhook_id));
+      Json posting_now = job;
+      posting_now.set("state", Json("posting"));
+      posting_now.set("progress", Json(0.0));
+      posting_now.set("destination", Json(hook_names[chosen_hook]));
+      store.share = posting_now;  // no second press before the worker replies
+      const std::string id = job["id"].as_string();
+      store.bridge_call("share.discord", args, [&store, id, job](bool ok, const Json& data, const std::string& error) {
+        if (store.share["id"].as_string() != id || store.share["state"].as_string() != "posting") return;
+        if (ok) {
+          // An upload event can beat this reply; never replace newer progress with its initial zero.
+          if (store.share["progress"].as_double() <= data["progress"].as_double()) store.share = data;
+        } else {
+          Json failed = job;
+          failed.set("state", Json("ready"));
+          failed.set("error", Json(error));
+          store.share = failed;
+        }
+      });
+    } else if (const ShareSite* site = share_site(action)) {
+      args.set("site", Json(site->id));
+      const std::string name = site->name, hint = site->hint;
+      store.attempt("share.site", args, name + " did not open", [&store, name, hint](const Json&) {
+        store.toast(UiToast::success, name + " opened", hint);
+      });
+    }
+  }
 
   // One column that holds from the quick panel's 320 wide to the big window, with nothing to scroll: the clip playing
-  // across the top (the sheet's one large thing), one line of facts, where it goes, that destination's one or two
-  // settings, then the action.
+  // across the top (the sheet's one large thing), one line of facts, then a row for each place it can go.
   const float width = ImGui::GetContentRegionAvail().x;
   if (panel.share_frames_for != panel.sharing.file) {
     panel.share_frames_for = panel.sharing.file;
@@ -1651,7 +1719,7 @@ void share_sheet(ViewEnv& env) {
   ImDrawList* draw = ImGui::GetWindowDrawList();
   // The preview plays on its own: the stills spread across the clip, three a second, round and round. Its height gives
   // way first in a short window, so the sheet never needs a scroll bar.
-  const float rest = hook ? 370.0f : 270.0f;  // design units the sheet needs besides the picture
+  const float rest = hook ? 390.0f : 350.0f;  // design units the sheet needs besides the picture
   const float preview_h = std::max(px(64), std::min(std::round(width * 9.0f / 16.0f), px(std::min(200.0f, dialog_cap() - rest))));
   const float preview_w = std::min(width, std::round(preview_h * 16.0f / 9.0f));
   const ImVec2 column = ImGui::GetCursorScreenPos();
@@ -1737,8 +1805,8 @@ void share_sheet(ViewEnv& env) {
     } else if (state == "failed") {
       facts = "Not prepared";
       facts_color = pal().danger;
-    } else if (!job["copy"].as_bool() && job["bytes"].as_double() > 0) {
-      facts = format_bytes(size) + " to " + format_bytes(job["bytes"].as_double());
+    } else if (const std::string made = format_bytes(job["bytes"].as_double()); !job["copy"].as_bool() && job["bytes"].as_double() > 0 && made != facts) {
+      facts += " to " + made;
     }
     const float facts_w = text_width(fonts().small, facts);
     text_ellipsis(fonts().strong, pal().ink, file_stem(panel.sharing.file), std::max(px(40), width - facts_w - px(12)));
@@ -1747,249 +1815,425 @@ void share_sheet(ViewEnv& env) {
                   facts.c_str());
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + fonts().strong->LegacySize + px(12)));
   }
-  if (state == "failed") {
-    text_wrapped(fonts().small, pal().danger, job["error"].as_string("It could not be prepared"), width);
-    ImGui::Dummy(ImVec2(0, px(4)));
-  }
-
-  // Where it goes is the one choice, made first; under it only that destination's settings, one row each.
+  // Where it goes: one press each, no tab and no second button. A row's own setting sits at its right end.
   Json live;
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
   for (const Json& link : store.links["links"].items()) {
     if (link["file"].as_string() == panel.sharing.file && link["expires"].as_int(0) > now) live = link;
   }
   const bool is_live = !live["id"].as_string().empty();
-  int& tab_choice = panel.share_tab;
-  tab_choice = std::clamp(tab_choice, 0, 1);
-  segmented("##sharetab", {"BuffrX link", "Copy / Discord"}, tab_choice, unpx(std::floor(width / 2)));
-  ImGui::Dummy(ImVec2(0, px(4)));
+  const std::string percent = std::to_string(static_cast<int>(job["progress"].as_double() * 100)) + "%";
+  const std::string& pending = panel.share_action;
+  const bool fits_limit = source_bytes <= static_cast<int64_t>(panel.share_limit) * 1024 * 1024;
+  const bool too_long = panel.sharing.clip && !fits_limit && !job["plan_possible"].as_bool(true);
+  const std::string limit_text = std::to_string(panel.share_limit) + " MB";
 
-  auto copied = [&store](const std::string& url) { copy_link(store, url); };
-  const bool plan_possible = job["plan_possible"].as_bool(true);
-  const std::string id = job["id"].as_string();
-  const bool fits = job["fits_limit"].as_bool(true);
-  // A setting's row: its words on the left, its control at the right edge, one 28-unit line.
-  const float line_h = px(28);
-  const auto row_words = [&](ImFont* font, const std::string& words, ImU32 color, float indent = 0.0f) {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddText(font, font->LegacySize, ImVec2(at.x + indent, at.y + (line_h - font->LegacySize) / 2), color,
-                                        words.c_str());
-    return at;
+  const float row_h = px(46), tile = px(28);
+  const ImVec2 list_at = ImGui::GetCursorScreenPos();
+  int row = 0;
+  // Draws one row and leaves the cursor at its control, `control` wide. True when the row was pressed.
+  const auto place = [&](const char* id, const char* icon, const char* title, const std::string& detail, ImU32 detail_color, float control,
+                         bool strong, bool disabled) {
+    const ImVec2 at(list_at.x, list_at.y + row * row_h), end(at.x + width, at.y + row_h);
+    ImGui::SetCursorScreenPos(at);
+    ImGui::BeginDisabled(disabled);
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(width - control, row_h), ImGuiButtonFlags_EnableNav);
+    ImGui::EndDisabled();
+    const bool hovered = ImGui::IsItemHovered() && !disabled;
+    const bool focused = (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
+    const float hover = anim_to(ImGui::GetID((std::string(id) + "hover").c_str()), hovered || focused ? 1.0f : 0.0f, kRateHover);
+    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (hover > 0.0f) draw->AddRectFilled(at, ImVec2(end.x - control, end.y), with_alpha(pal().raised, hover));
+    if (row > 0) draw->AddLine(at, ImVec2(end.x, at.y), pal().line, 1.0f);
+    const float ink = disabled ? 0.45f : 1.0f;
+    const ImVec2 box(at.x + px(10), at.y + (row_h - tile) / 2);
+    draw->AddRectFilled(box, ImVec2(box.x + tile, box.y + tile), with_alpha(strong ? pal().accent : pal().raised, ink));
+    draw_icon(draw, icon, ImVec2(box.x + px(6), box.y + px(6)), px(16), with_alpha(strong ? pal().on_accent : pal().ink, ink), 1.7f);
+    const float text_x = box.x + tile + px(12), room = end.x - control - px(8) - text_x;
+    const float lines = fonts().strong->LegacySize + px(2) + fonts().small->LegacySize;
+    ImGui::SetCursorScreenPos(ImVec2(text_x, at.y + (row_h - lines) / 2));
+    text_ellipsis(fonts().strong, with_alpha(pal().ink, ink), title, room);
+    ImGui::SetCursorScreenPos(ImVec2(text_x, at.y + (row_h - lines) / 2 + fonts().strong->LegacySize + px(2)));
+    text_ellipsis(fonts().small, with_alpha(detail_color, ink), detail, room);
+    ImGui::SetCursorScreenPos(ImVec2(end.x - control, at.y + (row_h - px(28)) / 2));
+    ++row;
+    return pressed && !disabled;
+  };
+  const auto picker = [&](const char* id, const std::vector<std::string>& labels, int& selected, float w, bool disabled) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), (px(28) - fonts().body->LegacySize) * 0.5f));
+    const bool changed = select(id, labels, selected, w, disabled);
+    ImGui::PopStyleVar();
+    return changed;
   };
 
-  // V9: the chosen destination's settings fade in when the tab changes, and when the sheet opens (the old ones leave at once).
-  static int shown_tab = -1;
-  static double tab_changed_at = -10.0;
-  if (shown_tab != tab_choice) {
-    shown_tab = tab_choice;
-    tab_changed_at = anim_detail::wall_seconds();
-  }
-  const float tab_t = ease_out(progress(anim_detail::wall_seconds() - tab_changed_at, kDurBase));
-  if (tab_t < 1.0f) anim_touch();
-  const int tab_v = draw->VtxBuffer.Size;
-  if (tab_choice == 0) {
-    if (is_live) {
-      const int64_t left = live["expires"].as_int() - static_cast<int64_t>(std::time(nullptr));
-      const int64_t viewers = live["viewers"].as_int();
-      const int64_t watching = live["watching"].as_int();
-      std::string line = "Live, ";
-      line += link_activity(static_cast<int>(watching), static_cast<int>(viewers));
-      line += ", " + link_expiry(left);
-      const ImVec2 at = row_words(fonts().strong, line, pal().accent);
-      ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + line_h));
-      // The one thing the sharer can act on: a cap they set, or a relay that is why the send is slow.
-      const std::string advice = link_advice(watching > 0, live["via"].as_string(),
-                                             store.config["share_upload_kbps"].as_int(0));
-      if (!advice.empty()) {
-        text_wrapped(fonts().small, live["via"].as_string() == "relay" ? pal().warn : pal().faint, advice, width);
+  // Copy: the clip as it is, or made to fit an upload limit first.
+  {
+    std::string detail = "Paste it anywhere";
+    ImU32 color = pal().faint;
+    if (pending == "copy" && working) {
+      detail = state == "fitting" ? "Shrinking " + percent : "Getting it ready\xE2\x80\xA6";
+      color = pal().accent;
+    } else if (panel.share_size > 0) {
+      if (state == "preparing") detail = "Checking the size\xE2\x80\xA6";
+      else if (fits_limit) detail = "Fits " + limit_text + " as it is";
+      else if (too_long) detail = "Too long for " + limit_text + ". Trim it first", color = pal().warn;
+      else if (job["plan_height"].as_int() > 0) detail = "Shrinks to " + std::to_string(job["plan_height"].as_int()) + "p";
+    }
+    const float control = panel.sharing.clip ? px(118) : 0.0f;
+    if (place("##copyrow", "copy", panel.sharing.clip ? "Copy clip" : "Copy image", detail, color, control, true,
+              posting || (panel.share_size > 0 && too_long))) {
+      press("copy");
+    }
+    if (panel.sharing.clip) {
+      std::vector<int> sizes = {0};
+      for (int limit : share_limit_choices()) sizes.push_back(limit);
+      std::vector<std::string> labels;
+      int selected = 0;
+      for (size_t i = 0; i < sizes.size(); ++i) {
+        labels.push_back(sizes[i] ? std::to_string(sizes[i]) + " MB" : "Original");
+        if (sizes[i] == panel.share_size) selected = static_cast<int>(i);
       }
-    } else {
-      const ImVec2 at = row_words(fonts().strong, "Link lasts", pal().ink);
-      // Four windows, each a quarter of the strip: 1, 4, 12 and 24 hours.
-      const int windows[4] = {60, 240, 720, 1440};
-      const float chips = std::floor(std::min(px(248), width * 0.64f));
-      ImGui::SetCursorScreenPos(ImVec2(at.x + width - chips, at.y + px(2)));
-      int choice = 0;
-      for (int i = 0; i < 4; ++i) {
-        if (panel.link_minutes == windows[i]) choice = i;
+      if (picker("##sharesize", labels, selected, 108, posting)) {
+        panel.share_size = sizes[selected];
+        panel.share_action.clear();
+        panel.share_fit = panel.share_site_copy = false;
+        open_share(env, panel.sharing, panel.share_size);  // what this size would make of it
       }
-      ImGui::BeginDisabled(panel.link_busy);
-      if (segmented("##linkminutes", {"1 h", "4 h", "12 h", "24 h"}, choice, unpx(chips / 4), 24, fonts().small)) {
-        panel.link_minutes = windows[choice];
-      }
-      ImGui::EndDisabled();
-      ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + line_h));
-    }
-    ImGui::Dummy(ImVec2(0, px(2)));
-    text_wrapped(fonts().small, pal().faint, "Your friend needs BuffrX installed to open it.", width);
-  } else {
-    // Copy puts the file on the clipboard for any chat; Post sends it to the channel set in Settings. Both send what is
-    // prepared here, so the size choice applies to both.
-    const bool plan_copy = job["plan_copy"].as_bool();
-    const std::string limit_text = format_bytes(static_cast<double>(job["limit_bytes"].as_int(static_cast<int64_t>(panel.share_limit) * 1024 * 1024)));
-    std::string hint;
-    if (state == "preparing") hint = "Checking the size\xE2\x80\xA6";
-    else if (!panel.sharing.clip) hint = fits ? "The image goes as it is." : "The image is over the upload limit.";
-    else if (plan_copy) hint = panel.share_fit ? "Already under " + limit_text + ": it goes as it is." : "It goes as it is.";
-    else if (panel.share_fit) hint = "Made to fit " + limit_text + ". " + share_quality(false, job["kept"].as_double(1.0)) + ".";
-    else if (!plan_possible) hint = "Too long for " + limit_text + ". Trim it first.";
-    else hint = "Turn it on to send about " + std::to_string(job["plan_height"].as_int()) + "p under " + limit_text + ".";
-    const bool locked = posting || state == "preparing" || !plan_possible;
-    const bool on = panel.share_fit && plan_possible;
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + (line_h - px(20)) / 2));
-    if (checkbox("##sharefit", on, locked)) {
-      panel.share_fit = !on;
-      open_share(env, panel.sharing, panel.share_limit);
-    }
-    ImGui::SetCursorScreenPos(at);
-    row_words(fonts().strong, "Shrink for Discord", locked && !on ? pal().muted : pal().ink, px(30));
-    // The limit it fits: Discord's free one by default, a boosted server's or Nitro's. A limit set by hand in config.json
-    // shows as a fifth choice, so the row never claims one it is not.
-    const std::vector<int> choices = share_limit_choices();
-    std::vector<std::string> limits;
-    for (int limit : choices) limits.push_back(std::to_string(limit) + " MB");
-    int selected = -1;
-    for (size_t i = 0; i < choices.size(); ++i) {
-      if (choices[i] == panel.share_limit) selected = static_cast<int>(i);
-    }
-    if (selected < 0) {
-      limits.push_back(std::to_string(panel.share_limit) + " MB");
-      selected = static_cast<int>(choices.size());
-    }
-    ImGui::SetCursorScreenPos(ImVec2(at.x + width - px(104), at.y));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), (line_h - fonts().body->LegacySize) * 0.5f));
-    if (select("##sharelimit", limits, selected, 104, posting || !panel.share_fit) &&
-        selected < static_cast<int>(choices.size())) {
-      open_share(env, panel.sharing, choices[selected]);
-    }
-    ImGui::PopStyleVar();
-    tooltip("Discord's upload limit: free 20 MB, boosted servers 50 or 100 MB, Nitro 500 MB.");
-    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + line_h + px(2)));
-    const bool not_posted = state == "ready" && job.has("error");
-    std::string status = hint;
-    if (not_posted) status = "Post: " + job["error"].as_string();
-    else if (posting) status = job["progress"].as_double() >= 1.0 ? "Upload sent. Waiting for Discord to confirm."
-                         : "Uploading to " + job["destination"].as_string() + ": " + std::to_string(static_cast<int>(job["progress"].as_double() * 100)) + "%";
-    else if (state == "posted") status = "Posted to " + job["destination"].as_string() + ". Discord confirmed the post.";
-    text_wrapped(fonts().small, not_posted ? pal().warn : state == "posted" ? pal().ok : pal().faint, status, width);
-    if (hook) {
-      ImGui::Dummy(ImVec2(0, px(6)));
-      const ImVec2 destination_at = row_words(fonts().strong, "Server", pal().ink);
-      const float picker_w = std::min(px(230), width * 0.7f);
-      ImGui::SetCursorScreenPos(ImVec2(destination_at.x + width - picker_w, destination_at.y));
-      if (select("##sharedestination", hook_names, chosen_hook, unpx(picker_w), posting) && chosen_hook < static_cast<int>(hooks.size())) {
-        panel.share_webhook_id = hooks[chosen_hook]["id"].as_string();
-      }
-      ImGui::SetCursorScreenPos(ImVec2(destination_at.x, destination_at.y + line_h + px(6)));
-      text_field("##sharemessage", panel.share_message, unpx(width), "Message (optional)", 300);
-    } else {
-      ImGui::Dummy(ImVec2(0, px(6)));
-      text_wrapped(fonts().small, pal().faint, "Add a server in Settings > Sharing to post to Discord.", width);
+      tooltip("Discord takes 20 MB for free, 50 or 100 MB on boosted servers, 500 MB with Nitro.");
     }
   }
-  fade_since(draw, tab_v, tab_t);
 
-  // The foot: Close, and the action for the tab chosen. Copy and Post share what Close leaves.
-  const float gap = ImGui::GetStyle().ItemSpacing.x, close_w = px(62);
-  const bool two_actions = tab_choice == 1 ? hook : is_live;
-  const int actions = two_actions ? 2 : 1;
-  const float action_w = std::floor((width - close_w - gap * actions) / actions);
-  align_right(width);
-  if (dialog_button("Close##share", Variant::ghost, nullptr, false, unpx(close_w), 34) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-    close_share(store, panel);
-    close_sheet();
-    end_dialog();
-    return;
-  }
-  ImGui::SameLine();
-  if (tab_choice == 0) {
+  // A BuffrX link: made and copied in one press; a live one is copied again.
+  {
+    std::string detail = "For friends with BuffrX";
+    ImU32 color = pal().faint;
+    if (panel.link_busy) detail = "Making it\xE2\x80\xA6", color = pal().accent;
     if (is_live) {
-      if (dialog_button("Stop##link", Variant::ghost, nullptr, false, unpx(action_w), 34)) {
+      const int64_t watching = live["watching"].as_int();
+      detail = link_activity(static_cast<int>(watching), static_cast<int>(live["viewers"].as_int())) + ", " + link_expiry(live["expires"].as_int() - now);
+      color = pal().ok;
+      // The one thing the sharer can act on: a cap they set, or a relay that is why the send is slow.
+      const std::string advice = link_advice(watching > 0, live["via"].as_string(), store.config["share_upload_kbps"].as_int(0));
+      if (!advice.empty()) note = advice, note_color = live["via"].as_string() == "relay" ? pal().warn : pal().faint;
+    }
+    if (place("##linkrow", "link", is_live ? "Copy link again" : "BuffrX link", detail, color, is_live ? px(76) : px(88), false, panel.link_busy)) {
+      if (is_live) {
+        copy_link(store, live["url"].as_string());
+        leave = true;  // the sheet's one job is done; the link stays live
+      } else {
+        panel.link_busy = true;
+        Json args = Json::object();
+        args.set("file", Json(panel.sharing.file));
+        args.set("minutes", Json(panel.link_minutes));
+        store.bridge_call("link.share", args, [&store, &panel](bool ok, const Json& data, const std::string& error) {
+          panel.link_busy = false;
+          if (!ok) {
+            store.toast(UiToast::error, "No link made", error);
+            return;
+          }
+          copy_link(store, data["url"].as_string());
+          // A short link is an improvement on the long one, never a prerequisite: when the service did
+          // not answer, the sheet says so instead of pretending the short link was used.
+          const std::string note = data["note"].as_string();
+          if (!note.empty()) store.toast(UiToast::info, "Long link used", note);
+          store.refresh_links();
+          close_share(store, panel);  // a copied link leaves the sheet; the link itself keeps serving
+        });
+      }
+    }
+    if (is_live) {
+      if (dialog_button("Stop##link", Variant::normal, nullptr, false, 66, 28)) {
         Json args = Json::object();
         args.set("id", live["id"]);
         store.attempt("link.stop", args, "The link did not stop");
       }
-      ImGui::SameLine();
-      if (dialog_button("Copy link##link", Variant::primary, "copy", false, unpx(action_w), 34)) {
-        copied(live["url"].as_string());
-        close_share(store, panel);  // the sheet's one job is done; the link stays live
-        close_sheet();
-        end_dialog();
-        return;
+    } else {
+      const int windows[4] = {60, 240, 720, 1440};
+      int choice = 0;
+      for (int i = 0; i < 4; ++i) {
+        if (panel.link_minutes == windows[i]) choice = i;
       }
-    } else if (dialog_button(panel.link_busy ? "Making\xE2\x80\xA6##link" : "Copy link##link", Variant::primary, "share", panel.link_busy,
-                             unpx(action_w), 34)) {
-      panel.link_busy = true;
-      Json args = Json::object();
-      args.set("file", Json(panel.sharing.file));
-      args.set("minutes", Json(panel.link_minutes));
-      store.bridge_call("link.share", args, [&store, &panel, copied](bool ok, const Json& data, const std::string& error) {
-        panel.link_busy = false;
-        if (!ok) {
-          store.toast(UiToast::error, "No link made", error);
-          return;
-        }
-        copied(data["url"].as_string());
-        // A short link is an improvement on the long one, never a prerequisite: when the service did
-        // not answer, the sheet says so instead of pretending the short link was used.
-        const std::string note = data["note"].as_string();
-        if (!note.empty()) store.toast(UiToast::info, "Long link used", note);
-        store.refresh_links();
-        close_share(store, panel);  // a copied link leaves the sheet; the link itself keeps serving
-      });
+      if (picker("##linkminutes", {"1 h", "4 h", "12 h", "24 h"}, choice, 78, panel.link_busy)) panel.link_minutes = windows[choice];
+      tooltip("How long the link works.");
     }
-  } else {
-    const char* copy_label = panel.sharing.clip ? "Copy clip##copy" : "Copy image##copy";
-    if (dialog_button(copy_label, hook ? Variant::normal : Variant::primary, "copy", !ready, unpx(action_w), 34)) {
-      Json args = Json::object();
-      args.set("id", Json(id));
-      store.bridge_call("share.copy", args, [&store, &panel, fits](bool ok, const Json&, const std::string& error) {
-        if (!ok) {
-          store.toast(UiToast::error, "Not copied", error);
-          return;
-        }
-        store.toast(UiToast::success, "Ready to paste",
-                    fits ? "Ctrl+V in a Discord chat - it fits the upload limit" : "Ctrl+V into a chat or a folder");
-        close_share(store, panel);
-      });
-    }
-    if (hook) {
-      ImGui::SameLine();
-      const std::string post_label = posting ? (job["progress"].as_double() >= 1.0 ? "Confirming...##post"
-                                                : "Posting " + std::to_string(static_cast<int>(job["progress"].as_double() * 100)) + "%##post")
-                                             : state == "posted" ? "Post again##post" : "Post##post";
-      if (dialog_button(post_label.c_str(), Variant::primary, posting ? nullptr : "share", !ready || !fits, unpx(action_w), 34)) {
-        Json args = Json::object();
-        args.set("id", Json(id));
-        args.set("message", Json(panel.share_message));
-        args.set("webhook_id", Json(panel.share_webhook_id));
-        Json pending = job;
-        pending.set("state", Json("posting"));
-        pending.set("progress", Json(0.0));
-        pending.set("destination", Json(hook_names[chosen_hook]));
-        store.share = pending;  // disable Post immediately, before the worker replies
-        store.bridge_call("share.discord", args, [&store, id, job](bool ok, const Json& data, const std::string& error) {
-          if (store.share["id"].as_string() != id || store.share["state"].as_string() != "posting") return;
-          if (ok) {
-            // An upload event can beat this reply; never replace newer progress with its initial zero.
-            if (store.share["progress"].as_double() <= data["progress"].as_double()) store.share = data;
-          } else {
-            Json failed = job;
-            failed.set("state", Json("ready"));
-            failed.set("error", Json(error));
-            store.share = failed;
-          }
-        });
+  }
+
+  // Discord: posted by a server's webhook, made to fit first when it is over the limit.
+  {
+    const bool choose = hook_names.size() > 1;  // the picker beside it names the server
+    std::string detail = !hook ? "Add a server first" : choose ? "Posts it for you" : "Posts to " + hook_names[chosen_hook];
+    ImU32 color = hook ? pal().faint : pal().accent;
+    const bool ours = pending == "post" && working;
+    const bool posted = state == "posted";
+    if (ours) detail = state == "fitting" ? "Shrinking " + percent : "Getting it ready\xE2\x80\xA6", color = pal().accent;
+    else if (posting) detail = job["progress"].as_double() >= 1.0 ? "Waiting for Discord" : "Uploading " + percent, color = pal().accent;
+    else if (posted) detail = "Posted to " + job["destination"].as_string(), color = pal().ok;
+    else if (hook && too_long) detail = "Too long for " + limit_text + ". Trim it first", color = pal().warn;
+    else if (hook && !fits_limit && !panel.sharing.clip) detail = "Over " + limit_text, color = pal().warn;
+    else if (hook && !fits_limit) detail = "Shrinks to " + limit_text;
+    const bool blocked = hook && (posting || (!fits_limit && (too_long || !panel.sharing.clip)));
+    if (place("##discordrow", "discord", posted ? "Post again" : "Discord", detail, color, choose ? px(130) : px(36), false, blocked)) {
+      if (hook) {
+        press("post");
+      } else {
+        panel.preview_open = false;
+        panel.settings = "sharing";
+        leave = true;
       }
-      if (!fits) tooltip("Too big for the upload limit - turn on Shrink for Discord");
-      else tooltip("Post to the selected server's webhook channel");
     }
+    if (choose) {
+      if (picker("##sharedestination", hook_names, chosen_hook, 120, posting)) panel.share_webhook_id = hooks[chosen_hook]["id"].as_string();
+    } else {
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      draw_icon(draw, hook ? "share" : "chevronRight", ImVec2(at.x + px(8), at.y + px(7)), px(14), pal().muted);
+    }
+  }
+  const float list_h = row * row_h;
+  draw->AddRect(list_at, ImVec2(list_at.x + width, list_at.y + list_h), pal().line_strong);
+  ImGui::SetCursorScreenPos(ImVec2(list_at.x, list_at.y + list_h + px(8)));
+  if (hook) {
+    text_field("##sharemessage", panel.share_message, unpx(width), "Discord message (optional)", 300);
+    ImGui::SetCursorScreenPos(ImVec2(list_at.x, list_at.y + list_h + px(8) + ImGui::GetItemRectSize().y + px(8)));
+  }
+
+  // The sites: BuffrX opens the page and shows the file; nothing is uploaded and no account is kept.
+  {
+    std::vector<const ShareSite*> sites;
+    for (const ShareSite& site : kShareSites) {
+      if (panel.sharing.clip || site.images) sites.push_back(&site);
+    }
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const float gap = px(6), h = px(40), w = (width - gap * (sites.size() - 1)) / sites.size();
+    for (size_t i = 0; i < sites.size(); ++i) {
+      const ShareSite& site = *sites[i];
+      const ImVec2 min(std::round(at.x + i * (w + gap)), at.y), max(std::round(at.x + i * (w + gap) + w), min.y + h);
+      ImGui::SetCursorScreenPos(min);
+      ImGui::PushID(site.id);
+      ImGui::BeginDisabled(posting);
+      const bool pressed = ImGui::InvisibleButton("##site", ImVec2(max.x - min.x, h), ImGuiButtonFlags_EnableNav);
+      ImGui::EndDisabled();
+      const bool lit = ImGui::IsItemHovered() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
+      const float hover = anim_to(ImGui::GetID("##hover"), lit ? 1.0f : 0.0f, kRateHover);
+      ImGui::PopID();
+      const bool waiting = working && pending == site.id;
+      draw->AddRectFilled(min, max, with_alpha(pal().raised, hover));
+      draw->AddRect(min, max, waiting ? pal().accent : mix(pal().line, pal().muted, hover), 0, 0, waiting ? px(2) : 1.0f);
+      draw_icon(draw, site.id, ImVec2((min.x + max.x) / 2 - px(10), (min.y + max.y) / 2 - px(10)), px(20), pal().ink);
+      if (lit && note.empty()) note = std::string(site.name) + ": " + site.hint;
+      if (pressed) press(site.id);
+      if (waiting) note = std::string("Making a copy for ") + site.name + (state == "fitting" ? " " + percent : "\xE2\x80\xA6"), note_color = pal().accent;
+    }
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + h + px(8)));
+  }
+  // One line for whatever is worth saying now, so the sheet never changes height under the pointer.
+  if (state == "failed") note = job["error"].as_string("It could not be prepared"), note_color = pal().danger;
+  else if (state == "ready" && job.has("error")) note = "Not posted: " + job["error"].as_string(), note_color = pal().warn;
+  if (note.empty()) note = "A site opens in your browser. Drag the file in.";
+  text_wrapped(fonts().small, note_color, note, width);
+
+  align_right(px(90));
+  if (dialog_button("Close##share", Variant::ghost, nullptr, false, 90, 32) || ImGui::IsKeyPressed(ImGuiKey_Escape) || leave) {
+    close_share(store, panel);
+    close_sheet();
   }
   end_dialog();
 }
 
 // A BuffrX link a friend sent, found on the clipboard: one question, and nothing happens without a yes.
+// Videos from other clip apps (import_clips.h). The engine looks and counts; here the person ticks an app or single games, and
+// points a row at a folder when the app was not found. It runs on when the sheet is put away.
+void import_sheet(ViewEnv& env) {
+  UiStore& store = env.store;
+  PanelState& panel = env.panel;
+  store.import_watched = panel.import_open;
+  const std::string step = store.imports["state"].as_string();
+  if (!begin_dialog("##import", "Import videos", panel.import_open, 520, step == "importing" || step == "done" ? 0.0f : 560.0f, 52)) return;
+  if (!panel.import_open) {
+    close_sheet();
+    end_dialog();
+    return;
+  }
+  const Json job = store.imports;  // a copy: an event can replace the store's between two lines of this frame
+  const std::string state = job["state"].as_string();
+  const bool looking = state.empty() || state == "idle" || state == "scanning";
+  const bool importing = state == "importing", done = state == "done";
+  const float width = ImGui::GetContentRegionAvail().x;
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  const auto choose = [&](const std::string& app) {
+    Json args = Json::object();
+    args.set("app", Json(app));
+    store.attempt("import.choose", args, "That folder cannot be used");
+  };
+  const auto look = [&] {
+    panel.import_picked.clear();
+    store.attempt("import.scan", Json::object(), "The search did not start");
+  };
+  const auto close = [&] {
+    panel.import_open = false;
+    close_sheet();
+  };
+  const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape);
+
+  if (importing || done) {
+    const int total = static_cast<int>(job["total"].as_int()), at = static_cast<int>(job["done"].as_int());
+    ImGui::Dummy(ImVec2(0, px(8)));
+    text(fonts().strong, pal().ink, importing ? std::to_string(at) + " of " + std::to_string(total) : import_result_title(static_cast<int>(job["added"].as_int())));
+    ImGui::Dummy(ImVec2(0, px(4)));
+    if (importing) {
+      level_bar(unpx(width), total > 0 ? static_cast<float>((at + job["file_progress"].as_double()) / total) : 0.0f, 6);
+      ImGui::Dummy(ImVec2(0, px(4)));
+      text_ellipsis(fonts().small, pal().faint, job["file"].as_string(), width);
+    } else {
+      text_wrapped(fonts().small, job.has("error") || job["failed"].as_int() > 0 ? pal().warn : pal().faint, import_result_detail(job), width);
+    }
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    align_right(px(110) + px(90) + gap);
+    if (importing) {
+      if (dialog_button("Stop##import", Variant::ghost, nullptr, false, 90)) store.attempt("import.cancel", Json::object(), "The import did not stop");
+      ImGui::SameLine();
+      if (dialog_button("Hide##import", Variant::normal, nullptr, false, 110) || escape) close();
+    } else {
+      if (dialog_button("Back##import", Variant::ghost, nullptr, false, 90)) look();
+      ImGui::SameLine();
+      if (dialog_button("Done##import", Variant::primary, nullptr, false, 110) || escape) close();
+    }
+    end_dialog();
+    return;
+  }
+
+  int picked_videos = 0;
+  double picked_bytes = 0, copied_bytes = 0;
+  const float row_h = px(46), game_h = px(30), box = px(20);
+  for (const Json& app : job["apps"].items()) {
+    const std::string id = app["id"].as_string();
+    const auto& groups = app["groups"].items();
+    const bool found = !app["folders"].items().empty();
+    int videos = 0, already = 0, picked = 0, open_groups = 0;
+    double bytes = 0;
+    for (const Json& group : groups) {
+      const int count = static_cast<int>(group["videos"].as_int());
+      videos += count;
+      already += static_cast<int>(group["already"].as_int());
+      bytes += group["bytes"].as_double();
+      if (count == 0) continue;
+      ++open_groups;
+      if (!panel.import_picked.count(group["key"].as_string())) continue;
+      ++picked;
+      picked_videos += count;
+      picked_bytes += group["bytes"].as_double();
+      if (app["needs_space"].as_bool()) copied_bytes += group["bytes"].as_double();
+    }
+    ImGui::PushID(id.c_str());
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const bool unfolded = panel.import_unfolded.count(id) != 0 && open_groups > 1;
+    const bool usable = videos > 0 && !looking;
+    const float control = found ? (open_groups > 1 ? px(68) : px(38)) : px(132);
+    ImGui::BeginDisabled(!usable);
+    const bool pressed = ImGui::InvisibleButton("##app", ImVec2(width - control, row_h), ImGuiButtonFlags_EnableNav);
+    ImGui::EndDisabled();
+    const bool hovered = ImGui::IsItemHovered() && usable, focused = (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
+    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (hovered || focused) draw->AddRectFilled(at, ImVec2(at.x + width - control, at.y + row_h), pal().raised);
+    if (pressed) {
+      for (const Json& group : groups) {
+        if (group["videos"].as_int() == 0) continue;
+        if (picked == open_groups) panel.import_picked.erase(group["key"].as_string());
+        else panel.import_picked.insert(group["key"].as_string());
+      }
+    }
+    // The tick says all, some or none of the app's games.
+    const auto tick = [&](ImVec2 min, int have, int of, float alpha) {
+      const ImVec2 max(min.x + box, min.y + box);
+      const bool any = have > 0;
+      draw->AddRectFilled(min, max, with_alpha(any ? pal().accent : pal().canvas, alpha));
+      draw->AddRect(min, max, with_alpha(any ? pal().accent : pal().line_strong, alpha));
+      if (any) draw_icon(draw, have == of ? "check" : "minus", ImVec2(min.x + px(3), min.y + px(3)), px(14), with_alpha(pal().on_accent, alpha), 2.2f);
+    };
+    tick(ImVec2(at.x + px(10), at.y + (row_h - box) / 2), picked, open_groups, usable ? 1.0f : 0.4f);
+    const float text_x = at.x + px(42), room = at.x + width - control - px(8) - text_x;
+    const float top = at.y + (row_h - fonts().strong->LegacySize - px(2) - fonts().small->LegacySize) / 2;
+    ImGui::SetCursorScreenPos(ImVec2(text_x, top));
+    text_ellipsis(fonts().strong, usable || looking ? pal().ink : pal().muted, app["name"].as_string(), room);
+    ImGui::SetCursorScreenPos(ImVec2(text_x, top + fonts().strong->LegacySize + px(2)));
+    text_ellipsis(fonts().small, pal().faint, looking ? std::string("Looking\xE2\x80\xA6") : import_app_line(found, videos, bytes, already), room);
+    // Every row can be pointed somewhere else; one that was not found says so with a button of its own.
+    ImGui::SetCursorScreenPos(ImVec2(at.x + width - control + px(4), at.y + (row_h - px(28)) / 2));
+    if (found) {
+      std::string where = "Choose another folder. Now:";
+      for (const Json& folder : app["folders"].items()) where += "\n" + folder.as_string();
+      if (open_groups > 1) {
+        if (icon_button("##games", unfolded ? "chevronUp" : "chevronDown", unfolded ? "Hide the games" : "Choose single games", false, 28, 13)) {
+          if (unfolded) panel.import_unfolded.erase(id);
+          else panel.import_unfolded.insert(id);
+        }
+        ImGui::SameLine(0, px(2));
+      }
+      if (icon_button("##where", "folder", where, false, 28, 14) && !looking) choose(id.rfind("folder", 0) == 0 ? "folder" : id);
+    } else if (dialog_button("Choose folder##where", Variant::normal, nullptr, looking, 124, 28)) {
+      choose(id);
+    }
+    float y = at.y + row_h;
+    if (unfolded) {
+      for (const Json& group : groups) {
+        const int count = static_cast<int>(group["videos"].as_int());
+        if (count == 0) continue;
+        const std::string key = group["key"].as_string();
+        const ImVec2 line(at.x + px(32), y);
+        ImGui::SetCursorScreenPos(line);
+        ImGui::PushID(key.c_str());
+        if (ImGui::InvisibleButton("##game", ImVec2(width - px(32), game_h), ImGuiButtonFlags_EnableNav)) {
+          if (!panel.import_picked.erase(key)) panel.import_picked.insert(key);
+        }
+        if (ImGui::IsItemHovered() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)) draw->AddRectFilled(line, ImVec2(at.x + width, y + game_h), pal().raised);
+        ImGui::PopID();
+        tick(ImVec2(line.x + px(10), y + (game_h - box) / 2), panel.import_picked.count(key) ? 1 : 0, 1, 1.0f);
+        const std::string size = std::to_string(count) + "  " + format_bytes(group["bytes"].as_double());
+        const float size_w = text_width(fonts().small, size);
+        const float words_y = y + (game_h - fonts().small->LegacySize) / 2;
+        draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(at.x + width - size_w - px(8), words_y), pal().faint, size.c_str());
+        ImGui::SetCursorScreenPos(ImVec2(line.x + px(40), words_y));
+        text_ellipsis(fonts().small, pal().ink, group["name"].as_string(), width - px(32) - px(40) - size_w - px(16));
+        y += game_h;
+      }
+      y += px(4);
+    }
+    draw->AddLine(ImVec2(at.x, y), ImVec2(at.x + width, y), pal().line, 1.0f);
+    ImGui::SetCursorScreenPos(ImVec2(at.x, y + 1.0f));
+    ImGui::PopID();
+  }
+  if (job["apps"].items().empty()) {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    spinner(draw, ImVec2(at.x + px(7), at.y + fonts().body->LegacySize / 2), px(6), pal().accent);
+    ImGui::SetCursorScreenPos(ImVec2(at.x + px(20), at.y));
+    text(fonts().body, pal().muted, "Looking for your videos\xE2\x80\xA6");
+  }
+  ImGui::Dummy(ImVec2(0, px(4)));
+  text_wrapped(fonts().small, pal().faint,
+               copied_bytes > 0 ? "Originals stay where they are. The copies need " + format_bytes(copied_bytes) + "."
+                                : "Originals stay where they are.", width);
+
+  // The foot: another folder at the left, then Close and the one action.
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const bool narrow = unpx(width) < 420;
+  const float other_w = narrow ? px(34) : px(140), close_w = px(70), import_w = std::min(px(180), width - other_w - close_w - gap * 2);
+  align_right(width);
+  if (dialog_button(narrow ? "##other" : "Another folder##other", Variant::ghost, narrow ? "folder" : nullptr, looking, unpx(other_w), 34)) choose("folder");
+  if (narrow) tooltip("Another folder");
+  ImGui::SameLine(0, width - other_w - close_w - import_w - gap);
+  if (dialog_button("Close##import", Variant::ghost, nullptr, false, unpx(close_w), 34) || escape) close();
+  ImGui::SameLine();
+  const std::string label = picked_videos == 0 ? "Import##go" : "Import " + std::to_string(picked_videos) + "##go";
+  if (dialog_button(label.c_str(), Variant::primary, "import", looking || picked_videos == 0, unpx(import_w), 34)) {
+    Json keys = Json::array();
+    for (const std::string& key : panel.import_picked) keys.push(Json(key));
+    Json args = Json::object();
+    args.set("groups", keys);
+    store.attempt("import.start", args, "The import did not start");
+  }
+  if (picked_videos > 0) tooltip(format_bytes(picked_bytes));
+  end_dialog();
+}
+
 void link_offer_sheet(ViewEnv& env) {
   PanelState& panel = env.panel;
   bool open = !panel.link_offer.empty();
@@ -2169,8 +2413,12 @@ void open_share(UiStore& store, PanelState& panel, const UiMedia& item, int limi
   const std::string previous = store.share["id"].as_string();
   if (!previous.empty()) share_request(store, "share.cancel", previous);
   // A fresh sheet starts from the remembered choice; a switch or a limit change inside it keeps its own.
-  // Shrink starts off on every new sheet (asked for 2026-11-02): the clip goes as it is unless this sheet asks otherwise.
-  if (!panel.share_open || panel.sharing.file != item.file) panel.share_fit = false;
+  // The size starts at Original on every new sheet (asked for 2026-11-02): the clip goes as it is unless this sheet asks otherwise.
+  if (!panel.share_open || panel.sharing.file != item.file) {
+    panel.share_fit = panel.share_site_copy = false;
+    panel.share_size = 0;
+    panel.share_action.clear();
+  }
   panel.sharing = item;
   panel.share_open = true;
   panel.share_limit = limit_mib > 0 ? limit_mib : static_cast<int>(store.config["share_limit_mib"].as_int(20));
@@ -2187,6 +2435,7 @@ void open_share(UiStore& store, PanelState& panel, const UiMedia& item, int limi
   args.set("file", Json(item.file));
   args.set("limit_mib", Json(panel.share_limit));
   args.set("fit", Json(panel.share_fit));
+  args.set("site", Json(panel.share_site_copy));
   const std::string file = item.file;
   store.bridge_call("share.prepare", args, [&store, file, request](bool ok, const Json& data, const std::string& error) {
     // The sheet closed, or moved on to another clip or limit, while the engine looked at the file: this
@@ -2272,7 +2521,7 @@ void keys_sheet(ViewEnv& env) {
       {"Open the editor.",
        "Press E on a clip, click Trim in the preview, or use Edit in a card's menu."},
       {"Add clips.",
-       "Drop clips from the library rail onto the sequence, or use Browse. The same rail opens screenshots in the image "
+       "Drop clips from the library rail onto the sequence, or use Import for videos from OBS and other apps. The same rail opens screenshots in the image "
        "editor."},
       {"Trim and arrange.",
        "Drag a clip's edge to trim, split at the playhead, and drag clips along the sequence to reorder. Edit, Color, "
@@ -2285,7 +2534,7 @@ void keys_sheet(ViewEnv& env) {
       {"Make a BuffrX link.",
        "BuffrX link creates a private link that opens in BuffrX. Copy or send it, and use Stop to end it early."},
       {"Post to Discord.",
-       "Choose Discord, paste a channel webhook, and tick Shrink for Discord if the file is too large. Post sends it."},
+       "Add a server once in Settings > Sharing. Then press Discord: a clip over the upload limit is made smaller first."},
       {"Receive a link.",
        "Open a buffrx:// link and accept the clip. It is checked, then appears in Received."},
   };
@@ -2321,15 +2570,16 @@ void keys_sheet(ViewEnv& env) {
        "Remove marker."},
       {"library", "film", "View and manage saves.",
        "The library is every clip, recording and screenshot BuffrX saved. Clips, recordings, screenshots, Timeline and Shared each have a tab, and favorites filter any of them.",
-       library_steps, 4, "The quick panel lists the newest saves and has the same three tabs. Every card's menu has the "
-                         "same actions."},
+       library_steps, 4, "Import, at the top right, brings in videos from NVIDIA App, OBS, Medal and others, or from any folder. "
+                         "Your originals stay where they are."},
       {"editor", "scissors", "Trim, crop and export.",
        "The editor trims, splits, crops, stitches and exports clips. It opens as its own window and closes when you are "
        "done.",
        editor_steps, 4,
        "Color and crop apply to every clip in the sequence. Speed and volume are set per clip."},
       {"share", "share", "Share clips and links.",
-       "Share sends a clip without cloud storage. A BuffrX link goes app to app, and Discord gets a webhook post.",
+       "Share sends a clip without cloud storage. A BuffrX link goes app to app, and Discord gets a webhook post. "
+       "The logos open YouTube, TikTok and other sites and show your file, ready to drag in.",
        share_steps, 4,
        "Links carry no IP address and expire on their own. The LIVE LINK pane shows who is watching or downloading."},
       {"settings", "settings", "Buffer, quality, controls.",
@@ -2666,10 +2916,19 @@ void keybinds_sheet(ViewEnv& env) {
   end_dialog();
 }
 
+void open_import(ViewEnv& env) {
+  env.panel.import_open = true;
+  const std::string state = env.store.imports["state"].as_string();
+  if (state == "importing") return;  // it shows how far the running one is
+  env.panel.import_picked.clear();
+  env.store.attempt("import.scan", Json::object(), "The search did not start");
+}
+
 void media_dialogs(ViewEnv& env) {
   keys_sheet(env);
   keybinds_sheet(env);
   share_sheet(env);
+  import_sheet(env);
   receive_sheet(env);
   link_offer_sheet(env);
   PanelState& panel = env.panel;

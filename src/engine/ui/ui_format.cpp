@@ -254,6 +254,31 @@ std::string link_expiry(int64_t seconds_left) {
   return "expires in " + std::to_string((minutes + 30) / 60) + " h";
 }
 
+std::string import_app_line(bool found, int videos, double bytes, int already) {
+  if (!found) return "Not found";
+  if (videos == 0) return already > 0 ? "Everything is imported" : "No videos";
+  return std::to_string(videos) + (already > 0 ? " new" : "") + (videos == 1 ? " video, " : " videos, ") + format_bytes(bytes);
+}
+
+std::string import_result_title(int added) {
+  if (added == 0) return "Nothing imported";
+  return std::to_string(added) + (added == 1 ? " video imported" : " videos imported");
+}
+
+std::string import_result_detail(const Json& result) {
+  if (result.has("error")) return result["error"].as_string();
+  std::string words;
+  const auto add = [&](const char* key, const char* one, const char* many) {
+    const int count = static_cast<int>(result[key].as_int());
+    if (count > 0) words += (words.empty() ? "" : " ") + std::to_string(count) + (count == 1 ? one : many);
+  };
+  add("failed", " could not be read.", " could not be read.");
+  add("busy", " is still being recorded.", " are still being recorded.");
+  add("already", " was here already.", " were here already.");
+  if (words.empty() && result["done"].as_int() < result["total"].as_int()) return "Stopped. The rest is still there to import.";
+  return words.empty() ? "They are in your clips, by game." : words;
+}
+
 // What a person can act on while a link is live, in the order it matters: a cap they set themselves,
 // then the route, then whether anyone has taken it yet. A direct send says "direct" and nothing else,
 // because a line that always warns teaches people to ignore it.

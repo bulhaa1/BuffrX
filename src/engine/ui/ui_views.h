@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -225,8 +226,10 @@ struct PanelState {
   std::string share_frames_for;           // the clip they belong to
   bool share_playing = false;             // every still is a texture: the preview loops (animation_reason draws it)
   int share_limit = 0;             // MiB this sheet fits to; starts at the setting
-  bool share_fit = false;          // "Make it ready for Discord" is on for this sheet
-  int share_tab = 0;               // the share sheet's destination: 0 a BuffrX link, 1 copy or Discord
+  int share_size = 0;              // MiB the person wants the copy to fit, 0 for the clip as it is
+  bool share_fit = false;          // the sheet's job is made to fit share_limit
+  bool share_site_copy = false;    // the sheet's job is the H.264 copy most sites need (share_sites.h)
+  std::string share_action;        // what was pressed ("copy", "post" or a site), until its file is ready
   int link_minutes = 60;           // how long a new BuffrX link lasts: 60, 240, 720 or 1440
   bool link_busy = false;          // a link is being made (the first one waits for the network)
   std::string link_sender_text, link_sender_problem;  // Settings, Sharing: the name shown on links
@@ -235,6 +238,10 @@ struct PanelState {
   std::string link_offer;
   int64_t link_offer_expires = 0;
   std::string share_message;
+  // The import sheet (UiStore::imports is what the engine found).
+  bool import_open = false;
+  std::set<std::string> import_picked;    // keys of the games ticked
+  std::set<std::string> import_unfolded;  // apps whose games are listed
   std::string share_webhook_id;  // selected destination, kept while the sheet is open
   // Settings, Sharing: the webhook being pasted (never shown back once saved).
   std::string webhook_text, webhook_name, webhook_problem;

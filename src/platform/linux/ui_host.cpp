@@ -930,7 +930,7 @@ void UiHost::sync_fullscreen() {
 bool UiHost::audio_meter_visible() const {
   const bool visible = showing(false);
   const bool minimized = visible && (SDL_GetWindowFlags(window_->sdl) & SDL_WINDOW_MINIMIZED);
-  const bool view = !panel_.preview_open && !panel_.share_open && (panel_.settings.empty() || panel_.settings == "audio");
+  const bool view = !panel_.preview_open && !panel_.share_open && !panel_.import_open && (panel_.settings.empty() || panel_.settings == "audio");
   return audio_meter_wanted(visible, minimized, view, visible && window_->closing);
 }
 

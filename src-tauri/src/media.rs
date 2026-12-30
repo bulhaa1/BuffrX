@@ -41,16 +41,30 @@ fn videos_in(user_dirs: &str, home: &str) -> Option<PathBuf> {
     (value.starts_with('/') && value != home).then(|| PathBuf::from(value))
 }
 
+fn read_config(data_root: &Path) -> Value {
+    std::fs::read_to_string(data_root.join("config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn clips_in(config: &Value) -> Option<PathBuf> {
+    let chosen = config.get("clips_dir").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from);
+    chosen.or_else(|| videos_folder().map(|videos| videos.join("BuffrX")))
+}
+
+/// Where the import dialog opens: the clips folder, or the videos folder while that one does not exist. Written with the
+/// system's own separator: a folder typed as `D:/clips` is a real folder, but the Windows dialog may not open in it.
+pub fn import_folder(data_root: &Path) -> Option<PathBuf> {
+    let folder = clips_in(&read_config(data_root)).filter(|dir| dir.is_dir()).or_else(videos_folder)?;
+    Some(folder.components().collect())
+}
+
 /// The folders the page may read from and the editor may write into.
 pub fn allowed_roots(data_root: &Path) -> Vec<PathBuf> {
     let mut roots = vec![data_root.to_path_buf()];
-    let videos = videos_folder().map(|videos| videos.join("BuffrX"));
-    let config: Value = std::fs::read_to_string(data_root.join("config.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or(Value::Null);
-    let clips = config.get("clips_dir").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from).or(videos);
-    if let Some(clips) = clips {
+    let config = read_config(data_root);
+    if let Some(clips) = clips_in(&config) {
         roots.push(clips);
     }
     for key in ["screenshots_dir", "recordings_dir"] {
@@ -1481,6 +1495,22 @@ pub fn cancel_all(exports: &Exports) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_import_dialog_opens_in_the_clips_folder() {
+        let root = std::env::temp_dir().join(format!("buffrx-import-folder-{}", std::process::id()));
+        let clips = root.join("my clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let config = |dir: &str| std::fs::write(root.join("config.json"), serde_json::json!({ "clips_dir": dir }).to_string()).unwrap();
+        let typed = clips.to_string_lossy().replace('\\', "/");
+        config(&typed);
+        let folder = import_folder(&root).unwrap();
+        assert_eq!(folder, clips);
+        assert_eq!(folder.to_string_lossy(), clips.to_string_lossy(), "the system's own separator");
+        config(&format!("{typed}/gone"));
+        assert_eq!(import_folder(&root), videos_folder().map(|dir| dir.components().collect()), "a missing folder falls back");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn cancelled_export_leftovers_are_removed_without_touching_output_or_other_pid() {

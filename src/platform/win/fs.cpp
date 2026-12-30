@@ -60,6 +60,27 @@ bool copy_file(const std::string& from, const std::string& to, bool replace) {
   return CopyFileA(from.c_str(), to.c_str(), replace ? FALSE : TRUE) != 0;
 }
 
+bool link_file(const std::string& from, const std::string& to) { return CreateHardLinkA(to.c_str(), from.c_str(), nullptr) != 0; }
+
+bool can_link(const std::string& from_directory, const std::string& to_directory) {
+  char from[MAX_PATH] = {0}, to[MAX_PATH] = {0};
+  DWORD flags = 0;
+  return GetVolumePathNameA(from_directory.c_str(), from, MAX_PATH) && GetVolumePathNameA(to_directory.c_str(), to, MAX_PATH) &&
+         lstrcmpiA(from, to) == 0 && GetVolumeInformationA(from, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) &&
+         (flags & FILE_SUPPORTS_HARD_LINKS) != 0;
+}
+
+bool set_modified(const std::string& path, int64_t modified_ms) {
+  HANDLE file = CreateFileA(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  const int64_t ticks = modified_ms * 10000 + kEpochDifference;
+  const FILETIME time{static_cast<DWORD>(ticks & 0xffffffff), static_cast<DWORD>(ticks >> 32)};
+  const bool set = SetFileTime(file, nullptr, nullptr, &time) != 0;
+  CloseHandle(file);
+  return set;
+}
+
 bool info(const std::string& path, Info& out) {
   WIN32_FILE_ATTRIBUTE_DATA data{};
   if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return false;

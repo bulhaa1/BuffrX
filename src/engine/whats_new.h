@@ -10,6 +10,7 @@ inline constexpr const char* kWhatsNewVersion = "0.8.0";
 inline constexpr const char* kWhatsNew = R"(## Highlights
 - **Linux, in beta.** The same BuffrX for Linux, tested on an Intel laptop. Not yet tested on NVIDIA or AMD cards.
 - **Share links, fixed.** Links are faster, connect directly on more networks, and a download that is cut off goes on from where it stopped.
+- **Bring your old clips.** Import finds videos from NVIDIA App, OBS, Medal and more, or you choose the folder.
 - **Buffering comes back.** After a locked screen or a closed window, the buffer keeps trying until it runs again.
 - **Your own sounds.** Your mix is kept, and you can pick a piece of a longer file.
 
@@ -40,12 +41,18 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 ## Editor
 - Improved: full screen plays much smoother, and opens and closes without a flicker.
 - Improved: the editor opens in the middle of your screen.
+- Improved: adding files starts in your clips folder.
+- Fixed: AVI files you pick now open in the editor.
 
 ## Library
+- **New:** Import brings in videos from NVIDIA App, AMD Adrenalin, OBS, Medal, SteelSeries Moments, Outplayed, Xbox Game Bar, Revidi or any folder. Not yet tried with a real AMD, Medal, Outplayed or Revidi folder.
+- **New:** imported videos go to their game's folder and keep their date. Your originals stay where they are.
 - Improved: the small .buffrx-audio.json files beside your clips are now hidden on Windows. (#22)
 - Fixed: you can keep typing a clip's new name after you switch to another window and back.
 
 ## Sharing
+- **New:** YouTube, TikTok, Instagram, X, Facebook and Reddit. BuffrX opens the site and shows your file, ready to drag in. It makes a copy the site can take when it needs one.
+- Improved: pick the size beside Copy: the original, or 20, 50, 100 or 500 MB. In the share window it replaces Shrink for Discord.
 - **New:** a download waits when your friend's PC is off, and goes on after you restart BuffrX. You can hide it while it waits.
 - Improved: two PCs connect directly on more networks, so links are faster there.
 - Improved: links keep their speed on a poor connection.
@@ -55,6 +62,10 @@ inline constexpr const char* kWhatsNew = R"(## Highlights
 - Improved: BuffrX looks for a new connection at once when you change Wi-Fi or turn a VPN on or off.
 - Fixed: a link that lost its connection a few times deleted what had already arrived.
 - Fixed: continuing a download could say the disk is full when there was room for the rest.
+
+## Look and layout
+- Improved: the share window is one list. Copy, BuffrX link, Discord and each site are one press.
+- Improved: Browse in the editor is now called Import.
 
 ## App
 - **New:** Your mix holds the sounds you picked yourself. Trying another set no longer clears them.

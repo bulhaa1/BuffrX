@@ -14674,6 +14674,7 @@ std::vector<SpillOut> spill_collect(SpillStore& store, bx::SaveReport* report = 
 #include "capture_patch_policy_tests.h"
 #include "notification_card_tests.h"
 #include "discord_fit_tests.h"
+#include "import_clips_tests.h"
 #include "game_resume_tests.h"
 #include "exit_trace_tests.h"
 #ifndef _WIN32
@@ -16947,6 +16948,20 @@ void test_ui_icons() {
   check(negative.size() == 3 && negative[1].x == 8 && negative[2].x == 15 && negative[2].y == 19, "negative relative numbers");
   check(parse_svg_path("").empty() && parse_svg_path("Q1 2").empty(), "an unknown command parses to nothing");
   check(!icon_path("save").empty() && icon_path("no such icon").empty(), "the icon table");
+  const std::vector<PathSegment> smooth = parse_svg_path("M0 0C0 4 4 4 4 0s4-4 4 0M1 1S2 2 3 3");
+  check(smooth.size() == 5 && smooth[2].c1x == 4 && smooth[2].c1y == -4 && smooth[2].x == 8 && smooth[4].c1x == 1 && smooth[4].c1y == 1,
+        "a smooth curve mirrors the last handle, or starts on its point");
+  // The site logos: each one parses, fills, and keeps its holes.
+  const std::vector<uint8_t> ring = path_coverage("M0 0h24v24H0zM6 6v12h12V6z", 24);
+  check(ring[0] == 255 && ring[24 * 12 + 12] == 0 && ring[24 * 12 + 3] == 255, "a hole wound the other way stays open");
+  for (const bx::ShareSite& site : bx::kShareSites) {
+    const BrandLogo* logo = brand_logo(site.id);
+    size_t inked = 0;
+    if (logo) for (const uint8_t value : path_coverage(logo->path, 24)) inked += value > 127;
+    check(inked > 60 && inked < 520, (std::string(site.name) + " has a logo that draws").c_str());
+  }
+  check(path_coverage(brand_logo("youtube")->path, 24)[24 * 12 + 12] == 0, "YouTube's triangle is a hole in the red");
+  check(!brand_logo("external"), "an ordinary icon is not a logo");
   check(!parse_svg_path(icon_path("update")).empty() && icon_path("update") != icon_path("save") &&
             icon_path("update") != icon_path("refresh"), "the update icon is distinct and drawable");
   // A path the parser cannot read draws nothing at all, so a glyph with a typo is invisible rather than wrong.
@@ -19120,6 +19135,7 @@ int main(int argc, char** argv) {
   test_media_join_process();
   test_share();
   test_discord_fit();
+  test_import_clips();
   test_link_idle();
   test_share_secret();
   test_webhook_list();

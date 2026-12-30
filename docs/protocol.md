@@ -133,6 +133,11 @@ their handlers and use isolated test state rather than invoking the list blindly
 | `sounds.open` | No |
 | `sounds.preview` | No |
 | `library.notify` | No |
+| `import.scan` | No |
+| `import.choose` | No |
+| `import.start` | No |
+| `import.cancel` | No |
+| `import.get` | No |
 | `hotkeys.suspend` | Yes |
 | `hotkeys.press` | Yes |
 | `hotkeys.capture` | Yes |
@@ -140,6 +145,7 @@ their handlers and use isolated test state rather than invoking the list blindly
 | `share.prepare` | No |
 | `share.get` | No |
 | `share.copy` | No |
+| `share.site` | No |
 | `share.discord` | No |
 | `share.cancel` | No |
 | `share.webhook.get` | No |
@@ -172,6 +178,8 @@ Display recovery can independently request a clean successor when the current gr
 `sounds.open {path}` decodes a file (at most 64 MiB, its first 10 minutes) and returns `{seconds, envelope}`, the envelope as 120 floats. `sounds.import {event, path, start?, seconds?}` decodes one audio file (at most 64 MiB; WAV, MP3, OGG, OPUS, FLAC, M4A or AAC), takes the piece from `start` with a length of `seconds` (0.2 to 3) or the start of the file without them, trims leading silence, cuts to 3 s with fades, normalises to the built-in loudness, stores it as `<event>-<stem>-<6 hex>.wav` in `<data root>\sounds\`, sets `sound_custom[event]`, switches `sound_set` to `custom` (a first mix starts as the set in use) and returns the full config JSON. `sounds.choose {event, set}` puts a built-in set's sound on one event of the mix in the same way, in place of its file. `sounds.clear {event}` removes the event's custom file and returns the full config JSON. All reject an unknown event with `Unknown sound event.`. `sounds.preview {event, set?, play?, path?, start?, seconds?}` plays the piece of `path` when given, else the set's synthesized sound for `event` when `set` is a known set id, otherwise what a notice would play (`set: "custom"` asks for the mix), regardless of notification switches. `play` defaults to true; when false it plays nothing and only measures the sound. It returns `{seconds, envelope}`: `seconds` from the played WAV's data size and format, and `envelope` as 32 floats in 0..1 giving the WAV's peak shape across equal spans, normalised to its loudest peak (all zeros for silence).
 
 `app.pick_file {title, start, kind?}` opens the system picker; `kind` is `program` (default, `*.exe`) or `sound` (WAV, MP3, OGG, OPUS, FLAC, M4A or AAC), and returns `{path}` (`""` when cancelled).
+
+`import.scan` looks for other clip apps' videos in the background and returns the state at once; `import.changed` carries each new state: `{state, apps, total, done, file, file_progress, added, already, busy, failed, error?}`, with `state` one of `idle`, `scanning`, `ready`, `importing` or `done`. Each app is `{id, name, chosen, needs_space, folders, groups}` and each group (one game) `{key, name, videos, bytes, already}`, where `videos` counts the new ones. `import.choose {app}` opens the engine's own folder picker for that app, or for a row of its own with `folder`; a client cannot name a folder. `import.start {groups}` takes keys from the last scan and refuses any other. Originals are never changed: a file on the clips drive gets a second name (a hard link), one on another drive a copy, and FLV and TS are put into an MP4 without encoding again.
 
 `dynamic_range` is the requested output range: one exact string, `"sdr"`, `"auto"` or `"hdr"`. Missing in an older file means `"sdr"`. A persisted unknown or wrong-typed value reads as `"sdr"`, but a live `config.set`, `profiles.apply` or `profiles.update` with any other string, or with a non-string value (number, boolean, null, object or array), is rejected before any stored configuration or profile changes. Error text: `dynamic_range must be one of sdr, auto or hdr.` Profiles carry `dynamic_range`; an older profile without it keeps the current choice. Changing it requests a full video pipeline replan rather than an encoder hot swap. While a manual recording runs the recording guard refuses it; while the buffer or Timeline is live the change is applied like any other video replan (a resolution change works the same way): the replay buffer restarts, so footage from before the change is not kept, and the Timeline ends its session and starts a new one in the new range, so no session mixes color ranges. When `"hdr"` cannot be honoured at start-up or wake (for example the codec is H.264, or the GPU has no 10-bit HEVC/AV1 encoder), the engine records in SDR as a layer, logs `HDR is unavailable: <reason>. Recording in SDR.`, and leaves the stored `dynamic_range` as `"hdr"`; an explicit `config.set` of `dynamic_range` tries HDR again. `profiles.update` checks the known recording guard before writing and restores the profile file if the active-profile apply is refused; if that restoration write fails, the error reports the restoration failure instead of claiming a clean rollback. `profiles.apply` leaves the active profile and config unchanged on refusal. `status.hdr` reports what is really recorded: `effective` is `"hdr"` only when the canvas and the encoder were both verified as 10-bit PQ, and `reason` says why it is SDR otherwise. `"auto"` records HDR when Windows HDR is on for the monitor being captured and SDR otherwise; a change restarts the buffer like any video replan. Explicit `"hdr"` also follows the captured screen: while Windows HDR is off on that screen it records SDR with state `"deferred"` and that reason, and switches to HDR when Windows HDR is turned on; an unreadable screen reading keeps trying HDR.
 

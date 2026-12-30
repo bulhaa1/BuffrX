@@ -138,6 +138,9 @@ public:
   // webhook's state ({set, hint}; null until read).
   Json share = Json::object();
   Json webhook;
+  // Videos from other apps (import_clips.h), as import.changed last said; null until the sheet first asked.
+  Json imports;
+  bool import_watched = false;  // the import sheet is up, and says the result itself
   // BuffrX links ({links, receives, page_set}), as link.changed last said; null until first read.
   Json links;
   void refresh_links();

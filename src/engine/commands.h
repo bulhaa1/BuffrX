@@ -42,6 +42,7 @@ inline constexpr char kEngineVersion[] = BUFFRX_VERSION;
 
 class ObsHost;
 class ShareService;
+class ImportService;
 class LinkService;
 
 // One item on the action worker's queue (main.cpp), the queue the hotkeys, the tray and `engine.restart` share:
@@ -97,6 +98,8 @@ public:
   void set_runtime_root(const std::string& runtime_root) { runtime_root_ = runtime_root; }
   // The share jobs and the webhook (share.h); set by main, owned there. Null: share.* is refused.
   void set_share(ShareService* share) { share_ = share; }
+  // Videos from other clip apps (import_clips.h); set by main, owned there. Null: import.* is refused.
+  void set_import(ImportService* import);
   // BuffrX links (link.h); set by main, owned there. Null: link.* is refused. Setting it passes the
   // link settings on.
   void set_links(LinkService* links);
@@ -436,6 +439,7 @@ private:
   std::string profiles_path_;
   bool portable_ = false;
   ShareService* share_ = nullptr;
+  ImportService* import_ = nullptr;
   LinkService* links_ = nullptr;
   Config config_;
   std::mutex engine_mutex_;

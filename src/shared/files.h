@@ -64,6 +64,15 @@ inline int64_t file_tell(FILE* file) {
 #endif
 }
 
+// What was written to an open file is on the disk itself when this returns true, not only in the system's memory.
+inline bool file_flush_to_disk(FILE* file) {
+#ifdef _WIN32
+  return std::fflush(file) == 0 && _commit(_fileno(file)) == 0;
+#else
+  return std::fflush(file) == 0 && ::fsync(::fileno(file)) == 0;
+#endif
+}
+
 // Sets an open file's length. The caller has flushed it.
 inline bool file_truncate(FILE* file, int64_t length) {
 #ifdef _WIN32

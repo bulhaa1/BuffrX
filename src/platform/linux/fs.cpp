@@ -105,6 +105,19 @@ bool copy_file(const std::string& from, const std::string& to, bool replace) {
   return copy_into(from, to, replace ? Move::replace : Move::keep);
 }
 
+bool link_file(const std::string& from, const std::string& to) { return ::link(from.c_str(), to.c_str()) == 0; }
+
+bool can_link(const std::string& from_directory, const std::string& to_directory) {
+  struct stat from, to;
+  return ::stat(from_directory.c_str(), &from) == 0 && ::stat(to_directory.c_str(), &to) == 0 && from.st_dev == to.st_dev;
+}
+
+bool set_modified(const std::string& path, int64_t modified_ms) {
+  const struct timespec time = {static_cast<time_t>(modified_ms / 1000), static_cast<long>(modified_ms % 1000) * 1000000};
+  const struct timespec times[2] = {time, time};
+  return ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0;
+}
+
 bool info(const std::string& path, Info& out) {
   struct stat data;
   if (::lstat(path.c_str(), &data) != 0) return false;

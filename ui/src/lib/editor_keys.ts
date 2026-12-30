@@ -149,7 +149,7 @@ export const SHORTCUTS: { group: string; items: Shortcut[] }[] = [
     items: [
       { keys: '+ / -', label: 'Zoom in or out', action: 'zoomIn', press: { key: '=' } },
       { keys: '\\', label: 'Fit the whole clip', action: 'zoomFit', press: { key: '\\' } },
-      { keys: 'Ctrl+O', label: 'Browse for files', action: 'browse', press: { key: 'o', ctrlKey: true } },
+      { keys: 'Ctrl+O', label: 'Import files', action: 'browse', press: { key: 'o', ctrlKey: true } },
       { keys: 'Ctrl+S', label: 'Save a copy', action: 'saveCopy', press: { key: 's', ctrlKey: true } },
       { keys: 'Ctrl+Shift+S', label: 'Save and share', action: 'saveShare', press: { key: 's', ctrlKey: true, shiftKey: true } },
       { keys: '?', label: 'This list', action: 'help', press: { key: '?', shiftKey: true } },
