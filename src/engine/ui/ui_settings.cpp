@@ -536,8 +536,8 @@ void capture_section(ViewEnv& env) {
   const bool quick_any =
       std::find(quick.unavailable.begin(), quick.unavailable.end(), false) != quick.unavailable.end();
   begin_row("Quick clip", quick_any ? "A shorter save from the same buffer."
-                                    : "The buffer must be longer than " +
-                                          std::to_string(quick.values.front()) + " seconds for a quick clip.",
+                                    : i18n::trf("The buffer must be longer than {0} seconds for a quick clip.",
+                                                {std::to_string(quick.values.front())}),
             quick_any ? 0 : pal().muted);
   {
     std::vector<std::string> labels;

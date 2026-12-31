@@ -1396,7 +1396,7 @@ void Protocol::check_capture_target() {
   }
   BX_LOG_INFO("the capture target closed: capturing the display instead");
   if (notifier) {
-    notifier("The game closed", "Capturing the display until you pick another");
+    notifier(i18n::tr("The game closed"), i18n::tr("Capturing the display until you pick another"));
   }
 }
 
@@ -2472,7 +2472,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
       BX_LOG_INFO("game %s: capturing \"%s\" (%s), switched in %u ms", was_capturing ? "hand-over" : "detected",
                   sample.title.c_str(), exe.c_str(), GetTickCount() - started);
       mark("game.capture", sample.title);
-      if (notifier) notifier("Capturing " + media_folder_name(sample.title), "Clips go to its own folder");
+      if (notifier) notifier(i18n::trf("Capturing {0}", {media_folder_name(sample.title)}), i18n::tr("Clips go to its own folder"));
     }
   } else if (config_.game_only) {
     // Games only: the desktop is never captured, not even for the few seconds before the pause. The capture stays on the
@@ -3007,7 +3007,7 @@ buffrx::GameOnlyAction Protocol::game_only_tick(uint32_t now_ms) {
       const auto stats = host_.stats();
       if (stats.buffer_active && stats.capture_ready) {
         game_only_notice_pending_ = false;
-        if (notifier) notifier("Capturing " + media_folder_name(game_capture_.active_title), "Replay buffer is running");
+        if (notifier) notifier(i18n::trf("Capturing {0}", {media_folder_name(game_capture_.active_title)}), i18n::tr("Replay buffer is running"));
       }
     }
   }

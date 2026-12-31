@@ -93,3 +93,8 @@
 {"the interface is not running", "界面未运行"},
 {"the interface did not draw in time", "界面绘制超时"},
 {"the file could not be opened", "无法打开文件"},
+{"Capturing {0}", "正在捕获 {0}"},
+{"Clips go to its own folder", "片段将保存到该游戏的专属文件夹"},
+{"Replay buffer is running", "回放缓冲正在运行"},
+{"The game closed", "游戏已关闭"},
+{"Capturing the display until you pick another", "选择其他目标前将继续捕获屏幕"},

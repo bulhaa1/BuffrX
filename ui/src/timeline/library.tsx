@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Icon, type IconName } from '../components/icons'
+import { t, useLanguage } from '../lib/i18n'
 import { engine, type MediaItem } from '../lib/api'
 import { call, onEngine, thumbnailUrl, mediaUrl } from '../lib/bridge'
 import { runEngine } from '../lib/media'
@@ -69,7 +70,7 @@ function Action({ icon, label, onClick, pressed, danger, onBlur, children }: {
   onBlur?: () => void
   children?: string
 }) {
-  return <button type="button" className={danger ? 'tl-act danger' : 'tl-act'} title={label} aria-label={label} aria-pressed={pressed} onClick={onClick} onBlur={onBlur}>
+  return <button type="button" className={danger ? 'tl-act danger' : 'tl-act'} title={t(label)} aria-label={t(label)} aria-pressed={pressed} onClick={onClick} onBlur={onBlur}>
     <Icon name={icon} size={18} />{children}
   </button>
 }
@@ -83,6 +84,7 @@ function Library({ share, back, done }: Host) {
   const [game, setGame] = useState('')
   const [favorites, setFavorites] = useState<Set<string>>(new Set())
   const [info, setInfo] = useState<Info | 'failed'>()
+  const language = useLanguage()
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [renaming, setRenaming] = useState<string | null>(null)
@@ -117,13 +119,13 @@ function Library({ share, back, done }: Host) {
   const groups = useMemo(() => {
     const out: { label: string; items: MediaItem[] }[] = []
     for (const item of items) {
-      const label = day(item.mtime) || 'Earlier'
+      const label = day(item.mtime) || t('Earlier')
       const last = out[out.length - 1]
       if (last && last.label === label) last.items.push(item)
       else out.push({ label, items: [item] })
     }
     return out
-  }, [items])
+  }, [items, language])
   const selected = all?.find((item) => item.file === picked)
   const file = selected?.file
   const index = items.findIndex((item) => item.file === picked)
@@ -242,23 +244,23 @@ function Library({ share, back, done }: Host) {
   const ambient = selected ? pictureOf(selected.kind, selected.file, selected.thumbnail) : ''
   return <div className="tl-lib">
     {ambient && <div key={ambient} className="tl-ambient" aria-hidden="true" style={{ backgroundImage: `url(${JSON.stringify(ambient)})` }} />}
-    <aside className="tl-list" aria-label="Saved media">
+    <aside className="tl-list" aria-label={t('Saved media')}>
       <div className="tl-seg" role="tablist">
-        <button type="button" role="tab" aria-selected={tab === 'clip'} onClick={() => switchTab('clip')}>Videos {count(videos)}</button>
-        <button type="button" role="tab" aria-selected={tab === 'screenshot'} onClick={() => switchTab('screenshot')}>Screenshots {count(shots)}</button>
+        <button type="button" role="tab" aria-selected={tab === 'clip'} onClick={() => switchTab('clip')}>{t('Videos')} {count(videos)}</button>
+        <button type="button" role="tab" aria-selected={tab === 'screenshot'} onClick={() => switchTab('screenshot')}>{t('Screenshots')} {count(shots)}</button>
       </div>
       <div className="tl-filter">
-        <input type="search" placeholder="Search" aria-label="Search" value={query} onChange={(event) => setQuery(event.target.value)} />
-        <select aria-label="Game" value={game} onChange={(event) => setGame(event.target.value)}>
-          <option value="">All games</option>
+        <input type="search" placeholder={t('Search')} aria-label={t('Search')} value={query} onChange={(event) => setQuery(event.target.value)} />
+        <select aria-label={t('Game')} value={game} onChange={(event) => setGame(event.target.value)}>
+          <option value="">{t('All games')}</option>
           {games.map((name) => <option key={name} value={name}>{name}</option>)}
         </select>
       </div>
       <div className="tl-rows">
         {all === null
-          ? <p className="tl-note">Loading…</p>
+          ? <p className="tl-note">{t('Loading…')}</p>
           : items.length === 0
-            ? <p className="tl-note">{all.length ? 'Nothing matches' : tab === 'clip' ? 'No videos saved yet' : 'No screenshots saved yet'}</p>
+            ? <p className="tl-note">{t(all.length ? 'Nothing matches' : tab === 'clip' ? 'No videos saved yet' : 'No screenshots saved yet')}</p>
             : groups.map((group) => <section key={group.label}>
               <h3>{group.label}</h3>
               <div className={tab === 'clip' ? 'tl-videos' : 'tl-shots'}>
@@ -277,27 +279,27 @@ function Library({ share, back, done }: Host) {
         {selected && !working
           ? <ClipView key={selected.file} path={selected.file} kind={selected.kind} details={info} actions={null}
               siblings={false} control={control} fullscreen={false} onStep={() => {}} embedded persistent />
-          : <p className="tl-note">{working ? 'Working…' : `Choose a ${tab === 'clip' ? 'video' : 'screenshot'}`}</p>}
+          : <p className="tl-note">{t(working ? 'Working…' : tab === 'clip' ? 'Choose a video' : 'Choose a screenshot')}</p>}
       </div>
-      {error && <p className="tl-note tl-error" role="alert">{error}</p>}
+      {error && <p className="tl-note tl-error" role="alert">{t(error)}</p>}
       {selected && <div className="tl-bar">
         <div className="tl-bar-name">
           {renaming === null
             ? <>
               <strong title={stem(selected.name)}>{shownName(selected.name, selected.mtime)}</strong>
               {selected.hdr && <span className="tl-bar-hdr">HDR</span>}
-              <small role="status">{notice || [sourceOf(selected), shownName(selected.name, selected.mtime) === stem(selected.name) ? clockOf(selected) : '', bytes(selected.size)].filter(Boolean).join(' · ')}</small>
+              <small role="status">{t(notice) || [sourceOf(selected), shownName(selected.name, selected.mtime) === stem(selected.name) ? clockOf(selected) : '', bytes(selected.size)].filter(Boolean).join(' · ')}</small>
             </>
-            : <input className="tl-rename" aria-label="New name" autoFocus value={renaming}
+            : <input className="tl-rename" aria-label={t('New name')} autoFocus value={renaming}
                 onChange={(event) => setRenaming(event.target.value)}
                 onFocus={(event) => event.currentTarget.select()}
                 onBlur={() => setRenaming(null)}
                 onKeyDown={(event) => { if (event.key === 'Enter') void rename() }} />}
         </div>
         <div className="tl-bar-step">
-          <button type="button" className="tl-act" aria-label="Previous" title="Previous" disabled={index <= 0} onClick={() => step(-1)}><Icon name="chevronLeft" size={16} /></button>
+          <button type="button" className="tl-act" aria-label={t('Previous')} title={t('Previous')} disabled={index <= 0} onClick={() => step(-1)}><Icon name="chevronLeft" size={16} /></button>
           <span>{index >= 0 ? `${index + 1} / ${items.length}` : ''}</span>
-          <button type="button" className="tl-act" aria-label="Next" title="Next" disabled={index < 0 || index >= items.length - 1} onClick={() => step(1)}><Icon name="chevronRight" size={16} /></button>
+          <button type="button" className="tl-act" aria-label={t('Next')} title={t('Next')} disabled={index < 0 || index >= items.length - 1} onClick={() => step(1)}><Icon name="chevronRight" size={16} /></button>
         </div>
         <div className="tl-bar-actions">
           <Action icon="star" label={starred ? 'Remove from favorites' : 'Add to favorites'} pressed={starred} onClick={toggleStar} />
@@ -305,7 +307,7 @@ function Library({ share, back, done }: Host) {
           <Action icon="copy" label="Copy" onClick={copy} />
           <Action icon="folder" label="Show in folder (closes the Timeline)" onClick={reveal} />
           <Action icon="edit" label="Rename" onClick={() => setRenaming(stem(selected.name))} />
-          <Action icon="trash" label={deleting ? 'Press again to delete' : 'Delete'} danger={deleting} onBlur={() => setDeleting(false)} onClick={() => (deleting ? void trash() : setDeleting(true))}>{deleting ? 'Delete?' : ''}</Action>
+          <Action icon="trash" label={deleting ? 'Press again to delete' : 'Delete'} danger={deleting} onBlur={() => setDeleting(false)} onClick={() => (deleting ? void trash() : setDeleting(true))}>{deleting ? t('Delete?') : ''}</Action>
         </div>
       </div>}
     </div>

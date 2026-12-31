@@ -1,4 +1,4 @@
-import { t } from '../lib/i18n'
+import { t, tf } from '../lib/i18n'
 // The screenshot editor: a rail of tools, the picture, and crop and colour beside it with the saves under them. What is
 // drawn stays a mark that can be picked up again (lib/image_ops.ts); colour and crop sit on top and are applied when the
 // picture is saved or copied. Nothing is kept until it is saved: a copy beside the picture, or over the original after a
@@ -577,7 +577,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
           onChange={shape}
           options={ASPECTS.map((a) => ({ value: a.value, label: t(a.label), art: <Shape ratio={a.ratio ?? (natural.width / natural.height || 16 / 9)} dashed={a.ratio === null} /> }))}
         />
-        {cropOn && <div className="mt-2 text-[12px] text-muted">Drag the frame on the picture.</div>}
+        {cropOn && <div className="mt-2 text-[12px] text-muted">{t('Drag the frame on the picture.')}</div>}
       </Section>
       <Section title={t("Turn")}>
         <div className="grid grid-cols-4 gap-1.5">
@@ -643,7 +643,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
           {showEffect && (
             <>
               <Segmented label={t("Hide with")} size="sm" className="editor-words" value={currentEffect} onChange={pickEffect} options={EFFECTS} />
-              {!hidden && <Segmented label={t("Area")} size="sm" className="editor-words" value={area} onChange={setArea} options={[{ value: 'box', label: 'Box' }, { value: 'brush', label: 'Brush' }]} />}
+              {!hidden && <Segmented label={t("Area")} size="sm" className="editor-words" value={area} onChange={setArea} options={[{ value: 'box', label: t('Box') }, { value: 'brush', label: t('Brush') }]} />}
             </>
           )}
           {showColor && (
@@ -690,7 +690,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
             <button type="button" title={t("Actual size, one picture pixel to a screen pixel (1)")} onClick={() => zoomBy('actual')} className="num h-7 px-1.5 text-[13px] text-muted hover:bg-raised hover:text-ink">1:1</button>
           </div>
           <button type="button" className="editor-tool" title={t("Close the screenshot and return to the clips")} onClick={onBack}>
-            <Icon name="chevronLeft" size={15} />{clips > 0 ? `Back to clips (${clips})` : t('Back')}
+            <Icon name="chevronLeft" size={15} />{clips > 0 ? tf('Back to clips ({0})', { 0: clips }) : t('Back')}
           </button>
         </div>
         <div
@@ -769,15 +769,15 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
       </div>
 
       <aside className="pane editor-inspector flex min-h-0 shrink-0 flex-col">
-        <h3 className="pane-title">picture</h3>
+        <h3 className="pane-title">{t('Picture')}</h3>
         <Tabs
           label={t("Picture tools")}
           value={tab}
           onChange={setTab}
           className="mt-1"
           tabs={[
-            { id: 'crop', label: 'Crop', icon: 'crop', content: cropTab },
-            { id: 'color', label: 'Color', icon: 'palette', content: colorTab },
+            { id: 'crop', label: t('Crop'), icon: 'crop', content: cropTab },
+            { id: 'color', label: t('Color'), icon: 'palette', content: colorTab },
           ]}
         />
         <div className="editor-actions flex shrink-0 flex-col gap-2 border-t border-line p-4">

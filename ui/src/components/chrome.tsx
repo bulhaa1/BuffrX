@@ -45,7 +45,7 @@ export function WindowKeys({ maximise = true, onClose = close }: { maximise?: bo
       {window.__BUFFRX_EMBEDDED ? (
         <Tip label={t("Back")}>
           <AriaButton aria-label={t("Back")} onPress={onClose} className="flex h-8 min-w-16 items-center justify-center px-3 text-[14px] font-bold text-muted outline-none data-[hovered]:bg-raised data-[hovered]:text-ink data-[focus-visible]:outline data-[focus-visible]:outline-2 data-[focus-visible]:outline-accent">
-            <Icon name="chevronLeft" size={14} />BACK
+            <Icon name="chevronLeft" size={14} />{t("Back")}
           </AriaButton>
         </Tip>
       ) : (

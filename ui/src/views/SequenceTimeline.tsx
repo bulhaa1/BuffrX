@@ -381,7 +381,7 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
       <div className="relative flex shrink-0 flex-col gap-1">
         {ruler('', axis, 'seek', <RulerMarks start={0} span={total} width={width} />)}
         {row(
-          name('Sequence'),
+          name(t('Sequence')),
           <>
             {blocks.map((block, i) => {
               const entry = clips[block.clip]
@@ -453,7 +453,7 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
 
       {/* The clip under the playhead, whole: what is kept is bright, what is cut stays in its place, dimmed. */}
       <div className="relative mt-1 flex min-h-0 flex-col gap-1" onDoubleClick={() => onView({ start: 0, span: length })}>
-        {ruler('Clip time', sourceAxis, 'source', (
+        {ruler(t('Clip time'), sourceAxis, 'source', (
           <>
             <RulerMarks start={view.start} span={view.span} width={sourceWidth} />
             {(keyframes ?? []).filter((t) => t >= view.start && t <= view.start + view.span && view.span < 30).map((t) => (
@@ -462,7 +462,7 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
           </>
         ))}
         {row(
-          name('Trim'),
+          name(t('Trim')),
           <div
             className="absolute inset-0 cursor-pointer"
             onPointerDown={(event) => {
@@ -544,10 +544,10 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
             return (
               <div key={index} className="flex h-11 min-h-[20px] gap-2">
                 <div data-lane={index + 1} className="flex shrink-0 items-center gap-1 border-l-2 bg-canvas pl-2 pr-1.5" style={{ width: GUTTER - 8, borderColor: color }}>
-                  <button type="button" aria-label={`${label}. Show it in the mixer`} className="flex min-w-0 flex-1 text-left" onClick={() => onSelectTrack(index)}>
+                  <button type="button" aria-label={tf('{0}. Show it in the mixer', { 0: label })} className="flex min-w-0 flex-1 text-left" onClick={() => onSelectTrack(index)}>
                     <span title={label} className={clsx('truncate text-[12px] font-bold', muted ? 'text-warn' : selectedTrack === index ? 'text-accent' : 'text-ink')}>{label}</span>
                   </button>
-                  <span className={clsx('num shrink-0 text-[11px]', muted ? 'text-warn' : 'text-muted')}>{muted ? 'off' : Math.round((clip?.volumes[index] ?? 1) * 100)}</span>
+                  <span className={clsx('num shrink-0 text-[11px]', muted ? 'text-warn' : 'text-muted')}>{muted ? t('off') : Math.round((clip?.volumes[index] ?? 1) * 100)}</span>
                 </div>
                 <div
                   className="editor-lane relative min-w-0 flex-1 cursor-pointer overflow-hidden bg-canvas"

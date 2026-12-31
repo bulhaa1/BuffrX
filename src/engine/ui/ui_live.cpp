@@ -2293,7 +2293,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     }
     float bx = at.x + inner_w - right_w;
     ImGui::SetCursorScreenPos(ImVec2(bx, mid - icon / 2));
-    if (icon_button("##mute", row.muted ? "speakerOff" : "speaker", row.muted ? "Unmute " + name : "Mute " + name, !row.muted, 20, 13))
+    if (icon_button("##mute", row.muted ? "speakerOff" : "speaker", i18n::trf(row.muted ? "Unmute {0}" : "Mute {0}", {name}), !row.muted, 20, 13))
       set_audio_prefs(env, row.key, audio_muted_field(!row.muted));
     bx += icon + px(4);
     ImGui::SetCursorScreenPos(ImVec2(bx, mid - icon / 2));
@@ -2395,7 +2395,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
   if (unsupported) foot_text(pal().muted, "Whole desktop only", audio_status["auto"]["error"].as_string());
   if (performance) {
     placed = false;
-    foot_text(pal().muted, "Performance mode: one mixed track", std::string());
+    foot_text(pal().muted, i18n::tr("Performance mode: one mixed track"), std::string());
   }
   ImGui::PopStyleVar();
 }
@@ -2535,7 +2535,7 @@ void draw_audio(ViewEnv& env, ImVec2 size) {
         }
         ImGui::SameLine(0, px(6));
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + px(3));
-        text(fonts().strong, pal().ink, mixer.pick_replace_id.empty() ? "ADD AN APPLICATION" : "CHANGE APPLICATION");
+        text(fonts().strong, pal().ink, i18n::tr(mixer.pick_replace_id.empty() ? "ADD AN APPLICATION" : "CHANGE APPLICATION"));
       } else {
         ImGui::SetCursorScreenPos(ImVec2(pop.x + px(12), pop.y + px(10) + (px(22) - fonts().strong->LegacySize) / 2));
         text(fonts().strong, pal().ink, i18n::tr("AUDIO MIXER"));

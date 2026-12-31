@@ -82,7 +82,7 @@ export function EditTab({ clip, look, update }: {
           onChange={(value) => look({ aspect: value, ratio: ASPECTS.find((a) => a.value === value)?.ratio ?? null })}
           options={ASPECTS.map((a) => ({ value: a.value, label: t(a.label), art: <Shape ratio={a.ratio ?? (clip.width / clip.height || 16 / 9)} dashed={a.ratio === null} /> }))}
         />
-        {cropOn && <div className="mt-2 text-[12px] text-muted">Drag the frame on the picture.</div>}
+        {cropOn && <div className="mt-2 text-[12px] text-muted">{t('Drag the frame on the picture.')}</div>}
       </Section>
       <Section title={t("Speed")} aside={<span className="num text-[12px] text-muted">{duration(keptLength(clip.parts))}{retimed && <b className="text-accent"> → {duration(clipOutputLength(clip))}</b>}</span>}>
         <Segmented label={t("Speed")} className="editor-chips" value={String(clip.speed)} onChange={(value) => update({ speed: Number(value) })} options={SPEEDS.map((value) => ({ value: String(value), label: `${value}×` }))} />
@@ -117,11 +117,11 @@ function LookSliders({ keys, clip, min, look }: { keys: readonly (readonly [keyo
       {keys.map(([key, name]) => (
         <div key={key} onDoubleClick={() => look({ look: { [key]: 0 } })}>
           <div className="flex items-baseline justify-between">
-            <span className={clsx('text-[12px] font-bold', clip.look[key] ? 'text-ink' : 'text-muted')}>{name}</span>
+            <span className={clsx('text-[12px] font-bold', clip.look[key] ? 'text-ink' : 'text-muted')}>{t(name)}</span>
             <span className={clsx('num text-[12px] font-bold', clip.look[key] ? 'text-accent' : 'text-faint')}>{min < 0 && clip.look[key] > 0 ? `+${clip.look[key]}` : clip.look[key]}</span>
           </div>
           <Slider
-            label={name}
+            label={t(name)}
             value={clip.look[key]}
             min={min}
             max={100}
@@ -144,7 +144,6 @@ interface LookTab {
   onScope: (scope: Scope) => void
 }
 
-const HDR_NOTE = <p className="mt-3 text-[12px] leading-relaxed text-muted">An HDR clip with a look saves in SDR.</p>
 const isHdr = (clip: SequenceClip) => ['hdr', 'pq', 'hlg'].includes(clipVideoColor(clip).classification)
 
 export function ColorTab({ clip, look, scope, onScope }: LookTab) {
@@ -157,7 +156,7 @@ export function ColorTab({ clip, look, scope, onScope }: LookTab) {
       </Section>
       <Section title={t("Color")} aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!hasColor(clip.look)} onPress={() => look({ look: Object.fromEntries(reset) })}>{t("Reset")}</Button>}>
         <LookSliders keys={COLOR_KEYS} clip={clip} min={-100} look={look} />
-        {isHdr(clip) && HDR_NOTE}
+        {isHdr(clip) && <p className="mt-3 text-[12px] leading-relaxed text-muted">{t('An HDR clip with a look saves in SDR.')}</p>}
       </Section>
     </div>
   )

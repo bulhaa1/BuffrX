@@ -647,7 +647,7 @@ async function main() {
       else refreshPlaybackStatus()
       return
     }
-    if (status.converting) say('PREPARING PREVIEW', 'preview')
+    if (status.converting) say(t('PREPARING PREVIEW'), 'preview')
     else if (chip.classList.contains('preview')) say('')
     else refreshPlaybackStatus()
   }
@@ -695,10 +695,10 @@ async function main() {
         showFail(detail, true)
       }
       if (state === 'buffering') {
-        if (previewFallback.active && previewFallback.converting) say('PREPARING PREVIEW', 'preview')
-        else say('BUFFERING')
+        if (previewFallback.active && previewFallback.converting) say(t('PREPARING PREVIEW'), 'preview')
+        else say(t('BUFFERING'))
       } else if (state === 'ready' && chip.textContent === t('BUFFERING')) {
-        say(player.loaded()?.startsInGap ? 'GAP · THE PICTURE JUMPS' : '')
+        say(player.loaded()?.startsInGap ? t('GAP · THE PICTURE JUMPS') : '')
       } else if (state === 'ready' && chip.classList.contains('preview')) {
         say('')
       }
@@ -2022,7 +2022,7 @@ async function main() {
       selectionBand.animate([{ outline: '2px solid var(--bx-acc)', outlineOffset: '0px' }, { outline: '2px solid transparent', outlineOffset: '0px' }], { duration: 400, easing: 'ease-out' })
     }
   }
-  const sayStillSaving = () => say('STILL SAVING · TRY AGAIN IN A MOMENT', 'problem')
+  const sayStillSaving = () => say(t('STILL SAVING · TRY AGAIN IN A MOMENT'), 'problem')
   async function saveClip(notify = false): Promise<string | undefined> {
     if (!session) return undefined
     if (saving) {
@@ -2045,14 +2045,14 @@ async function main() {
     saving = true
     paintSelection()
     // Past the published edge the engine first closes the writer's open chunk, which takes a moment.
-    const savingText = `SAVING ${clock(sel.outMs - sel.inMs)}`
-    say(sel.outMs > hi() ? `${savingText} · FINISHING THE NEWEST SECONDS` : savingText, 'saving')
+    const savingText = tf('SAVING {0}', { 0: clock(sel.outMs - sel.inMs) })
+    say(sel.outMs > hi() ? tf('{0} · FINISHING THE NEWEST SECONDS', { 0: savingText }) : savingText, 'saving')
     // A long save counts its seconds, so it is seen to be working. Written past say(): a tick is not a new message to fade in.
     const savingSince = performance.now()
     const savingTick = window.setInterval(() => {
       const seconds = Math.round((performance.now() - savingSince) / 1000)
       if (seconds < 3 || !/\b(saving|playback)\b/.test(chip.className)) return
-      chip.textContent = `${savingText} · ${seconds} S`
+      chip.textContent = tf('{0} · {1} S', { 0: savingText, 1: seconds })
       chip.className = 'chip on saving'
     }, 1000)
     note(`save: ${session.id} [${sel.inMs}, ${sel.outMs})`)
@@ -2079,11 +2079,11 @@ async function main() {
         const cutHead = reply.data.cutHeadMs ?? 0
         const gap = reply.data.gapMs ?? 0
         const notes: string[] = []
-        if (cutHead > 0) notes.push(`${clock(cutHead)} OMITTED FROM THE START AFTER A FORMAT CHANGE`)
-        if (gap > 0) notes.push(`${clock(gap)} OF A PAUSE LEFT OUT`)
+        if (cutHead > 0) notes.push(tf('{0} OMITTED FROM THE START AFTER A FORMAT CHANGE', { 0: clock(cutHead) }))
+        if (gap > 0) notes.push(tf('{0} OF A PAUSE LEFT OUT', { 0: clock(gap) }))
         // The card under it names the clip.
-        if (notes.length) say(`SAVED · ${notes.join(' · ')}`, 'problem')
-        else say('SAVED')
+        if (notes.length) say(tf('SAVED · {0}', { 0: notes.join(' · ') }), 'problem')
+        else say(t('SAVED'))
         flashSaved()
         if (session) void loadMarkers(session)
       }
@@ -2192,12 +2192,12 @@ async function main() {
     const reply = await attempt('markers.add', { session: last.session, at_ms: atMs, kind, label })
     if (reply.error) {
       removed = last
-      say(`Could not restore marker: ${reply.error}`, 'problem')
+      say(tf('Could not restore marker: {0}', { 0: reply.error }), 'problem')
       return
     }
     if (session?.id !== last.session) return
     await loadMarkers(session)
-    say('Marker restored')
+    say(t('Marker restored'))
   }
   const removeMarker = async (target: TimelineMarker) => {
     if (!session || removingMarker) return
@@ -2215,7 +2215,7 @@ async function main() {
       if (selectedMarker === target) selectedMarker = undefined
       removed = { session: wanted.id, marker: target }
       if (session?.id === wanted.id) await loadMarkers(wanted)
-      say('Marker removed · Ctrl+Z puts it back')
+      say(t('Marker removed · Ctrl+Z puts it back'))
     } finally {
       removingMarker = false
       paintMarkerAction()
@@ -2311,7 +2311,7 @@ async function main() {
         document.body.classList.remove('library-mode', 'library-fading')
         libraryOpen = false
         setViewClips(false)
-        if (!session || previous.id !== session.id) say('The earlier Timeline is no longer available.', 'problem')
+        if (!session || previous.id !== session.id) say(t('The earlier Timeline is no longer available.'), 'problem')
         else if (previous.live && currentSession === previous.id) void goLive()
         else { resumeAfterSeek = previous.playing; seekTo(previous.at, false) }
         window.setTimeout(() => {
@@ -3110,8 +3110,8 @@ async function main() {
     // A review that was waiting at the newest footage when the writer stopped has reached the end.
     if (!stillArriving()) endTailWait()
     if (playbackWaiting && !liveMode && !video.paused && !stillArriving() && session && player.positionMs() >= hi() - 300) video.pause()
-    const writer = state === 'writing' ? 'Recording' : state === 'paused_no_game' ? 'Waiting for a game' : state === 'paused_idle' ? 'Idle' : state.startsWith('paused') ? 'Paused' : (state || 'unknown').replace(/_/g, ' ')
-    const text = session && session.id !== currentSession ? `Earlier session · ${writer}` : writer
+    const writer = t(state === 'writing' ? 'Recording' : state === 'paused_no_game' ? 'Waiting for a game' : state === 'paused_idle' ? 'Idle' : state.startsWith('paused') ? 'Paused' : (state || 'unknown').replace(/_/g, ' '))
+    const text = session && session.id !== currentSession ? tf('Earlier session · {0}', { 0: writer }) : writer
     if (stateText.textContent !== text) {
       swapFade(stateText)
       stateText.textContent = text
