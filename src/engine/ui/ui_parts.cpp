@@ -2378,48 +2378,46 @@ void keys_sheet(ViewEnv& env) {
     draw->AddLine(ImVec2(at.x + text_w + px(10), line_y), ImVec2(at.x + width, line_y), p.line, 1.0f);
   };
 
-  // The sheet's own name and promise, in the section column, as a guide's cover. The right side starts at the same
-  // height so the two columns read across.
-  float nav_y = start.y;
-  draw->AddText(fonts().title, fonts().title->LegacySize, ImVec2(start.x, nav_y), p.ink, i18n::tr("buffrx help"));
-  nav_y += fonts().title->LegacySize + px(4);
-  nav_y += put(fonts().small, p.muted, ImVec2(start.x, nav_y), "Quick guides for every part of BuffrX.", nav_w);
-  nav_y += px(13);
-  draw->AddLine(ImVec2(start.x, nav_y), ImVec2(start.x + nav_w, nav_y), p.line, 1.0f);
-  const float underline_y = nav_y;  // the cover card ends on this line, not below it
-  nav_y += px(14);
-  heading("sections", ImVec2(start.x, nav_y), nav_w, p.muted);
-  const float top = nav_y + px(20);
-
   panel.help_section = std::clamp(panel.help_section, 0, guide_count - 1);
   const Guide& g = guides[panel.help_section];
   const float dx = start.x + nav_w + gap;
   float y = start.y;
 
-  // The guide's cover: a bordered card with its icon, name and promise. Its foot matches the section column's rule, so
-  // the two columns start on one line.
-  const float cover_h = underline_y - start.y;
-  draw->AddRectFilled(ImVec2(dx, y), ImVec2(dx + detail_w, y + cover_h), p.canvas);
-  draw->AddRect(ImVec2(dx, y), ImVec2(dx + detail_w, y + cover_h), p.line, 0, 0, 1.0f);
-  // One inset on every side: the tile takes the same 14 units from the left, top and bottom, and the text block is
-  // centred vertically beside it instead of hanging from two hand-set offsets.
+  // Reserve two lines for the introduction in both languages. Longer translations can still grow the shared header.
   const float cover_pad = px(14);
-  const float tile_sz = std::max(px(32), cover_h - cover_pad * 2);
-  draw->AddRectFilled(ImVec2(dx + cover_pad, y + cover_pad), ImVec2(dx + cover_pad + tile_sz, y + cover_pad + tile_sz),
-                      with_alpha(p.accent, 0.14f));
-  draw_icon(draw, g.icon,
-            ImVec2(dx + cover_pad + (tile_sz - px(22)) * 0.5f, y + cover_pad + (tile_sz - px(22)) * 0.5f), px(22),
-            p.accent);
+  const float tile_sz = px(32);
   const float text_x = dx + cover_pad + tile_sz + px(14);
-  const float title_h = fonts().display->LegacySize;
-  const float text_h = title_h + px(4) + fonts().small->LegacySize;
-  const float text_y = y + (cover_h - text_h) * 0.5f;
-  const std::string cover_title = i18n::tr(g.title);
-  const std::string cover_subtitle = i18n::tr(g.subtitle);
-  draw->AddText(fonts().display, title_h, ImVec2(text_x, text_y), p.ink, cover_title.c_str());
-  draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(text_x, text_y + title_h + px(4)), p.muted,
-                cover_subtitle.c_str(), nullptr, detail_w - (text_x - dx) - cover_pad);
-  y += cover_h + px(12);
+  const float text_w = detail_w - (text_x - dx) - cover_pad;
+  const float line_h = fonts().small->LegacySize;
+  const float title_gap = px(4);
+  const char* intro = i18n::tr("Quick guides for every part of BuffrX.");
+  const char* subtitle = i18n::tr(g.subtitle);
+  const float intro_h = fonts().small->CalcTextSizeA(line_h, FLT_MAX, nav_w, intro).y;
+  const float subtitle_h = fonts().small->CalcTextSizeA(line_h, FLT_MAX, text_w, subtitle).y;
+  const float left_h = fonts().title->LegacySize + title_gap + intro_h;
+  const float right_h = fonts().display->LegacySize + title_gap + subtitle_h;
+  const float cover_h = std::max({tile_sz + cover_pad * 2, left_h + px(12), right_h + px(16),
+                                 fonts().title->LegacySize + title_gap + 2 * line_h + px(12)});
+  const float left_y = y + (cover_h - left_h) * 0.5f;
+  draw->AddText(fonts().title, fonts().title->LegacySize, ImVec2(start.x, left_y), p.ink, i18n::tr("buffrx help"));
+  draw->AddText(fonts().small, line_h, ImVec2(start.x, left_y + fonts().title->LegacySize + title_gap),
+                p.muted, intro, nullptr, nav_w);
+  const float underline_y = y + cover_h;
+  draw->AddLine(ImVec2(start.x, underline_y), ImVec2(start.x + nav_w, underline_y), p.line, 1.0f);
+  const float nav_y = underline_y + px(14);
+  heading("sections", ImVec2(start.x, nav_y), nav_w, p.muted);
+  const float top = nav_y + px(20);
+
+  draw->AddRectFilled(ImVec2(dx, y), ImVec2(dx + detail_w, underline_y), p.canvas);
+  draw->AddRect(ImVec2(dx, y), ImVec2(dx + detail_w, underline_y), p.line, 0, 0, 1.0f);
+  const ImVec2 tile(dx + cover_pad, y + (cover_h - tile_sz) * 0.5f);
+  draw->AddRectFilled(tile, ImVec2(tile.x + tile_sz, tile.y + tile_sz), with_alpha(p.accent, 0.14f));
+  draw_icon(draw, g.icon, ImVec2(tile.x + px(5), tile.y + px(5)), px(22), p.accent);
+  const float text_y = y + (cover_h - right_h) * 0.5f;
+  draw->AddText(fonts().display, fonts().display->LegacySize, ImVec2(text_x, text_y), p.ink, i18n::tr(g.title));
+  draw->AddText(fonts().small, line_h, ImVec2(text_x, text_y + fonts().display->LegacySize + title_gap),
+                p.muted, subtitle, nullptr, text_w);
+  y = underline_y + px(12);
 
   // A section header opens and closes its body. The chevron and the cursor are the only states it needs.
   auto section = [&](int index, const char* icon, const char* title) {
@@ -2466,14 +2464,14 @@ void keys_sheet(ViewEnv& env) {
       const std::string step_body = i18n::tr(step.body);
       const float title_h = fonts().strong->LegacySize;
       const float body_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, text_w, step_body.c_str()).y;
-      const float card_h = std::max(tile_sz, title_h + px(6) + body_h) + px(24);
+      const float card_h = std::max(tile_sz, title_h + px(6) + body_h) + px(20);
       draw->AddRectFilled(ImVec2(dx, y), ImVec2(dx + detail_w, y + card_h), p.canvas);
       draw->AddRect(ImVec2(dx, y), ImVec2(dx + detail_w, y + card_h), p.line, 0, 0, 1.0f);
       const ImVec2 tile(dx + px(12), y + (card_h - tile_sz) * 0.5f);
       draw->AddRectFilled(tile, ImVec2(tile.x + tile_sz, tile.y + tile_sz), with_alpha(p.accent, 0.10f));
       draw_icon(draw, step_icons[panel.help_section][i], ImVec2(tile.x + px(10), tile.y + px(10)), px(18), p.accent);
-      draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(text_x, y + px(12)), p.ink, step_title.c_str());
-      put(fonts().small, p.muted, ImVec2(text_x, y + px(12) + title_h + px(6)), step_body.c_str(), text_w);
+      draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(text_x, y + px(10)), p.ink, step_title.c_str());
+      put(fonts().small, p.muted, ImVec2(text_x, y + px(10) + title_h + px(6)), step_body.c_str(), text_w);
       y += card_h + px(8);
     }
     y += px(2);
@@ -2486,12 +2484,12 @@ void keys_sheet(ViewEnv& env) {
     const float inner_w = detail_w - px(40);
     const std::string tips = i18n::tr(g.tips);
     const float text_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, inner_w, tips.c_str()).y;
-    const float box_h = text_h + px(24);
+    const float box_h = text_h + px(20);
     draw->AddRectFilled(ImVec2(dx, y), ImVec2(dx + detail_w, y + box_h), p.canvas);
     draw->AddRect(ImVec2(dx, y), ImVec2(dx + detail_w, y + box_h), p.line, 0, 0, 1.0f);
-    draw->AddRectFilled(ImVec2(dx + px(14), y + px(17)), ImVec2(dx + px(19), y + px(22)), p.accent);
-    put(fonts().small, p.muted, ImVec2(text_x, y + px(12)), tips.c_str(), inner_w);
-    y += box_h + px(10);
+    draw->AddRectFilled(ImVec2(dx + px(14), y + px(15)), ImVec2(dx + px(19), y + px(20)), p.accent);
+    put(fonts().small, p.muted, ImVec2(text_x, y + px(10)), tips.c_str(), inner_w);
+    y += box_h;
   }
 
   // The list follows the guide's measured height, so folding a section shortens both columns together rather than
@@ -2530,13 +2528,13 @@ void keys_sheet(ViewEnv& env) {
 
   // The foot is its own band: a rule across the sheet, then the secondary action at the left and the one primary
   // action at the right. In the column, Replay looked like an eighth section.
-  const float footer_y = std::max(nav_bottom, y) + px(16);
+  const float footer_y = std::max(nav_bottom, y) + px(12);
   // A seam between the list and the guide: the two columns are a split, not one long card.
   const float seam_x = start.x + nav_w + gap * 0.5f;
   draw->AddLine(ImVec2(seam_x, top), ImVec2(seam_x, footer_y), p.line, 1.0f);
   draw->AddLine(ImVec2(start.x, footer_y), ImVec2(start.x + body_w, footer_y), p.line, 1.0f);
   // Both actions sit on one line: align_right adds its own top gap, which put Close lower than Replay.
-  const float buttons_y = footer_y + px(12);
+  const float buttons_y = footer_y + px(10);
   ImGui::SetCursorScreenPos(ImVec2(start.x, buttons_y));
   if (dialog_button("Show first-launch guide##keys", Variant::normal, "refresh", false, 190)) {
     panel.welcomed = false;
@@ -2557,7 +2555,7 @@ void keys_sheet(ViewEnv& env) {
   // An open guide sizes itself to its content. Once a section folds, the popup would keep its old height, so measure
   // the foot and let the next frame open at that size instead.
   const bool folded = !panel.help_open[0] || !panel.help_open[1] || !panel.help_open[2];
-  panel.help_height = folded ? footer_y + px(12) + px(32) + px(12) - ImGui::GetWindowPos().y : 0;
+  panel.help_height = folded ? buttons_y + px(32) + px(12) - ImGui::GetWindowPos().y : 0;
   end_dialog();
 }
 
