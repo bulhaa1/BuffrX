@@ -1256,16 +1256,16 @@ inline std::string audio_device_short(const std::string& name) {
 
 // The badge hover: the others that are recording, by short name.
 inline std::string audio_extra_hint(const std::vector<AudioExtraSource>& extras, const std::string& note = std::string()) {
-  std::string out = "Also recording";
+  std::string out = i18n::tr("Also recording");
   size_t on = 0;
   for (const AudioExtraSource& extra : extras) {
     if (!extra.enabled) continue;
     out += "\n" + audio_device_short(extra.name);
     ++on;
   }
-  if (on == 0) out += "\nNothing else";
-  if (!note.empty()) out += "\n" + note;
-  return out + "\nPress to manage";
+  if (on == 0) out += "\n" + std::string(i18n::tr("Nothing else"));
+  if (!note.empty()) out += "\n" + i18n::tr(note);
+  return out + "\n" + i18n::tr("Press to manage");
 }
 
 // What a strip says about the device it records. The chip is short ("Default" or the device's own name, "Not
@@ -1284,9 +1284,9 @@ inline std::string audio_device_line(const Json& devices, bool is_input, const s
     for (const Json& device : devices[is_input ? "inputs" : "outputs"].items()) {
       const std::string name = device["name"].as_string();
       if (!now.empty() && audio_router_detail::ascii_lower(device["id"].as_string()) == now && !name.empty())
-        return "Default: " + audio_device_short(name);
+        return i18n::trf("Default: {0}", {audio_device_short(name)});
     }
-    return "Windows default";
+    return i18n::tr("Windows default");
   }
   return audio_device_chip_label(devices, is_input, id);
 }
@@ -1374,8 +1374,8 @@ inline bool audio_source_needs_attention(const AudioSourceState& state) {
 // The line under a source's name: its state, and a fault only when there is one. Tracks and routing notes
 // live in Advanced, where routing is chosen.
 inline std::string audio_source_state_line(const AudioSourceState& state) {
-  std::string out = audio_source_state_label(audio_source_state_kind(state.state));
-  if (!state.problem.empty()) out += " \xC2\xB7 " + state.problem;
+  std::string out = i18n::tr(audio_source_state_label(audio_source_state_kind(state.state)));
+  if (!state.problem.empty()) out += " \xC2\xB7 " + i18n::tr(state.problem);
   return out;
 }
 

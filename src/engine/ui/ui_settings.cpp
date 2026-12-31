@@ -1229,7 +1229,7 @@ void draw_audio_app_details(ViewEnv& env, const GroupAppRow& row, bool recorded,
   const std::string word = failed ? std::string(i18n::tr("Not recorded")) : audio_strip_label(state);
   const ImU32 word_color = failed ? pal().danger : state == StripState::recording ? pal().accent : pal().muted;
   ImGui::PushID(("app" + row.key).c_str());
-  begin_row(row.name.empty() ? program_name(row.exe) : row.name, word, word_color);
+  begin_row(row.key == kWindowsSoundsKey ? std::string(i18n::tr("Windows sounds")) : row.name.empty() ? program_name(row.exe) : row.name, word, word_color);
   if (icon_button("##appremove", "close", "Don't record", false, 28, 14, true)) store.set_config(audio_remove_patch(row.key));
   end_row();
 
@@ -1730,7 +1730,7 @@ void audio_section(ViewEnv& env) {
       const auto app_ink = [](const GroupAppRow& row) {
         return row.state == "failed" ? pal().danger : row.muted ? pal().faint : row.state == "closed" ? pal().muted : pal().ink;
       };
-      const auto app_label = [](const GroupAppRow& row) { return row.name.empty() ? program_name(row.exe) : row.name; };
+      const auto app_label = [](const GroupAppRow& row) { return row.key == kWindowsSoundsKey ? std::string(i18n::tr("Windows sounds")) : row.name.empty() ? program_name(row.exe) : row.name; };
 
       // Two heads, so many devices read as two lists: what is spoken into, and what is played (Desktop sounds with its apps,
       // then any other output device). A dot at the right says what each is doing now; an off one is dim and has none.
@@ -1766,7 +1766,7 @@ void audio_section(ViewEnv& env) {
             pin_mark = row.pinned;
             dot_pad = pin_mark ? px(20) : 0.0f;
             pick("app:" + row.key, nullptr, app_label(row), app_ink(row), px(22), true, nullptr);
-            if (pin_mark) tooltip(row.state == "closed" ? "Kept in the list\nNot open now" : "Kept in the list");
+            if (pin_mark) tooltip(row.state == "closed" ? i18n::tr("Kept in the list\nNot open now") : i18n::tr("Kept in the list"));
             dot_pad = 0.0f; pin_mark = false;
           }
         if (!any) {
@@ -1789,7 +1789,7 @@ void audio_section(ViewEnv& env) {
           pin_mark = row.pinned;
             dot_pad = pin_mark ? px(20) : 0.0f;
           pick("app:" + row.key, nullptr, app_label(row), app_ink(row), px(22), false, row.game ? "game" : nullptr);
-          if (pin_mark) tooltip(row.state == "closed" ? "Kept in the list\nNot open now" : "Kept in the list");
+          if (pin_mark) tooltip(row.state == "closed" ? i18n::tr("Kept in the list\nNot open now") : i18n::tr("Kept in the list"));
           dot_pad = 0.0f; pin_mark = false;
           const float bar_x = std::round(at.x + px(14));
           draw->AddRectFilled(ImVec2(bar_x, at.y + px(6)), ImVec2(bar_x + px(2), at.y + item_h - px(6)),
@@ -2235,8 +2235,9 @@ void encoder_section(ViewEnv& env) {
   // A disabled row still shows its hint (the row itself is hovered), so the reason is appended there instead of in a
   // second card over the same rows.
   const auto lock_hint = [&](std::string hint) {
-    if (advanced_rows && advanced_locked) hint += " Pick Custom in Preset to change this.";
-    if (locked_by_performance) hint += " " + locked_hint;
+    hint = i18n::tr(hint);
+    if (advanced_rows && advanced_locked) hint = i18n::trf("{0} Pick Custom in Preset to change this.", {hint});
+    if (locked_by_performance) hint += " " + i18n::tr(locked_hint);
     return hint;
   };
   // The collapsed Advanced header is the one locked control with no row of its own to hover.
@@ -2865,7 +2866,7 @@ void encoder_section(ViewEnv& env) {
         text(fonts().small, pal().accent, i18n::tr("RUNNING"));
       }
       ImGui::SameLine();
-      if (icon_button("##removeperf", "trash", "Stop using Performance mode for " + display, false, row_h, row_h)) {
+      if (icon_button("##removeperf", "trash", i18n::trf("Stop using Performance mode for {0}", {display}), false, row_h, row_h)) {
         Json list = Json::array();
         for (size_t j = 0; j < listed.size(); ++j) {
           if (j != i) list.push(Json(listed_names[j]));
@@ -4287,10 +4288,10 @@ void draw_settings(ViewEnv& env, float height) {
     // the ones the person chose.
     const bool performance_on = env.store.status["performance"]["active"].as_bool(false);
     const std::string summary_title =
-        performance_on ? "Performance mode on" : lower_ascii(encoder_name(env.store.status["encoder"].as_string()));
+        performance_on ? i18n::tr("Performance mode on") : lower_ascii(encoder_name(env.store.status["encoder"].as_string()));
     std::string summary;
     if (!performance_on) {
-      summary = "Reading settings\xE2\x80\xA6";
+      summary = i18n::tr("Reading settings…");
       if (config.is_object()) {
         // The encoder line above already names the codec.
         summary = i18n::trf("{0} quality · {1} fps · {2} buffer",

@@ -804,8 +804,22 @@ struct StripView {
   std::vector<AudioExtraSource> extras;  // the other sources of its kind: counted by a badge, listed in the device box
 };
 
-// The full name and state on hover: the strip's own width only has room for the start of each. The card is
-// drawn on the foreground list, because a tooltip window opened inside a popup can be hidden by it.
+std::string volume_hint(double volume) {
+  return i18n::trf("Volume {0}%", {std::to_string(static_cast<int>(std::lround(volume * 100)))});
+}
+
+std::string mute_hint(bool enabled, bool muted, const std::string& name) {
+  return i18n::trf(!enabled ? "Turn on {0}" : muted ? "Unmute {0}" : "Mute {0}", {name});
+}
+
+std::string source_caption(const Json& source) {
+  const std::string name = audio_source_display_name(source);
+  const std::string kind = audio_source_kind(source);
+  if (kind != "app" && name == audio_source_default_name(kind, source["exe"].as_string())) return i18n::tr(name);
+  return name;
+}
+
+// Draw the hover card above popups, with the full name and state.
 void strip_hint(const std::string& text) {
   if (text.empty()) return;
   ImFont* font = fonts().small;
@@ -921,8 +935,8 @@ void expanded_strip(ViewEnv& env, StripView& strip, float w, float h) {
     }
     if (!extra.empty()) full += "\n" + extra;
     if (!strip.device_line.empty()) full += "\n" + strip.device_line;
-    full += "\nVolume " + std::to_string(static_cast<int>(std::lround(strip.volume * 100))) + "%" +
-            (strip.muted ? ", muted" : "");
+    full += "\n" + volume_hint(strip.volume);
+    if (strip.muted) full += i18n::tr(", muted");
     if (ImGui::IsMouseHoveringRect(ImVec2(pos.x, pos.y), ImVec2(pos.x + w, pos.y + header_h + px(6))) &&
         !ImGui::IsAnyItemActive()) {
       strip_hint(full);
@@ -956,7 +970,7 @@ void expanded_strip(ViewEnv& env, StripView& strip, float w, float h) {
     draw->AddLine(ImVec2(pair_x - px(3), gate_y), ImVec2(pair_x + px(13), gate_y), mix(pal().accent, pal().faint, dim), px(2));
     if (ImGui::IsMouseHoveringRect(ImVec2(pair_x - px(3), gate_y - px(4)), ImVec2(pair_x + px(13), gate_y + px(4))) &&
         !ImGui::IsAnyItemActive())
-      strip_hint("Noise threshold\nSound below this mark is cut. Change it in Settings, Audio.");
+      strip_hint(i18n::tr("Noise threshold\nSound below this mark is cut. Change it in Settings, Audio."));
   }
   ImGui::SetCursorScreenPos(ImVec2(pair_x + px(16), track_top));
   float volume = strip.volume;
@@ -990,9 +1004,7 @@ void expanded_strip(ViewEnv& env, StripView& strip, float w, float h) {
   float fx = slot0;
   const float foot_y = bottom - foot_h;
   ImGui::SetCursorScreenPos(ImVec2(fx, foot_y));
-  std::string mute_tip = !strip.enabled ? "Turn on " + strip.name
-                         : strip.muted    ? "Unmute " + strip.name
-                                          : "Mute " + strip.name;
+  std::string mute_tip = mute_hint(strip.enabled, strip.muted, strip.name);
   if (!strip.enabled && source) {
     const Json latest = audio_sources_of(store.config);
     const std::string block = audio_source_enable_block_reason(latest, strip.source_id);
@@ -1036,13 +1048,13 @@ void expanded_strip(ViewEnv& env, StripView& strip, float w, float h) {
     ImGui::BeginDisabled(blocked);
     edit_pressed = icon_button("##sourceedit", "edit",
                                blocked ? strip.structural_block
-                                       : strip.source_kind == "app" ? "Change " + strip.name + " with another application"
-                                                                    : "Change " + strip.name + "'s device",
+                                       : strip.source_kind == "app" ? i18n::trf("Change {0} with another application", {strip.name})
+                                                                    : i18n::trf("Change {0}'s device", {strip.name}),
                                false, unpx(button_w), 12);
     ImGui::EndDisabled();
     if (blocked && ImGui::IsMouseHoveringRect(ImVec2(fx, foot_y), ImVec2(fx + button_w, foot_y + px(22))) &&
         !ImGui::IsAnyItemActive())
-      strip_hint(strip.structural_block);
+      strip_hint(i18n::tr(strip.structural_block));
   } else if (strip.back && !strip.compact) {
     ImGui::SetCursorScreenPos(ImVec2(fx, foot_y));
     if (icon_button("##laneback", "undo", "Back to Sound", false, unpx(button_w), 12))
@@ -1054,12 +1066,12 @@ void expanded_strip(ViewEnv& env, StripView& strip, float w, float h) {
     ImGui::SetCursorScreenPos(ImVec2(fx, foot_y));
     ImGui::BeginDisabled(blocked);
     remove_pressed = icon_button("##sourceremove", "close",
-                                 blocked ? strip.structural_block : "Remove " + strip.name + " from the recording",
+                                 blocked ? strip.structural_block : i18n::trf("Remove {0} from the recording", {strip.name}),
                                  false, unpx(button_w), 12, true);
     ImGui::EndDisabled();
     if (blocked && ImGui::IsMouseHoveringRect(ImVec2(fx, foot_y), ImVec2(fx + button_w, foot_y + px(22))) &&
         !ImGui::IsAnyItemActive())
-      strip_hint(strip.structural_block);
+      strip_hint(i18n::tr(strip.structural_block));
   }
   if (can_exclude) {
     ImGui::SetCursorScreenPos(ImVec2(fx, foot_y));
@@ -1137,8 +1149,8 @@ void expanded_strip(ViewEnv& env, StripView& strip, float w, float h) {
     const float over = anim_item(hovered || open ? 1.0f : 0.0f, kRateHover);
     if (over > 0.0f) draw->AddLine(ImVec2(cmin.x, cmax.y), cmax, with_alpha(pal().accent, over));
     if (hovered && !open && !ImGui::IsAnyItemActive())
-      strip_hint(blocked ? strip.structural_block
-                         : std::string(is_input ? "Microphone device" : "Sound device") + "\n" + strip.device_line + "\nPress to change");
+      strip_hint(blocked ? i18n::tr(strip.structural_block)
+                         : std::string(i18n::tr(is_input ? "Microphone device" : "Sound device")) + "\n" + strip.device_line + "\n" + i18n::tr("Press to change"));
     if (pressed && !blocked) {
       refresh_live_devices_if_old(env);
       ImGui::OpenPopup("##stripdevice");
@@ -1279,10 +1291,10 @@ bool compact_source_row(const std::string& id, const std::string& name, const st
   draw->AddCircleFilled(ImVec2(right - px(6), cy), px(2.0f), state == SourceState::failed ? dot : with_alpha(dot, muted || !enabled ? 0.35f : 0.9f));
   ImGui::SetCursorScreenPos(ImVec2(max.x - px(24), cy - px(11)));
   if (icon_button("##mute", muted || !enabled ? icon_off : icon_on,
-                  !enabled ? "Turn on " + name : muted ? "Unmute " + name : "Mute " + name, !muted && enabled, 22, 12)) {
+                  mute_hint(enabled, muted, name), !muted && enabled, 22, 12)) {
     toggle_mute();
   }
-  if (hovered && !ImGui::IsAnyItemActive()) tooltip_rect(pos, max, name + "\n" + status);
+  if (hovered && !ImGui::IsAnyItemActive()) tooltip_rect(pos, max, name + "\n" + i18n::tr(status));
   ImGui::PopID();
   return pressed;
 }
@@ -1439,11 +1451,11 @@ void draw_audio_picker(ViewEnv& env, const Json& sources, float width, float hei
       if (hovered) {
         const float peak = program_peak(mixer.sessions, exe);
         std::string tip = exe + "\n" + window["name"].as_string();
-        if (structural_blocked) tip = structural_block + "\n" + tip;
-        else if (!selectable) tip = std::string(chosen ? "Already selected in another source\n" : "No room for another application source\n") + tip;
-        else tip += peak < 0.0f ? "\nAudio activity is unavailable"
+        if (structural_blocked) tip = i18n::tr(structural_block) + "\n" + tip;
+        else if (!selectable) tip = i18n::tr(chosen ? "Already selected in another source" : "No room for another application source") + std::string("\n") + tip;
+        else tip += i18n::tr(peak < 0.0f ? "\nAudio activity is unavailable"
                    : program_sounding(mixer.sessions, exe) ? "\nMaking sound now"
-                                                           : "\nNo sound right now";
+                                                           : "\nNo sound right now");
         tooltip_rect(min, ImVec2(min.x + row_w, min.y + row_h), tip);
       }
       if (pressed) {
@@ -1502,7 +1514,8 @@ void other_member_row(ViewEnv& env, const Json& member, float width, bool group 
   const std::string exe = member["exe"].as_string();
   const std::string key = group ? (member["key"].as_string().empty() ? audio_exe_key(exe) : member["key"].as_string())
                                 : exe;
-  const std::string name = group ? (member["name"].as_string().empty() ? program_name(exe) : member["name"].as_string())
+  const std::string name = key == kWindowsSoundsKey ? i18n::tr("Windows sounds")
+                           : group ? (member["name"].as_string().empty() ? program_name(exe) : member["name"].as_string())
                                  : program_name(exe);
   const Json prefs = env.store.config["audio_app_prefs"];
   const double volume = audio_member_volume(prefs, key);
@@ -1517,10 +1530,10 @@ void other_member_row(ViewEnv& env, const Json& member, float width, bool group 
   if (ImGui::IsMouseHoveringRect(ImVec2(name_min, pos.y), ImVec2(name_min + name_w, pos.y + row_h)) &&
       !ImGui::IsAnyItemActive()) {
     strip_hint(name + (exe.empty() ? "" : "\n" + exe) + "\n" +
-               (failed ? std::string("Audio capture failed") : muted ? std::string("Muted")
-                                                                     : group ? std::string("Played through the Sound track")
-                                                                             : std::string("Played through the Other audio track")) +
-               "\nVolume " + std::to_string(static_cast<int>(std::lround(volume * 100))) + "%");
+               (failed ? std::string(i18n::tr("Audio capture failed")) : muted ? std::string(i18n::tr("Muted"))
+                                                                     : group ? std::string(i18n::tr("Played through the Sound track"))
+                                                                             : std::string(i18n::tr("Played through the Other audio track"))) +
+               "\n" + volume_hint(volume));
   }
   int percent = static_cast<int>(std::lround(volume * 100.0));
   // The group row has three icons at its right (menu, mute, remove): the slider stops before them.
@@ -1562,13 +1575,13 @@ void other_member_row(ViewEnv& env, const Json& member, float width, bool group 
         for (const auto& field : prefs.fields()) {
           if (audio_exe_key(field.first) == audio_exe_key(key)) continue;
           if (field.second["place"].as_string() != "own") continue;
-          replace = audio_exe_key(field.first) == kWindowsSoundsKey ? std::string("Windows sounds")
+          replace = audio_exe_key(field.first) == kWindowsSoundsKey ? std::string(i18n::tr("Windows sounds"))
                                                                      : auto_display_name(field.first);
           break;
         }
       }
       const std::string move_tip = !capturable ? (note.empty() ? std::string("Can't have its own track") : note)
-                                  : !replace.empty() ? "Replaces " + replace
+                                  : !replace.empty() ? i18n::trf("Replaces {0}", {replace})
                                                      : std::string();
       const std::string move_label = std::string(game ? "Game track" : "Own track") + "##membermove";
       if (button(move_label.c_str(), Variant::ghost, nullptr, !capturable, 170, 28)) {
@@ -1670,7 +1683,7 @@ void draw_auto_mixer(ViewEnv& env, float width) {
 
   if (!group) {
     // Everything below belongs to the Auto source: a hairline and its name say so, lanes or not.
-    const std::string caption = audio_source_display_name(*auto_source) + " \xC2\xB7 apps it found";
+    const std::string caption = i18n::trf("{0} · apps it found", {source_caption(*auto_source)});
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const float cap_w = text_width(fonts().small, caption);
     const float cap_mid = y + fonts().small->LegacySize / 2;
@@ -1721,11 +1734,11 @@ void draw_auto_mixer(ViewEnv& env, float width) {
     if (draw_other) {
       StripView strip;
       strip.id = "otheraudio";
-      strip.name = "Other";
+      strip.name = i18n::tr("Other");
       strip.volume = static_cast<float>(audio_other_volume(config));
       strip.muted = audio_other_muted(config);
       strip.other_group = true;
-      strip.tip = "Apps without a track of their own share this one.\nOpen its list to set each app's level.";
+      strip.tip = i18n::tr("Apps without a track of their own share this one.\nOpen its list to set each app's level.");
       strip.state = audio_strip_state(true, strip.muted, recorded, other["state"].as_string("connected"), capturing);
       ImGui::SetCursorScreenPos(ImVec2(x0 + (index % cols) * (strip_w + gap),
                                        y + (index / cols) * (strip_h + px(kMixerChannelGap))));
@@ -1745,10 +1758,10 @@ void draw_auto_mixer(ViewEnv& env, float width) {
     y += px(kAutoWarningLine);
     for (const AutoWarning& warning : warnings) {
       ImGui::SetCursorScreenPos(ImVec2(start.x, y));
-      text_ellipsis(fonts().small, pal().danger, warning.name + ": " + warning.reason, width);
+      text_ellipsis(fonts().small, pal().danger, warning.name + ": " + i18n::tr(warning.reason), width);
       if (ImGui::IsMouseHoveringRect(ImVec2(start.x, y), ImVec2(start.x + width, y + px(kAutoWarningLine))) &&
           !ImGui::IsAnyItemActive()) {
-        strip_hint(warning.name + "\n" + warning.reason);
+        strip_hint(warning.name + "\n" + i18n::tr(warning.reason));
       }
       y += px(kAutoWarningLine);
     }
@@ -1814,16 +1827,16 @@ void draw_auto_mixer(ViewEnv& env, float width) {
   } else if (has_other) {
     ImGui::SetCursorScreenPos(ImVec2(start.x, y));
     text_ellipsis(fonts().small, pal().muted,
-                  group ? "Apps appear here when they play sound" : "Other apps appear here when they play sound",
+                  i18n::tr(group ? "Apps appear here when they play sound" : "Other apps appear here when they play sound"),
                   width);
     y += px(20);
   }
   if (!excluded.empty()) {
     ImGui::SetCursorScreenPos(ImVec2(start.x, y));
     const std::string label =
-        std::string(group ? "Record again: " : "Restore ") + std::to_string(excluded.size()) +
-        (group ? (excluded.size() == 1 ? " removed app" : " removed apps")
-               : (excluded.size() == 1 ? " excluded app" : " excluded apps"));
+        i18n::trf(group ? (excluded.size() == 1 ? "Record again: {0} removed app" : "Record again: {0} removed apps")
+                          : (excluded.size() == 1 ? "Restore {0} excluded app" : "Restore {0} excluded apps"),
+                  {std::to_string(excluded.size())});
     if (button(label.c_str(), Variant::ghost, "undo", false, 0, 24)) store.set_config(audio_restore_excluded_patch(prefs));
     std::string names;
     for (const std::string& exe : excluded) names += (names.empty() ? "" : "\n") + program_name(exe);
@@ -1993,7 +2006,7 @@ void draw_audio_mixer(ViewEnv& env, float width, float height) {
     const AudioSourceState state = audio_source_state_for(audio_status, source);
     StripView strip;
     strip.id = audio_source_id(source);
-    strip.name = audio_source_display_name(source);
+    strip.name = source_caption(source);
     strip.state = source_strip_state(state);
     strip.icon_on = kind == "input" ? "mic" : "speaker";
     strip.icon_off = kind == "input" ? "micOff" : "speakerOff";
@@ -2135,7 +2148,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     const AudioSourceState state = audio_source_state_for(audio_status, source);
     StripView strip;
     strip.id = audio_source_id(source);
-    strip.name = audio_source_display_name(source);
+    strip.name = source_caption(source);
     strip.state = source_strip_state(state);
     strip.icon_on = kind == "input" ? "mic" : "speaker";
     strip.icon_off = kind == "input" ? "micOff" : "speakerOff";
@@ -2260,7 +2273,8 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     ImGui::PushID(row.key.c_str());
     const ImVec2 at = ImGui::GetCursorScreenPos();
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    const std::string name = row.name.empty() ? program_name(row.exe) : row.name;
+    const std::string name = row.key == kWindowsSoundsKey ? i18n::tr("Windows sounds")
+                            : row.name.empty() ? program_name(row.exe) : row.name;
     const StripState state = audio_strip_state(true, row.muted, recorded, row.state, capturing);
     const bool fault = row.state == "failed";
     const bool own = row.track != 3;
@@ -2280,7 +2294,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     if (ImGui::IsMouseHoveringRect(ImVec2(x0, at.y), ImVec2(x0 + icon_w + name_w, at.y + row_h)) && !ImGui::IsAnyItemActive()) {
       std::string hint = name + "\n" + (fault ? std::string(i18n::tr("Not recorded")) : closed ? std::string(i18n::tr("Not open now")) : audio_strip_label(state));
       if (!row.note.empty()) hint += "\n" + i18n::tr(row.note);
-      strip_hint(i18n::tr(hint));
+      strip_hint(hint);
     }
     ImGui::SetCursorScreenPos(ImVec2(fader_x, mid - px(8)));
     float volume = static_cast<float>(row.volume);
@@ -2289,11 +2303,11 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     if (meter_fader_commit("##volume", volume, level, unpx(fader_w), false, !list_scrolls && !env.panel.live.deck_scrolls))
       set_audio_prefs(env, row.key, audio_volume_field(volume));
     if (ImGui::IsItemHovered()) {
-      strip_hint("Volume " + std::to_string(static_cast<int>(std::lround(volume * 100))) + "%");
+      strip_hint(volume_hint(volume));
     }
     float bx = at.x + inner_w - right_w;
     ImGui::SetCursorScreenPos(ImVec2(bx, mid - icon / 2));
-    if (icon_button("##mute", row.muted ? "speakerOff" : "speaker", i18n::trf(row.muted ? "Unmute {0}" : "Mute {0}", {name}), !row.muted, 20, 13))
+    if (icon_button("##mute", row.muted ? "speakerOff" : "speaker", mute_hint(true, row.muted, name), !row.muted, 20, 13))
       set_audio_prefs(env, row.key, audio_muted_field(!row.muted));
     bx += icon + px(4);
     ImGui::SetCursorScreenPos(ImVec2(bx, mid - icon / 2));
@@ -2302,10 +2316,10 @@ void draw_audio_group_body(ViewEnv& env, float width) {
     } else if (!row.capturable) {
       draw_icon(draw, "split", ImVec2(bx + (icon - px(14)) / 2, mid - px(7)), px(14), pal().faint, 1.5f);
       ImGui::Dummy(ImVec2(icon, icon));
-      if (ImGui::IsItemHovered() && !ImGui::IsAnyItemActive()) strip_hint(row.note.empty() ? "Can't have its own track" : row.note);
+      if (ImGui::IsItemHovered() && !ImGui::IsAnyItemActive()) strip_hint(i18n::tr(row.note.empty() ? "Can't have its own track" : row.note));
     } else {
       const std::string holder = row.game ? std::string() : audio_own_holder(prefs, row.key);
-      const std::string tip = !holder.empty() ? "Give it its own track\n(" + holder + " goes back to Sound)" : std::string("Give it its own track");
+      const std::string tip = !holder.empty() ? i18n::trf("Give it its own track\n({0} goes back to Sound)", {holder}) : std::string(i18n::tr("Give it its own track"));
       if (icon_button("##move", "split", tip, false, 20, 14))
         store.set_config(audio_move_out_patch(prefs, row.key, row.game));
     }
@@ -2370,7 +2384,7 @@ void draw_audio_group_body(ViewEnv& env, float width) {
   ImGui::SetCursorScreenPos(keys);
   if (icon_button("##audiosettings", "settings", "Audio settings", false, 22, 13)) env.panel.settings = "audio";
   if (!excluded.empty()) {
-    std::string again_tip = "Record again";
+    std::string again_tip = i18n::tr("Record again");
     for (const std::string& exe : excluded) again_tip += "\n" + program_name(exe);
     ImGui::SetCursorScreenPos(ImVec2(keys.x - px(26), keys.y));
     if (icon_button("##again", "undo", again_tip, false, 22, 13)) store.set_config(audio_restore_excluded_patch(prefs));
@@ -2389,10 +2403,10 @@ void draw_audio_group_body(ViewEnv& env, float width) {
   if (uncaptured > 0) {
     std::string names;
     for (const AutoWarning& warning : audio_uncaptured_warnings(audio_status, 6))
-      names += (names.empty() ? "" : "\n") + warning.name + ": " + warning.reason;
-    foot_text(pal().danger, std::to_string(uncaptured) + (uncaptured == 1 ? " app not recorded" : " apps not recorded"), names);
+      names += (names.empty() ? "" : "\n") + warning.name + ": " + i18n::tr(warning.reason);
+    foot_text(pal().danger, i18n::trf(uncaptured == 1 ? "{0} app not recorded" : "{0} apps not recorded", {std::to_string(uncaptured)}), names);
   }
-  if (unsupported) foot_text(pal().muted, "Whole desktop only", audio_status["auto"]["error"].as_string());
+  if (unsupported) foot_text(pal().muted, i18n::tr("Whole desktop only"), audio_status["auto"]["error"].as_string());
   if (performance) {
     placed = false;
     foot_text(pal().muted, i18n::tr("Performance mode: one mixed track"), std::string());
@@ -2451,7 +2465,7 @@ void draw_audio(ViewEnv& env, ImVec2 size) {
     ImGui::SetCursorScreenPos(ImVec2(child_start.x, y));
     const float group_peak = kind == "desktop" ? desktop_group_peak(audio_status, mixer.sessions) : -1.0f;
     const bool pressed = compact_source_row(
-        "source" + sid, audio_source_display_name(source), audio_source_state_line(state),
+        "source" + sid, source_caption(source), audio_source_state_line(state),
         audio_source_state_kind(state.state), muted, enabled,
         group_peak >= 0.0f ? group_peak : audio_source_level_from_db(state.level_db), row_w, row_h,
         [&env, sid] { toggle_live_source_mute(env, sid); }, kind == "input" ? "mic" : "speaker",
