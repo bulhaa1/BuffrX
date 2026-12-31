@@ -19,17 +19,18 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
 
 #include "../shared/files.h"
+#include "../shared/l10n.h"
 #include "../shared/log.h"
 #include "game_watch.h"
 #include "elevation_policy.h"
 #include "themes.h"
+#include "ui/ui_script.h"
 #include "webview.h"
 
 namespace bx {
@@ -38,10 +39,9 @@ namespace {
 const wchar_t* kWindowClass = L"BuffrX.Engine.MessageWindow";
 const UINT kTrayCallbackMessage = WM_APP + 1;
 const UINT kHotkeyBaseId = 0x5100;
-// Hotkeys belong to the window's own thread: RegisterHotKey refuses a window another thread created,
-// so a change from a pipe thread is posted here and applied by the window procedure.
+// RegisterHotKey needs the window's own thread. The message only wakes it. The latest request
+// stays in the window so the tick can also apply it if the message is delayed or lost.
 const UINT kApplyHotkeysMessage = WM_APP + 2;
-const UINT kSuspendHotkeysMessage = WM_APP + 3;
 // The tray menu holds the thread in TrackPopupMenu; a timer is the one thing that loop still dispatches.
 constexpr UINT_PTR kMenuHeartbeatTimer = 0xB0F2;
 
@@ -107,6 +107,7 @@ bool launch_editor(const std::vector<std::string>& files, const std::string& dat
   std::string command = "\"" + path + "\" --editor";
   if (parent) command += " --parent " + std::to_string(reinterpret_cast<uintptr_t>(parent));
   if (preview) command += " --preview";
+  if (const std::string words = l10n::file(); !words.empty()) command += " --language \"" + words + "\"";
   for (const auto& file : files) {
     // A path with a quote in it would end the argument early and turn the rest into flags of its own.
     // Windows cannot make such a name, but a path that never reached the file system can still say one.
@@ -150,6 +151,7 @@ bool launch_timeline(const std::string& session, void*& process, DWORD& pid) {
   // first session that appears.
   std::string command = "\"" + path + "\" --timeline";
   if (!session.empty()) command += " \"" + session + "\"";
+  if (const std::string words = l10n::file(); !words.empty()) command += " --language \"" + words + "\"";
   STARTUPINFOA startup{};
   startup.cb = sizeof(startup);
   PROCESS_INFORMATION info{};
@@ -193,14 +195,9 @@ bool PlatformWindow::create(const std::string& title, ActionHandler on_action, C
   if (!WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION)) {
     BX_LOG_WARN("session lock notifications unavailable: pause-on-lock will not fire (%lu)", GetLastError());
   }
+  std::lock_guard<std::mutex> lock(bindings_mutex_);
   thread_ = GetCurrentThreadId();
-  // Bindings given before the window existed are registered now, on this window.
-  std::vector<HotkeyBinding> pending;
-  {
-    std::lock_guard<std::mutex> lock(bindings_mutex_);
-    pending = bindings_;
-  }
-  if (!pending.empty()) apply_hotkeys(pending);
+  apply_pending_hotkeys_locked();
   return true;
 }
 
@@ -225,12 +222,8 @@ LRESULT PlatformWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
     return TRUE;
   }
   if (message == kApplyHotkeysMessage) {
-    std::unique_ptr<std::vector<HotkeyBinding>> bindings(reinterpret_cast<std::vector<HotkeyBinding>*>(lparam));
-    if (bindings) apply_hotkeys(*bindings);
-    return 0;
-  }
-  if (message == kSuspendHotkeysMessage) {
-    suspend_hotkeys(wparam != 0);
+    std::lock_guard<std::mutex> lock(bindings_mutex_);
+    apply_pending_hotkeys_locked();
     return 0;
   }
   if (message == WM_HOTKEY) {
@@ -240,8 +233,11 @@ LRESULT PlatformWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
     std::string action;
     {
       std::lock_guard<std::mutex> lock(bindings_mutex_);
+      apply_pending_hotkeys_locked();
       const size_t index = static_cast<size_t>(wparam) - kHotkeyBaseId;
-      if (index < bindings_.size() && bindings_[index].registered) action = bindings_[index].action;
+      if (index < bindings_.size() && bindings_[index].matches(LOWORD(lparam), HIWORD(lparam))) {
+        action = bindings_[index].action;
+      }
     }
     if (!action.empty() && on_action_) {
       // The action reaches into the engine (a recording, a config change). An exception here runs
@@ -332,85 +328,90 @@ LRESULT PlatformWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
 }
 
 void PlatformWindow::apply_hotkeys(const std::vector<HotkeyBinding>& bindings) {
-  if (!window_) {
-    std::lock_guard<std::mutex> lock(bindings_mutex_);
-    bindings_ = bindings;
-    for (auto& binding : bindings_) binding.registered = false;
-    return;
-  }
-  if (GetCurrentThreadId() != thread_) {
-    PostMessageW(window_, kApplyHotkeysMessage, 0, reinterpret_cast<LPARAM>(new std::vector<HotkeyBinding>(bindings)));
-    return;
-  }
   std::lock_guard<std::mutex> lock(bindings_mutex_);
-  for (size_t i = 0; i < bindings_.size(); ++i) {
-    if (bindings_[i].registered) UnregisterHotKey(window_, static_cast<int>(kHotkeyBaseId + i));
-  }
-  bindings_ = bindings;
-  for (size_t i = 0; i < bindings_.size(); ++i) {
-    HotkeyBinding& binding = bindings_[i];
-    binding.registered = false;
-    // BUFFRX_NO_HOTKEYS: a throwaway engine for a probe must not take the chords from the person's own engine.
-    if (!binding.valid || suspended_ || std::getenv("BUFFRX_NO_HOTKEYS")) continue;
-    if (RegisterHotKey(window_, static_cast<int>(kHotkeyBaseId + i), binding.modifiers, binding.virtual_key)) {
-      binding.registered = true;
-    } else {
-      // Another application holds the chord right now; retry_pending picks it up later.
-      binding.problem = "in use by another application";
-      BX_LOG_WARN("hotkey %s (%s) unavailable: %lu", binding.chord.c_str(), binding.action.c_str(), GetLastError());
-    }
-  }
+  pending_hotkeys_ = bindings;
+  request_hotkey_update_locked();
 }
 
 void PlatformWindow::suspend_hotkeys(bool suspended) {
-  if (window_ && GetCurrentThreadId() != thread_) {
-    PostMessageW(window_, kSuspendHotkeysMessage, suspended ? 1 : 0, 0);
-    return;
-  }
-  std::vector<HotkeyBinding> again;
-  {
-    std::lock_guard<std::mutex> lock(bindings_mutex_);
-    if (suspended == suspended_) return;
-    suspended_ = suspended;
-    suspended_at_ = suspended ? GetTickCount() : 0;
-    if (suspended) {
-      for (size_t i = 0; i < bindings_.size(); ++i) {
-        if (bindings_[i].registered) UnregisterHotKey(window_, static_cast<int>(kHotkeyBaseId + i));
-        bindings_[i].registered = false;
-      }
-      return;
-    }
-    again = bindings_;
-  }
-  apply_hotkeys(again);
+  std::lock_guard<std::mutex> lock(bindings_mutex_);
+  if (suspended == suspended_) return;
+  suspended_ = suspended;
+  suspended_at_ = suspended ? GetTickCount() : 0;
+  // Resuming must never copy the old registrations over a rebind still waiting for this window.
+  if (!pending_hotkeys_) pending_hotkeys_ = bindings_;
+  request_hotkey_update_locked();
 }
 
-void PlatformWindow::retry_pending() {
-  bool lapsed = false;
-  {
-    std::lock_guard<std::mutex> lock(bindings_mutex_);
-    lapsed = suspended_ && GetTickCount() - suspended_at_ > 120000;
+void PlatformWindow::request_hotkey_update_locked() {
+  if (!thread_) return;  // create() applies bindings supplied before the window exists.
+  if (GetCurrentThreadId() == thread_) {
+    apply_pending_hotkeys_locked();
+  } else if (!PostMessageW(window_, kApplyHotkeysMessage, 0, 0)) {
+    BX_LOG_WARN("could not post hotkey update (%lu), will retry on the next tick", GetLastError());
   }
-  if (lapsed) {
-    BX_LOG_WARN("hotkey suspension was never ended; registering the hotkeys again");
-    suspend_hotkeys(false);
+}
+
+void PlatformWindow::apply_pending_hotkeys_locked() {
+  if (!pending_hotkeys_) return;
+  auto& next = *pending_hotkeys_;
+  const bool active = !suspended_ && !std::getenv("BUFFRX_NO_HOTKEYS");
+  // Keep unchanged shortcuts. Release all displaced keys before registering any replacements,
+  // so moving a chord between actions (including a reset) cannot conflict with our own window.
+  for (auto& binding : next) binding.registered = false;
+  for (size_t i = 0; i < bindings_.size(); ++i) {
+    if (!bindings_[i].registered) continue;
+    if (active && i < next.size() && next[i].valid && bindings_[i].matches(next[i].modifiers, next[i].virtual_key)) {
+      next[i].registered = true;
+    } else {
+      UnregisterHotKey(window_, static_cast<int>(kHotkeyBaseId + i));
+    }
   }
-  std::lock_guard<std::mutex> lock(bindings_mutex_);
-  if (suspended_ || !window_ || std::getenv("BUFFRX_NO_HOTKEYS")) return;
+  bindings_ = std::move(next);
+  pending_hotkeys_.reset();
+  if (active) register_hotkeys_locked(false);
+  if (!suspended_) hotkey_update_ = true;
+}
+
+void PlatformWindow::register_hotkeys_locked(bool retry) {
   for (size_t i = 0; i < bindings_.size(); ++i) {
     HotkeyBinding& binding = bindings_[i];
     if (binding.registered || !binding.valid) continue;
     if (RegisterHotKey(window_, static_cast<int>(kHotkeyBaseId + i), binding.modifiers, binding.virtual_key)) {
       binding.registered = true;
       binding.problem.clear();
-      BX_LOG_INFO("hotkey %s (%s) registered on retry", binding.chord.c_str(), binding.action.c_str());
+      if (retry) {
+        hotkey_update_ = true;
+        BX_LOG_INFO("hotkey %s (%s) registered on retry", binding.chord.c_str(), binding.action.c_str());
+      }
+    } else if (!retry) {
+      const DWORD error = GetLastError();
+      binding.problem = "in use by another application";
+      BX_LOG_WARN("hotkey %s (%s) unavailable: %lu", binding.chord.c_str(), binding.action.c_str(), error);
     }
   }
 }
 
-std::vector<HotkeyBinding> PlatformWindow::hotkeys() const {
+void PlatformWindow::retry_pending() {
   std::lock_guard<std::mutex> lock(bindings_mutex_);
-  return bindings_;
+  if (GetCurrentThreadId() != thread_) return;
+  if (suspended_ && GetTickCount() - suspended_at_ > 120000) {
+    BX_LOG_WARN("hotkey suspension was never ended; registering the hotkeys again");
+    suspended_ = false;
+    if (!pending_hotkeys_) pending_hotkeys_ = bindings_;
+  }
+  if (pending_hotkeys_) {
+    apply_pending_hotkeys_locked();
+    return;
+  }
+  if (suspended_ || std::getenv("BUFFRX_NO_HOTKEYS")) return;
+  register_hotkeys_locked(true);
+}
+
+std::vector<HotkeyBinding> PlatformWindow::hotkeys(bool* inactive) const {
+  std::lock_guard<std::mutex> lock(bindings_mutex_);
+  if (inactive) *inactive = suspended_ || pending_hotkeys_.has_value();
+  return pending_hotkeys_ ? *pending_hotkeys_ : bindings_;
 }
 
 void PlatformWindow::add_tray_icon(const std::string& tooltip) {
@@ -525,9 +526,8 @@ namespace {
 
 COLORREF colorref(uint32_t rgb) { return RGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff); }
 
-std::wstring upper(std::wstring text) {
-  if (!text.empty()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
-  return text;
+std::wstring upper(const std::string& text) {
+  return wide_path(ui::capitals(text, l10n::language()));
 }
 
 }  // namespace
@@ -568,8 +568,8 @@ void PlatformWindow::show_tray_menu() {
     MenuEntry e;
     e.command = row.command;
     e.kind = row.kind;
-    e.text = upper(wide_path(row.text));
-    e.right = upper(wide_path(row.right));
+    e.text = upper(row.text);
+    e.right = upper(row.right);
     e.checked = row.checked;
     e.live = row.live;
     e.hot = row.hot;
@@ -754,10 +754,10 @@ void fatal_notice(const std::string& text, const std::string& url) {
   // A probe answers for itself: a box it never clicks would hang the run.
   if (GetEnvironmentVariableA("BUFFRX_TEST_NO_DIALOGS", nullptr, 0) != 0) return;
   if (url.empty()) {
-    MessageBoxA(nullptr, text.c_str(), "BuffrX", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+    MessageBoxA(nullptr, tr_message(text).c_str(), "BuffrX", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
     return;
   }
-  const std::string message = text + "\n\nOpen the download page now?";
+  const std::string message = tr_message(text) + "\n\n" + tr("Open the download page now?");
   if (MessageBoxA(nullptr, message.c_str(), "BuffrX", MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND) == IDYES) {
     shell_open_async("open", url, std::string());
   }
@@ -1332,5 +1332,7 @@ uint64_t network_signature() {
   }
   return sum ? sum : 1;
 }
+
+uint32_t key_repeat_wait_ms() { return 0; }
 
 }  // namespace bx

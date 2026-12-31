@@ -1,9 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
+import { I18nProvider } from 'react-aria-components'
 import { Toasts } from './components/chrome'
 import { launchView, transport } from './lib/bridge'
 import { initialise } from './lib/store'
+import { language, rtl, tr } from './lib/l10n.ts'
 import './index.css'
 
 // The editor process's page. The panel, its compact layout, Settings and the tray panel are drawn by
@@ -53,7 +55,7 @@ function App() {
   useEffect(() => {
     if (transport !== 'tauri') return
     void import('@tauri-apps/api/window').then(({ getCurrentWindow }) =>
-      getCurrentWindow().setTitle(mode.view === 'preview' ? 'BuffrX Preview' : 'BuffrX Editor'),
+      getCurrentWindow().setTitle(mode.view === 'preview' ? tr('BuffrX Preview') : tr('BuffrX Editor')),
     )
   }, [mode.view])
   return (
@@ -69,6 +71,9 @@ function App() {
 // The panel's clip page (`?view=panel`, the engine's WebView2) plays one clip and has none of the window's chrome.
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
+    {/* The words React Aria adds for a screen reader. Right-to-left languages keep the English layout: time runs left to right. */}
+    <I18nProvider locale={rtl ? 'en' : transport === 'tauri' || language !== 'en' ? language : undefined}>
     {view === 'panel' ? <Suspense fallback={null}><PanelClip /></Suspense> : <App />}
+    </I18nProvider>
   </React.StrictMode>,
 )

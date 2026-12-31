@@ -8,7 +8,8 @@ import { Button as AriaButton } from 'react-aria-components'
 import { Icon, Mark } from './icons'
 import { IconButton, Tip } from './ui'
 import { close, minimise, titlebarMouseDown, toggleMaximise } from '../lib/window'
-import { dismiss, useApp } from '../lib/store'
+import { useApp } from '../lib/store'
+import { tr } from '../lib/l10n.ts'
 
 export function Titlebar({ children, title, maximise = true, onClose = close }: {
   children?: ReactNode
@@ -39,17 +40,17 @@ export function WindowKeys({ maximise = true, onClose = close }: { maximise?: bo
   return (
     <>
       <div className="mx-1.5 h-4 w-px bg-line" />
-      <IconButton icon="minus" label="Minimise" className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} onPress={() => void minimise()} />
-      {maximise && <IconButton icon="square" label="Maximise" className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} size={13} onPress={() => void toggleMaximise()} />}
+      <IconButton icon="minus" label={tr('Minimise')} className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} onPress={() => void minimise()} />
+      {maximise && <IconButton icon="square" label={tr('Maximise')} className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} size={13} onPress={() => void toggleMaximise()} />}
       {window.__BUFFRX_EMBEDDED ? (
-        <Tip label="Back">
-          <AriaButton aria-label="Back" onPress={onClose} className="flex h-8 min-w-16 items-center justify-center px-3 text-[14px] font-bold text-muted outline-none data-[hovered]:bg-raised data-[hovered]:text-ink data-[focus-visible]:outline data-[focus-visible]:outline-2 data-[focus-visible]:outline-accent">
-            <Icon name="chevronLeft" size={14} />BACK
+        <Tip label={tr('Back')}>
+          <AriaButton aria-label={tr('Back')} onPress={onClose} className="flex h-8 min-w-16 items-center justify-center px-3 text-[14px] font-bold text-muted outline-none data-[hovered]:bg-raised data-[hovered]:text-ink data-[focus-visible]:outline data-[focus-visible]:outline-2 data-[focus-visible]:outline-accent">
+            <Icon name="chevronLeft" size={14} />{tr('BACK')}
           </AriaButton>
         </Tip>
       ) : (
-        <Tip label="Close">
-          <AriaButton aria-label="Close" onPress={onClose} className="icon-btn data-[hovered]:!bg-danger data-[hovered]:!text-on-accent">
+        <Tip label={tr('Close')}>
+          <AriaButton aria-label={tr('Close')} onPress={onClose} className="icon-btn data-[hovered]:!bg-danger data-[hovered]:!text-on-accent">
             <Icon name="close" size={15} />
           </AriaButton>
         </Tip>
@@ -63,27 +64,23 @@ export function Toasts() {
   return (
     <div className="pointer-events-none fixed bottom-12 right-4 z-[60] flex w-[340px] flex-col gap-2">
       {toasts.map((toast) => (
-        // A notice as a notification daemon draws one: square, a 2 px frame in its tone, a filled tag.
         <div
           key={toast.id}
           role="status"
           // F6: enters 12 px from the side and fades (the base token); leaving fades on the fast token (store.ts dismiss).
-          className={clsx('bx-toast pointer-events-auto flex items-start gap-3 border-2 bg-surface p-3 transition-opacity [transition-duration:var(--bx-dur-fast)] [transition-timing-function:var(--bx-ease-in)]', toast.kind === 'error' ? 'border-warn' : 'border-accent')}
+          className={clsx('bx-toast flex items-start gap-4 border border-line border-l-[3px] bg-surface p-4 transition-opacity [transition-duration:var(--bx-dur-fast)] [transition-timing-function:var(--bx-ease-in)]', toast.kind === 'error' ? 'border-l-warn' : 'border-l-accent')}
           style={toast.leaving ? { opacity: 0 } : undefined}
         >
-          <span className={clsx('mt-px shrink-0 px-1.5 text-[13px] font-bold leading-[18px]', toast.kind === 'error' ? 'bg-warn text-canvas' : 'bg-accent text-on-accent')}>
-            {toast.kind === 'error' ? 'alert' : toast.kind === 'success' ? 'done' : 'info'}
+          <span className={clsx('shrink-0 text-[16px] font-bold', toast.kind === 'error' ? 'text-warn' : 'text-accent')}>
+            {toast.kind === 'error' ? '!' : toast.kind === 'success' ? '✓' : tr('i')}
           </span>
           <div className="min-w-0 flex-1">
             <div className="text-[14px] font-bold text-ink">{toast.title}</div>
             {toast.detail && <div className="mt-0.5 break-words text-[13px] text-muted">{toast.detail}</div>}
             {toast.action && (
-              <AriaButton onPress={toast.action.run} className="mt-1.5 text-[14px] font-bold text-accent data-[hovered]:underline">{toast.action.label}</AriaButton>
+              <AriaButton onPress={toast.action.run} className="pointer-events-auto mt-1.5 text-[14px] font-bold text-accent data-[hovered]:underline">{toast.action.label}</AriaButton>
             )}
           </div>
-          <AriaButton aria-label="Dismiss" onPress={() => dismiss(toast.id)} className="text-faint data-[hovered]:text-ink">
-            <Icon name="close" size={13} />
-          </AriaButton>
         </div>
       ))}
     </div>

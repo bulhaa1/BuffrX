@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <gio/gdesktopappinfo.h>
@@ -14,14 +15,17 @@
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
+#include <thread>
 
 #include "../../engine/child_process.h"
 #include "../../engine/platform.h"
 #include "../../shared/files.h"
 #include "../../shared/fs.h"
+#include "../../shared/l10n.h"
 #include "../../shared/log.h"
 #include "desktop_bus.h"
 #include "desktop_entry.h"
+#include "gamescope.h"
 
 extern char** environ;
 
@@ -79,7 +83,7 @@ guint32 say_on_desktop(GDBusConnection* bus, const std::string& body, bool stays
   guint32 number = 0;
   if (GVariant* shown = g_dbus_connection_call_sync(
           bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
-          g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, kDesktopId, "BuffrX", body.c_str(), &actions, &hints, -1), G_VARIANT_TYPE("(u)"),
+          g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, kDesktopId, "BuffrX", tr_message(body).c_str(), &actions, &hints, -1), G_VARIANT_TYPE("(u)"),
           G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr)) {
     g_variant_get(shown, "(u)", &number);
     g_variant_unref(shown);
@@ -107,7 +111,7 @@ bool portal_retryable(const GError* failed) {
 }
 
 void wait_for_portal() {
-  if (!std::getenv("WAYLAND_DISPLAY")) return;  // X11 records its screens without one
+  if (gamescope_session() || !std::getenv("WAYLAND_DISPLAY")) return;  // Game Mode and X11 record without a portal
   GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
   if (!bus) return;
   guint32 notice = 0;
@@ -186,7 +190,7 @@ std::string pick_fallback(const std::string& title, const std::string& start, bo
     cmd.push_back("--title=" + title);
     if (!start.empty()) cmd.push_back("--filename=" + start + (start.back() == '/' ? "" : "/"));
     if (!patterns.empty()) {
-      std::string filter = std::string(filter_name && *filter_name ? filter_name : "Files") + " |";
+      std::string filter = std::string(filter_name && *filter_name ? filter_name : tr("Files")) + " |";
       for (const char* p : patterns) filter += std::string(" ") + p;
       cmd.push_back("--file-filter=" + filter);
     }
@@ -266,12 +270,30 @@ struct Helper {
   bool left = false;
 };
 
-pid_t start(const std::vector<std::string>& command) {
+pid_t start(const std::vector<std::string>& command, bool own_session = false) {
   std::vector<char*> arguments;
   for (const std::string& argument : command) arguments.push_back(const_cast<char*>(argument.c_str()));
   arguments.push_back(nullptr);
+  posix_spawnattr_t attributes;
+  posix_spawnattr_init(&attributes);
+  if (own_session) posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID);
   pid_t pid = -1;
-  return posix_spawn(&pid, arguments[0], nullptr, nullptr, arguments.data(), environ) == 0 ? pid : -1;
+  const int failed = posix_spawn(&pid, arguments[0], nullptr, own_session ? &attributes : nullptr, arguments.data(), environ);
+  posix_spawnattr_destroy(&attributes);
+  if (failed != 0) return -1;
+  // The editor and Timeline are WebKit pages: starting them must not take the CPU from capture and the encoder.
+  setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 5);
+  return pid;
+}
+
+bool start_detached_below(const std::vector<std::string>& command) {
+  const pid_t pid = start(command, true);
+  if (pid < 0) return false;
+  std::thread([pid] {
+    while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+    }
+  }).detach();
+  return true;
 }
 
 GDesktopAppInfo* link_desktop_info() {
@@ -324,7 +346,24 @@ void fatal_notice(const std::string& text, const std::string& url) {
   std::fprintf(stderr, "BuffrX: %s\n%s%s", text.c_str(), url.c_str(), url.empty() ? "" : "\n");
   char quiet[2] = {0};
   if (read_env("BUFFRX_TEST_NO_DIALOGS", quiet, sizeof(quiet)) > 0) return;
-  if (GDBusConnection* bus = session_bus()) say_on_desktop(bus, url.empty() ? text : text + "\n\n" + url, true);
+  if (GDBusConnection* bus = session_bus()) say_on_desktop(bus, url.empty() ? text : tr_message(text) + "\n\n" + url, true);
+}
+
+void passing_notice(const std::string& text) {
+  char quiet[2] = {0};
+  if (read_env("BUFFRX_TEST_NO_DIALOGS", quiet, sizeof(quiet)) > 0) return;
+  // Not session_bus(): that says BuffrX's name to the portal, which refuses it before join_desktop has put the menu entry there.
+  GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+  if (!bus) return;
+  GVariantBuilder actions, hints;
+  g_variant_builder_init(&actions, G_VARIANT_TYPE_STRING_ARRAY);
+  g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(1));
+  // Fire and forget: this is said before startup and must never hold it for a notification server that is not there.
+  g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
+                         g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, kDesktopId, "BuffrX", tr_message(text).c_str(), &actions, &hints, -1), nullptr,
+                         G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr, nullptr);
+  g_object_unref(bus);
 }
 
 // The editor's page is drawn by WebKitGTK. The packages ask for it; beside the AppImage and the plain archive it can be missing
@@ -354,9 +393,10 @@ bool launch_editor(const std::vector<std::string>& files, const std::string&, un
   }
   std::vector<std::string> command = {interface_program(), "--editor"};
   if (preview) command.push_back("--preview");
+  if (const std::string words = l10n::file(); !words.empty()) command.insert(command.end(), {"--language", words});
   command.insert(command.end(), files.begin(), files.end());
   pid = 0;
-  if (start_detached(command)) return true;
+  if (start_detached_below(command)) return true;
   BX_LOG_ERROR("could not launch the editor");
   return false;
 }
@@ -370,6 +410,7 @@ bool launch_timeline(const std::string& session, void*& process, unsigned long& 
   }
   std::vector<std::string> command = {interface_program(), "--timeline"};
   if (!session.empty()) command.push_back(session);
+  if (const std::string words = l10n::file(); !words.empty()) command.insert(command.end(), {"--language", words});
   const pid_t started = start(command);
   if (started < 0) {
     BX_LOG_ERROR("could not launch the timeline preview");
@@ -530,19 +571,22 @@ bool set_gamemode_autostart(bool enabled, const std::string& command) {
 
 }  // namespace
 
-// ~/.config/autostart, which every desktop reads; Game Mode also gets a unit of its own.
+// ~/.config/autostart, which every desktop reads; Game Mode also gets a unit of its own. The file carries the desktop file's name, because
+// the desktop knows a program it starts by that name, and remembers the screen it may capture under it.
 bool set_launch_on_startup(bool enabled, const std::string& exe_path) {
   const std::string folder = std::string(g_get_user_config_dir()) + "/autostart";
-  const std::string file = folder + "/buffrx.desktop";
+  const std::string file = folder + "/" + kDesktopId + ".desktop", earlier = folder + "/buffrx.desktop";
   bool autostart_ok = true;
   if (!enabled) {
-    autostart_ok = !fs::exists(file) || fs::remove_file(file);
+    autostart_ok = (!fs::exists(file) || fs::remove_file(file)) && (!fs::exists(earlier) || fs::remove_file(earlier));
   } else {
     const std::string command = desktop_quoted(exe_path) + " --autostart";
     std::error_code failed;
     std::filesystem::create_directories(folder, failed);
     autostart_ok = write_file_atomic(file, "[Desktop Entry]\nType=Application\nName=BuffrX\nComment=Keeps the last moments of your game\nExec=" + command +
                                                 "\nIcon=app.buffrx.BuffrX\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
+    // The old name goes only once the new file is there: a failed write must leave the old startup entry working.
+    if (autostart_ok) autostart_ok = !fs::exists(earlier) || fs::remove_file(earlier);
   }
   return set_gamemode_autostart(enabled, systemd_quoted(exe_path) + " --autostart") && autostart_ok;
 }

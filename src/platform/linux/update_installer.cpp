@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -28,6 +31,7 @@ namespace {
 
 constexpr uint64_t kParentWaitMs = 120000;
 constexpr uint64_t kHealthyStartMs = 90000;  // its first start unpacks it, and a slow disk takes its time
+constexpr uint64_t kSettledMs = 5000;
 
 std::string folder_of(const std::string& path) {
   const size_t slash = path.find_last_of('/');
@@ -39,10 +43,26 @@ std::string file_of(const std::string& path) {
   return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+// The file a shortcut or a launcher named: a symlink in ~/.local/bin must update the AppImage it points at.
+std::string real_path(const std::string& path) {
+  if (path.empty()) return {};
+  char* resolved = ::realpath(path.c_str(), nullptr);
+  if (!resolved) return {};
+  std::string out(resolved);
+  std::free(resolved);
+  return out;
+}
+
 void helper_log(const std::string& data_root, const char* format, ...) {
   const std::string path = update_install_log(data_root);
-  FILE* file = std::fopen(path.c_str(), "a");
-  if (!file) return;
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  ::fchmod(fd, 0600);
+  FILE* file = ::fdopen(fd, "a");
+  if (!file) {
+    ::close(fd);
+    return;
+  }
   std::va_list args;
   va_start(args, format);
   std::vfprintf(file, format, args);
@@ -84,7 +104,7 @@ bool wait_for_parent(pid_t parent) {
 // Starts one program with stdin out of the way and stdout/stderr in update/install.log, so a probe's
 // pipes are never kept open by the restarted BuffrX. AppImage's old mount variables are dropped for targets.
 bool spawn_process(const std::vector<std::string>& args, const std::string& log_path, bool strip_appimage, pid_t& pid,
-                   std::string& error) {
+                   std::string& error, const std::string& update_token = {}) {
   if (args.empty() || args[0].empty()) {
     error = "the program to start is missing";
     return false;
@@ -95,7 +115,7 @@ bool spawn_process(const std::vector<std::string>& args, const std::string& log_
     return false;
   }
   bool ok = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 &&
-            posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644) == 0 &&
+            posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600) == 0 &&
             posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) == 0;
   std::vector<std::string> owned = args;
   std::vector<char*> argv;
@@ -103,22 +123,25 @@ bool spawn_process(const std::vector<std::string>& args, const std::string& log_
   for (std::string& arg : owned) argv.push_back(arg.data());
   argv.push_back(nullptr);
 
+  const bool own_environment = strip_appimage || !update_token.empty();
   std::vector<std::string> env_owned;
-  if (strip_appimage) {
+  if (own_environment) {
     for (char** entry = environ; entry && *entry; ++entry) {
-      if (std::strncmp(*entry, "APPIMAGE=", 9) == 0 || std::strncmp(*entry, "APPDIR=", 7) == 0 ||
-          std::strncmp(*entry, "OWD=", 4) == 0) continue;
+      if (strip_appimage && (std::strncmp(*entry, "APPIMAGE=", 9) == 0 || std::strncmp(*entry, "APPDIR=", 7) == 0 ||
+                             std::strncmp(*entry, "OWD=", 4) == 0)) continue;
+      if (std::strncmp(*entry, "BUFFRX_UPDATE_TOKEN=", sizeof("BUFFRX_UPDATE_TOKEN=") - 1) == 0) continue;
       env_owned.emplace_back(*entry);
     }
+    if (!update_token.empty()) env_owned.push_back("BUFFRX_UPDATE_TOKEN=" + update_token);
   }
   std::vector<char*> envp;
-  if (strip_appimage) {
+  if (own_environment) {
     envp.reserve(env_owned.size() + 1);
     for (std::string& entry : env_owned) envp.push_back(entry.data());
     envp.push_back(nullptr);
   }
   if (ok) {
-    const int result = posix_spawn(&pid, args[0].c_str(), &actions, nullptr, argv.data(), strip_appimage ? envp.data() : environ);
+    const int result = posix_spawn(&pid, args[0].c_str(), &actions, nullptr, argv.data(), own_environment ? envp.data() : environ);
     if (result != 0) {
       error = std::string("could not start ") + file_of(args[0]) + ": " + std::strerror(result);
       ok = false;
@@ -197,10 +220,27 @@ pid_t running_engine_pid(const std::string& data_root) {
   return end != line && value > 0 ? static_cast<pid_t>(value) : -1;
 }
 
-bool launch_target(const std::string& target, bool autostart, const std::string& log_path, pid_t& pid, std::string& error) {
+// The new image's own engine carries this marker in its environment: a second engine started by the person meanwhile
+// has it too little and must not make a failed new image look healthy.
+bool engine_has_token(pid_t pid, const std::string& token) {
+  std::ifstream file("/proc/" + std::to_string(static_cast<int>(pid)) + "/environ", std::ios::binary);
+  if (!file) return false;
+  const std::string all((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  const std::string wanted = "BUFFRX_UPDATE_TOKEN=" + token;
+  for (size_t at = 0; at < all.size();) {
+    size_t end = all.find('\0', at);
+    if (end == std::string::npos) end = all.size();
+    if (end - at == wanted.size() && all.compare(at, end - at, wanted) == 0) return true;
+    at = end + 1;
+  }
+  return false;
+}
+
+bool launch_target(const std::string& target, bool autostart, const std::string& log_path, pid_t& pid, std::string& error,
+                   const std::string& update_token = {}) {
   std::vector<std::string> args = {target, "--update-resume"};
   args.push_back(autostart ? "--autostart" : "--show");
-  return spawn_process(args, log_path, true, pid, error);
+  return spawn_process(args, log_path, true, pid, error, update_token);
 }
 
 void restore_backup(const std::string& target, const std::string& backup) {
@@ -213,19 +253,18 @@ void restore_backup(const std::string& target, const std::string& backup) {
 }
 
 // Puts the new image at the target and keeps the old one as the backup. With a hard link as the backup one rename
-// swaps them, so the target path is never empty. A filesystem that refuses links (FAT, some FUSE mounts) takes two.
+// swaps them, so the target path is never empty. A filesystem that refuses links (FAT, some FUSE mounts) gets a copy.
 bool put_in_place(const std::string& temp, const std::string& target, const std::string& backup, std::string& error) {
   if (::link(target.c_str(), backup.c_str()) == 0) {
     if (::rename(temp.c_str(), target.c_str()) == 0) return true;
     error = "the new AppImage could not be put in place";
     ::unlink(backup.c_str());  // both names are one file here: renaming the backup over the target would do nothing
-  } else if (::rename(target.c_str(), backup.c_str()) != 0) {
-    error = "the running AppImage could not be moved aside";
-  } else if (::rename(temp.c_str(), target.c_str()) != 0) {
-    error = "the new AppImage could not be put in place";
-    ::rename(backup.c_str(), target.c_str());
   } else {
-    return true;
+    std::error_code failed;
+    if (!std::filesystem::copy_file(target, backup, failed)) error = "the running AppImage could not be copied aside";
+    else if (::rename(temp.c_str(), target.c_str()) == 0) return true;
+    else error = "the new AppImage could not be put in place";
+    ::unlink(backup.c_str());
   }
   ::unlink(temp.c_str());
   return false;
@@ -237,8 +276,8 @@ bool put_in_place(const std::string& temp, const std::string& target, const std:
 // the launch path, and a folder without write access refuses the probe before any process is started.
 bool update_appimage_replaceable(std::string& error) {
   error.clear();
-  const std::string path = fs::full_path(fs::launch_path());
-  const std::string self = fs::full_path(fs::executable_path());
+  const std::string path = real_path(fs::launch_path());
+  const std::string self = real_path(fs::executable_path());
   if (path.empty() || path == self) {
     error = "this AppImage was started from a mount it cannot replace; get the update from the release page";
     return false;
@@ -285,13 +324,14 @@ InstallOutcome spawn_update_installer(const std::string& data_root, const std::s
     outcome.error = "the downloaded update is gone";
     return outcome;
   }
-  const std::string self = fs::executable_path(), target = fs::full_path(fs::launch_path());
+  const std::string self = fs::executable_path(), target = real_path(fs::launch_path());
   if (self.empty() || target.empty()) {
     outcome.error = "the update could not prepare its restart";
     return outcome;
   }
   fs::make_dir(update_dir(data_root));
   const std::string log_path = update_install_log(data_root);
+  ::chmod(log_path.c_str(), 0600);
   const std::vector<std::string> args = {self, "--update-apply-helper", data_root, std::to_string(process_id()), target,
                                          autostart ? "1" : "0"};
   pid_t helper = 0;
@@ -309,8 +349,9 @@ InstallOutcome spawn_update_installer(const std::string& data_root, const std::s
 int run_update_apply_helper(const std::string& data_root, const std::string& parent_text, const std::string& target_arg,
                             bool autostart) {
   const pid_t parent = static_cast<pid_t>(std::strtol(parent_text.c_str(), nullptr, 10));
-  const std::string target = fs::full_path(target_arg);
+  const std::string target = real_path(target_arg);
   const std::string log_path = update_install_log(data_root);
+  ::chmod(log_path.c_str(), 0600);
   if (target.empty()) {
     helper_log(data_root, "update helper: no target path");
     return 1;
@@ -354,22 +395,30 @@ int run_update_apply_helper(const std::string& data_root, const std::string& par
       sync_folder(folder);
       pid_t child = 0;
       std::string spawn_error;
-      if (!launch_target(target, autostart, log_path, child, spawn_error)) {
+      const std::string token = "update-" + std::to_string(static_cast<int>(::getpid())) + "-" + std::to_string(uptime_ms());
+      if (!launch_target(target, autostart, log_path, child, spawn_error, token)) {
         error = "the new AppImage did not start: " + spawn_error;
         restore_backup(target, backup);
       } else {
         const uint64_t until = uptime_ms() + kHealthyStartMs;
+        uint64_t seen_at = 0;  // a version that dies a moment after it is up has not started either
         while (uptime_ms() < until) {
-          // Without FUSE an AppImage unpacks itself and starts BuffrX as a child, so any engine but the old one is the new one.
+          // Without FUSE an AppImage unpacks itself and starts BuffrX as a child; among all engines only the one with
+          // this launch's token is this new image (a copy the person opened meanwhile is not proof it started).
           const pid_t engine = running_engine_pid(data_root);
-          if (engine > 0 && engine != parent && !process_gone(engine)) {
-            healthy = true;
-            break;
+          if (engine > 0 && engine != parent && !process_gone(engine) && engine_has_token(engine, token)) {
+            if (!seen_at) seen_at = uptime_ms();
+            if (uptime_ms() - seen_at >= kSettledMs) {
+              healthy = true;
+              break;
+            }
           }
           int status = 0;
           const pid_t done = ::waitpid(child, &status, WNOHANG);
           if (done == child) {
-            error = "the new version did not start";
+            // Closed by the person in those seconds, it ended the way it should.
+            if (seen_at && WIFEXITED(status) && WEXITSTATUS(status) == 0) healthy = true;
+            else error = "the new version did not start";
             break;
           }
           sleep_ms(50);

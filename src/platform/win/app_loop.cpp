@@ -11,6 +11,7 @@
 #include "../../engine/machine_facts.h"
 #include "../../engine/process_tuning.h"
 #include "../../shared/fs.h"
+#include "../../shared/l10n.h"
 #include "../../shared/log.h"
 
 namespace bx {
@@ -123,9 +124,10 @@ void restart_after_crash() { RegisterApplicationRestart(L"--restarted", 0); }
 
 void let_others_take_focus() { AllowSetForegroundWindow(ASFW_ANY); }
 
-bool confirm_quit_while_writing() {
-  return MessageBoxA(nullptr, "BuffrX is still writing.\n\nStop it and quit?", "BuffrX",
-                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES;
+void ask_before_quit(std::function<void()> quit) {
+  if (MessageBoxA(nullptr, tr("BuffrX is still writing.\n\nStop it and quit?"), "BuffrX",
+                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES)
+    quit();
 }
 
 bool watch_display_power(std::function<void()> woke) {

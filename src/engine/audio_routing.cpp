@@ -680,7 +680,7 @@ AudioRoutingPlan plan_mixer_audio(const Config& config, const GameAudioTarget& g
     }
     if (kind == "app" || kind == "game") {
       if (manual_seen >= kMixerActiveManualMax) {
-        warn(i, std::string(kAudioRouteLimitWord) + " active app and game routes at most; this route is not active.");
+        warn(i, BX_ROUTE_LIMIT " active app and game routes at most; this route is not active.");
         continue;
       }
       ++manual_seen;

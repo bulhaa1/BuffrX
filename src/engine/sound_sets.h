@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "../shared/l10n.h"
+
 namespace bx {
 
 enum class SoundEvent { saved, quick, shot, started, stopped, alert };
@@ -41,14 +43,14 @@ inline bool sound_event_from_key(const std::string& key, SoundEvent& out) {
 
 inline const char* sound_event_label(SoundEvent e) {
   switch (e) {
-    case SoundEvent::saved: return "Clip saved";
-    case SoundEvent::quick: return "Quick clip";
-    case SoundEvent::shot: return "Screenshot";
-    case SoundEvent::started: return "Recording started";
-    case SoundEvent::stopped: return "Recording saved";
-    case SoundEvent::alert: return "Problem";
+    case SoundEvent::saved: return tr("Clip saved");
+    case SoundEvent::quick: return tr("Quick clip");
+    case SoundEvent::shot: return tr("Screenshot");
+    case SoundEvent::started: return tr("Recording started");
+    case SoundEvent::stopped: return tr("Recording saved");
+    case SoundEvent::alert: return tr("Problem");
   }
-  return "Clip saved";
+  return tr("Clip saved");
 }
 
 struct SoundSetInfo {
@@ -58,8 +60,8 @@ struct SoundSetInfo {
 
 inline const std::vector<SoundSetInfo>& sound_sets() {
   static const std::vector<SoundSetInfo> sets = {
-      {"wood", "Warm marimba"},      {"air", "Soft bell"},         {"air_classic", "Gentle chimes"},
-      {"glass", "Bright, crystal"},  {"pulse", "Warm arcade"},     {"tick", "Barely there"},
+      {"wood", N_("Warm marimba")},      {"air", N_("Soft bell")},         {"air_classic", N_("Gentle chimes")},
+      {"glass", N_("Bright, crystal")},  {"pulse", N_("Warm arcade")},     {"tick", N_("Barely there")},
   };
   return sets;
 }
@@ -68,7 +70,7 @@ inline bool sound_set_is_default(const SoundSetInfo& info) { return std::strcmp(
 
 // The label a card or picker shows: the description, plus (default) beside the Wood set.
 inline std::string sound_set_label(const SoundSetInfo& info) {
-  return std::string(info.name) + (sound_set_is_default(info) ? " (default)" : "");
+  return sound_set_is_default(info) ? trf("{name} (default)", {{"name", tr(info.name)}}) : std::string(tr(info.name));
 }
 
 inline bool sound_set_known(const std::string& id) {

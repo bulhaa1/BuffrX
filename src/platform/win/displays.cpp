@@ -110,7 +110,7 @@ obs_source* create_all_screens_source(bool, const std::string&) { return nullptr
 bool captures_window_by_id() { return true; }
 void begin_picked_screens(const std::string&) {}
 void pick_screens_again(bool) {}
-PickedScreens picked_screens_now() { return PickedScreens::fine; }
+PickedScreens picked_screens_now(bool) { return PickedScreens::fine; }
 void end_picked_screens() {}
 
 }  // namespace bx

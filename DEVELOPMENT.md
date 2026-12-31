@@ -42,6 +42,16 @@ npm --prefix ui run build
 These are the editor commands on main. The Linux port branch's setup is documented
 separately, including its currently pinned Node version and experimental status.
 
+## Languages
+
+The words of every language are in `locales/`. To fix or add one, read [locales/README.md](locales/README.md).
+After you change a text in the sources:
+
+```powershell
+py -I tools/l10n.py collect
+py -I tools/l10n.py check
+```
+
 ## Native logic
 
 On 64-bit Windows 10 or later:

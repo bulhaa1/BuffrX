@@ -72,7 +72,7 @@ void UiStore::handle_event(const std::string& name, const Json& data) {
       if (!version.empty() && version != update_failed_toasted) {
         update_failed_toasted = version;
         const std::string why = update["error"].as_string();
-        toast(UiToast::error, "The update did not finish", why.empty() ? "Open Settings to try again" : why);
+        toast(UiToast::error, tr("The update did not finish"), why.empty() ? tr("Open Settings to try again") : why);
       }
     }
     status = data;
@@ -82,30 +82,15 @@ void UiStore::handle_event(const std::string& name, const Json& data) {
     newest_at = tick_ms();
     ++pulse;
     pulse_at = newest_at;
-    // The panel says so itself: the engine's card is drawn over the desktop and is skipped while a
-    // fullscreen app runs, which is exactly when this panel is the only thing the user can see.
-    if (name == "clip.saved") {
-      const std::string folder = data["folder"].as_string();
-      const std::string length = format_duration(data["seconds"].as_double());
-      toast(UiToast::success, "Clip saved", clip_saved_detail(folder, length));
-    } else {
-      toast(UiToast::success, "Screenshot saved", file_name(newest));
-    }
+    // One interactive engine card follows the foreground panel, with the exact saved path.
     refresh_library();
   } else if (name == "diagnostics.progress") {
     selftest_percent = static_cast<int>(data["percent"].as_int());
   } else if (name == "hotkeys.captured") {
-    pad_capture = data["chord"].as_string();
+    pad_captures.push_back(data["chord"].as_string());
   } else if (name == "link.changed") {
     links = data;
   } else if (name == "link.received") {
-    // A clip from a friend arrived (or a link of this PC's own was opened): it plays at once.
-    const std::string file = data["file"].as_string();
-    if (!file.empty()) {
-      if (!data["id"].as_string().empty()) {
-        toast(UiToast::success, "Clip from a friend", "Saved under Shared with me");
-      }
-    }
     // The finished download stays in the list until its sheet is dismissed: a client that asks for
     // the state later still sees that it finished.
     refresh_library(0);
@@ -125,9 +110,6 @@ void UiStore::handle_event(const std::string& name, const Json& data) {
   } else if (name == "timeline.changed") {
     // A session opened, ended or was erased: the panel's Timeline tab reads its list again, if it is looking.
     refresh_sessions(0);
-  } else if (name == "error") {
-    const std::string message = data["message"].as_string();
-    if (!message.empty()) toast(UiToast::error, data["component"].as_string() == "save" ? "Clip not saved" : "BuffrX", message);
   } else if (name == "config.changed") {
     // Somebody else changed the settings - a hotkey, a profile switch, another client on the pipe.
     // The page reads the config again, or it would go on showing the old values and a change would
@@ -167,7 +149,7 @@ bool UiStore::tick(uint32_t now) {
         library_unknown_ = unknown;
         if (learned) refresh_library(2000);
       }
-      else toast(UiToast::error, "The library could not be read", error);
+      else toast(UiToast::error, tr("The library could not be read"), error);
       clips_loaded = true;
       listed();
     });
@@ -176,7 +158,7 @@ bool UiStore::tick(uint32_t now) {
         recordings = media(data, true, true);
         ++library_version;
       }
-      else toast(UiToast::error, "The recordings could not be read", error);
+      else toast(UiToast::error, tr("The recordings could not be read"), error);
       recordings_loaded = true;
       listed();
     });
@@ -223,16 +205,6 @@ bool UiStore::tick(uint32_t now) {
       dirty = true;
     });
   }
-  if (hotkeys_pending_ && static_cast<int32_t>(now - hotkeys_due_) >= 0) {
-    hotkeys_pending_ = false;
-    bridge_.call("hotkeys.get", Json::object(), [this](bool ok, const Json& data, const std::string&) {
-      if (ok) {
-        hotkeys = data;
-        ++hotkeys_version;
-      }
-      dirty = true;
-    });
-  }
   if (!connected && !loading_ && retry_due_ && static_cast<int32_t>(now - retry_due_) >= 0) {
     retry_due_ = 0;
     load();
@@ -251,7 +223,6 @@ uint32_t UiStore::next_due_ms(uint32_t now) const {
   if (!toasts.empty()) due(toasts.front().until_ms);
   if (library_pending_ && active) due(library_due_);
   if (sessions_pending_ && active) due(sessions_due_);
-  if (hotkeys_pending_) due(hotkeys_due_);
   if (!connected && !loading_ && retry_due_) due(retry_due_);
   if (!newest.empty()) due(newest_at + 4000);
   return ms;
@@ -267,6 +238,7 @@ void UiStore::refresh_config() {
 void UiStore::adopt_config(const Json& data) {
   config = data;
   for (const auto& entry : unsettled_) config.set(entry.first, entry.second.first);
+  if (!config["notifications"].as_bool(true) || config["hide_notification_cards"].as_bool()) toasts.clear();
 }
 
 void UiStore::refresh_library(uint32_t delay_ms) {
@@ -291,9 +263,13 @@ void UiStore::refresh_poster(const std::string& id) {
   });
 }
 
-void UiStore::refresh_hotkeys(uint32_t delay_ms) {
-  hotkeys_pending_ = true;
-  hotkeys_due_ = tick_ms() + delay_ms;
+void UiStore::refresh_hotkeys() {
+  bridge_.call("hotkeys.get", Json::object(), [this](bool ok, const Json& data, const std::string&) {
+    if (!ok) return;
+    hotkeys = data;
+    ++hotkeys_version;
+    dirty = true;
+  });
 }
 
 void UiStore::refresh_profiles() {
@@ -304,9 +280,16 @@ void UiStore::refresh_profiles() {
     for (const Json& raw : data.items()) {
       UiProfile profile;
       profile.index = index;
+      profile.name = raw["name"].as_string();
       const Json& patch = raw["patch"];
+      profile.patch = patch;
       profile.buffer_seconds = static_cast<int>(patch["buffer_seconds"].as_int(60));
+      profile.quick_clip_seconds = static_cast<int>(patch["quick_clip_seconds"].as_int(20));
       profile.capture_fps = static_cast<int>(patch["capture_fps"].as_int(60));
+      profile.output_width = static_cast<int>(patch["output_width"].as_int(0));
+      profile.output_height = static_cast<int>(patch["output_height"].as_int(0));
+      profile.codec = patch["codec"].as_string("h264");
+      profile.dynamic_range = patch["dynamic_range"].as_string("sdr");
       // A profile saved before quality levels carries a tier; quality_label reads it as its level.
       profile.quality = patch["quality"].as_string(patch["quality_tier"].as_string("high"));
       // A profile saved before the presets has none: a fixed rate means Custom, else its quality level.
@@ -348,7 +331,7 @@ void UiStore::set_config(const Json& patch) {
         if (before.has(field.first)) config.set(field.first, before[field.first]);
         else config.erase(field.first);
       }
-      toast(UiToast::error, "That setting was not applied", error);
+      toast(UiToast::error, tr("That setting was not applied"), error);
     }
     dirty = true;
   });
@@ -404,14 +387,15 @@ void UiStore::attempt_once_as(const std::string& command, const std::string& key
 }
 
 void UiStore::toast(UiToast::Kind kind, const std::string& title, const std::string& detail) {
+  if (!config["notifications"].as_bool(true) || config["hide_notification_cards"].as_bool()) return;
   UiToast item;
   item.id = ++toast_id_;
   item.kind = kind;
-  item.title = title;
-  item.detail = detail;
-  item.until_ms = tick_ms() + (kind == UiToast::error ? 7000 : 4000);
+  item.title = tr_message(title);
+  item.detail = tr_message(detail);
+  item.until_ms = tick_ms() + static_cast<uint32_t>(config["notification_seconds"].as_int(5)) * 1000u;
+  toasts.clear();
   toasts.push_back(item);
-  while (toasts.size() > 4) toasts.pop_front();
   dirty = true;
 }
 

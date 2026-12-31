@@ -65,9 +65,9 @@
   --color-warn: var(--bx-warn);
   --color-warn-soft: color-mix(in srgb, var(--bx-warn) 12%, transparent);
   --color-rec: var(--bx-rec);
-  --font-display: 'JetBrains Mono', ui-monospace, Consolas, monospace;
-  --font-sans: 'JetBrains Mono', ui-monospace, Consolas, monospace;
-  --font-mono: 'JetBrains Mono', ui-monospace, Consolas, monospace;
+  --font-display: 'JetBrains Mono', var(--script, ui-monospace), Consolas, monospace;
+  --font-sans: 'JetBrains Mono', var(--script, ui-monospace), Consolas, monospace;
+  --font-mono: 'JetBrains Mono', var(--script, ui-monospace), Consolas, monospace;
   --shadow-pop: none;
   --shadow-glow: none;
 }
@@ -279,7 +279,7 @@ button {
 .shot-shell {
   display: grid;
   gap: 8px;
-  grid-template-columns: 62px minmax(0, 1fr) clamp(288px, 20vw, 320px);
+  grid-template-columns: minmax(62px, max-content) minmax(0, 1fr) clamp(288px, 20vw, 320px);
   grid-template-rows: minmax(0, 1fr);
 }
 .shot-shell > * {
@@ -830,13 +830,14 @@ header:has(.editor-actions-bar) button[aria-label='Back'] {
   }
   .editor-shell .area-inspector {
     min-height: 320px;
+    height: clamp(320px, 70vh, 560px);
   }
   .editor-shell .area-timeline,
   .editor-shell .area-mixer {
     min-height: 280px;
   }
   .shot-shell {
-    grid-template-columns: 62px minmax(0, 1fr);
+    grid-template-columns: minmax(62px, max-content) minmax(0, 1fr);
     grid-template-rows: minmax(390px, 1fr) 320px;
     overflow-y: auto;
   }
@@ -1061,6 +1062,10 @@ header:has(.editor-actions-bar) button[aria-label='Back'] {
     background-color var(--bx-dur-fast) var(--bx-ease-out);
 }
 .editor-tile b {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 12px;
 }
 .editor-tile > span + b + span {
@@ -1250,4 +1255,10 @@ header:has(.editor-actions-bar) button[aria-label='Back'] {
   background: var(--bx-canvas);
   opacity: 0;
   transition: opacity var(--bx-dur-fast) var(--bx-ease-out);
+}
+
+/* Arabic, Hebrew and Persian: the layout stays, each text reads in its own direction, and joined letters keep no gaps. */
+[data-rtl] body :is(p, span, b, strong, small, label, button, h1, h2, h3, h4, li, dt, dd, div, option, input, textarea) {
+  unicode-bidi: plaintext;
+  letter-spacing: 0 !important;
 }

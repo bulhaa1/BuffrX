@@ -535,10 +535,11 @@ bool decode_frame_bgra(const std::string& path, double at_seconds, int box, std:
   decoder->thread_count = 1;
   bool ok = false;
   AVFrame* frame = av_frame_alloc();
+  AVFrame* black = av_frame_alloc();
   AVPacket* packet = av_packet_alloc();
   SwsContext* scaler = nullptr;
   do {
-    if (!frame || !packet) {
+    if (!frame || !black || !packet) {
       error = "out of memory";
       break;
     }
@@ -560,14 +561,32 @@ bool decode_frame_bgra(const std::string& path, double at_seconds, int box, std:
 
     bool decoded = false;
     const bool fix = video_packets_need_fixing(stream->codecpar);
+    // A buffer that starts before its capture has a picture opens with black: a clip of that is known by what comes after it.
+    int black_frames = 0;
+    const auto opening_black = [&] {
+      const int64_t start = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
+      if (black_frames == 0 && (frame->best_effort_timestamp == AV_NOPTS_VALUE || frame->best_effort_timestamp > start)) return false;
+      const AVPixFmtDescriptor* format = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+      if (!format || (format->flags & AV_PIX_FMT_FLAG_RGB) || black_frames >= 30) return false;
+      if (!luma_is_black(frame->data[0], frame->linesize[0], frame->width, frame->height, format->comp[0].depth, format->comp[0].shift)) return false;
+      av_frame_unref(black);
+      if (av_frame_ref(black, frame) < 0) return false;
+      ++black_frames;
+      return true;
+    };
     while (!decoded && av_read_frame(input.format, packet) >= 0) {
       if (packet->stream_index == video && send_video_packet(decoder, packet, fix) >= 0) {
-        decoded = avcodec_receive_frame(decoder, frame) >= 0;
+        decoded = avcodec_receive_frame(decoder, frame) >= 0 && !opening_black();
       }
       av_packet_unref(packet);
     }
     // A single still image (PNG, JPEG) may only come out once the decoder is drained.
     if (!decoded && avcodec_send_packet(decoder, nullptr) >= 0) decoded = avcodec_receive_frame(decoder, frame) >= 0;
+    if (!decoded && black_frames > 0) {  // black to its end
+      av_frame_unref(frame);
+      av_frame_move_ref(frame, black);
+      decoded = true;
+    }
     if (!decoded) {
       error = "no frame could be decoded";
       break;
@@ -603,6 +622,7 @@ bool decode_frame_bgra(const std::string& path, double at_seconds, int box, std:
 
   if (scaler) sws_freeContext(scaler);
   if (packet) av_packet_free(&packet);
+  if (black) av_frame_free(&black);
   if (frame) av_frame_free(&frame);
   avcodec_free_context(&decoder);
   return ok;

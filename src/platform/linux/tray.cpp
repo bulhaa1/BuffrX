@@ -155,6 +155,7 @@ class BusTray final : public TrayIcon {
                              GVariant* answer = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
                              if (answer) {
                                g_variant_unref(answer);
+                               g_clear_error(&error);
                                BX_LOG_INFO("the tray icon is shown");
                                return;
                              }

@@ -189,15 +189,24 @@ public:
   }
 
   bool wait_for_client(bool) {
-    ResetEvent(connect_event_);
-    connect_ov_.hEvent = connect_event_;
-    if (ConnectNamedPipe(pipe_, &connect_ov_)) return true;
-    const DWORD error = GetLastError();
-    if (error == ERROR_PIPE_CONNECTED) return true;  // a client arrived while the old one was going
-    if (error != ERROR_IO_PENDING) return false;
-    WaitForSingleObject(connect_event_, INFINITE);
-    DWORD transferred = 0;
-    return GetOverlappedResult(pipe_, &connect_ov_, &transferred, FALSE) != FALSE;
+    for (;;) {
+      ResetEvent(connect_event_);
+      connect_ov_.hEvent = connect_event_;
+      DWORD error = 0;
+      if (ConnectNamedPipe(pipe_, &connect_ov_)) return true;
+      error = GetLastError();
+      if (error == ERROR_PIPE_CONNECTED) return true;  // a client arrived while the old one was going
+      if (error == ERROR_IO_PENDING) {
+        WaitForSingleObject(connect_event_, INFINITE);
+        DWORD transferred = 0;
+        if (GetOverlappedResult(pipe_, &connect_ov_, &transferred, FALSE)) return true;
+        error = GetLastError();
+      }
+      if (error != ERROR_NO_DATA) return false;
+      // A client connected and left before this wait started. The instance is still closing, so it
+      // must be disconnected before it can listen again; otherwise the slot retires for good.
+      if (!DisconnectNamedPipe(pipe_)) return false;
+    }
   }
 
   bool read_frame(std::string& payload, const std::atomic<bool>* abort) {

@@ -16,6 +16,7 @@
 #include "ui_images.h"
 #include "ui_link_math.h"
 #include "ui_live_math.h"
+#include "ui_pad_nav.h"
 #include "ui_store.h"
 
 #include "clip_picture.h"
@@ -49,6 +50,7 @@ public:
   virtual void set_pinned(bool pinned) = 0;
   // The clip the panel plays (web_clip.h): `file` plays in `rect` (client pixels of the panel) while `covered` is false.
   virtual ClipPicture clip_picture(const std::string& file, const PixelRect& rect, bool covered) = 0;
+  virtual void clip_picture_control(const std::string& command) = 0;  // "toggle", "seek-back", "seek-forward", "mute"
   virtual bool plays_clips() const { return true; }  // false: a clip opens in a window of its own
   virtual bool clip_owns_arrows() const { return false; }  // true: the player is part of the panel and seeks with Left and Right
   virtual void clip_picture_close() = 0;  // the page and its browser go away
@@ -122,8 +124,33 @@ struct LiveStrip {
   uint32_t audio_drawn_at = 0;  // when the AUDIO pane last drew: its speaker waves ask for frames only then
 };
 
+// Per-frame controller button edges and analog right-stick scroll delivered to views (cleared after each frame).
+struct PadFrame {
+  bool a = false, b = false, x = false, y = false;
+  bool lb = false, rb = false, lt = false, rt = false;
+  bool menu = false;
+  bool up = false, down = false, left = false, right = false;
+  float scroll_x = 0.0f, scroll_y = 0.0f;
+};
+
 // The panel's own state: kept outside ImGui so it survives the windows being torn down while hidden.
 struct PanelState {
+  // Input modality: pad_active shows controller button prompts; kb_active shows keyboard prompts.
+  // Both clear when the user switches back to the mouse.
+  bool pad_active = false;
+  bool kb_active = false;
+  // Where the pad's focus lands after a screen change took the item it was on: "save", "tab", "section" or a card's file.
+  // Read by whoever draws that item, and dropped after two frames (the card may be scrolled away).
+  std::string nav_to;
+  // Request to focus the library search field on the next frame (e.g. pressing '/').
+  bool focus_search = false;
+  // Interactive Xbox controller diagram mode in Settings > Hotkeys: 0 = in-game hotkeys, 1 = app navigation.
+  int hotkey_map_mode = 0;
+  std::string hotkey_map_active;      // currently highlighted card id on the X-ray controller map
+  uint32_t pad_live_held = 0;         // live held pad button bitmask for real-time X-ray input highlight
+  PadFrame pad;
+  // Profile inline editing state in Settings > Profiles.
+  std::map<int, std::string> profile_name_draft;
   bool welcomed = false;
   int guide_step = 0;              // the first-run guide's card
   bool guide_replay = false;       // reopened from the help sheet: stays even with clips in the library
@@ -183,6 +210,7 @@ struct PanelState {
   int help_section = 0;            // the guide shown in the help sheet's right panel
   bool help_open[3] = {true, true, true};  // overview, steps and tips expanded in the help sheet
   bool keybinds_open = false;      // the read-only list of every hotkey
+  int keybinds_tab = -1;           // -1 auto on open (pad_active ? 1 : 0), 0 keyboard, 1 controller
   bool buffer_stop_open = false;   // stopping the buffer also stops Timeline from recording
   float help_height = 0;                   // the help sheet's measured height, fitted again when a section folds
   // A popup was open when the last frame ended. ImGui closes one on Escape before the view runs, so the same key press
@@ -192,6 +220,17 @@ struct PanelState {
   std::string recording_game = ""; // recordings keep their own game filter
   std::string screenshot_game = "";  // screenshots keep their own filter
   bool favorites_only = false;     // the Favorites filter on the library rail
+  // Picking several clips at once: only cards the filters show can be picked (selection_prune).
+  bool select_mode = false;
+  std::set<std::string> selected_files;
+  std::string select_anchor;             // where a Shift+click range starts
+  std::vector<UiMedia> removing_batch;   // what the "Delete selected" sheet asks about
+  bool remove_batch_open = false;
+  void clear_selection() {
+    select_mode = false;
+    selected_files.clear();
+    select_anchor.clear();
+  }
   std::string settings;            // "" the panel, else the section shown
   std::string settings_loaded;     // the section whose lists were last read
   // Settings > Audio's "Manage audio" asks the deck for its mixer: the panel returns to the deck and the
@@ -215,6 +254,8 @@ struct PanelState {
   int check_hotkey_version = 0;
   bool recorder_saving = false;
   bool recorder_open = false;      // the recorder holds the keys and has the hotkeys suspended
+  RecorderPress recorder_press = RecorderPress::none;
+  bool recorder_ready = false;       // what it shows can be saved
   bool recorder_controller = false;  // the recorder is listening to a pad, not the keyboard
   std::string recorder_preview;      // the modifiers held right now, drawn before a key completes the chord
   UiMedia renaming, removing;
@@ -238,10 +279,9 @@ struct PanelState {
   std::string link_offer;
   int64_t link_offer_expires = 0;
   std::string share_message;
-  // The import sheet (UiStore::imports is what the engine found).
-  bool import_open = false;
-  std::set<std::string> import_picked;    // keys of the games ticked
-  std::set<std::string> import_unfolded;  // apps whose games are listed
+  // Settings, Storage: clips from other apps (UiStore::imports is what the engine found).
+  bool import_asked = false;                  // searched since the page was opened
+  std::map<std::string, bool> import_ticks;   // apps ticked or unticked by hand
   std::string share_webhook_id;  // selected destination, kept while the sheet is open
   // Settings, Sharing: the webhook being pasted (never shown back once saved).
   std::string webhook_text, webhook_name, webhook_problem;

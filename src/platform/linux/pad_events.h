@@ -58,6 +58,14 @@ class PadEvents {
     } else if (code == right_axis_) {
       right_ = scaled(code, value);
       triggers();
+    } else if (code == 0x00) {
+      stick(reading_.thumb_lx, code, value, false);
+    } else if (code == 0x01) {
+      stick(reading_.thumb_ly, code, value, true);
+    } else if (code == (left_axis_ == 0x02 ? 0x03 : 0x02)) {
+      stick(reading_.thumb_rx, code, value, false);
+    } else if (code == (left_axis_ == 0x02 ? 0x04 : 0x05)) {
+      stick(reading_.thumb_ry, code, value, true);
     }
   }
   const PadReading& reading() const { return reading_; }
@@ -91,6 +99,17 @@ class PadEvents {
   uint8_t scaled(uint16_t axis, int value) const {
     const int range = most_[axis] - least_[axis];
     return range <= 0 ? 0 : static_cast<uint8_t>(std::clamp<int64_t>((static_cast<int64_t>(value) - least_[axis]) * 255 / range, 0, 255));
+  }
+  // The kernel counts a stick downwards, XInput upwards.
+  void stick(int16_t& thumb, uint16_t axis, int value, bool upside_down) {
+    const int64_t range = static_cast<int64_t>(most_[axis]) - least_[axis];
+    if (range <= 0) return;
+    int64_t at = std::clamp<int64_t>((static_cast<int64_t>(value) - least_[axis]) * 65535 / range, 0, 65535);
+    if (upside_down) at = 65535 - at;
+    const auto next = static_cast<int16_t>(at - 32768);
+    if (next == thumb) return;
+    thumb = next;
+    ++reading_.packet;
   }
   // Some pads have the trigger as an axis, some as a button, some as both: the axis counts where it says anything.
   void triggers() {

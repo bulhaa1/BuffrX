@@ -36,19 +36,20 @@ std::string clip_saved_detail(const std::string& folder, const std::string& leng
 }
 
 std::string performance_summary(int out_height, int fps, int peak_kbps) {
-  std::string line = std::to_string(out_height) + "p \xC2\xB7 " + std::to_string(fps) + " fps \xC2\xB7 H.264";
+  std::string line = trf("{n}p \xC2\xB7 {n2} fps \xC2\xB7 H.264", {{"n", std::to_string(out_height)}, {"n2", std::to_string(fps)}});
   if (peak_kbps > 0) {
     const int mb = static_cast<int>(std::lround(static_cast<double>(peak_kbps) * 60.0 / 8.0 / 1024.0));
-    line += " \xC2\xB7 about " + std::to_string(mb) + " MB a minute";
+    line += " \xC2\xB7 " + trf("about {n} MB a minute", {{"n", std::to_string(mb)}});
   }
   return line;
 }
 
 std::string format_span(double seconds) {
   const long long s = std::max(0LL, std::llround(seconds));
-  if (s < 60) return std::to_string(s) + "s";
+  if (s < 60) return trf("{n}s", {{"n", std::to_string(s)}});
   const long long minutes = s / 60, rest = s % 60;
-  return rest ? std::to_string(minutes) + "m " + std::to_string(rest) + "s" : std::to_string(minutes) + "m";
+  if (!rest) return trf("{n}m", {{"n", std::to_string(minutes)}});
+  return trf("{m}m {s}s", {{"m", std::to_string(minutes)}, {"s", std::to_string(rest)}});
 }
 
 bool capture_delivers(const std::string& method) { return !method.empty() && method != "none" && method != "pending"; }
@@ -56,30 +57,27 @@ bool capture_delivers(const std::string& method) { return !method.empty() && met
 std::string format_ago(int64_t unix_seconds, int64_t now_unix_seconds) {
   if (unix_seconds <= 0) return {};
   const int64_t elapsed = now_unix_seconds > unix_seconds ? now_unix_seconds - unix_seconds : 0;
-  struct Unit { int64_t seconds; const char* name; };
-  static const Unit units[] = {{365 * 86400LL, "year"}, {30 * 86400LL, "month"}, {86400, "day"},
-                               {3600, "hour"}, {60, "minute"}, {1, "second"}};
-  for (const Unit& unit : units) {
-    if (elapsed >= unit.seconds || unit.seconds == 1) {
-      const int64_t count = elapsed / unit.seconds;
-      return std::to_string(count) + " " + unit.name + (count == 1 ? " ago" : "s ago");
-    }
-  }
-  return {};
+  if (elapsed >= 365 * 86400LL) return trn("{n} year ago", "{n} years ago", elapsed / (365 * 86400LL));
+  if (elapsed >= 30 * 86400LL) return trn("{n} month ago", "{n} months ago", elapsed / (30 * 86400LL));
+  if (elapsed >= 86400) return trn("{n} day ago", "{n} days ago", elapsed / 86400);
+  if (elapsed >= 3600) return trn("{n} hour ago", "{n} hours ago", elapsed / 3600);
+  if (elapsed >= 60) return trn("{n} minute ago", "{n} minutes ago", elapsed / 60);
+  return trn("{n} second ago", "{n} seconds ago", elapsed);
 }
 
 std::string format_bytes(double value) {
   const double mb = 1024.0 * 1024.0, gb = mb * 1024.0;
   char text[32];
-  if (!std::isfinite(value) || value <= 0) return "0 KB";
+  if (!std::isfinite(value) || value <= 0) return trf("{n} KB", {{"n", "0"}});
   if (value < mb) {
-    std::snprintf(text, sizeof(text), "%lld KB", std::max(1LL, std::llround(value / 1024.0)));
+    std::snprintf(text, sizeof(text), "%lld", std::max(1LL, std::llround(value / 1024.0)));
+    return trf("{n} KB", {{"n", text}});
   } else if (value < gb) {
-    std::snprintf(text, sizeof(text), "%lld MB", std::llround(value / mb));
-  } else {
-    std::snprintf(text, sizeof(text), value < 10 * gb ? "%.2f GB" : "%.1f GB", value / gb);
+    std::snprintf(text, sizeof(text), "%lld", std::llround(value / mb));
+    return trf("{n} MB", {{"n", text}});
   }
-  return text;
+  std::snprintf(text, sizeof(text), value < 10 * gb ? "%.2f" : "%.1f", value / gb);
+  return trf("{n} GB", {{"n", local_number(text)}});
 }
 
 std::string short_title(const std::string& stem) {
@@ -108,15 +106,15 @@ std::string format_when(int64_t unix_seconds, int64_t now_unix_seconds, bool wit
   // The time of day in the user's own format ("12:46 PM", "12:46").
   auto time_of_day = [&at] { return time_of_day_text(at); };
   if (same_day(at, today)) return time_of_day();
-  const std::string tail = with_time ? ", " + time_of_day() : std::string();
+  const auto dated = [&](const std::string& day) { return with_time ? trf("{day}, {time}", {{"day", day}, {"time", time_of_day()}}) : day; };
   std::tm yesterday = today;
   yesterday.tm_mday -= 1;
   yesterday.tm_isdst = -1;
   std::time_t yesterday_time = std::mktime(&yesterday);
   const std::tm yesterday_local = local_tm(yesterday_time);
-  if (same_day(at, yesterday_local)) return "Yesterday" + std::string(tail);
-  static const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  return std::string(months[at.tm_mon]) + " " + std::to_string(at.tm_mday) + tail;
+  if (same_day(at, yesterday_local)) return dated(tr("Yesterday"));
+  static const char* months[] = {N_("Jan"), N_("Feb"), N_("Mar"), N_("Apr"), N_("May"), N_("Jun"), N_("Jul"), N_("Aug"), N_("Sep"), N_("Oct"), N_("Nov"), N_("Dec")};
+  return dated(trf("{month} {day}", {{"month", tr(months[at.tm_mon])}, {"day", std::to_string(at.tm_mday)}}));
 }
 
 namespace {
@@ -145,17 +143,6 @@ std::string lower_ascii(const std::string& value) {
   return out;
 }
 
-// shortcut: Latin Extended-A (Polish, Czech, Turkish) keeps its lower case, because its pairs do not follow one rule; add them when a library needs it.
-unsigned upper_codepoint(unsigned c) {
-  if (c >= 'a' && c <= 'z') return c - 32;
-  if (c >= 0xE0 && c <= 0xFE && c != 0xF7) return c - 32;            // à-þ, not ÷
-  if (c == 0xFF) return 0x178;                                        // ÿ
-  if (c >= 0x3B1 && c <= 0x3C9) return c == 0x3C2 ? 0x3A3 : c - 32;  // Greek; the final sigma is Σ too
-  if (c >= 0x430 && c <= 0x44F) return c - 32;                        // Cyrillic а-я
-  if (c >= 0x450 && c <= 0x45F) return c - 80;                        // ѐ-џ
-  return c;
-}
-
 std::string card_title(const std::string& name) {
   for (const char* prefix : {"Replay ", "Screenshot "}) {
     const std::string head(prefix);
@@ -178,19 +165,20 @@ std::string file_stem(const std::string& path) {
 }
 
 std::string quality_label(const std::string& level) {
-  if (level == "low") return "Low";
-  if (level == "standard" || level == "performance") return "Standard";
-  if (level == "high" || level == "balanced") return "High";
-  if (level == "highest" || level == "quality") return "Highest";
-  if (level == "custom") return "Custom";
+  // Keys of their own: these agree with the word for quality, "Low" elsewhere with a volume or a level.
+  if (level == "low") return tr_as("Low", N_("Low (quality)"));
+  if (level == "standard" || level == "performance") return tr("Standard");
+  if (level == "high" || level == "balanced") return tr_as("High", N_("High (quality)"));
+  if (level == "highest" || level == "quality") return tr("Highest");
+  if (level == "custom") return tr_as("Custom", N_("Custom (quality)"));
   return level;
 }
 
 std::string format_bitrate(int kbps) {
-  if (kbps < 1000) return std::to_string(std::max(0, kbps)) + " kbps";
+  if (kbps < 1000) return trf("{n} kbps", {{"n", std::to_string(std::max(0, kbps))}});
   char buffer[32];
-  std::snprintf(buffer, sizeof(buffer), "%.1f Mbps", kbps / 1000.0);
-  return buffer;
+  std::snprintf(buffer, sizeof(buffer), "%.1f", kbps / 1000.0);
+  return trf("{n} Mbps", {{"n", local_number(buffer)}});
 }
 
 std::string codec_name(const std::string& codec) {
@@ -201,34 +189,34 @@ std::string codec_name(const std::string& codec) {
 
 std::string share_size_line(double source_bytes, double out_bytes, int height) {
   const std::string picture = std::to_string(std::max(0, height)) + "p";
-  if (out_bytes >= source_bytes) return format_bytes(source_bytes) + " \xC2\xB7 " + picture + " \xC2\xB7 sent as it is";
+  if (out_bytes >= source_bytes) return trf("{size} \xC2\xB7 {picture} \xC2\xB7 sent as it is", {{"size", format_bytes(source_bytes)}, {"picture", picture}});
   return format_bytes(source_bytes) + " \xE2\x86\x92 " + format_bytes(out_bytes) + " \xC2\xB7 " + picture;
 }
 
 std::string link_failure(const std::string& reason) {
-  if (reason == "unreachable") return "Couldn't reach your friend's PC. It may be off, asleep or offline - ask them to check BuffrX is running.";
-  if (reason == "expired") return "This link has expired. Ask for a new one.";
-  if (reason == "full") return "Too many people are watching this clip right now. Try again in a minute.";
-  if (reason == "refused" || reason == "bad_link") return "This link doesn't work any more - it may have been stopped. Ask for a new one.";
-  if (reason == "busy") return "Your friend's PC is busy. Try again in a minute.";
-  if (reason == "stalled" || reason == "protocol") return "The connection to your friend's PC was lost.";
-  if (reason == "too_large") return "That clip is larger than BuffrX accepts (2 GB).";
-  if (reason == "not_a_clip") return "What arrived is not a clip BuffrX can play, so it was not kept.";
-  if (reason == "gone") return "That clip is no longer on your friend's PC. Ask them for a new link.";
-  if (reason == "no_space") return "There isn't enough free space for this clip.";
-  if (reason == "io") return "The clip could not be saved to your clips folder.";
-  if (reason == "helper") return "Sharing stopped unexpectedly. Try the link again.";
-  if (reason.empty()) return "The clip did not arrive.";
+  if (reason == "unreachable") return tr("Couldn't reach your friend's PC. It may be off, asleep or offline - ask them to check BuffrX is running.");
+  if (reason == "expired") return tr("This link has expired. Ask for a new one.");
+  if (reason == "full") return tr("Too many people are watching this clip right now. Try again in a minute.");
+  if (reason == "refused" || reason == "bad_link") return tr("This link doesn't work any more - it may have been stopped. Ask for a new one.");
+  if (reason == "busy") return tr("Your friend's PC is busy. Try again in a minute.");
+  if (reason == "stalled" || reason == "protocol") return tr("The connection to your friend's PC was lost.");
+  if (reason == "too_large") return tr("That clip is larger than BuffrX accepts (2 GB).");
+  if (reason == "not_a_clip") return tr("What arrived is not a clip BuffrX can play, so it was not kept.");
+  if (reason == "gone") return tr("That clip is no longer on your friend's PC. Ask them for a new link.");
+  if (reason == "no_space") return tr("There isn't enough free space for this clip.");
+  if (reason == "io") return tr("The clip could not be saved to your clips folder.");
+  if (reason == "helper") return tr("Sharing stopped unexpectedly. Try the link again.");
+  if (reason.empty()) return tr("The clip did not arrive.");
   // A reason with no space in it is a code, not a sentence: it never reaches the person as one.
-  if (reason.find_first_of(" ") == std::string::npos) return "The clip did not arrive. Try the link again.";
+  if (reason.find_first_of(" ") == std::string::npos) return tr("The clip did not arrive. Try the link again.");
   return reason;  // already a sentence
 }
 
 std::string link_speed(double bytes_per_second, double left) {
   if (bytes_per_second < 1) return std::string();
   const int64_t seconds = static_cast<int64_t>(left / bytes_per_second) + 1;
-  return " \xC2\xB7 " + format_bytes(bytes_per_second) + "/s \xC2\xB7 " +
-         (seconds < 60 ? std::to_string(seconds) + " s left" : std::to_string((seconds + 59) / 60) + " min left");
+  return " \xC2\xB7 " + trf("{size}/s", {{"size", format_bytes(bytes_per_second)}}) + " \xC2\xB7 " +
+         (seconds < 60 ? trf("{n} s left", {{"n", std::to_string(seconds)}}) : trf("{n} min left", {{"n", std::to_string((seconds + 59) / 60)}}));
 }
 
 std::string receive_line(const Json& receive) {
@@ -237,46 +225,52 @@ std::string receive_line(const Json& receive) {
   const std::string share = size > 0 && bytes > 0 ? std::to_string(static_cast<int>(bytes * 100 / size)) + "%" : std::string();
   if (state == "receiving") {
     const std::string phase = receive["phase"].as_string();
-    if (phase == "saving") return "Saving clip\xE2\x80\xA6";
-    if (phase == "verifying") return "Verifying clip\xE2\x80\xA6";
-    return "Clip arriving" + (share.empty() ? std::string() : " " + share);
+    if (phase == "saving") return tr("Saving clip\xE2\x80\xA6");
+    if (phase == "verifying") return tr("Verifying clip\xE2\x80\xA6");
+    return tr("Clip arriving") + (share.empty() ? std::string() : " " + share);
   }
-  if (state != "retrying" && !receive.has("attempt")) return "Finding the clip\xE2\x80\xA6";
-  const std::string here = share.empty() ? std::string() : " \xC2\xB7 " + share + " is here";
-  return (receive["waiting"].as_bool() ? "Waiting for your friend's PC" : "Reconnecting\xE2\x80\xA6") + here;
+  if (state != "retrying" && !receive.has("attempt")) return tr("Finding the clip\xE2\x80\xA6");
+  const std::string here = share.empty() ? std::string() : " \xC2\xB7 " + trf("{share} is here", {{"share", share}});
+  return (receive["waiting"].as_bool() ? tr("Waiting for your friend's PC") : tr("Reconnecting\xE2\x80\xA6")) + here;
 }
 
 std::string link_expiry(int64_t seconds_left) {
-  if (seconds_left <= 0) return "expired";
+  if (seconds_left <= 0) return tr("expired");
   // Never more time than is left, and never "0 min" while the link still works.
   const int64_t minutes = std::max<int64_t>(1, seconds_left / 60);
-  if (minutes < 60) return "expires in " + std::to_string(minutes) + " min";
-  return "expires in " + std::to_string((minutes + 30) / 60) + " h";
-}
-
-std::string import_app_line(bool found, int videos, double bytes, int already) {
-  if (!found) return "Not found";
-  if (videos == 0) return already > 0 ? "Everything is imported" : "No videos";
-  return std::to_string(videos) + (already > 0 ? " new" : "") + (videos == 1 ? " video, " : " videos, ") + format_bytes(bytes);
+  if (minutes < 60) return trf("expires in {n} min", {{"n", std::to_string(minutes)}});
+  return trf("expires in {n} h", {{"n", std::to_string((minutes + 30) / 60)}});
 }
 
 std::string import_result_title(int added) {
-  if (added == 0) return "Nothing imported";
-  return std::to_string(added) + (added == 1 ? " video imported" : " videos imported");
+  if (added == 0) return tr("Nothing imported");
+  return trn("{n} clip imported", "{n} clips imported", added);
 }
 
 std::string import_result_detail(const Json& result) {
-  if (result.has("error")) return result["error"].as_string();
+  if (result.has("error")) return tr_message(result["error"].as_string());
   std::string words;
-  const auto add = [&](const char* key, const char* one, const char* many) {
-    const int count = static_cast<int>(result[key].as_int());
-    if (count > 0) words += (words.empty() ? "" : " ") + std::to_string(count) + (count == 1 ? one : many);
+  const auto add = [&](int64_t count, const std::string& said) {
+    if (count > 0) words += (words.empty() ? "" : " ") + said;
   };
-  add("failed", " could not be read.", " could not be read.");
-  add("busy", " is still being recorded.", " are still being recorded.");
-  add("already", " was here already.", " were here already.");
-  if (words.empty() && result["done"].as_int() < result["total"].as_int()) return "Stopped. The rest is still there to import.";
-  return words.empty() ? "They are in your clips, by game." : words;
+  const int64_t failed = result["failed"].as_int(), busy = result["busy"].as_int(), already = result["already"].as_int();
+  add(failed, trn("{n} video could not be imported.", "{n} videos could not be imported.", failed));
+  add(busy, trn("{n} video is open in another app.", "{n} videos are open in another app.", busy));
+  add(already, trn("{n} video was here already.", "{n} videos were here already.", already));
+  if (words.empty() && result["done"].as_int() < result["total"].as_int()) return tr("Stopped. The rest is still there to import.");
+  if (!words.empty()) return words;
+  // Which games they went to: that is where they are now.
+  constexpr size_t kNamed = 4;
+  const auto& games = result["games"].items();
+  for (size_t i = 0; i < games.size() && i < kNamed; ++i)
+    words += (i ? ", " : "") + games[i]["name"].as_string() + " " + std::to_string(games[i]["videos"].as_int());
+  if (games.size() > kNamed) words = trf("{games} and {n} more", {{"games", words}, {"n", std::to_string(games.size() - kNamed)}});
+  return words;
+}
+
+float import_progress(const Json& job) {
+  const double total = job["total_bytes"].as_double();
+  return total > 0 ? static_cast<float>(std::clamp(job["done_bytes"].as_double() / total, 0.0, 1.0)) : 0.0f;
 }
 
 // What a person can act on while a link is live, in the order it matters: a cap they set themselves,
@@ -285,11 +279,11 @@ std::string import_result_detail(const Json& result) {
 std::string link_advice(bool watching, const std::string& via, int upload_kbps) {
   std::vector<std::string> parts;
   if (upload_kbps > 0) {
-    parts.push_back("capped at " + std::to_string((upload_kbps + 500) / 1000) + " Mbit/s - raise it in Settings");
+    parts.push_back(trf("capped at {n} Mbit/s - raise it in Settings", {{"n", std::to_string((upload_kbps + 500) / 1000)}}));
   }
-  if (via == "relay") parts.push_back(watching ? "slow route: your networks block a direct connection" : "last send took the slow route");
-  else if (watching) parts.push_back("direct");
-  else if (parts.empty()) parts.push_back("nobody has opened it yet");
+  if (via == "relay") parts.push_back(watching ? tr("slow route: your networks block a direct connection") : tr("last send took the slow route"));
+  else if (watching) parts.push_back(tr("direct"));
+  else if (parts.empty()) parts.push_back(tr("nobody has opened it yet"));
   std::string out;
   for (const std::string& part : parts) {
     if (!out.empty()) out += " \xC2\xB7 ";
@@ -300,10 +294,10 @@ std::string link_advice(bool watching, const std::string& via, int upload_kbps) 
 
 std::string share_quality(bool copy, double kept) {  // The share of the source's bits per pixel the fitted file keeps. Above about two thirds a game
   // clip is hard to tell apart; below a quarter the blocks show in every fast pan.
-  if (copy) return "Original quality";
-  if (kept >= 0.6) return "Close to the original";
-  if (kept >= 0.25) return "Softer in fast motion";
-  return "Visibly compressed";
+  if (copy) return tr("Original quality");
+  if (kept >= 0.6) return tr("Close to the original");
+  if (kept >= 0.25) return tr("Softer in fast motion");
+  return tr("Visibly compressed");
 }
 
 std::string codec_size_note(const std::string& codec, int width, int height, int fps, const std::string& tier) {
@@ -316,12 +310,11 @@ std::string codec_size_note(const std::string& codec, int width, int height, int
   // half, and the number is the whole reason the codec is on the page.
   const int saved = static_cast<int>(std::lround((h264 - here) * 100.0 / static_cast<double>(h264)));
   // The saving is the reason to choose the codec; the absolute rate is what actually gets encoded.
-  return std::to_string(saved) + "% smaller than H.264 at the same quality \xE2\x80\x94 about " + format_bitrate(here) +
-         " instead of " + format_bitrate(h264);
+  return trf("{n}% smaller than H.264 at the same quality \xE2\x80\x94 about {rate} instead of {rate2}", {{"n", std::to_string(saved)}, {"rate", format_bitrate(here)}, {"rate2", format_bitrate(h264)}});
 }
 
 std::string encoder_name(const std::string& id) {
-  if (id.empty()) return "Encoder starting";
+  if (id.empty()) return tr("Encoder starting");
   auto has = [&](const char* part) { return id.find(part) != std::string::npos; };
   const std::string vendor = has("nvenc")                ? "NVIDIA NVENC"
                              : has("amf") || has("amd")  ? "AMD AMF"
@@ -335,16 +328,14 @@ std::string encoder_name(const std::string& id) {
 
 std::string encoder_fallback_note(const std::string& chosen, const std::string& id) {
   const std::string name = encoder_name(chosen);
-  return name.substr(0, name.find(" \xC2\xB7 ")) + " could not start here. Using " + encoder_name(id) + ".";
+  return trf("{chosen} could not start here. Using {encoder}.", {{"chosen", name.substr(0, name.find(" \xC2\xB7 "))}, {"encoder", encoder_name(id)}});
 }
-
-std::string format_count(int64_t count, const std::string& one) { return std::to_string(count) + " " + one + (count == 1 ? "" : "s"); }
 
 StatusLine status_line(const Json& status, bool connected) {
   StatusLine line;
   if (!connected || !status.is_object() || !status.has("buffer_state")) {
     line.tone = Tone::busy;
-    line.text = "Connecting to the engine\xE2\x80\xA6";
+    line.text = tr("Connecting to the engine\xE2\x80\xA6");
     return line;
   }
   const std::string state = status["buffer_state"].as_string("off");
@@ -353,28 +344,28 @@ StatusLine status_line(const Json& status, bool connected) {
     line.tone = Tone::bad;
     // A code with no space in it is not a sentence: say what it means and where to go next.
     line.text = error.find(' ') == std::string::npos
-                    ? "The buffer stopped. Start it again, or open Settings, System, and restart the engine."
-                    : error;
+                    ? tr("The buffer stopped. Start it again, or open Settings, System, and restart the engine.")
+                    : tr_message(error);
     return line;
   }
   if (state == "on") {
     const Json& ring = status["stats"]["ring"];
     line.tone = Tone::ok;
     // The ring always keeps the length asked for, so this is the whole story.
-    line.text = format_span(ring["filled"].as_double()) + " of " + format_span(ring["seconds"].as_double()) + " buffered";
+    line.text = trf("{filled} of {total} buffered", {{"filled", format_span(ring["filled"].as_double())}, {"total", format_span(ring["seconds"].as_double())}});
   } else if (state == "starting") {
     line.tone = Tone::busy;
-    line.text = status["capture"]["mode"].as_string() == "game" ? "Waiting for the game to draw a frame\xE2\x80\xA6"
-                                                                 : "Starting the buffer\xE2\x80\xA6";
+    line.text = status["capture"]["mode"].as_string() == "game" ? tr("Waiting for the game to draw a frame\xE2\x80\xA6")
+                                                                 : tr("Starting the buffer\xE2\x80\xA6");
   } else if (state == "stopping") {
     line.tone = Tone::busy;
-    line.text = "Stopping the buffer\xE2\x80\xA6";
+    line.text = tr("Stopping the buffer\xE2\x80\xA6");
   } else if (status["game_wait"].as_bool()) {
     line.tone = Tone::idle;
-    line.text = "Games only: waiting for a game";
+    line.text = tr("Games only: waiting for a game");
   } else {
     line.tone = Tone::idle;
-    line.text = "Buffer paused";
+    line.text = tr("Buffer paused");
   }
   return line;
 }
@@ -388,10 +379,10 @@ buffrx::GameOnlyShow game_only_state(const Json& status, const Json& config) {
 std::string rename_problem(const std::string& name) {
   size_t first = name.find_first_not_of(" \t");
   size_t last = name.find_last_not_of(" \t");
-  if (first == std::string::npos) return "A name is needed";
+  if (first == std::string::npos) return tr("A name is needed");
   const std::string trimmed = name.substr(first, last - first + 1);
-  if (trimmed.find_first_of("<>:\"/\\|?*") != std::string::npos) return "Names cannot contain < > : \" / \\ | ? *";
-  if (trimmed.back() == '.') return "A name cannot end with a dot";
+  if (trimmed.find_first_of("<>:\"/\\|?*") != std::string::npos) return tr("Names cannot contain < > : \" / \\ | ? *");
+  if (trimmed.back() == '.') return tr("A name cannot end with a dot");
   std::string lower;
   for (char c : trimmed) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   static const char* reserved[] = {"con", "prn", "aux", "nul"};
@@ -401,12 +392,13 @@ std::string rename_problem(const std::string& name) {
       lower[3] <= '9') {
     is_reserved = true;
   }
-  if (is_reserved) return per_system("Windows reserves that name", "That name is reserved");
-  if (trimmed.size() > 100) return "At most 100 characters";
+  if (is_reserved) return per_system(tr("Windows reserves that name"), tr("That name is reserved"));
+  if (trimmed.size() > 100) return tr("At most 100 characters");
   return std::string();
 }
 
 std::vector<std::string> keycaps(const std::string& chord) {
+  if (chord.rfind("Pad:", 0) == 0) return split_pad_combo(chord);
   std::vector<std::string> parts;
   std::string current;
   for (char c : chord) {
@@ -431,7 +423,7 @@ std::string chord_preview(bool ctrl, bool alt, bool shift, bool win) {
   if (ctrl) add("Ctrl");
   if (alt) add("Alt");
   if (shift) add("Shift");
-  if (win) add(per_system("Win", "Super"));
+  if (win) add(per_system(tr("Win"), tr("Super")));
   return text;
 }
 
@@ -454,11 +446,11 @@ ChordCapture capture_chord(bool ctrl, bool alt, bool shift, bool win, unsigned v
   // Three parts at most: Ctrl, Alt and the key. A fourth modifier turns a hotkey into a contortion.
   const int parts = 1 + (ctrl ? 1 : 0) + (alt ? 1 : 0) + (shift ? 1 : 0) + (win ? 1 : 0);
   if (capture.chord.find('?') != std::string::npos) {
-    capture.problem = "That key cannot be a hotkey";
+    capture.problem = tr("That key cannot be a hotkey");
   } else if (parts > 3) {
-    capture.problem = "Up to 3 keys: Ctrl, Alt and the key";
+    capture.problem = tr("Up to 3 keys: Ctrl, Alt and the key");
   } else if (modifiers == 0 && !lone_key_allowed(virtual_key)) {
-    capture.problem = "Add Ctrl, Alt or Shift";
+    capture.problem = tr("Add Ctrl, Alt or Shift");
   }
   return capture;
 }
@@ -467,12 +459,12 @@ std::string lone_key_warning(unsigned virtual_key) {
   // One short line on what this key costs. Every lone key fires in every app, so that part is the lead; the rest
   // is only what this kind of key takes with it.
   switch (lone_key_kind(virtual_key)) {
-    case LoneKeyKind::function: return "Works in every app. Some games use F-keys.";
-    case LoneKeyKind::idle: return "Works in every app, games too.";
-    case LoneKeyKind::insert: return "Works in every app. Insert stops toggling overwrite.";
-    case LoneKeyKind::editing: return "Works in every app. This key stops editing text.";
-    case LoneKeyKind::keypad: return "Works in every app. This keypad key stops typing.";
-    case LoneKeyKind::character: return "Works in every app. You can no longer type this character.";
+    case LoneKeyKind::function: return tr("Works in every app. Some games use F-keys.");
+    case LoneKeyKind::idle: return tr("Works in every app, games too.");
+    case LoneKeyKind::insert: return tr("Works in every app. Insert stops toggling overwrite.");
+    case LoneKeyKind::editing: return tr("Works in every app. This key stops editing text.");
+    case LoneKeyKind::keypad: return tr("Works in every app. This keypad key stops typing.");
+    case LoneKeyKind::character: return tr("Works in every app. You can no longer type this character.");
     default: return "";
   }
 }
@@ -507,7 +499,7 @@ constexpr int kTimelineLengths[] = {0, 30, 60, 120};
 constexpr int kTimelineLengthCount = static_cast<int>(sizeof(kTimelineLengths) / sizeof(kTimelineLengths[0]));
 }  // namespace
 
-const char* timeline_title() { return "TIMELINE"; }
+const char* timeline_title() { return tr("TIMELINE"); }
 
 std::vector<std::string> timeline_length_choices() {
   std::vector<std::string> labels;
@@ -528,74 +520,73 @@ int timeline_length_index(int minutes) {
 
 std::string timeline_length_label(int minutes) {
   switch (minutes) {
-    case 30: return "30 MIN";
-    case 60: return "1 H";
-    case 120: return "2 H";
-    default: return "OFF";
+    case 30: return tr("30 MIN");
+    case 60: return tr("1 H");
+    case 120: return tr("2 H");
+    default: return tr("OFF");
   }
 }
 
 std::string timeline_disclosure() {
   // One line for what it keeps, one for what survives: enough to consent, short enough to read at a glance.
-  return "Keeps the last stretch of play on disk while a game runs, desktop and microphone included unless muted. It "
-         "stays after BuffrX closes.";
+  return tr("Keeps the last stretch of play on disk while a game runs, desktop and microphone included unless muted. It "
+         "stays after BuffrX closes.");
 }
 
 std::string timeline_hover() {
   // The hover says what it is for; the Help sheet carries the detail.
-  return "Keeps recent play so you can save a moment after it happens.";
+  return tr("Keeps recent play so you can save a moment after it happens.");
 }
 
 std::string timeline_state_note(const std::string& state) {
-  if (state == "stopped") return "Stopped: the buffer is off, and Timeline writes only beside it.";
-  if (state == "writing") return "Writing footage to the disk.";
-  if (state == "paused_manual") return "Paused: a recording is running.";
-  if (state == "paused_rebuild") return "Paused: the settings are being applied.";
-  if (state == "paused_disk") return "Stopped: free space on the clip drive is low.";
-  if (state == "paused_no_game") return "Waiting for a game.";
-  if (state == "paused_idle") return "Paused: no keyboard or mouse for a while. It writes again when you are back.";
-  return "Off.";
+  if (state == "stopped") return tr("Stopped: the buffer is off, and Timeline writes only beside it.");
+  if (state == "writing") return tr("Writing footage to the disk.");
+  if (state == "paused_manual") return tr("Paused: a recording is running.");
+  if (state == "paused_rebuild") return tr("Paused: the settings are being applied.");
+  if (state == "paused_disk") return tr("Stopped: free space on the clip drive is low.");
+  if (state == "paused_no_game") return tr("Waiting for a game.");
+  if (state == "paused_idle") return tr("Paused: no keyboard or mouse for a while. It writes again when you are back.");
+  return tr("Off.");
 }
 
 TimelineStatus timeline_status(const std::string& state, const std::string& game, bool everywhere, int minutes) {
   TimelineStatus status;
-  const std::string kept = minutes > 0 ? "the last " + timeline_length_label(minutes) : "recent play";
+  const std::string kept = minutes > 0 ? trf("the last {length}", {{"length", timeline_length_label(minutes)}}) : tr("recent play");
   if (state == "writing") {
     status.tone = 1;
-    status.headline = game.empty() ? "Recording the desktop" : "Recording " + game;
-    status.detail = "Keeping " + kept + " on the disk. Sound and microphone are included unless muted.";
+    status.headline = game.empty() ? tr("Recording the desktop") : trf("Recording {game}", {{"game", game}});
+    status.detail = trf("Keeping {kept} on the disk. Sound and microphone are included unless muted.", {{"kept", kept}});
   } else if (state == "paused_no_game") {
     status.tone = 2;
-    status.headline = "Waiting for a game";
-    status.detail = everywhere ? "Nothing is recording yet." : "Games only: the desktop is not recorded. Choose Everywhere to record it too.";
+    status.headline = tr("Waiting for a game");
+    status.detail = everywhere ? tr("Nothing is recording yet.") : tr("Games only: the desktop is not recorded. Choose Everywhere to record it too.");
   } else if (state == "paused_idle") {
     status.tone = 2;
-    status.headline = "Idle";
-    status.detail = "No keyboard or mouse for a while. It records again as soon as you are back.";
+    status.headline = tr("Idle");
+    status.detail = tr("No keyboard or mouse for a while. It records again as soon as you are back.");
   } else if (state == "off" || state.empty()) {
-    status.headline = "Timeline is off";
-    status.detail = "Choose a length below to keep the last stretch of play on the disk.";
+    status.headline = tr("Timeline is off");
+    status.detail = tr("Choose a length below to keep the last stretch of play on the disk.");
   } else {
     status.tone = state == "stopped" ? 0 : 2;
-    status.headline = state == "stopped" ? "Stopped" : "Paused";
-    // The note starts with the word the headline already says ("Paused: the settings are being applied.").
-    status.detail = timeline_state_note(state);
-    const size_t colon = status.detail.find(": ");
-    if (colon != std::string::npos && colon < 10) {
-      status.detail = status.detail.substr(colon + 2);
-      if (!status.detail.empty()) status.detail[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(status.detail[0])));
-    }
+    status.headline = state == "stopped" ? tr("Stopped") : tr("Paused");
+    // Without the word the headline already says.
+    status.detail = state == "stopped"          ? tr("The buffer is off, and Timeline writes only beside it.")
+                    : state == "paused_manual"  ? tr("A recording is running.")
+                    : state == "paused_rebuild" ? tr("The settings are being applied.")
+                    : state == "paused_disk"    ? tr("Free space on the clip drive is low.")
+                                                : timeline_state_note(state);
   }
   return status;
 }
 
 std::vector<int> timeline_idle_choices() { return {0, 5, 15, 30, 60}; }
 
-std::string timeline_idle_label(int minutes) { return minutes <= 0 ? "Never" : std::to_string(minutes) + " min"; }
+std::string timeline_idle_label(int minutes) { return minutes <= 0 ? tr("Never") : trf("{n} min", {{"n", std::to_string(minutes)}}); }
 
 std::string record_label(bool manual_active) {
   // The key's meaning is the engine's rule (recording_watch.h), so the label cannot drift from what the press does.
-  return buffrx::record_action(manual_active) == buffrx::RecordAction::ManualStop ? "STOP RECORDING" : "RECORD";
+  return buffrx::record_action(manual_active) == buffrx::RecordAction::ManualStop ? tr("STOP RECORDING") : tr("RECORD");
 }
 
 std::string record_icon(bool manual_active) {
@@ -604,7 +595,7 @@ std::string record_icon(bool manual_active) {
 
 std::string record_hint(bool manual_active) {
   return buffrx::record_action(manual_active) == buffrx::RecordAction::ManualStop
-             ? "Stops the recording and saves it." : "Starts a recording. It runs until you stop it.";
+             ? tr("Stops the recording and saves it.") : tr("Starts a recording. It runs until you stop it.");
 }
 
 std::vector<int> share_limit_choices() { return {20, 50, 100, 500}; }
@@ -634,10 +625,36 @@ QuickClipPress quick_clip_press(int quick_clip_seconds, int buffer_seconds) {
   if (press.seconds <= 0) {
     // 0 is not a length to save: the engine reads it as the whole buffer. Say why, and name the action that does keep
     // everything on purpose.
-    press.refusal = "The buffer must be longer than " + std::to_string(kQuickClipChoices[0]) +
-                    " seconds for a quick clip. Use Save clip to keep the whole buffer.";
+    press.refusal = trn("The buffer must be longer than {n} second for a quick clip. Use Save clip to keep the whole buffer.", "The buffer must be longer than {n} seconds for a quick clip. Use Save clip to keep the whole buffer.", kQuickClipChoices[0]);
   }
   return press;
+}
+
+std::vector<std::string> split_pad_combo(const std::string& chord) {
+  const std::string rest = chord.rfind("Pad:", 0) == 0 ? chord.substr(4) : chord;
+  std::vector<std::string> parts;
+  size_t start = 0;
+  while (start <= rest.size()) {
+    size_t plus = rest.find('+', start);
+    if (plus == std::string::npos) plus = rest.size();
+    if (plus > start) parts.push_back(rest.substr(start, plus - start));
+    if (plus == rest.size()) break;
+    start = plus + 1;
+  }
+  std::stable_partition(parts.begin(), parts.end(), [](const std::string& s) {
+    return s == "VIEW" || s == "View" || s == "view";
+  });
+  return parts;
+}
+
+std::string format_pad_combo(const std::string& chord) {
+  const std::vector<std::string> parts = split_pad_combo(chord);
+  std::string out;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) out += " + ";
+    out += parts[i];
+  }
+  return out;
 }
 
 }  // namespace bx::ui

@@ -4,9 +4,10 @@
 import { isPlain } from './look.ts'
 import { keptLength } from './segments.ts'
 import { sequenceLength, type SequenceClip } from './sequence.ts'
+import { localNumber, trf } from './l10n.ts'
 
 export type MakeFor = 'original' | 'discord' | 'shorts'
-export const DISCORD_BYTES = 10 * 1024 * 1024
+export const DISCORD_BYTES = 20 * 1024 * 1024
 const AUDIO_KBPS = 160 // the engine's AAC rate per track
 
 interface Size { width: number; height: number }
@@ -65,6 +66,6 @@ export function estimateBytes(clips: SequenceClip[], shape: ExportShape, quality
 
 export function sizeText(bytes: number): string {
   const mb = bytes / (1024 * 1024)
-  if (mb >= 1000) return `${(mb / 1024).toFixed(1)} GB`
-  return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`
+  if (mb >= 1000) return trf('{n} GB', { n: localNumber((mb / 1024).toFixed(1)) })
+  return trf('{n} MB', { n: mb < 10 ? localNumber(mb.toFixed(1)) : Math.round(mb) })
 }

@@ -212,7 +212,7 @@ img.preview-media {
 }
 .preview-time {
   flex: none;
-  width: 96px;
+  min-width: 96px;
   font-size: 13px;
   line-height: 1;
   white-space: nowrap;
@@ -332,7 +332,7 @@ img.preview-media {
     display: none;
   }
   .preview-time {
-    width: 82px;
+    min-width: 82px;
   }
   .preview-transport {
     width: calc(100% - 24px);
@@ -346,6 +346,22 @@ img.preview-media {
     display: none;
   }
 }
+/* The notification contains its own header and actions. Keep the picture clear and leave room to seek. */
+.preview-root[data-notification] .preview-cluster,
+.preview-root[data-notification] .preview-transport > button:first-child,
+.preview-root[data-notification] .preview-transport > button:nth-child(3),
+.preview-root[data-notification] .preview-volume {
+  display: none;
+}
+.preview-root[data-notification] .preview-transport {
+  bottom: 6px;
+  width: calc(100% - 12px);
+  height: 36px;
+  padding: 0 6px;
+  gap: 5px;
+}
+.preview-root[data-notification] .preview-time { min-width: 0; font-size: 11px; }
+.preview-root[data-notification] .preview-seek-wrap { min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
   .preview-cluster,
   .preview-transport,

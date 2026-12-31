@@ -20,9 +20,9 @@ test('an encoded save follows the source rate, the pixels, the quality and the l
 test('a Discord save lands under its limit, and too long a one asks for under 200 kbit/s', () => {
   const shape = exportShape('discord', [clip], null, clip)
   assert.deepEqual(shape.size, { width: 1280, height: 720 })
-  assert.ok(estimateBytes([clip], shape, 0, false) < 10 * 1024 * 1024)
-  assert.ok(exportShape('discord', [{ ...clip, parts: [[0, 600]] }], null, clip).video_kbps! < 200)
-  assert.equal(sizeText(estimateBytes([clip], shape, 0, false)), '8.3 MB') // no sound track, so its share is left unused
+  assert.ok(estimateBytes([clip], shape, 0, false) < 20 * 1024 * 1024)
+  assert.ok(exportShape('discord', [{ ...clip, parts: [[0, 1200]] }], null, clip).video_kbps! < 200)
+  assert.equal(sizeText(estimateBytes([clip], shape, 0, false)), '17 MB') // no sound track, so its share is left unused
 })
 
 test('an Original join keeps a cropped first frame at its even size', () => {

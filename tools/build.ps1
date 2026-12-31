@@ -11,7 +11,9 @@ param(
   [switch]$ConfigureOnly,
   [switch]$NoStage,
   # Automatic download and install are on by default; pass -AutoUpdate:$false to build check-and-notify only.
-  [switch]$AutoUpdate = $true
+  [switch]$AutoUpdate = $true,
+  # A tester build for AMD driver resets at game launch (src/engine/launch_quiet.h). Never for a release.
+  [switch]$LaunchQuiet
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,7 +50,8 @@ Invoke-Step 'configure' {
     "-DBUFFRX_LLVM_RC=$($paths.llvm_bin)\llvm-rc.exe" `
     "-DBUFFRX_LLVM_INCLUDE=$(Split-Path $paths.llvm_bin)\include" `
     "-DBUFFRX_IMGUI_ROOT=$($tools.imgui_root -replace '\\', '/')" `
-    "-DBUFFRX_AUTO_UPDATE=$(if ($AutoUpdate) { '1' } else { '0' })"
+    "-DBUFFRX_AUTO_UPDATE=$(if ($AutoUpdate) { '1' } else { '0' })" `
+    "-DBUFFRX_LAUNCH_QUIET=$(if ($LaunchQuiet) { '1' } else { '0' })"
 }
 
 # The engine's interface faces live in the runtime's data tree (packaged whole), their licences beside
@@ -63,6 +66,12 @@ foreach ($old in @('Michroma-Regular.ttf', 'Inter-Regular.ttf', 'Inter-SemiBold.
 foreach ($face in @('JetBrainsMonoNL-Regular.ttf', 'JetBrainsMonoNL-Medium.ttf', 'JetBrainsMonoNL-Bold.ttf', 'JetBrainsMonoNL-ExtraBold.ttf')) {
   Copy-Item -LiteralPath (Join-Path $tools.jetbrains_mono_root "fonts\ttf\$face") -Destination (Join-Path $fontDir $face) -Force
 }
+# The languages (locales/README.md): the words, the flags and the letters JetBrains Mono does not have.
+$localeDir = Join-Path $root 'runtime\data\buffrx\locales'
+Remove-Item -LiteralPath $localeDir -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $localeDir | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $root 'locales') -Filter '*.json' | Where-Object { $_.Name -notin @('source.json', 'notes.json', 'xx.json') } | Copy-Item -Destination $localeDir
+foreach ($folder in @('flags', 'fonts')) { Copy-Item -LiteralPath (Join-Path $root "locales\$folder") -Destination $localeDir -Recurse }
 $licenseDir = Join-Path $root 'runtime\licenses'
 New-Item -ItemType Directory -Force $licenseDir | Out-Null
 foreach ($old in @('Michroma-OFL.txt', 'Inter-OFL.txt')) {

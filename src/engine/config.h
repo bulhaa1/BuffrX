@@ -22,10 +22,10 @@ namespace bx {
 // (tools/linux/libobs-16-tracks.patch); Windows ships OBS's own six. Tracks 1..6 keep one layout on both.
 #ifdef _WIN32
 inline constexpr int kMaxAudioTracks = 6;
-inline constexpr const char* kAudioRouteLimitWord = "Four";
+#define BX_ROUTE_LIMIT "Four"
 #else
 inline constexpr int kMaxAudioTracks = 16;
-inline constexpr const char* kAudioRouteLimitWord = "Fourteen";
+#define BX_ROUTE_LIMIT "Fourteen"
 #endif
 // Track 1 is the mix and track 2 the microphone: every other one can hold an app of its own.
 inline constexpr int kAudioAppTrackSlots = kMaxAudioTracks - 2;
@@ -240,6 +240,7 @@ struct Config {
   // Opens the last saved clip in the small viewer (and closes it again); never Alt+F4, which is Windows' own.
   std::string hotkey_view_clip = default_hotkey("view_clip", false);
   std::string hotkey_marker = default_hotkey("add_marker", false);
+  std::string hotkey_expand = default_hotkey("expand_notification", false);
   // The same actions on a controller, as `Pad:A+B`; empty is unbound.
   std::string hotkey_save_pad = default_hotkey("save_replay", true);
   std::string hotkey_quick_pad = default_hotkey("quick_clip", true);
@@ -248,6 +249,7 @@ struct Config {
   std::string hotkey_toggle_ui_pad = default_hotkey("toggle_ui", true);
   std::string hotkey_view_clip_pad = default_hotkey("view_clip", true);
   std::string hotkey_marker_pad = default_hotkey("add_marker", true);
+  std::string hotkey_expand_pad = default_hotkey("expand_notification", true);
 
   std::string clips_dir;
   std::string screenshots_dir;
@@ -258,6 +260,7 @@ struct Config {
   // The theme the interface paints, one of the ids in themes.h. An older config's cockpit (auto, green,
   // red, blue) is kept as written and paints the main theme.
   std::string theme = "clutch";
+  std::string language = "auto";  // an id of locales/languages.json; "auto" is the system's language, or English
   int ui_scale_percent = 100;  // native panel and quick panel, relative to their existing DPI-aware size
   // mp4 | mkv. MP4 by default: it is what Discord, browsers and phones play. A replay save is written
   // in one go from the ring, so MKV's crash safety buys nothing for clips.
@@ -282,6 +285,11 @@ struct Config {
   std::vector<std::string> performance_games;  // lowercase, no ".exe" (normalized_exe_name)
 
   bool notifications = true;
+  int notification_seconds = 5;
+  bool notify_game = true;
+  bool notify_marker = true;
+  bool notify_session = true;
+  bool notify_saves = true;
   bool notify_sound_while_recording = true;  // the chime is heard while the buffer records it, so it is in the clip's audio
   bool notification_sound = true;   // a chime with every notice, unless it is turned off
   // The sound set (sound_sets.h), per-event set picks and per-event custom files imported into
@@ -340,8 +348,33 @@ struct Config {
 
   int active_profile = -1;  // the profile applied last (index into profiles.json), -1 none
   int config_version = kConfigVersion;
-  static constexpr int kConfigVersion = 16;
+  static constexpr int kConfigVersion = 18;
 };
+
+// Registration, conflict detection and live config changes must cover the same actions.
+struct HotkeyField {
+  const char* action;
+  const char* name;  // the word a conflict names it by ("save clip")
+  std::string Config::*keyboard;
+  std::string Config::*pad;
+};
+inline constexpr HotkeyField kHotkeyFields[] = {
+    {"save_replay", "save clip", &Config::hotkey_save, &Config::hotkey_save_pad},
+    {"quick_clip", "quick clip", &Config::hotkey_quick, &Config::hotkey_quick_pad},
+    {"screenshot", "screenshot", &Config::hotkey_screenshot, &Config::hotkey_screenshot_pad},
+    {"toggle_record", "record", &Config::hotkey_record, &Config::hotkey_record_pad},
+    {"toggle_ui", "panel", &Config::hotkey_toggle_ui, &Config::hotkey_toggle_ui_pad},
+    {"view_clip", "timeline", &Config::hotkey_view_clip, &Config::hotkey_view_clip_pad},
+    {"add_marker", "marker", &Config::hotkey_marker, &Config::hotkey_marker_pad},
+    {"expand_notification", "expand notification", &Config::hotkey_expand, &Config::hotkey_expand_pad},
+};
+
+inline bool hotkeys_changed(const Config& before, const Config& after) {
+  for (const HotkeyField& field : kHotkeyFields) {
+    if (before.*field.keyboard != after.*field.keyboard || before.*field.pad != after.*field.pad) return true;
+  }
+  return false;
+}
 
 // True when the universal mixer carries the Desktop group source (the redesigned group layout).
 inline bool mixer_has_desktop_group(const Config& config) {
@@ -736,6 +769,7 @@ bool load_config(const std::string& path, Config& config, std::string& error);
 bool save_config(const std::string& path, const Config& config, std::string& error);
 
 Json config_to_json(const Config& config);
+Json hotkey_config_json(const Config& config);
 void config_from_json(const Json& json, Config& config);
 
 // The audio fields of a stored file or a patch. The config file and the pipe's `config.set` are two writers

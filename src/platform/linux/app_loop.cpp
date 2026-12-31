@@ -10,10 +10,12 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "../../engine/machine_facts.h"
 #include "../../engine/process_tuning.h"
 #include "../../shared/fs.h"
+#include "../../shared/l10n.h"
 #include "../../shared/log.h"
 #include "app_wait.h"
 #include "desktop_bus.h"
@@ -80,74 +82,113 @@ void let_others_take_focus() {}  // Wayland passes the right along with the clic
 
 // The question is a notification with two buttons, the one dialog every desktop has. No answer in a minute means no, as Esc does on
 // Windows. A desktop whose notifications have no buttons is not asked: quitting finishes what is being written, it loses nothing.
-bool confirm_quit_while_writing() {
-  constexpr char kName[] = "org.freedesktop.Notifications";
-  constexpr char kPath[] = "/org/freedesktop/Notifications";
-  struct Question {
-    guint32 id = 0;
-    bool open = false, yes = false;
-  };
-  static Question question;
+void ask_before_quit(std::function<void()> quit) {
+  static constexpr char kName[] = "org.freedesktop.Notifications";
+  static constexpr char kPath[] = "/org/freedesktop/Notifications";
+  static struct {
+    guint32 id = 0;  // the card on screen; 0 when nothing is asked
+    guint heard = 0, timer = 0;
+    bool asking = false;  // a question is on its way to the desktop
+    GDBusConnection* bus = nullptr;
+    std::function<void()> quit;
+  } question;
+  if (question.id || question.asking) return;  // it is on screen or on its way already
   GDBusConnection* bus = session_bus();
-  if (question.open) return false;  // it is on screen already
-  if (!bus) return true;
-  const auto call = [&](const char* method, GVariant* arguments, const char* type) {
-    return g_dbus_connection_call_sync(bus, kName, kPath, kName, method, arguments, G_VARIANT_TYPE(type), G_DBUS_CALL_FLAGS_NONE, 5000,
-                                       nullptr, nullptr);
+  if (!bus) return quit();
+  question.asking = true;
+  question.bus = bus;
+  question.quit = std::move(quit);
+  // A desktop that cannot ask quits at once, as a card without buttons does.
+  static const auto answer_now = [] {
+    question.asking = false;
+    question.bus = nullptr;
+    const std::function<void()> answer = std::exchange(question.quit, nullptr);
+    if (answer) answer();
   };
-  bool buttons = false;
-  if (GVariant* answer = call("GetCapabilities", nullptr, "(as)")) {
-    GVariantIter* all = nullptr;
-    const gchar* one = nullptr;
-    g_variant_get(answer, "(as)", &all);
-    while (g_variant_iter_next(all, "&s", &one)) buttons = buttons || std::strcmp(one, "actions") == 0;
-    g_variant_iter_free(all);
-    g_variant_unref(answer);
-  }
-  if (!buttons) return true;
-  GVariantBuilder actions, hints;
-  g_variant_builder_init(&actions, G_VARIANT_TYPE_STRING_ARRAY);
-  for (const char* word : {"quit", "Stop and quit", "keep", "Keep writing"}) g_variant_builder_add(&actions, "s", word);
-  g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
-  g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(2));  // it stays until it is answered
-  g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string(kDesktopId));
-  GVariant* shown = call("Notify",
-                         g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, kDesktopId, "BuffrX is still writing", "Stop it and quit?", &actions,
-                                       &hints, 0),
-                         "(u)");
-  if (!shown) return true;
-  question = Question{0, true, false};
-  g_variant_get(shown, "(u)", &question.id);
-  g_variant_unref(shown);
-  const guint heard = g_dbus_connection_signal_subscribe(
-      bus, kName, kName, nullptr, kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
-      [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* signal, GVariant* arguments, gpointer) {
-        guint32 id = 0;
-        g_variant_get_child(arguments, 0, "u", &id);
-        if (id != question.id) return;
-        if (std::strcmp(signal, "ActionInvoked") == 0) {
-          const gchar* button = nullptr;
-          g_variant_get_child(arguments, 1, "&s", &button);
-          question.yes = std::strcmp(button, "quit") == 0;
-          question.open = false;
-        } else if (std::strcmp(signal, "NotificationClosed") == 0) {
-          question.open = false;
+  // Taken away with the answer, whatever it was.
+  static const auto close = [](bool yes) {
+    question.asking = false;
+    if (const guint timer = std::exchange(question.timer, 0)) g_source_remove(timer);
+    if (const guint heard = std::exchange(question.heard, 0)) {
+      if (question.bus) g_dbus_connection_signal_unsubscribe(question.bus, heard);
+    }
+    const guint32 id = std::exchange(question.id, 0);
+    if (id && question.bus) {
+      g_dbus_connection_call(question.bus, kName, kPath, kName, "CloseNotification", g_variant_new("(u)", id), nullptr,
+                             G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr, nullptr);
+    }
+    question.bus = nullptr;
+    const std::function<void()> answer = std::exchange(question.quit, nullptr);
+    if (yes && answer) answer();
+  };
+  g_dbus_connection_call(
+      bus, kName, kPath, kName, "GetCapabilities", nullptr, G_VARIANT_TYPE("(as)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
+      +[](GObject* source, GAsyncResult* result, gpointer) {
+        GError* failed = nullptr;
+        GVariant* answer = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &failed);
+        if (failed) g_error_free(failed);
+        bool buttons = false;
+        if (answer) {
+          GVariantIter* all = nullptr;
+          const gchar* one = nullptr;
+          g_variant_get(answer, "(as)", &all);
+          while (all && g_variant_iter_next(all, "&s", &one)) buttons = buttons || std::strcmp(one, "actions") == 0;
+          if (all) g_variant_iter_free(all);
+          g_variant_unref(answer);
         }
-      },
-      nullptr, nullptr);
-  const guint timer = g_timeout_add_seconds(
-      60,
-      [](gpointer) -> gboolean {
-        question.open = false;
-        return G_SOURCE_CONTINUE;
+        if (!buttons) {
+          answer_now();
+          return;
+        }
+        GVariantBuilder actions, hints;
+        g_variant_builder_init(&actions, G_VARIANT_TYPE_STRING_ARRAY);
+        for (const char* word : {"quit", tr("Stop and quit"), "keep", tr("Keep writing")}) g_variant_builder_add(&actions, "s", word);
+        g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(2));  // it stays until it is answered
+        g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string(kDesktopId));
+        g_dbus_connection_call(
+            G_DBUS_CONNECTION(source), kName, kPath, kName, "Notify",
+            g_variant_new("(susssasa{sv}i)", "BuffrX", 0u, kDesktopId, tr("BuffrX is still writing"), tr("Stop it and quit?"), &actions, &hints, 0),
+            G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
+            +[](GObject* source, GAsyncResult* result, gpointer) {
+              GError* failed = nullptr;
+              GVariant* shown = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &failed);
+              if (failed) g_error_free(failed);
+              guint32 id = 0;
+              if (shown) {
+                g_variant_get(shown, "(u)", &id);
+                g_variant_unref(shown);
+              }
+              if (!id) {
+                answer_now();
+                return;
+              }
+              question.id = id;
+              GDBusConnection* conn = G_DBUS_CONNECTION(source);
+              question.heard = g_dbus_connection_signal_subscribe(
+                  conn, kName, kName, nullptr, kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+                  +[](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* signal, GVariant* arguments, gpointer) {
+                    guint32 id = 0;
+                    g_variant_get_child(arguments, 0, "u", &id);
+                    if (!question.id || id != question.id) return;
+                    const gchar* button = "";
+                    if (std::strcmp(signal, "ActionInvoked") == 0) g_variant_get_child(arguments, 1, "&s", &button);
+                    else if (std::strcmp(signal, "NotificationClosed") != 0) return;
+                    close(std::strcmp(button, "quit") == 0);
+                  },
+                  nullptr, nullptr);
+              question.timer = g_timeout_add_seconds(
+                  60,
+                  +[](gpointer) -> gboolean {
+                    question.timer = 0;
+                    close(false);
+                    return G_SOURCE_REMOVE;
+                  },
+                  nullptr);
+            },
+            nullptr);
       },
       nullptr);
-  while (question.open && !g_quit) g_main_context_iteration(nullptr, TRUE);
-  g_source_remove(timer);
-  g_dbus_connection_signal_unsubscribe(bus, heard);
-  if (GVariant* closed = call("CloseNotification", g_variant_new("(u)", question.id), "()")) g_variant_unref(closed);
-  question.open = false;
-  return question.yes;
 }
 
 // A capture on Linux is a stream the desktop goes on with by itself when the screens come back.

@@ -417,6 +417,38 @@ int main() {
 #endif
     check(favorites.empty(), "removing a file removes its favorite");
     check(favorite_toggle(favorites, "") == false && favorites.empty(), "an empty path is never a favorite");
+
+    // Multi-select math for mass delete.
+    const auto measure = [](const std::string& s) { return 8.0f * s.size(); };
+    check(selection_count_label(3, 19, 160, measure) == "3 of 19 selected",
+          "the selection strip spells out the count when it fits");
+    check(selection_count_label(3, 19, 60, measure) == "3 / 19",
+          "a narrow selection strip keeps both counts clear of the buttons");
+    check(selection_count_label(1234, 50000, 48, measure) == "1234",
+          "the selected count has priority in the narrowest library");
+    struct SelItem {
+      std::string file;
+      int64_t size = 0;
+    };
+    const std::vector<SelItem> items = {
+        {"C:\\Clips\\a.mp4", 100},
+        {"C:\\Clips\\b.mp4", 250},
+        {"C:\\Clips\\c.mp4", 400},
+        {"C:\\Clips\\d.mp4", 50},
+    };
+    std::set<std::string> sel;
+    check(selection_toggle(sel, items[1].file) && selection_has(sel, items[1].file), "toggling selects a clip");
+    selection_select_range(sel, items, items[1].file, items[3].file);
+    check(sel.size() == 3 && selection_has(sel, items[2].file) && selection_has(sel, items[3].file),
+          "range select picks anchor through target inclusive");
+    check(selection_total_bytes(sel, items) == 700, "selection total sums selected bytes");
+    check(!selection_toggle(sel, items[2].file) && sel.size() == 2, "toggling again deselects one clip");
+    selection_select_all(sel, items);
+    check(sel.size() == 4 && selection_total_bytes(sel, items) == 800, "select all picks every visible item");
+    const std::vector<SelItem> narrowed = {items[0], items[3]};
+    selection_prune(sel, narrowed);
+    check(sel.size() == 2 && selection_has(sel, items[0].file) && selection_has(sel, items[3].file),
+          "pruning removes selections no longer in the visible list");
   }
 
   std::printf("%s (%d failure%s)\n", failures ? "FAILED" : "all passed", failures, failures == 1 ? "" : "s");

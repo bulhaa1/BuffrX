@@ -93,7 +93,7 @@ html { background: var(--bx-ground); }
 body {
   background: var(--bx-ground);
   color: var(--bx-fg);
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: 'JetBrains Mono', var(--script, ui-monospace), monospace;
   font-size: clamp(12px, 0.55vw, 14px);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -209,6 +209,29 @@ svg {
 #top,
 #deck { pointer-events: auto; }
 
+/* Crossfade every overlay with a fixed gradient over the picture. The ellipse meets all four
+   edges at 100% and the corners at 141%, even when the picture is letterboxed. */
+#screen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse closest-side, transparent 60%, rgb(0 0 0 / 0.02) 80%,
+    rgb(0 0 0 / 0.065) 100%, rgb(0 0 0 / 0.14) 141.42%);
+  opacity: 0;
+}
+body.arrival-started :is(#timeline-panel, #stage-controls, #card),
+body.arrival-started #screen::after {
+  transition: opacity var(--bx-dur-slow) var(--bx-ease-out);
+}
+body.controls-hidden :is(#timeline-panel, #stage-controls, #card),
+body.controls-hidden #screen::after { transition-timing-function: ease-in-out; }
+body.controls-hidden :is(#timeline-panel, #stage-controls, #card) { opacity: 0; }
+body.controls-hidden #screen::after { opacity: 1; }
+body.controls-hidden #stage { cursor: none; }
+body.clipping #hide-controls,
+body:has(#stage.empty, #fail.on) #hide-controls { display: none; }
+
 /* Until the arrival starts the panel and the picture are clear, so nothing shows at rest for the beat the first copy of the screen is waited for. */
 body:not(.arrival-started) #timeline-panel,
 body:not(.arrival-started) #stage {
@@ -277,6 +300,8 @@ body.arriving #stage { animation: stage-arrive 480ms 90ms cubic-bezier(0.22, 0.9
 #state::before { content: ''; flex: none; width: 8px; height: 8px; background: var(--bx-muted); }
 #state[data-state='writing']::before { background: var(--bx-danger); }
 #state[data-state^='paused']::before { background: var(--bx-warn); }
+/* The empty card already names the wait, once. */
+body:has(#stage.empty) #state { display: none; }
 
 #span {
   color: var(--bx-muted);
@@ -330,6 +355,7 @@ body.arriving #stage { animation: stage-arrive 480ms 90ms cubic-bezier(0.22, 0.9
 #stamp-clock, #stamp-half, #time, #clip-range, #span { text-shadow: 0 0 12px var(--bx-ground), 0 0 4px var(--bx-ground); }
 #clip-range { display: block; margin-top: 8px; min-height: 26px; line-height: 26px; color: var(--bx-muted); font-weight: 500; white-space: nowrap; }
 body.clipping #stamp-live { display: none; }
+#clip-length { min-width: 8ch; }
 
 /* A quiet button beside the clock, clear of the transport. Its dot is red in every theme (a fixed colour, not the
    accent): a hollow ring behind the writer, filled with a red edge while following it. */
@@ -446,7 +472,7 @@ body.clipping #quick { display: none; }
 .menuhead { padding: 6px 8px 4px; color: var(--bx-acc); font-size: 11px; }
 #menu button { justify-content: space-between; gap: 16px; height: 30px; border: 0; background: transparent; }
 #menu button:hover,
-#menu button:focus-visible { background: var(--bx-tile); color: var(--bx-acc); }
+#menu button:focus { background: var(--bx-tile); color: var(--bx-acc); }
 kbd { font: inherit; font-size: 11px; font-weight: 500; color: var(--bx-muted); }
 
 /* ---- the track: markers, filmstrip with its sound, times, the whole session ---- */
@@ -598,7 +624,7 @@ kbd { font: inherit; font-size: 11px; font-weight: 500; color: var(--bx-muted); 
 #strip { position: absolute; inset: 0; z-index: 3; cursor: pointer; touch-action: none; }
 
 /* The clip band lies on the track itself: its handles take the pointer, and the bare track still seeks. */
-#cut { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+#cut { position: absolute; inset: 0; pointer-events: none; }
 #sel {
   display: none;
   position: absolute;
@@ -632,13 +658,38 @@ kbd { font: inherit; font-size: 11px; font-weight: 500; color: var(--bx-muted); 
   margin-left: -9px;
   background: var(--bx-acc);
   cursor: ew-resize;
-  z-index: 6;
+  z-index: 9;
   pointer-events: auto;
-  transition: transform var(--bx-dur-slow) var(--spring);
+  color: var(--bx-on);
+  transition: transform var(--bx-dur-slow) var(--spring), background-color var(--bx-dur-base), box-shadow var(--bx-dur-base);
 }
 .edge:hover,
 .edge:active { transform: scaleX(1.25); }
-.edge::after { content: ''; position: absolute; inset: 30% 7px; background: var(--bx-on); }
+.edge::before {
+  content: attr(data-key);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 800;
+}
+.edge::after {
+  content: '';
+  position: absolute;
+  inset: 14% 8px;
+  background: linear-gradient(currentColor 25%, transparent 25% 75%, currentColor 75%);
+}
+.edge.held {
+  background: var(--bx-fg);
+  color: var(--bx-ground);
+  box-shadow: 0 0 0 2px var(--bx-ground), 0 0 18px var(--bx-acc);
+  transform: scale(1.2, 1.08);
+  z-index: 10;
+}
+body.trimming #stage-play { visibility: hidden; }
+body.trimming #head { background: transparent; box-shadow: none; }
+body.trimming #head.missing-frame::before { content: attr(data-label) ' · No preview'; }
 
 #head {
   position: absolute;
@@ -665,6 +716,7 @@ kbd { font: inherit; font-size: 11px; font-weight: 500; color: var(--bx-muted); 
   opacity: 0;
   transition: opacity var(--bx-dur-fast);
 }
+body.trimming #head::before,
 #bar:hover #head::before,
 #bar:focus-visible #head::before { opacity: 1; }
 
@@ -796,19 +848,21 @@ kbd { font: inherit; font-size: 11px; font-weight: 500; color: var(--bx-muted); 
 /* The saved-clip card under the name bar, with what can be done with the clip next. */
 #card {
   position: fixed;
-  left: 50%;
-  top: calc(var(--head) + 40px);
-  transform: translateX(-50%);
+  right: 16px;
+  top: calc(var(--head) + 16px);
+  max-width: calc(100% - 32px);
   display: none;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  background: var(--bx-raised);
-  border: 1px solid var(--line-strong);
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--bx-tile);
+  border: 1px solid var(--bx-line);
+  border-left: 3px solid var(--bx-acc);
   font-size: 12px;
   z-index: 6;
 }
 #card.on { display: flex; }
+#cardname::before { content: 'CLIP SAVED'; display: block; margin-bottom: 4px; color: var(--bx-fg); font-weight: bold; }
 #cardname { text-transform: none; max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 4px; }
 
 /* ---- the one status line over the picture ---- */
@@ -838,6 +892,18 @@ kbd { font: inherit; font-size: 11px; font-weight: 500; color: var(--bx-muted); 
 .chip.new-session { color: var(--bx-on); background: var(--bx-acc); border-color: var(--bx-acc); }
 .chip.ended { color: var(--bx-muted); border-color: var(--bx-line); }
 .chip.preview { color: var(--bx-acc); border-color: color-mix(in srgb, var(--bx-acc) 55%, transparent); }
+.chip.on:not(.playback) {
+  height: auto;
+  min-height: 36px;
+  padding: 8px 16px;
+  max-width: 90%;
+  white-space: normal;
+  background: var(--bx-tile);
+  color: var(--bx-fg);
+  border: 1px solid var(--bx-line);
+  border-left: 3px solid var(--bx-acc);
+}
+.chip.on.problem { border-left-color: var(--bx-danger); }
 
 /* ---- the library: the deck steps aside and the stage becomes the page under the name bar ---- */
 body.library-mode #timeline-panel { bottom: auto; }
@@ -878,6 +944,8 @@ body.library-mode .chip { display: none; }
 #saveclip[data-state='saved'] { animation: tl-saved-pop 280ms cubic-bezier(0.22, 0.9, 0.3, 1); }
 
 @media (prefers-reduced-motion: reduce) {
+  body.arrival-started :is(#timeline-panel, #stage-controls, #card),
+  body.arrival-started #screen::after { transition: none; }
   #bubble:not([hidden]), #sel, #play svg.swap, #saveclip[data-state='saved'],
   #timeline-panel.arriving #top, #timeline-panel.arriving #deck, body.arriving #stage { animation: none; }
   .edge, #v, button, #top, #deck, #timeline-panel::before, #timeline-panel::after { transition: none; }
@@ -906,3 +974,266 @@ body.library-mode .chip { display: none; }
 :root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) :is(#stamp small, #time, #clip-range) { color: var(--bx-fg); font-weight: 700; }
 /* The skip buttons have no face of their own; over the soft light ramp they borrow the other controls'. */
 :root:is([data-theme='lobby'], [data-theme='sandstorm'], [data-theme='sorbet']) :is(#back10, #fwd10) { background: var(--glass); }
+
+/* A single row of shortcuts. A key and its verb always fit or drop out together. */
+#controls-hints {
+  --cap: clamp(22px, 1.33vw, 28px);
+  --hint-gap: clamp(12px, 1.2vw, 28px);
+  --hint-ink: color-mix(in srgb, var(--bx-fg) 65%, var(--bx-muted));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+  padding-top: clamp(5px, 0.4vw, 9px);
+  border-top: 1px solid var(--glass-edge);
+  color: var(--hint-ink);
+  font-size: clamp(11px, 0.67vw, 15px);
+  line-height: 1;
+  letter-spacing: 0.025em;
+}
+.tl-hints-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  max-height: var(--cap);
+  gap: var(--hint-gap);
+  min-width: 0;
+  overflow: hidden;
+}
+.tl-hint, .tl-hints-right, .tl-help-btn {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  white-space: nowrap;
+}
+.tl-hint { gap: 3px; }
+.tl-hint > span { margin-left: 0.35em; }
+/* Reserve the longer verb so Play / Pause and Preview / Pause never shift adjacent keys. */
+.tl-hint.is-transport > span { min-width: 5.3ch; }
+body.clipping .tl-hint.is-transport > span { min-width: 7.4ch; }
+#controls-hints kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: var(--cap);
+  height: var(--cap);
+  padding: 0 0.46em;
+  font: inherit;
+  font-weight: 800;
+  color: var(--bx-fg);
+  background: color-mix(in srgb, var(--bx-raised) 93%, var(--bx-fg));
+  border: 1px solid color-mix(in srgb, var(--bx-raised) 70%, var(--bx-fg));
+  border-bottom-width: 2px;
+}
+#controls-hints .tl-symbol-key { font-size: 1.25em; padding: 0; }
+#controls-hints .tl-face-key { border-radius: 50%; padding: 0; }
+#controls-hints .is-primary kbd {
+  color: var(--bx-on);
+  background: var(--bx-acc);
+  border-color: var(--bx-acc);
+  border-bottom-color: color-mix(in srgb, var(--bx-acc) 70%, var(--bx-ground));
+}
+.tl-hint.is-primary { color: var(--bx-fg); }
+.tl-hints-right { gap: 0.5em; }
+.tl-pad-badge {
+  padding-right: 0.8em;
+  border-right: 1px solid var(--line-strong);
+  color: var(--bx-muted);
+  line-height: 1.3;
+}
+body.trimming .tl-pad-badge { color: var(--bx-acc); }
+.tl-help-btn {
+  gap: 0.6em;
+  height: calc(var(--cap) + 8px);
+  padding: 0 0.55em;
+  border-color: transparent;
+  background: transparent;
+}
+.tl-help-btn:hover, .tl-help-btn:focus-visible {
+  background: var(--glass);
+  border-color: var(--glass-edge);
+  color: var(--bx-fg);
+}
+#controls-hints .tl-help-btn:is(:hover, :focus-visible) kbd { border-color: var(--bx-acc); }
+
+#hide-controls .tl-short { display: none; }
+@media (max-width: 1200px) {
+  #controls-hints { --hint-gap: 10px; --cap: 20px; gap: 8px; }
+  body:not(.trimming) .tl-pad-badge { display: none; }
+  .tl-help-btn { padding: 0 3px; }
+}
+@media (max-width: 1050px) {
+  #controls-hints { --hint-gap: 9px; }
+  #hide-controls .tl-long { display: none; }
+  #hide-controls .tl-short { display: inline; }
+}
+@media (max-width: 800px) {
+  .tl-hint.is-primary { order: -1; }
+}
+@media (max-width: 720px) {
+  body.trimming #tl-help { display: none; }
+  body.trimming .tl-pad-badge { border: 0; padding: 0; }
+}
+
+/* Timeline Keybinds modal: mirrors BuffrX's calm 2-column tabbed Keybinds sheet 1:1. */
+#tl-keybinds {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bx-ground) 74%, transparent);
+}
+#tl-keybinds[hidden] { display: none; }
+#tl-keybinds .tl-kb-dialog {
+  position: relative;
+  width: min(820px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  padding: 20px;
+  background: var(--bx-tile);
+  border: 2px solid var(--bx-acc);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+#tl-keybinds .tl-kb-title {
+  position: absolute;
+  top: -9px;
+  left: 14px;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--bx-acc);
+  background: var(--bx-tile);
+}
+#tl-keybinds .tl-kb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+#tl-keybinds .tl-kb-tabs {
+  display: inline-flex;
+  border: 1px solid var(--bx-line);
+  background: var(--bx-ground);
+}
+#tl-keybinds .tl-kb-tabs button {
+  height: 26px;
+  min-width: 110px;
+  padding: 0 14px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--bx-muted);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+#tl-keybinds .tl-kb-tabs button + button { border-left: 1px solid var(--bx-line); }
+#tl-keybinds .tl-kb-tabs button:hover { color: var(--bx-fg); background: var(--bx-raised); }
+#tl-keybinds .tl-kb-tabs button.is-active { color: var(--bx-ground); background: var(--bx-fg); }
+#tl-keybinds .tl-kb-sub {
+  font-size: 12px;
+  color: var(--bx-muted);
+}
+#tl-keybinds .tl-kb-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  overflow-y: auto;
+}
+#tl-keybinds .tl-kb-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+#tl-keybinds .tl-kb-card {
+  border: 1px solid var(--bx-line);
+  background: var(--bx-ground);
+}
+#tl-keybinds .tl-kb-card-head {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 14px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--bx-muted);
+  background: color-mix(in srgb, var(--bx-tile) 72%, transparent);
+  border-bottom: 1px solid var(--bx-line);
+}
+#tl-keybinds .tl-kb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 32px;
+  padding: 0 14px;
+  font-size: 12px;
+  color: var(--bx-fg);
+}
+#tl-keybinds .tl-kb-row + .tl-kb-row {
+  border-top: 1px solid color-mix(in srgb, var(--bx-line) 45%, transparent);
+}
+#tl-keybinds .tl-kb-caps {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+#tl-keybinds .tl-kb-sep {
+  font-size: 11px;
+  color: var(--bx-muted);
+  padding: 0 2px;
+}
+#tl-keybinds .tl-kb-cap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--bx-fg);
+  background: var(--bx-tile);
+  border: 1px solid var(--line-strong);
+}
+#tl-keybinds .tl-kb-card.is-accent .tl-kb-cap {
+  color: var(--bx-acc);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+#tl-keybinds .tl-kb-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--bx-line);
+  font-size: 12px;
+  color: var(--bx-muted);
+}
+#tl-keybinds .tl-kb-close {
+  height: 30px;
+  min-width: 92px;
+  padding: 0 16px;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--bx-on);
+  background: var(--bx-acc);
+  border: 1px solid var(--bx-acc);
+  cursor: pointer;
+}
+#tl-keybinds .tl-kb-close:hover { filter: brightness(1.06); }
+
+/* Arabic, Hebrew and Persian: the layout stays, each text reads in its own direction, and joined letters keep no gaps. */
+[data-rtl] body :is(p, span, b, strong, small, label, button, h1, h2, h3, h4, li, dt, dd, div, option, input, textarea) {
+  unicode-bidi: plaintext;
+  letter-spacing: 0 !important;
+}

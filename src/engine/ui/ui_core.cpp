@@ -6,11 +6,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
 #include "../hotkey_chord.h"
+#include "../library.h"
 #include "../link_math.h"
+#include "../media.h"
 #include "../platform.h"
 #include "../toast.h"
 #include "../update_math.h"
@@ -21,6 +24,7 @@
 #include "ui_library_math.h"
 #include "ui_pad_nav.h"
 #include "ui_parts.h"
+#include "ui_script.h"
 #include "ui_widgets.h"
 
 namespace bx::ui {
@@ -29,7 +33,9 @@ int64_t now_us() {
   return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-static void collect_glyphs(const std::string& text, std::set<ImWchar>& glyphs, bool& grew) {
+static void collect_glyphs(const std::string& words, std::set<ImWchar>& glyphs, bool& grew) {
+  std::string text = words;
+  if (has_rtl(words)) for (uint32_t c : shape_arabic(codepoints(words))) append_utf8(text, c);  // the joined letters that are drawn
   for (size_t i = 0; i < text.size();) {
     const unsigned char c = static_cast<unsigned char>(text[i]);
     unsigned codepoint = c;
@@ -101,6 +107,33 @@ void UiCore::offer_link(const std::string& text) {
   if (!any_visible()) request("compact");
 }
 
+void UiCore::bind_toast(Toast& toast) {
+  toast.command = [this](const std::string& name, Json args, Toast::Reply reply) {
+    bridge_.call(name, std::move(args), std::move(reply));
+  };
+  toast.panel_front = [this] { return foreground_is_ours(); };
+  toast.load_poster = [this](const std::string& file, Toast::PosterReady ready) {
+    auto still = std::make_shared<Toast::Poster>();
+    bridge_.load_poster([file, still] {
+      if (!library_owns_path(file)) return;
+      const auto thumbnail = ensure_thumbnail(file);
+      std::string error;
+      if (!thumbnail.empty() && !media_decode_image(thumbnail, Toast::Poster::limit, still->pixels,
+                                                    still->width, still->height, error))
+        still->pixels.clear();
+    }, [still, ready = std::move(ready)] {
+      if (still->valid()) ready(still);
+    });
+  };
+  toast.favorite = [this](const std::string& file, bool toggle) {
+    if (!toggle) return favorite_has(store_.favorites, file);
+    const bool on = favorite_toggle(store_.favorites, file);
+    store_.dirty = true;
+    save_layout();
+    return on;
+  };
+}
+
 void UiCore::open_share_for(const std::string& file) {
   if (file.empty()) return;
   // The sheet is drawn by the main panel. An editor opened from the quick panel would otherwise return to it
@@ -156,7 +189,8 @@ bool UiCore::service_store(uint32_t now) {
     else {
       if (event.first == "link.received") {
         // Do not cover an editor that may contain unsaved work.
-        received_preview_ = editor_open() ? std::string() : event.second["file"].as_string();
+        received_preview_.clear();
+        if (const std::string file = event.second["file"].as_string(); !file.empty() && !editor_open()) received_preview_ = {file};
         received_preview_until_ = tick_ms() + 15000;
         // Over a fullscreen game the notification is enough: the panel would take its focus.
         if (!received_preview_.empty() && !fullscreen_app_running()) show_panel();
@@ -188,10 +222,10 @@ bool UiCore::service_store(uint32_t now) {
   }
   if (!received_preview_.empty()) {
     const auto has_file = [&](const std::vector<UiMedia>& items) {
-      return std::any_of(items.begin(), items.end(), [&](const UiMedia& item) { return item.file == received_preview_; });
+      return std::any_of(items.begin(), items.end(), [&](const UiMedia& item) { return item.file == received_preview_.front(); });
     };
-    if (has_file(store_.clips) || has_file(store_.screenshots)) {
-      panel_.preview_files = {received_preview_};
+    if (has_file(store_.clips) || has_file(store_.recordings) || has_file(store_.screenshots)) {
+      panel_.preview_files = received_preview_;
       panel_.preview_index = 0;
       panel_.preview_zoom = false;
       panel_.preview_from_compact = false;
@@ -250,12 +284,12 @@ void UiCore::cancel_recorder() {
   capture_keys(false);
   Json args = Json::object();
   args.set("suspended", Json(false));
-  store_.attempt("hotkeys.suspend", args, "Hotkeys did not come back on");
+  store_.attempt("hotkeys.suspend", args, tr("Hotkeys did not come back on"));
   if (panel_.recorder_controller) {
     // A panel closed while the pads were being listened to: stop that too, or they stay captured.
     Json capture = Json::object();
     capture.set("on", Json(false));
-    store_.attempt("hotkeys.capture", capture, "The controller kept listening");
+    store_.attempt("hotkeys.capture", capture, tr("The controller kept listening"));
     panel_.recorder_controller = false;
   }
 }
@@ -297,31 +331,23 @@ void UiCore::pad_event(uint32_t pressed, uint32_t released) {
   wake();
 }
 
-void UiCore::inject_pad_nav() {
-  ImGuiIO& io = ImGui::GetIO();
+void UiCore::pad_scroll(float delta_x, float delta_y) {
+  if (delta_x == 0.0f && delta_y == 0.0f) return;
+  {
+    std::lock_guard<std::mutex> lock(pad_mutex_);
+    pad_scroll_x_ += delta_x;
+    pad_scroll_y_ += delta_y;
+  }
+  pad_pending_ = true;
+  wake();
+}
+
+// Runs every pass, drawn or not. A hidden window draws nothing, so when only a drawn frame decided this the poller kept
+// reading for the panel behind a game, and the next open played back every press made in between.
+void UiCore::sync_pad_nav() {
   // The pad moves the interface only while one of its windows is in front; a press in a game never
   // reaches it, and the recorder's capture owns the buttons while it listens.
   const bool wanted = any_visible() && foreground_is_ours() && !panel_.recorder_open && !capturing_keys_;
-  auto send = [&](uint32_t button, bool down) {
-    const PadNav nav = pad_nav_for(button);
-    switch (nav) {
-      case PadNav::previous_pane:
-        if (down) io.AddKeyEvent(ImGuiKey_LeftShift, true);
-        io.AddKeyEvent(ImGuiKey_Tab, down);
-        if (!down) io.AddKeyEvent(ImGuiKey_LeftShift, false);
-        break;
-      case PadNav::next_pane: io.AddKeyEvent(ImGuiKey_Tab, down); break;
-      case PadNav::up: io.AddKeyEvent(ImGuiKey_UpArrow, down); break;
-      case PadNav::down: io.AddKeyEvent(ImGuiKey_DownArrow, down); break;
-      case PadNav::left: io.AddKeyEvent(ImGuiKey_LeftArrow, down); break;
-      case PadNav::right: io.AddKeyEvent(ImGuiKey_RightArrow, down); break;
-      case PadNav::accept: io.AddKeyEvent(ImGuiKey_Enter, down); break;
-      case PadNav::back: io.AddKeyEvent(ImGuiKey_Escape, down); break;
-      case PadNav::space: io.AddKeyEvent(ImGuiKey_Space, down); break;
-      case PadNav::help: io.AddKeyEvent(ImGuiKey_F1, down); break;
-      case PadNav::none: break;
-    }
-  };
   if (wanted != pad_nav_on_) {
     pad_nav_on_ = wanted;
     // The poller reads the pads for navigation alone: no binding has to exist for the pad to move the panel.
@@ -329,11 +355,12 @@ void UiCore::inject_pad_nav() {
     args.set("on", Json(wanted));
     store_.bridge_call("pad.navigate", args, [](bool, const Json&, const std::string&) {});
     if (!wanted) {
-      for (uint32_t bit = 1; bit; bit <<= 1) {
-        if (pad_nav_held_ & bit) send(bit, false);
-      }
+      pad_nav_lost_ |= pad_nav_held_;
       pad_nav_held_ = 0;
+      panel_.pad_live_held = 0;
       pad_nav_dir_ = 0;
+      pad_view_held_ = false;
+      pad_view_dirty_ = false;
     }
   }
   if (!pad_nav_on_) {
@@ -341,14 +368,63 @@ void UiCore::inject_pad_nav() {
     // would fire late, on its own.
     std::lock_guard<std::mutex> lock(pad_mutex_);
     pad_events_.clear();
-    return;
+    pad_scroll_x_ = 0.0f;
+    pad_scroll_y_ = 0.0f;
   }
+}
+
+void UiCore::inject_pad_nav() {
+  ImGuiIO& io = ImGui::GetIO();
+  panel_.pad = PadFrame{};
+  pad_nav_acted_ = false;
+  // Feed ImGui's native gamepad keys for spatial 2D focus, activation and cancel; LB/RB, LT/RT, X, Y and Menu
+  // stay on panel_.pad so ImGui's internal window-switcher overlay never hijacks them.
+  auto send = [&](uint32_t button, bool down) {
+    const PadNav nav = pad_nav_for(button);
+    switch (nav) {
+      case PadNav::up: io.AddKeyEvent(ImGuiKey_GamepadDpadUp, down); break;
+      case PadNav::down: io.AddKeyEvent(ImGuiKey_GamepadDpadDown, down); break;
+      case PadNav::left: io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, down); break;
+      case PadNav::right: io.AddKeyEvent(ImGuiKey_GamepadDpadRight, down); break;
+      case PadNav::accept: io.AddKeyEvent(ImGuiKey_GamepadFaceDown, down); break;
+      case PadNav::back: io.AddKeyEvent(ImGuiKey_GamepadFaceRight, down); break;
+      case PadNav::previous_pane:
+      case PadNav::next_pane:
+      case PadNav::space:
+      case PadNav::action_y:
+      case PadNav::prev_trigger:
+      case PadNav::next_trigger:
+      case PadNav::menu:
+      case PadNav::help:
+      case PadNav::none:
+        break;
+    }
+  };
+  // What was held when the pad stopped moving the interface is let go in the next frame there is.
+  for (uint32_t bit = 1; bit; bit <<= 1) {
+    if (pad_nav_lost_ & bit) send(bit, false);
+  }
+  pad_nav_lost_ = 0;
+  if (!pad_nav_on_) return;
   std::vector<std::pair<uint32_t, uint32_t>> events;
+  float scroll_x = 0.0f;
+  float scroll_y = 0.0f;
   {
     std::lock_guard<std::mutex> lock(pad_mutex_);
     events.swap(pad_events_);
+    scroll_x = std::exchange(pad_scroll_x_, 0.0f);
+    scroll_y = std::exchange(pad_scroll_y_, 0.0f);
+  }
+  if (scroll_x != 0.0f || scroll_y != 0.0f) {
+    pad_nav_acted_ = true;
+    panel_.pad_active = true;
+    panel_.kb_active = false;
+    panel_.pad.scroll_x = scroll_x;
+    panel_.pad.scroll_y = scroll_y;
+    io.AddMouseWheelEvent(scroll_x, scroll_y);
   }
   if (!events.empty()) {
+    pad_nav_acted_ = true;
     // A press that took more than two frames to reach the picture says so once a second: it names the
     // machine, not the code, when someone reports the pad feeling late.
     const int64_t age = static_cast<int64_t>(uptime_ms()) - pad_edge_ms_;
@@ -358,18 +434,52 @@ void UiCore::inject_pad_nav() {
     }
   }
   const int64_t now = static_cast<int64_t>(uptime_ms());
-  for (const auto& [pressed, released] : events) {
+  for (auto [pressed, released] : events) {
+    if (pressed) {
+      panel_.pad_active = true;
+      panel_.kb_active = false;
+    }
+    // If any button other than VIEW goes down while VIEW is held, it's a chord, not a Help tap.
+    if (pad_view_held_ && (pressed & ~pad_view)) pad_view_dirty_ = true;
+    pressed &= ~kPadChordUsed;
     for (uint32_t bit = 1; bit; bit <<= 1) {
       if (released & bit) {
-        send(bit, false);
+        if (bit == pad_view) {
+          if (pad_view_tap_opens_help(pad_view_held_, pad_view_dirty_)) {
+            io.AddKeyEvent(ImGuiKey_F1, true);
+            io.AddKeyEvent(ImGuiKey_F1, false);
+          }
+          pad_view_held_ = false;
+          pad_view_dirty_ = false;
+        } else {
+          send(bit, false);
+        }
         pad_nav_held_ &= ~bit;
         if (pad_nav_dir_ == bit) pad_nav_dir_ = 0;
       }
       if (pressed & bit) {
-        send(bit, true);
+        if (bit == pad_view) {
+          pad_view_held_ = true;
+          pad_view_dirty_ = (pad_nav_held_ & ~pad_view) != 0;
+        } else {
+          send(bit, true);
+        }
         pad_nav_held_ |= bit;
-        if (pad_nav_for(bit) == PadNav::up || pad_nav_for(bit) == PadNav::down ||
-            pad_nav_for(bit) == PadNav::left || pad_nav_for(bit) == PadNav::right) {
+        const PadNav nav = pad_nav_for(bit);
+        if (nav == PadNav::accept) panel_.pad.a = true;
+        else if (nav == PadNav::back) panel_.pad.b = true;
+        else if (nav == PadNav::space) panel_.pad.x = true;
+        else if (nav == PadNav::action_y) panel_.pad.y = true;
+        else if (nav == PadNav::previous_pane) panel_.pad.lb = true;
+        else if (nav == PadNav::next_pane) panel_.pad.rb = true;
+        else if (nav == PadNav::prev_trigger) panel_.pad.lt = true;
+        else if (nav == PadNav::next_trigger) panel_.pad.rt = true;
+        else if (nav == PadNav::menu) panel_.pad.menu = true;
+        else if (nav == PadNav::up) panel_.pad.up = true;
+        else if (nav == PadNav::down) panel_.pad.down = true;
+        else if (nav == PadNav::left) panel_.pad.left = true;
+        else if (nav == PadNav::right) panel_.pad.right = true;
+        if (nav == PadNav::up || nav == PadNav::down || nav == PadNav::left || nav == PadNav::right) {
           pad_nav_dir_ = bit;
           pad_nav_first_ms_ = now;
           pad_nav_last_ms_ = now;
@@ -377,12 +487,19 @@ void UiCore::inject_pad_nav() {
       }
     }
   }
-  // A held direction keeps moving: the release and the press in one frame is a fresh press to the panel.
+  // ImGui natively repeats held ImGuiKey_GamepadDpad* using io.KeyRepeatDelay / io.KeyRepeatRate.
+  // Never inject synthetic release+press edges here (that caused double-stepping on casual taps).
+  // Only advance panel_.pad directional repeat edges for custom views at the same gentle cadence.
   if (pad_nav_dir_ && pad_nav_repeat_due(now, pad_nav_first_ms_, pad_nav_last_ms_)) {
-    send(pad_nav_dir_, false);
-    send(pad_nav_dir_, true);
+    pad_nav_acted_ = true;
+    const PadNav nav = pad_nav_for(pad_nav_dir_);
+    if (nav == PadNav::up) panel_.pad.up = true;
+    else if (nav == PadNav::down) panel_.pad.down = true;
+    else if (nav == PadNav::left) panel_.pad.left = true;
+    else if (nav == PadNav::right) panel_.pad.right = true;
     pad_nav_last_ms_ = now;
   }
+  panel_.pad_live_held = pad_nav_held_;
 }
 
 bool UiCore::read_layout(Json& layout) const {
@@ -466,7 +583,7 @@ void UiCore::check_update(bool force) {
     if (!ok) {
       // A check that could not reach GitHub says so and keeps the answer it already had: a laptop that
       // opened offline must not lose the update it was already told about.
-      panel_.update_error = error.empty() ? "GitHub could not be reached." : error;
+      panel_.update_error = error.empty() ? N_("GitHub could not be reached.") : error;
     } else {
       // A check GitHub did not answer keeps the release it already knew.
       if (data["found"].as_bool()) {
@@ -486,8 +603,8 @@ void UiCore::install_update() {
   panel_.update_restart_open = false;
   store_.bridge_call("update.install", Json::object(), [this](bool ok, const Json&, const std::string& error) {
     if (!ok) {
-      store_.toast(UiToast::error, "The update did not start",
-                   error.empty() ? "Try again in a moment, or use the release page." : error);
+      store_.toast(UiToast::error, tr("The update did not start"),
+                   error.empty() ? tr("Try again in a moment, or use the release page.") : error);
     }
     store_.dirty = true;
   });
@@ -535,11 +652,7 @@ void UiCore::prepare_capture(const std::string& view, const std::function<void(b
   }
   panel_.preview_open = false;
   panel_.preview_fullscreen = false;
-  panel_.import_open = false;
-  if (view == "import") {
-    panel_.settings.clear();
-    panel_.import_open = true;
-  } else if (view == "share") {
+  if (view == "share") {
     // The share sheet on the newest clip or recording, as a person would open it from the card's menu.
     panel_.settings.clear();
     const UiMedia* newest = store_.clips.empty() ? nullptr : &store_.clips.front();
@@ -581,6 +694,8 @@ void UiCore::feed_input(UiSurface& window, const Json& args) {
   ImGui::SetCurrentContext(window.imgui);
   ImGuiIO& io = ImGui::GetIO();
   if (args["click"].is_array() && args["click"].items().size() == 2) {
+    panel_.pad_active = false;
+    panel_.kb_active = false;
     const float x = static_cast<float>(args["click"].items()[0].as_double());
     const float y = static_cast<float>(args["click"].items()[1].as_double());
     const int button = static_cast<int>(args["button"].as_int(0));
@@ -623,6 +738,8 @@ void UiCore::feed_input(UiSurface& window, const Json& args) {
       if (number >= 1 && number <= 12) found = static_cast<ImGuiKey>(ImGuiKey_F1 + number - 1);
     }
     if (found == ImGuiKey_None) continue;
+    panel_.kb_active = true;
+    panel_.pad_active = false;
     modifier("ctrl", ImGuiMod_Ctrl, true);
     modifier("shift", ImGuiMod_Shift, true);
     modifier("alt", ImGuiMod_Alt, true);
@@ -687,9 +804,6 @@ void UiCore::build_view(UiSurface& window, const Palette& palette, int display_w
     window.no_drag.emplace_back(popup.Window->Pos,
                                 ImVec2(popup.Window->Pos.x + popup.Window->Size.x, popup.Window->Pos.y + popup.Window->Size.y));
   }
-  // The keyboard drives the panel and the quick panel itself; ImGui's own arrow and Tab navigation joins in only
-  // for Settings and the dialogs, where fields and buttons are what the keys move between. The quick panel keeps it
-  // too: its switches and buttons used to be mouse-only.
   // A window that has just opened comes in from the ground; anything still moving asks for the next frame.
   if (window.opening) {
     window.opening = false;
@@ -716,20 +830,30 @@ void UiCore::build_view(UiSurface& window, const Palette& palette, int display_w
     draw->AddRectFilled(ImVec2(0, 0), size, with_alpha(palette.canvas, 0.82f));
     const ImVec2 center(size.x * 0.5f, size.y * 0.5f - px(12));
     spinner(draw, center, px(10), palette.accent);
-    const char* label = "LOADING EDITOR...";
-    const ImVec2 text_size = window.fonts.body->CalcTextSizeA(window.fonts.body->LegacySize, FLT_MAX, 0, label);
-    draw->AddText(window.fonts.body, window.fonts.body->LegacySize,
-                  ImVec2(center.x - text_size.x * 0.5f, center.y + px(24)), palette.ink, label);
+    const char* label = tr("LOADING EDITOR...");
+    const ImVec2 words = text_size(window.fonts.body, window.fonts.body->LegacySize, 0, label);
+    put_text(draw, window.fonts.body, window.fonts.body->LegacySize,
+                  ImVec2(center.x - words.x * 0.5f, center.y + px(24)), palette.ink, label);
   }
   if (!for_capture) {
     window.update_badge_redraw_us = env.update_badge_redraw_ms ? now_us() + 1000LL * env.update_badge_redraw_ms : 0;
   }
   window.moving = anim_take();
   window.spinning = anim_take_slow();
-  ImGui::GetIO().ConfigFlags = (panel_.settings.empty() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
-                                   ? ImGui::GetIO().ConfigFlags & ~ImGuiConfigFlags_NavEnableKeyboard
-                                   : ImGui::GetIO().ConfigFlags | ImGuiConfigFlags_NavEnableKeyboard;
+  // ImGui moves the focus for keys and pads alike everywhere, except while the recorder listens for a chord.
+  ImGuiIO& nav_io = ImGui::GetIO();
+  nav_io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+  if (capturing_keys_) {
+    nav_io.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
+  } else {
+    nav_io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+  }
   ImGui::Render();
+  const ImGuiContext* context = ImGui::GetCurrentContext();
+  nav_queued_ = context->NavMoveSubmitted || context->NavMoveScoringItems;
+  nav_moved_ = pad_nav_acted_ || kb_nav_acted_ || nav_queued_ || context->NavJustMovedToId != 0;
+  pad_nav_acted_ = false;
+  kb_nav_acted_ = false;
 }
 
 }  // namespace bx::ui

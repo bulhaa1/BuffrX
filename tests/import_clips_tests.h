@@ -48,10 +48,10 @@ void test_import_clips() {
   check(import_file_name("a.flv", "OBS Studio") == "a.mp4" && import_file_name("a.m4v", "OBS Studio") == "a.mp4", "a converted file is an MP4");
 
   const std::string medal = path("Medal");
-  check(import_group(medal, path("Medal/Clips/Rocket League"), "Medal") == "Rocket League", "the game's folder names the group");
-  check(import_group(medal, path("Medal/Clips"), "Medal") == "Medal" && import_group(medal, medal, "Medal") == "Medal",
+  check(import_group(medal, path("Medal/Clips/Rocket League"), "a.mp4", "Medal") == "Rocket League", "the game's folder names the group");
+  check(import_group(medal, path("Medal/Clips"), "a.mp4", "Medal") == "Medal" && import_group(medal, medal, "a.mp4", "Medal") == "Medal",
         "an app's own shelf is no game");
-  check(import_group(medal, path("Medal/Timeline"), "Medal") != "Timeline", "a folder the library keeps for itself is never used");
+  check(import_group(medal, path("Medal/Timeline"), "a.mp4", "Medal") != "Timeline", "a folder the library keeps for itself is never used");
 
   // What is found: an app's own folder, not BuffrX's, not another app's, and not what is still in a cache.
   const std::string clips = path("Videos/BuffrX");
@@ -94,11 +94,57 @@ void test_import_clips() {
   remove_tree(path("Roaming/obs-studio/basic"));
   check(import_app_folders("obs", places, "") == std::vector<std::string>{places.videos}, "an OBS nobody has set up records into Videos");
 
+  // The game in a name, as the apps write it. Real names, with the games kept.
+  check(import_title("VALORANT   2025-03-10 03-49-05") == "VALORANT" && import_title("FIFA 19 2025-03-20 19-21-32") == "FIFA 19", "OBS and the Game Bar put the game before the date");
+  check(import_title("Marvel-Rivals__2026-12-21__18-14-20") == "Marvel Rivals", "SteelSeries writes the spaces of a game as dashes");
+  check(import_title("Counter-Strike 2 2_15_2024 3_22_11 PM") == "Counter-Strike 2", "the older Game Bar date, and a dash that belongs to the name");
+  check(import_title("Overwatch_replay_2018.02.02-19.25") == "Overwatch" && import_title("[cs2.exe] Counter-Strike 2 2025-01-02 10-11-12") == "Counter-Strike 2",
+        "a word for the recording and the program's name are not the game");
+  for (const char* none : {"2025-03-10 03-49-05", "Replay 2025-03-10 03-49-05", "Screen Recording 2025-03-10 034905", "clip_2026-11-16_22-40-44",
+                           "recording_2026-11-16_22-41-32", "VID_20240101_120000", "Holiday 2024-05-01", "Ace", "1942", ""}) {
+    check(import_title(none).empty(), "a name without a game gives none");
+  }
+  const std::string shelf = path("Captures");
+  const auto group = [&](const char* folder, const char* name) { return import_group(shelf, shelf + fs::kSep + folder, name, "OBS Studio"); };
+  check(group("[cs2.exe] Counter-Strike 2", "a.mp4") == "Counter-Strike 2" && group("VALORANT_09-08-2021_21-57-55", "a.mp4") == "VALORANT", "a folder's game without its program or its date");
+  check(group("Display 1 (Primary)", "a.mp4") == "OBS Studio" && group("Auto Game Capture", "VALORANT 2025-03-10 03-49-05.mp4") == "VALORANT" && group("2025-03", "a.mp4") == "OBS Studio",
+        "a recorder's own folder names no game, and then the file's name may");
+  check(group("Hades", "VALORANT 2025-03-10 03-49-05.mp4") == "Hades", "the folder wins over the name");
+  check(import_game_key("Marvel-Rivals") == import_game_key("Marvel Rivals\xE2\x84\xA2") && import_game_key("Portal") != import_game_key("Portal 2"), "one game spelled two ways is one game");
+
+  // BuffrX's Timeline keeps its footage in pieces: they are not videos of their own.
+  put("Kept/sessions/one/index.json", "{}");
+  put("Kept/sessions/one/media/0001.mp4", "piece");
+  put("Kept/media/Real.mp4", "real");
+  found = import_scan(path("Kept"), "Kept", false, {}, go);
+  check(found.size() == 1 && found[0].path == path("Kept/media/Real.mp4"), "Timeline footage is left out");
+
+  // What the library has already, under another name and in another folder.
+  ImportLibrary library;
+  library.add({path("Videos/BuffrX/OBS Studio/Renamed.mp4"), "", 500, 1700000000000});
+  library.add({path("Videos/BuffrX/OBS Studio/Old.mp4"), "", 77, 1600000000000});
+  check(library.has({path("a/VALORANT.mp4"), "VALORANT", 500, 1700000001500}, "VALORANT.mp4"), "the same size and time is the same video, wherever it was filed");
+  check(library.has({path("a/Old.flv"), "", 90, 1600000000000}, "Old.mp4") && !library.has({path("a/Old.flv"), "", 90, 1500000000000}, "Old.mp4"), "a converted one is known by its name and time");
+  check(!library.has({path("a/Old.mp4"), "", 90, 1600000000000}, "Old.mp4"),
+        "a different video with the same name and second is not the converted one");
+
+  // An app that was moved to another disk.
+  ImportPlaces moved;
+  moved.drives = {path("DiskD"), path("DiskE")};
+  fs::make_dirs(path("DiskE/Videos/Medal"));
+  check(import_app_folders("medal", moved, "") == std::vector<std::string>{path("DiskE/Videos/Medal")} && import_app_folders("xbox", moved, "").empty(), "an app's usual folder is looked for on every disk");
+
   // Where a file goes: a free name, or nothing when it is there already.
   const std::string there = path("Videos/BuffrX/Rocket League");
   check(import_target(there, "New.mp4", 5, 1000) == there + fs::kSep + "New.mp4", "a new file keeps its name");
   check(import_target(there, "Ours.mp4", 4, 1000).empty(), "the same name and size is the same video");
   check(import_target(there, "Ours.mp4", 99, 1000) == there + fs::kSep + "Ours (1).mp4", "another video of that name gets a free one");
+  const std::string known_time = there + fs::kSep + "Dated.mp4";
+  check(write_file_atomic(known_time, "dated clip") && fs::set_modified(known_time, 1700000000000), "a video with a known time is there");
+  check(import_target(there, "Dated.mp4", 99, 1700000000500) == there + fs::kSep + "Dated (1).mp4",
+        "a different video of that name made in the same second gets its own name");
+  check(import_target(there, "Dated.mp4", 99, 1700000000500, true).empty(),
+        "a converted video of that name is known by its time too");
 
   // The whole way through, with the service the engine runs.
   char data_root[1024] = "";
@@ -119,7 +165,14 @@ void test_import_clips() {
       return service->state();
     };
     std::string error;
-    check(!service->start({"nvidia/Rocket League"}, error), "nothing is imported before a search");
+    const auto wanted = [](const std::string& name, int64_t search) {
+      Json args = Json::object(), groups = Json::array();
+      groups.push(Json(name));
+      args.set("groups", groups);
+      args.set("scan", Json(search));
+      return args;
+    };
+    check(!service->start(wanted("nvidia/Rocket League", 0), error), "nothing is imported before a search");
     check(service->choose("folder", path("Videos/NVIDIA"), error), "a folder can be chosen");
     Json state = wait("ready");
     std::string key;
@@ -131,11 +184,13 @@ void test_import_clips() {
       }
     }
     check(!key.empty() && offered >= 2, "the games in it are offered");
-    check(!service->start({"nvidia/No such game"}, error), "a game that was not offered is refused");
+    const int64_t scan = state["scan"].as_int();
+    check(!service->start(wanted("nvidia/No such game", scan), error), "a game that was not offered is refused");
+    check(!service->start(wanted(key, scan - 1), error), "a pick from an older search is refused");
     fs::Info before, after;
     fs::info(game, before);
     error.clear();
-    check(service->start({key}, error), "one game is imported");
+    check(service->start(wanted(key, scan), error), "one game is imported");
     state = wait("done");
     const std::string imported = there + fs::kSep + "Goal.mp4";
     check(state["added"].as_int() == 1 && fs::info(imported, after) && after.size == before.size, "it is in the library, in the game's folder");
@@ -160,11 +215,7 @@ void test_import_clips() {
   check(fs::info(path("Videos/Loose.mp4"), dated) && dated.modified_ms == 1700000000000, "a file takes the time it is given");
   remove_tree(root);
 
-  check(ui::import_app_line(false, 0, 0, 0) == "Not found" && ui::import_app_line(true, 0, 0, 3) == "Everything is imported" &&
-            ui::import_app_line(true, 0, 0, 0) == "No videos" && ui::import_app_line(true, 1, 1024, 0).rfind("1 video, ", 0) == 0 &&
-            ui::import_app_line(true, 2, 1024, 4).rfind("2 new videos, ", 0) == 0,
-        "an app's line says what there is to import");
-  check(ui::import_result_title(1) == "1 video imported" && ui::import_result_title(0) == "Nothing imported", "the result is counted");
+  check(ui::import_result_title(1) == "1 clip imported" && ui::import_result_title(0) == "Nothing imported", "the result is counted");
 
   // The share sheet: what each press needs, and that a file made for one place never goes to another.
   constexpr int64_t mib = 1024 * 1024;

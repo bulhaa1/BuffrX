@@ -1,4 +1,6 @@
 #include "config.h"
+#include "gamepad.h"
+#include "notice_policy.h"
 #include "audio_router.h"
 #include "audio_routing.h"
 #include "encoder_settings.h"
@@ -6,6 +8,8 @@
 #include "library_layout.h"
 #include "media_math.h"
 #include "performance.h"
+#include "platform.h"
+#include "hotkey_chord.h"
 #include "sound_sets.h"
 #include "themes.h"
 
@@ -733,7 +737,7 @@ bool valid_mixer_sources(const Json& array, std::string& error, bool group_layou
         return false;
       }
       if (enabled && ++active_manual > kMixerActiveManualMax) {
-        error = std::string(kAudioRouteLimitWord) + " active app and game routes at most can be selected.";
+        error = BX_ROUTE_LIMIT " active app and game routes at most can be selected.";
         return false;
       }
       if (!audio_target_allowed(exe)) {
@@ -749,7 +753,7 @@ bool valid_mixer_sources(const Json& array, std::string& error, bool group_layou
       }
     } else if (kind == "game") {
       if (enabled && ++active_manual > kMixerActiveManualMax) {
-        error = std::string(kAudioRouteLimitWord) + " active app and game routes at most can be selected.";
+        error = BX_ROUTE_LIMIT " active app and game routes at most can be selected.";
         return false;
       }
       if (++game_sources > 1) {
@@ -880,6 +884,27 @@ std::string sessions_dir(const Config& config) {
   return timeline;
 }
 
+Json hotkey_config_json(const Config& c) {
+  Json json = Json::object();
+  json.set("hotkey_save", Json(c.hotkey_save));
+  json.set("hotkey_quick", Json(c.hotkey_quick));
+  json.set("hotkey_screenshot", Json(c.hotkey_screenshot));
+  json.set("hotkey_record", Json(c.hotkey_record));
+  json.set("hotkey_toggle_ui", Json(c.hotkey_toggle_ui));
+  json.set("hotkey_view_clip", Json(c.hotkey_view_clip));
+  json.set("hotkey_marker", Json(c.hotkey_marker));
+  json.set("hotkey_expand", Json(c.hotkey_expand));
+  json.set("hotkey_expand_pad", Json(c.hotkey_expand_pad));
+  json.set("hotkey_save_pad", Json(c.hotkey_save_pad));
+  json.set("hotkey_quick_pad", Json(c.hotkey_quick_pad));
+  json.set("hotkey_screenshot_pad", Json(c.hotkey_screenshot_pad));
+  json.set("hotkey_record_pad", Json(c.hotkey_record_pad));
+  json.set("hotkey_toggle_ui_pad", Json(c.hotkey_toggle_ui_pad));
+  json.set("hotkey_view_clip_pad", Json(c.hotkey_view_clip_pad));
+  json.set("hotkey_marker_pad", Json(c.hotkey_marker_pad));
+  return json;
+}
+
 Json config_to_json(const Config& input) {
   // A directly built Config with the universal mixer on keeps its legacy mirror truthful in the wire.
   Config synced;
@@ -890,7 +915,7 @@ Json config_to_json(const Config& input) {
     chosen = &synced;
   }
   const Config& c = *chosen;
-  Json json = Json::object();
+  Json json = hotkey_config_json(c);
   json.set("capture_mode", Json(c.capture_mode));
   json.set("display_id", Json(c.display_id));
   json.set("display_name", Json(c.display_name));
@@ -950,25 +975,12 @@ Json config_to_json(const Config& input) {
   json.set("audio_app_prefs", audio_prefs_to_json(c.audio_app_prefs));
   json.set("audio_other_volume", Json(auto_volume(c.audio_other_volume)));
   json.set("audio_other_muted", Json(c.audio_other_muted));
-  json.set("hotkey_save", Json(c.hotkey_save));
-  json.set("hotkey_quick", Json(c.hotkey_quick));
-  json.set("hotkey_screenshot", Json(c.hotkey_screenshot));
-  json.set("hotkey_record", Json(c.hotkey_record));
-  json.set("hotkey_toggle_ui", Json(c.hotkey_toggle_ui));
-  json.set("hotkey_view_clip", Json(c.hotkey_view_clip));
-  json.set("hotkey_marker", Json(c.hotkey_marker));
-  json.set("hotkey_save_pad", Json(c.hotkey_save_pad));
-  json.set("hotkey_quick_pad", Json(c.hotkey_quick_pad));
-  json.set("hotkey_screenshot_pad", Json(c.hotkey_screenshot_pad));
-  json.set("hotkey_record_pad", Json(c.hotkey_record_pad));
-  json.set("hotkey_toggle_ui_pad", Json(c.hotkey_toggle_ui_pad));
-  json.set("hotkey_view_clip_pad", Json(c.hotkey_view_clip_pad));
-  json.set("hotkey_marker_pad", Json(c.hotkey_marker_pad));
   json.set("clips_dir", Json(c.clips_dir));
   json.set("screenshots_dir", Json(c.screenshots_dir));
   json.set("recordings_dir", Json(c.recordings_dir));
   json.set("theme", Json(c.theme));
   json.set("ui_scale_percent", Json(c.ui_scale_percent));
+  json.set("language", Json(c.language));
   json.set("filename_format", Json(c.filename_format));
   json.set("screenshot_format", Json(c.screenshot_format));
   json.set("screenshot_clipboard", Json(c.screenshot_clipboard));
@@ -993,6 +1005,11 @@ Json config_to_json(const Config& input) {
   }
   json.set("sound_volume", Json(c.sound_volume));
   json.set("hide_notification_cards", Json(c.hide_notification_cards));
+  json.set("notification_seconds", Json(c.notification_seconds));
+  json.set("notify_game", Json(c.notify_game));
+  json.set("notify_marker", Json(c.notify_marker));
+  json.set("notify_session", Json(c.notify_session));
+  json.set("notify_saves", Json(c.notify_saves));
   json.set("notify_over_fullscreen", Json(c.notify_over_fullscreen));
   json.set("performance_when", Json(performance_when_name(c.performance_when)));
   json.set("performance_games", strings_to_json(c.performance_games));
@@ -1217,6 +1234,8 @@ void config_from_json(const Json& j, Config& c) {
   if (j.has("hotkey_toggle_ui")) c.hotkey_toggle_ui = j["hotkey_toggle_ui"].as_string(c.hotkey_toggle_ui);
   if (j.has("hotkey_view_clip")) c.hotkey_view_clip = j["hotkey_view_clip"].as_string(c.hotkey_view_clip);
   if (j.has("hotkey_marker")) c.hotkey_marker = j["hotkey_marker"].as_string(c.hotkey_marker);
+  c.hotkey_expand = j["hotkey_expand"].as_string(c.hotkey_expand);
+  c.hotkey_expand_pad = j["hotkey_expand_pad"].as_string(c.hotkey_expand_pad);
   if (j.has("hotkey_save_pad")) c.hotkey_save_pad = j["hotkey_save_pad"].as_string(c.hotkey_save_pad);
   if (j.has("hotkey_quick_pad")) c.hotkey_quick_pad = j["hotkey_quick_pad"].as_string(c.hotkey_quick_pad);
   if (j.has("hotkey_screenshot_pad")) {
@@ -1237,6 +1256,12 @@ void config_from_json(const Json& j, Config& c) {
     const std::string theme = j["theme"].as_string(c.theme);
     const bool cockpit = theme == "auto" || theme == "green" || theme == "red" || theme == "blue";
     if (is_theme_id(theme) || cockpit) c.theme = theme;
+  }
+  if (j.has("language")) {
+    // A language this build does not have is kept, and shown in the system's: the next version may bring it.
+    const std::string language = j["language"].as_string("auto");
+    const auto plain = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'; };
+    if (!language.empty() && language.size() <= 16 && std::all_of(language.begin(), language.end(), plain)) c.language = language;
   }
   if (j.has("ui_scale_percent")) {
     c.ui_scale_percent = static_cast<int>(std::clamp<int64_t>(j["ui_scale_percent"].as_int(c.ui_scale_percent), 75, 150));
@@ -1287,6 +1312,11 @@ void config_from_json(const Json& j, Config& c) {
     }
   }
   if (j.has("hide_notification_cards")) c.hide_notification_cards = j["hide_notification_cards"].as_bool(c.hide_notification_cards);
+  c.notification_seconds = notice_seconds(j["notification_seconds"].as_int(c.notification_seconds));
+  c.notify_game = j["notify_game"].as_bool(c.notify_game);
+  c.notify_marker = j["notify_marker"].as_bool(c.notify_marker);
+  c.notify_session = j["notify_session"].as_bool(c.notify_session);
+  c.notify_saves = j["notify_saves"].as_bool(c.notify_saves);
   if (j.has("codec_auto_picked")) c.codec_auto_picked = j["codec_auto_picked"].as_bool(c.codec_auto_picked);
   if (j.has("codec_h264_default_migrated")) c.codec_h264_default_migrated = j["codec_h264_default_migrated"].as_bool(c.codec_h264_default_migrated);
   if (j.has("notify_over_fullscreen")) c.notify_over_fullscreen = j["notify_over_fullscreen"].as_bool(c.notify_over_fullscreen);
@@ -1478,6 +1508,59 @@ void migrate_config(Config& config, bool mode_stored) {
     const std::string base = sound_set_or_default(config.sound_set);
     for (int i = 0; i < kSoundEventCount; ++i) config.sound_event_set.emplace(sound_event_key(static_cast<SoundEvent>(i)), base);
     config.sound_set = kSoundMix;
+  }
+  // Version 17 moves the initial notification shortcut closer to the panel shortcut. Older profiles
+  // may already use Alt+C for another action, including the original replay binding.
+  if (config.config_version < 17 && (config.hotkey_expand == "Alt+6" || config.hotkey_expand == "Alt+C")) {
+    const auto taken = [&](uint32_t key) {
+      for (const auto* chord : {&config.hotkey_save, &config.hotkey_quick, &config.hotkey_screenshot,
+                                &config.hotkey_record, &config.hotkey_toggle_ui, &config.hotkey_view_clip,
+                                &config.hotkey_marker}) {
+        uint32_t mods = 0, vk = 0;
+        std::string problem;
+        if (parse_chord(*chord, mods, vk, problem) && (mods & ~mod::no_repeat) == mod::alt && vk == key) return true;
+      }
+      return false;
+    };
+    if (!taken('C')) config.hotkey_expand = default_hotkey("expand_notification", false);
+    else config.hotkey_expand = taken('6') ? "" : "Alt+6";
+  }
+  // Version 18 moves the shipped controller defaults off gameplay chords (LB+RB ultimates, LS+RS
+  // rage/super) to VIEW-prefixed chords and gives Timeline, Marker and Expand notification pad
+  // defaults when unbound and conflict-free. Any custom binding the person chose is untouched.
+  if (config.config_version < 18) {
+    auto pad_conflicts_others = [&](const std::string& candidate, const std::string* skip) {
+      std::string problem;
+      const auto mask = parse_pad_chord(candidate, problem);
+      if (!mask) return true;
+      for (const std::string* field : {&config.hotkey_save_pad, &config.hotkey_quick_pad, &config.hotkey_screenshot_pad,
+                                       &config.hotkey_record_pad, &config.hotkey_toggle_ui_pad, &config.hotkey_view_clip_pad,
+                                       &config.hotkey_marker_pad, &config.hotkey_expand_pad}) {
+        if (field == skip || field->empty()) continue;
+        std::string other_problem;
+        const auto other = parse_pad_chord(*field, other_problem);
+        if (other && pad_chords_conflict(*mask, *other)) return true;
+      }
+      return false;
+    };
+    if (config.hotkey_save_pad == "Pad:LB+RB") {
+      const std::string next = default_hotkey("save_replay", true);
+      if (!pad_conflicts_others(next, &config.hotkey_save_pad)) config.hotkey_save_pad = next;
+    }
+    if (config.hotkey_screenshot_pad == "Pad:LS+RS") {
+      const std::string next = default_hotkey("screenshot", true);
+      if (!pad_conflicts_others(next, &config.hotkey_screenshot_pad)) config.hotkey_screenshot_pad = next;
+    }
+    const auto fill_new_pad = [&](std::string Config::*field, const char* action) {
+      const std::string next = default_hotkey(action, true);
+      // An old file without the key already has the default: check it for conflicts too, never keep a clash.
+      if (!(config.*field).empty() && config.*field != next) return;
+      if (!pad_conflicts_others(next, &(config.*field))) config.*field = next;
+      else if (config.*field == next) (config.*field).clear();
+    };
+    fill_new_pad(&Config::hotkey_view_clip_pad, "view_clip");
+    fill_new_pad(&Config::hotkey_marker_pad, "add_marker");
+    fill_new_pad(&Config::hotkey_expand_pad, "expand_notification");
   }
   config.config_version = Config::kConfigVersion;
 }

@@ -12,7 +12,10 @@ if [ -n "$APPIMAGE" ] && [ -f "$APPIMAGE" ]; then
   if [ -x "$own/bin/buffrx-engine" ]; then
     for old in "$all"/*; do
       case "$old" in "$own"|"$all"/new.*) continue ;; esac
-      ls -l /proc/[0-9]*/exe 2>/dev/null | grep -qF "$old/" || rm -rf "$old"
+      # Only the version folders AppRun itself makes: <size>-<mtime>.
+      case "${old##*/}" in [0-9]*-[0-9]*) ;; *) continue ;; esac
+      case "${old##*/}" in *-*-*) continue ;; esac
+      ls -l /proc/[0-9]*/exe 2>/dev/null | grep -qF "$old/" || rm -rf -- "$old"
     done
     export APPDIR="$own"
     exec "$own/bin/buffrx-engine" "$@"

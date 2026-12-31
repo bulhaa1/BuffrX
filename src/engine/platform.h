@@ -24,6 +24,10 @@ bool open_url(const std::string& url);  // the caller has checked that it is a w
 // that opens the page where the missing piece is installed. A failure that stops BuffrX must never exist
 // only as a line in engine.log. BUFFRX_TEST_NO_DIALOGS=1 answers No at once, so a probe never waits on a click.
 void fatal_notice(const std::string& text, const std::string& url = std::string());
+#ifndef _WIN32
+// A passing notice of the desktop's own, for before BuffrX has a window or its own notifications.
+void passing_notice(const std::string& text);
+#endif
 
 // Whether the editor can run at all: it is a WebView2 window, and that runtime is a separate download
 // Windows usually has. Cached for the run; false when BUFFRX_TEST_NO_WEBVIEW2 is set.
@@ -123,6 +127,10 @@ class ProcessExitWatch {
  private:
   void* handle_ = nullptr;
 };
+
+// How long after a key's last press the desktop may still be repeating it: the keyboard's repeat delay and a margin. 0 where a held
+// key never repeats a command.
+uint32_t key_repeat_wait_ms();
 
 // A number that stands for this PC's addresses on its networks, so a change of Wi-Fi, cable or VPN is a change of the number.
 // 0 when they could not be read.

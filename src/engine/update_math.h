@@ -232,8 +232,10 @@ inline bool update_checks_enabled(UpdatePackage package) { return package != Upd
 
 // What the update card says on installs that cannot install the release themselves.
 inline std::string update_package_notice(UpdatePackage package) {
-  if (package == UpdatePackage::arch) return "It comes with the system update.";
   if (package == UpdatePackage::flatpak) return "Updates come from your software store.";
+  // Nobody hosts these for the system's own updates: each new one is downloaded and installed like the first.
+  if (package == UpdatePackage::deb || package == UpdatePackage::rpm || package == UpdatePackage::arch)
+    return "Get the new package from the release page.";
   return std::string();
 }
 

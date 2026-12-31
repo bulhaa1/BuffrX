@@ -192,9 +192,10 @@ void add_piece(Json& args, const SoundCut& cut) {
 }
 
 void request_preview(UiStore* store, SoundEvent event, const std::string& set_id, uint32_t start_ms,
-                     bool from_row = false, const SoundCut* cut = nullptr) {
+                     bool from_row = false, const SoundCut* cut = nullptr, int volume = -1) {
   Json args = Json::object();
   args.set("event", Json(sound_event_key(event)));
+  if (volume >= 0) args.set("volume", Json(volume));
   if (!set_id.empty()) args.set("set", Json(set_id));
   if (cut) add_piece(args, *cut);
   const bool piece = cut != nullptr;
@@ -203,7 +204,7 @@ void request_preview(UiStore* store, SoundEvent event, const std::string& set_id
                      [store, set_id, event_index, start_ms, from_row, piece](bool ok, const Json& data,
                                                                              const std::string& error) {
                        if (!ok) {
-                         store->toast(UiToast::error, "The sound did not play", error);
+                         store->toast(UiToast::error, tr("The sound did not play"), error);
                          return;
                        }
                        SoundPreviewState& state = preview_state();
@@ -223,7 +224,7 @@ void import_sound(UiStore* store, Json args, bool* busy, bool close_cut_on_ok = 
   store->bridge_call("sounds.import", std::move(args), [store, busy, close_cut_on_ok](bool ok, const Json& config, const std::string& error) {
     *busy = false;
     if (!ok) {
-      store->toast(UiToast::error, "The sound was not added", error);
+      store->toast(UiToast::error, tr("The sound was not added"), error);
       return;
     }
     if (close_cut_on_ok) sound_cut().open = false;
@@ -238,12 +239,12 @@ void choose_sound(UiStore* store, SoundEvent event, bool* busy, const std::strin
   const std::string key = sound_event_key(event);
   Json pick = Json::object();
   pick.set("kind", Json("sound"));
-  pick.set("title", Json("Choose a sound for " + label));
+  pick.set("title", Json(trf("Choose a sound for {name}", {{"name", label}})));
   store->bridge_call("app.pick_file", std::move(pick),
                      [store, event, key, busy](bool ok, const Json& data, const std::string& error) {
                        if (!ok) {
                          *busy = false;
-                         store->toast(UiToast::error, "The file picker did not open", error);
+                         store->toast(UiToast::error, tr("The file picker did not open"), error);
                          return;
                        }
                        const std::string path = data["path"].as_string();
@@ -257,7 +258,7 @@ void choose_sound(UiStore* store, SoundEvent event, bool* busy, const std::strin
                                           [store, event, key, path, busy](bool opened, const Json& file, const std::string& open_error) {
                                             *busy = false;
                                             if (!opened) {
-                                              store->toast(UiToast::error, "The sound was not added", open_error);
+                                              store->toast(UiToast::error, tr("The sound was not added"), open_error);
                                               return;
                                             }
                                             const double seconds = file["seconds"].as_double(0.0);
@@ -288,7 +289,7 @@ void pick_set(UiStore* store, const std::string& key, const std::string& set_id)
   store->bridge_call("sounds.choose", std::move(args),
                      [store](bool ok, const Json& config, const std::string& error) {
                        if (!ok) {
-                         store->toast(UiToast::error, "The sound was not changed", error);
+                         store->toast(UiToast::error, tr("The sound was not changed"), error);
                          return;
                        }
                        store->config = config;
@@ -328,29 +329,31 @@ void cut_block(UiStore* store, ImVec2 min, float width, uint32_t now_ms, bool pl
   }
 
   ImGui::SetCursorScreenPos(ImVec2(min.x, max.y + px(8)));
-  if (icon_button("##play_piece", "play", "Play this piece", playing, 28, 12)) request_preview(store, cut.event, {}, now_ms, false, &cut);
+  if (icon_button("##play_piece", "play", tr("Play this piece"), playing, 28, 12)) request_preview(store, cut.event, {}, now_ms, false, &cut);
   ImGui::SameLine(0, px(8));
-  if (icon_button("##earlier", "minus", "0.1 s earlier", false, 28, 12)) cut.start -= 0.1, clamp_start();
+  if (icon_button("##earlier", "minus", tr("0.1 s earlier"), false, 28, 12)) cut.start -= 0.1, clamp_start();
   ImGui::SameLine(0, px(4));
-  if (icon_button("##later", "plus", "0.1 s later", false, 28, 12)) cut.start += 0.1, clamp_start();
+  if (icon_button("##later", "plus", tr("0.1 s later"), false, 28, 12)) cut.start += 0.1, clamp_start();
   ImGui::SameLine(0, px(10));
   char at[48];
-  std::snprintf(at, sizeof at, "%d:%04.1f", static_cast<int>(cut.start) / 60, std::fmod(cut.start, 60.0));
+  const int tenths = static_cast<int>(std::lround(cut.start * 10.0));  // whole tenths first, or 59.99 reads as 0:60.0
+  std::snprintf(at, sizeof at, "%d:%02d.%d", tenths / 600, tenths / 10 % 60, tenths % 10);
   ImGui::AlignTextToFramePadding();
   text(fonts().small, pal().muted, at);
   ImGui::SameLine(0, px(14));
-  static const std::vector<std::string> kLengths = {"0.5 s", "1 s", "1.5 s", "2 s", "2.5 s", "3 s"};
-  int length = std::clamp(static_cast<int>(std::lround(cut.length * 2.0)) - 1, 0, static_cast<int>(kLengths.size()) - 1);
+  std::vector<std::string> lengths;
+  for (const char* length : {"0.5", "1", "1.5", "2", "2.5", "3"}) lengths.push_back(trf("{n} s", {{"n", local_number(length)}}));
+  int length = std::clamp(static_cast<int>(std::lround(cut.length * 2.0)) - 1, 0, static_cast<int>(lengths.size()) - 1);
   const float actions_x = min.x + width - px(160);
   const float slider_w = std::clamp(unpx(actions_x - ImGui::GetCursorScreenPos().x - px(12)), 90.0f, 230.0f);
-  if (slider_steps("##length", length, kLengths, slider_w)) {
+  if (slider_steps("##length", length, lengths, slider_w)) {
     cut.length = (length + 1) * 0.5;
     clamp_start();
   }
   ImGui::SetCursorScreenPos(ImVec2(actions_x, max.y + px(8)));
-  if (button("Cancel##cut", Variant::ghost, nullptr, false, 72, 28)) cut.open = false;
+  if (button(tr("Cancel##cut"), Variant::ghost, nullptr, false, 72, 28)) cut.open = false;
   ImGui::SameLine(0, px(8));
-  if (button("Use##cut", Variant::primary, nullptr, *busy, 80, 28)) {
+  if (button(tr("Use##cut"), Variant::primary, nullptr, *busy, 80, 28)) {
     Json args = Json::object();
     args.set("event", Json(sound_event_key(cut.event)));
     add_piece(args, cut);
@@ -364,14 +367,14 @@ void sounds_section(ViewEnv& env) {
   using namespace parts;
   UiStore* store = &env.store;
   const Json& config = env.store.config;
-  begin_section("##sounds", "Sounds");
+  begin_section("##sounds", tr("Sounds"));
   if (!config["notifications"].as_bool()) {
-    begin_row("Notifications are off", "Turn them on under System to hear these sounds.", pal().warn);
-    if (button("Open System##open_system", Variant::ghost, nullptr, false, 0, 28)) env.panel.settings = "system";
+    begin_row(tr("Notifications are off"), tr("Turn them on under System to hear these sounds."), pal().warn);
+    if (button(tr("Open System##open_system"), Variant::ghost, nullptr, false, 0, 28)) env.panel.settings = "system";
     end_row();
   } else if (!config["notification_sound"].as_bool()) {
-    begin_row("Notification sound is off", "Previews still play here.", pal().warn);
-    if (button("Turn on##turn_on_sound", Variant::normal, nullptr, false, 0, 28)) {
+    begin_row(tr("Notification sound is off"), tr("Previews still play here."), pal().warn);
+    if (button(tr("Turn on##turn_on_sound"), Variant::normal, nullptr, false, 0, 28)) {
       set(env, "notification_sound", Json(true));
     }
     end_row();
@@ -382,11 +385,12 @@ void sounds_section(ViewEnv& env) {
   const std::vector<SoundSetInfo>& sets = sound_sets();
   const bool has_mix = base == kSoundMix || !picks.empty() || (config["sound_custom"].is_object() && !config["sound_custom"].fields().empty());
 
-  begin_row("Volume", "", 0);
+  begin_row(tr("Volume"), "", 0);
   int volume = static_cast<int>(config["sound_volume"].as_int(100));
   if (slider_commit("##sound_volume", volume, 0, 200, "%d%%")) {
     set(env, "sound_volume", Json(volume));
-    request_preview(store, SoundEvent::saved, {}, env.now_ms, false);
+    // Said here: the preview runs on another worker and can start before the setting is written.
+    request_preview(store, SoundEvent::saved, {}, env.now_ms, false, nullptr, volume);
   }
   end_row();
   ImGui::Dummy(ImVec2(0, px(8)));
@@ -413,7 +417,7 @@ void sounds_section(ViewEnv& env) {
   const float h = px(72);
   const ImVec2 origin = ImGui::GetCursorScreenPos();
 
-  static const SoundSetInfo kMixCard{kSoundMix, "Your mix"};
+  static const SoundSetInfo kMixCard{kSoundMix, N_("Your mix")};
   const size_t cards = sets.size() + (has_mix ? 1 : 0);
   for (size_t i = 0; i < cards; ++i) {
     const bool mix = i == sets.size();
@@ -438,12 +442,12 @@ void sounds_section(ViewEnv& env) {
     draw->AddRectFilled(min, max, on ? pal().canvas : hot ? pal().raised : pal().canvas);
     // The description is the title: no separate set name above it.
     draw->PushClipRect(ImVec2(min.x + px(10), min.y), ImVec2(play_min.x - px(6), max.y), true);
-    draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(min.x + px(10), min.y + px(8)), pal().ink,
-                  info.name);
-    if (!mix && sound_set_is_default(info)) {
-      const float name_w = text_width(fonts().strong, info.name);
-      draw->AddText(fonts().label, fonts().label->LegacySize,
-                    ImVec2(min.x + px(10) + name_w + px(6), min.y + px(9)), pal().muted, "(default)");
+    put_text(draw, fonts().strong, fonts().strong->LegacySize, ImVec2(min.x + px(10), min.y + px(8)), pal().ink,
+                  tr(info.name));
+    if (!mix && sound_set_is_default(info) && text_width(fonts().strong, tr(info.name)) + text_width(fonts().label, tr("(default)")) + px(22) < play_min.x - min.x) {
+      const float name_w = text_width(fonts().strong, tr(info.name));
+      put_text(draw, fonts().label, fonts().label->LegacySize,
+                    ImVec2(min.x + px(10) + name_w + px(6), min.y + px(9)), pal().muted, tr("(default)"));
     }
     draw->PopClipRect();
 
@@ -479,12 +483,12 @@ void sounds_section(ViewEnv& env) {
     }
 
     if (!over_play) {
-      tooltip_rect(min, max, mix ? std::string("Use the sounds you chose yourself.")
-                                 : std::string("Use ") + sound_set_label(info) + " for every sound." + (has_mix ? " Your mix is kept." : ""));
+      tooltip_rect(min, max, mix ? std::string(tr("Use the sounds you chose yourself."))
+                                 : trf("Use {set} for every sound.", {{"set", sound_set_label(info)}}) + (has_mix ? std::string(" ") + tr("Your mix is kept.") : std::string()));
     }
 
     ImGui::SetCursorScreenPos(play_min);
-    const std::string tip = std::string("Preview ") + sound_set_label(info);
+    const std::string tip = trf("Preview {set}", {{"set", sound_set_label(info)}});
     const bool play_pressed = icon_button("##play_set", "play", tip, playing_this, 24, 12);
     if (play_pressed) {
       request_preview(store, SoundEvent::saved, info.id, env.now_ms, false);
@@ -502,7 +506,7 @@ void sounds_section(ViewEnv& env) {
 
   // Each sound: one row per event with its set picker and its own waveform preview.
   ImGui::Dummy(ImVec2(0, px(10)));
-  text(fonts().small, pal().muted, "Each sound");
+  text(fonts().small, pal().muted, tr("Each sound"));
   const ImVec2 rows_origin = ImGui::GetCursorScreenPos();
   const float row_w = ImGui::GetContentRegionAvail().x;
   const float row_h = px(52);
@@ -539,7 +543,7 @@ void sounds_section(ViewEnv& env) {
     ImGui::SetCursorScreenPos(wave_min);
     const bool wave_pressed = ImGui::InvisibleButton("##wave", ImVec2(wave_w, wave_h), ImGuiButtonFlags_EnableNav);
     const bool wave_hovered = ImGui::IsItemHovered();
-    tooltip("Play");
+    tooltip(tr("Play"));
 
     const std::array<float, kRowBars>* shape = nullptr;
     if (!leaf.empty()) {
@@ -587,7 +591,7 @@ void sounds_section(ViewEnv& env) {
               glyph, pal().ink);
 
     // The picker on the right already names the source; a second line only says what is happening now.
-    const std::string state = *busy ? "Adding your file\xE2\x80\xA6" : std::string();
+    const std::string state = *busy ? tr("Adding your file\xE2\x80\xA6") : std::string();
     const float text_x = tile_max.x + px(12);
     const float text_w = std::max(0.0f, wave_min.x - px(10) - text_x);
     const float line1_h = fonts().strong->LegacySize;
@@ -595,17 +599,17 @@ void sounds_section(ViewEnv& env) {
     const float total_h = state.empty() ? line1_h : line1_h + px(2) + line2_h;
     const float text_y = row_min.y + (row_h - total_h) / 2;
     draw->PushClipRect(ImVec2(text_x, row_min.y), ImVec2(text_x + text_w, row_max.y), true);
-    draw->AddText(fonts().strong, line1_h, ImVec2(text_x, text_y), pal().ink, label.c_str());
-    if (!state.empty()) draw->AddText(fonts().small, line2_h, ImVec2(text_x, text_y + line1_h + px(2)), pal().muted, state.c_str());
+    put_text(draw, fonts().strong, line1_h, ImVec2(text_x, text_y), pal().ink, label.c_str());
+    if (!state.empty()) put_text(draw, fonts().small, line2_h, ImVec2(text_x, text_y + line1_h + px(2)), pal().muted, state.c_str());
     draw->PopClipRect();
 
     std::vector<std::string> items;
     items.reserve(sets.size() + 2);
-    for (const SoundSetInfo& info : sets) items.push_back(info.name);
+    for (const SoundSetInfo& info : sets) items.push_back(tr(info.name));
     const bool has_file = !leaf.empty();
-    if (has_file) items.push_back("File: " + custom_display_name(leaf, key));
+    if (has_file) items.push_back(trf("File: {file}", {{"file", custom_display_name(leaf, key)}}));
     const int own_index = static_cast<int>(items.size());
-    items.push_back("Your own file\xE2\x80\xA6");
+    items.push_back(tr("Your own file\xE2\x80\xA6"));
     std::vector<bool> emphasis(items.size(), false);
     emphasis[static_cast<size_t>(own_index)] = true;
     int selected = 0;

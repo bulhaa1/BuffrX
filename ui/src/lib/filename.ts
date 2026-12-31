@@ -2,6 +2,7 @@
 // Pure, so every rule is tested without a window.
 
 import { isLinux, pathKey } from './platform.ts'
+import { tr } from './l10n.ts'
 
 export const EXPORT_EXTENSION = '.mp4'
 
@@ -24,24 +25,24 @@ export interface ExportName {
 export function exportFileName(value: string): ExportName {
   // Windows drops a name's leading and trailing spaces, so the name judged is the name saved.
   const typed = value.trim()
-  if (!typed) return { name: '', error: 'Give the copy a name first.' }
-  if (typed === '.' || typed === '..') return { name: '', error: 'A file name cannot be . or ..' }
+  if (!typed) return { name: '', error: tr('Give the copy a name first.') }
+  if (typed === '.' || typed === '..') return { name: '', error: tr('A file name cannot be . or ..') }
   if (INVALID_CHARACTERS.test(typed)) {
-    return { name: '', error: 'A file name cannot contain < > : " / \\ | ? *' }
+    return { name: '', error: tr('A file name cannot contain < > : " / \\ | ? *') }
   }
   // A trailing dot or space is dropped by Windows, so "clip." and "clip" would be the same file: say so rather
   // than save a name the person did not type.
   if (/[. ]$/.test(typed) && !/\.mp4$/i.test(typed)) {
-    return { name: '', error: 'A file name cannot end with a dot or a space.' }
+    return { name: '', error: tr('A file name cannot end with a dot or a space.') }
   }
   const named = /\.mp4$/i.test(typed) ? typed : typed + EXPORT_EXTENSION
   const stem = named.slice(0, named.length - EXPORT_EXTENSION.length).replace(/[. ]+$/, '')
-  if (!stem) return { name: '', error: 'Give the copy a name first.' }
+  if (!stem) return { name: '', error: tr('Give the copy a name first.') }
   // Windows reserves the part before the first dot, even with multiple extensions.
   if (DEVICE_NAMES.test(stem.split('.')[0].trimEnd())) {
-    return { name: '', error: 'CON, PRN, AUX, NUL, COM1-9 and LPT1-9 are reserved device names. Choose another name.' }
+    return { name: '', error: tr('CON, PRN, AUX, NUL, COM1-9 and LPT1-9 are reserved device names. Choose another name.') }
   }
-  if (typed.length > 200) return { name: '', error: 'That name is too long. Use 200 characters or fewer.' }
+  if (typed.length > 200) return { name: '', error: tr('That name is too long. Use 200 characters or fewer.') }
   return { name: named, error: '' }
 }
 

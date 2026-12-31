@@ -1,14 +1,19 @@
 #include "desktop_bus.h"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
+#include "platform_math.h"
 
 namespace bx {
 namespace {
@@ -32,6 +37,26 @@ void on_response(GDBusConnection*, const gchar*, const gchar*, const gchar*, con
   if (answer.arrived) return;
   g_variant_get(parameters, "(u@a{sv})", &answer.code, &answer.results);
   answer.arrived = true;
+}
+
+// For a portal without the registry, which reads the name from the systemd unit.
+void move_to_own_scope(GDBusConnection* bus) {
+  const auto unit = [] {
+    std::ifstream file("/proc/self/cgroup");
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  if (!needs_own_scope(unit(), kDesktopId)) return;
+  const std::string name = std::string("app-") + kDesktopId + "-" + std::to_string(getpid()) + ".scope";
+  const guint32 pid = static_cast<guint32>(getpid());
+  GVariantBuilder properties;
+  g_variant_builder_init(&properties, G_VARIANT_TYPE("a(sv)"));
+  g_variant_builder_add(&properties, "(sv)", "PIDs", g_variant_new_fixed_array(G_VARIANT_TYPE_UINT32, &pid, 1, sizeof pid));
+  GVariant* job = g_dbus_connection_call_sync(bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                                              "StartTransientUnit", g_variant_new("(ssa(sv)a(sa(sv)))", name.c_str(), "fail", &properties, nullptr),
+                                              nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr);
+  if (!job) return;  // no systemd: the portal has no name to read either
+  g_variant_unref(job);
+  for (int look = 0; look < 50 && needs_own_scope(unit(), kDesktopId); ++look) sleep_ms(20);
 }
 
 // Who is asking, said before the first portal question: the dialogs name BuffrX, and the desktop remembers the answers under it.
@@ -69,7 +94,10 @@ void tell_our_name(GDBusConnection* bus) {
                                        nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, &refused);
     if (refused && !strstr(refused->message, "App info not found")) break;
   }
-  if (refused) BX_LOG_NOTE("the desktop was not told BuffrX's name: %s", refused->message);
+  if (refused) {
+    BX_LOG_NOTE("the desktop was not told BuffrX's name: %s", refused->message);
+    move_to_own_scope(bus);
+  }
   g_clear_error(&refused);
   if (!told) return;
   g_variant_unref(told);

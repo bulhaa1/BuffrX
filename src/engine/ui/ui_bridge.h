@@ -35,6 +35,8 @@ public:
   // Queues a command; `reply` runs later on the interface's thread, from pump().
   // A quiet reply does not by itself ask for a frame: its caller marks the store when something changed.
   void call(const std::string& command, Json args = Json::object(), Reply reply = {}, bool quiet = false);
+  // A picture for a notification. A recap asks for several at once; the notification drops one that comes too late.
+  void load_poster(std::function<void()> decode, std::function<void()> ready);
   // An engine event frame ({"event":…,"data":…}), from any thread.
   void push_event(const std::string& frame);
 
@@ -49,6 +51,7 @@ private:
     std::string payload;
     Reply reply;
     bool quiet = false;
+    std::function<void()> decode = {};
   };
   struct Done {
     Reply reply;

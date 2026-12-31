@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <string>
 
+#include "../shared/l10n.h"
+
 namespace buffrx {
 
 // One salvage per fault episode. A stalled capture that recovers, stalls again a second later, and recovers again
@@ -55,32 +57,21 @@ inline bool recovery_notice_wanted(const RecoveryFacts& facts) {
   return facts.damaged > 0;
 }
 
-inline std::string plural(int count, const char* one, const char* many) {
-  return std::to_string(count) + " " + (count == 1 ? one : many);
-}
-
-// "Your 3 clips and 2 screenshots are safe. BuffrX closed unexpectedly."
+// "Your 3 clips and 2 screenshots are safe. 1 file looks damaged. BuffrX closed unexpectedly."
 // A damaged file is named in the same breath: the point of the card is that it never says "safe" while something
 // is not.
 inline std::string recovery_notice_text(const RecoveryFacts& facts) {
-  std::string safe;
-  if (facts.clips_ok > 0) safe = "Your " + plural(facts.clips_ok, "clip", "clips");
-  if (facts.screenshots_ok > 0) {
-    safe += safe.empty() ? "Your " : " and ";
-    safe += plural(facts.screenshots_ok, "screenshot", "screenshots");
-  }
   std::string text;
-  const bool one = facts.clips_ok + facts.screenshots_ok == 1;
-  if (!safe.empty()) {
-    text = safe + (one ? " is safe" : " are safe");
-    text += facts.damaged > 0 ? ", but" : ".";
+  if (facts.clips_ok > 0 && facts.screenshots_ok > 0) {
+    text = bx::trf("Your {clips} and {screenshots} are safe.", {{"clips", bx::trn("{n} clip", "{n} clips", facts.clips_ok)},
+                                                            {"screenshots", bx::trn("{n} screenshot", "{n} screenshots", facts.screenshots_ok)}});
+  } else if (facts.clips_ok > 0) {
+    text = bx::trn("Your {n} clip is safe.", "Your {n} clips are safe.", facts.clips_ok);
+  } else if (facts.screenshots_ok > 0) {
+    text = bx::trn("Your {n} screenshot is safe.", "Your {n} screenshots are safe.", facts.screenshots_ok);
   }
-  if (facts.damaged > 0) {
-    if (!text.empty()) text += " ";
-    text += plural(facts.damaged, "file looks damaged", "files look damaged") + ".";
-  }
-  if (!text.empty()) text += " ";
-  return text + "BuffrX closed unexpectedly.";
+  if (facts.damaged > 0) text += (text.empty() ? "" : " ") + bx::trn("{n} file looks damaged.", "{n} files look damaged.", facts.damaged);
+  return text + (text.empty() ? "" : " ") + bx::tr("BuffrX closed unexpectedly.");
 }
 
 // --- Quitting while something is being written ---------------------------------------------------------------

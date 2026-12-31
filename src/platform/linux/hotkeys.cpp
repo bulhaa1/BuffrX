@@ -11,8 +11,10 @@
 #include <utility>
 
 #include "../../shared/fs.h"
+#include "../../shared/l10n.h"
 #include "../../shared/log.h"
 #include "desktop_bus.h"
+#include "gnome_keys.h"
 #include "hyprland_keys.h"
 #include "key_names.h"
 #include "picked_screens.h"
@@ -52,7 +54,7 @@ class X11Keys final : public GlobalKeys {
     wanted_ = settled;
     settled_(std::move(settled));
     // A press that came in between the questions above is in xcb's own queue, where the descriptor does not show it.
-    if (alive && watch_) on_ready(0, G_IO_IN, this);
+    if (alive && watch_) pump_now();
   }
 
   void let_go() override {
@@ -146,12 +148,21 @@ class X11Keys final : public GlobalKeys {
     for (const uint16_t lock : kLocks) xcb_ungrab_key(connection_, code, root_, static_cast<uint16_t>(modifiers | lock));
   }
 
-  static gboolean on_ready(gint, GIOCondition, gpointer data) {
-    auto& self = *static_cast<X11Keys*>(data);
-    while (xcb_generic_event_t* event = xcb_poll_for_event(self.connection_)) {
-      self.handle(*event);
+  void pump() {
+    while (xcb_generic_event_t* event = xcb_poll_for_event(connection_)) {
+      handle(*event);
       std::free(event);
     }
+  }
+  void pump_now() {
+    pump();
+    if (!xcb_connection_has_error(connection_) || !watch_) return;
+    BX_LOG_WARN("the X server is gone: no hotkeys until BuffrX starts again");
+    g_source_remove(std::exchange(watch_, 0));
+  }
+  static gboolean on_ready(gint, GIOCondition, gpointer data) {
+    auto& self = *static_cast<X11Keys*>(data);
+    self.pump();
     if (!xcb_connection_has_error(self.connection_)) return G_SOURCE_CONTINUE;
     BX_LOG_WARN("the X server is gone: no hotkeys until BuffrX starts again");
     self.watch_ = 0;
@@ -200,6 +211,7 @@ class X11Keys final : public GlobalKeys {
 constexpr char kPortal[] = "org.freedesktop.portal.Desktop";
 constexpr char kPortalPath[] = "/org/freedesktop/portal/desktop";
 constexpr char kShortcuts[] = "org.freedesktop.portal.GlobalShortcuts";
+constexpr uint64_t kRepeatWaitMs = 1000;  // some desktops tell of a held key again and again; letting go ends the wait
 
 uint32_t portal_version(GDBusConnection* bus) {
   GVariant* answer = g_dbus_connection_call_sync(bus, kPortal, kPortalPath, "org.freedesktop.DBus.Properties", "Get",
@@ -215,13 +227,14 @@ uint32_t portal_version(GDBusConnection* bus) {
 }
 
 const char* description_of(const std::string& action) {
-  if (action == "save_replay") return "Save a clip";
-  if (action == "quick_clip") return "Save a quick clip";
-  if (action == "screenshot") return "Take a screenshot";
-  if (action == "toggle_record") return "Start or stop recording";
-  if (action == "toggle_ui") return "Open BuffrX";
-  if (action == "view_clip") return "Open the Timeline";
-  return "Add a marker";
+  if (action == "save_replay") return tr("Save a clip");
+  if (action == "quick_clip") return tr("Save a quick clip");
+  if (action == "screenshot") return tr("Take a screenshot");
+  if (action == "toggle_record") return tr("Start or stop recording");
+  if (action == "toggle_ui") return tr("Open BuffrX");
+  if (action == "view_clip") return tr("Open the Timeline");
+  if (action == "expand_notification") return tr("Open the notification");
+  return tr("Add a marker");
 }
 
 class PortalKeys final : public GlobalKeys {
@@ -229,11 +242,14 @@ class PortalKeys final : public GlobalKeys {
   PortalKeys(GDBusConnection* bus, Pressed pressed, Settled settled) : bus_(bus), pressed_(std::move(pressed)), settled_(std::move(settled)) {
     heard_ = g_dbus_connection_signal_subscribe(bus_, kPortal, kShortcuts, "Activated", kPortalPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, on_activated,
                                                 this, nullptr);
+    let_go_ = g_dbus_connection_signal_subscribe(bus_, kPortal, kShortcuts, "Deactivated", kPortalPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+                                                 on_deactivated, this, nullptr);
     watch_ = g_bus_watch_name_on_connection(bus_, kPortal, G_BUS_NAME_WATCHER_FLAGS_NONE, on_portal, on_portal_gone, this, nullptr);
     if (HyprlandKeys::here()) hyprland_ = std::make_unique<HyprlandKeys>();
   }
   ~PortalKeys() override {
     g_dbus_connection_signal_unsubscribe(bus_, heard_);
+    g_dbus_connection_signal_unsubscribe(bus_, let_go_);
     g_bus_unwatch_name(watch_);
     if (again_) g_source_remove(again_);
     end_session();
@@ -287,7 +303,13 @@ class PortalKeys final : public GlobalKeys {
     const gchar *session = nullptr, *id = nullptr;
     g_variant_get_child(parameters, 0, "&o", &session);
     g_variant_get_child(parameters, 1, "&s", &id);
-    if (self.held_ && session && id && self.session_ == session) self.pressed_(id);
+    if (!self.held_ || !session || !id || self.session_ != session) return;
+    if (!self.down_.repeated(id, uptime_ms(), kRepeatWaitMs)) self.pressed_(id);
+  }
+  static void on_deactivated(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*, GVariant* parameters, gpointer data) {
+    const gchar* id = nullptr;
+    g_variant_get_child(parameters, 1, "&s", &id);
+    if (id) static_cast<PortalKeys*>(data)->down_.released(id);
   }
 
   // A portal that ended took the hotkeys along. They are asked for once it knows BuffrX again (desktop_bus.cpp).
@@ -400,18 +422,21 @@ class PortalKeys final : public GlobalKeys {
 
   static void close_session(const std::string& session) {
     if (session.empty()) return;
-    g_dbus_connection_call(session_bus(), kPortal, session.c_str(), "org.freedesktop.portal.Session", "Close", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE,
-                           5000, nullptr, nullptr, nullptr);
+    if (GDBusConnection* bus = session_bus()) {
+      g_dbus_connection_call(bus, kPortal, session.c_str(), "org.freedesktop.portal.Session", "Close", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE,
+                             5000, nullptr, nullptr, nullptr);
+    }
   }
   void end_session() { close_session(std::exchange(session_, {})); }
 
   GDBusConnection* bus_;
   Pressed pressed_;
   Settled settled_;
-  guint heard_ = 0, watch_ = 0, again_ = 0;
+  guint heard_ = 0, let_go_ = 0, watch_ = 0, again_ = 0;
   std::string session_;
   std::vector<HotkeyBinding> asked_, next_, wanted_;
   std::unique_ptr<HyprlandKeys> hyprland_;
+  HeldKeys down_;
   bool held_ = true, asking_ = false, lost_ = false;
   const std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
@@ -451,6 +476,7 @@ std::unique_ptr<GlobalKeys> open_global_keys(bool wayland, GlobalKeys::Pressed p
   GDBusConnection* bus = session_bus();
   if (bus && portal_version(bus) > 0) return std::make_unique<PortalKeys>(bus, std::move(pressed), std::move(settled));
   if (SwayKeys::here()) return std::make_unique<SwayKeys>(std::move(settled));
+  if (GnomeKeys::here()) return std::make_unique<GnomeKeys>(command_here(), std::move(settled));
   return std::make_unique<NoKeys>(std::move(settled));
 }
 

@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "pad_reader.h"
+
 namespace bx {
 
 // Canonical order. The chord text lists buttons in this order, whatever the order they were pressed.
@@ -30,6 +32,8 @@ enum PadButton : uint32_t {
   pad_left = 1u << 14,
   pad_right = 1u << 15,
 };
+// Not a button: the buttons held have just been used up by a hotkey, so letting go of them means nothing either.
+constexpr uint32_t kPadChordUsed = 1u << 31;
 
 constexpr size_t kPadMaxButtons = 16;
 // A binding is one combination of at most four buttons: five is a grip accident, not a hotkey.
@@ -54,6 +58,25 @@ bool pad_chords_conflict(uint32_t a, uint32_t b);
 uint32_t pad_mask_from_xinput(uint16_t buttons, uint8_t left_trigger, uint8_t right_trigger,
                               uint32_t held);
 
+// Left analog stick to navigation direction bits (`pad_up`/`pad_down`/`pad_left`/`pad_right`),
+// with deadzone and hysteresis so stick drift never moves the cursor and a small wobble does not
+// chatter. Navigation only — never fed to hotkey chords.
+uint32_t pad_stick_nav_mask(int16_t lx, int16_t ly, uint32_t held_nav);
+
+// Right analog stick Y-axis to a smooth scroll rate in [-1.0, 1.0] (positive = scroll up, matching
+// ImGui's wheel sign). Returns 0 inside the deadzone.
+float pad_stick_scroll(int16_t ry);
+
+// Every connected pad as one, for a page that cannot read them itself (WebKitGTK hangs on its first press): the buttons
+// of all, and for each stick and trigger the pad that moves it most. In 64ths, so a stick at rest sends nothing.
+struct PadFrame64 {
+  int pads = 0;
+  uint32_t buttons = 0;  // PadButton order, which is also the W3C Gamepad order
+  int lt = 0, rt = 0, lx = 0, ly = 0, rx = 0, ry = 0;  // up and right are positive
+  bool operator==(const PadFrame64&) const = default;
+};
+void pad_frame_add(PadFrame64& frame, uint32_t mask, const PadReading& reading);
+
 struct PadFire {
   size_t index = 0;  // index into the combo list
   uint32_t combo = 0;
@@ -74,11 +97,13 @@ struct PadFireAt {
 // One poll of one pad. Returns the combos that fire now, at most once per press. While `capturing`
 // nothing fires and the buttons held accumulate in `peak` instead.
 struct PadRouter {
-  PadState pads[4];
+  PadState pads[kPads];
   PadFireAt fired_pad_ms_[32] = {};
 
   std::vector<PadFire> update(size_t pad, uint32_t mask, const std::vector<uint32_t>& combos,
                               bool capturing, uint64_t now_ms);
+  // What a pad holds as it is met: only what goes down after that is a press.
+  void meet(size_t pad, uint32_t mask, const std::vector<uint32_t>& combos);
   // Buttons accumulated while capturing, or 0.
   uint32_t captured() const;
   void reset();  // pads disconnected, and the buttons held while capturing

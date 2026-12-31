@@ -44,6 +44,8 @@
  "hook_off_games": [],
  "hotkey_marker": "",
  "hotkey_marker_pad": "",
+ "hotkey_expand": "",
+ "hotkey_expand_pad": "",
  "hotkey_quick": "",
  "hotkey_quick_pad": "",
  "hotkey_record": "",

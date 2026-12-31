@@ -10,6 +10,7 @@ import { bytes, day, duration, stem } from '../lib/format'
 import { ClipView, type Control, type Info } from '../views/Preview'
 import { favoriteHas, favoriteKey, shownName } from './names'
 import './library.css'
+import { locale, tr } from '../lib/l10n.ts'
 
 type Tab = 'clip' | 'screenshot'
 interface Host {
@@ -26,7 +27,7 @@ const pictureOf = (kind: MediaItem['kind'], file: string, thumbnail: string) =>
 
 /** Where it came from, when that says something: a game's folder, not the library's own. */
 const sourceOf = (item: MediaItem) => (item.folder && !/^(clips|recordings|edits)$/i.test(item.folder) ? item.folder : '')
-const clockOf = (item: MediaItem) => new Date(item.mtime * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+const clockOf = (item: MediaItem) => new Date(item.mtime * 1000).toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' })
 
 function Thumb({ item }: { item: MediaItem }) {
   const element = useRef<HTMLSpanElement>(null)
@@ -56,7 +57,7 @@ function Thumb({ item }: { item: MediaItem }) {
       ? <img src={src} alt="" loading="lazy" decoding="async" draggable={false} onError={() => setFailed(true)} />
       : <Icon name={item.kind === 'clip' ? 'film' : 'image'} size={24} />}
     {item.kind === 'clip' && item.duration > 0 && <span className="tl-thumb-length">{duration(item.duration)}</span>}
-    {item.kind === 'clip' && item.hdr && <span className="tl-thumb-hdr">HDR</span>}
+    {item.kind === 'clip' && item.hdr && <span className="tl-thumb-hdr">{tr('HDR')}</span>}
   </span>
 }
 
@@ -96,7 +97,7 @@ function Library({ share, back, done }: Host) {
       const [a, b] = await Promise.all([engine.videos(), engine.screenshots()])
       setVideos(a); setShots(b)
     } catch {
-      setError('Could not load the library.')
+      setError(tr('Could not load the library.'))
     }
   }, [])
   useEffect(() => {
@@ -117,7 +118,7 @@ function Library({ share, back, done }: Host) {
   const groups = useMemo(() => {
     const out: { label: string; items: MediaItem[] }[] = []
     for (const item of items) {
-      const label = day(item.mtime) || 'Earlier'
+      const label = day(item.mtime) || tr('Earlier')
       const last = out[out.length - 1]
       if (last && last.label === label) last.items.push(item)
       else out.push({ label, items: [item] })
@@ -190,15 +191,15 @@ function Library({ share, back, done }: Host) {
     await call('ui.favorite', { file: path, on })
   }
   const toggleStar = () => {
-    if (file) void setFavorite(file, !starred).catch(() => setError('The favorite was not changed.'))
+    if (file) void setFavorite(file, !starred).catch(() => setError(tr('The favorite was not changed.')))
   }
   const copy = () => {
     if (!file) return
     setError('')
-    void engine.copy([file]).then(() => setNotice('Copied')).catch(() => setError('The file was not copied.'))
+    void engine.copy([file]).then(() => setNotice(tr('Copied'))).catch(() => setError(tr('The file was not copied.')))
   }
   const reveal = () => {
-    if (selected) void engine.reveal(selected).then(done).catch(() => setError('The folder did not open.'))
+    if (selected) void engine.reveal(selected).then(done).catch(() => setError(tr('The folder did not open.')))
   }
   // A favorite is kept by path: after the file operation the star follows, and losing only the star is not
   // reported as a failed rename or delete.
@@ -216,7 +217,7 @@ function Library({ share, back, done }: Host) {
       setPicked(reply.file)
       void engine.notifyLibrary().catch(() => {})
     } catch {
-      setError('The file was not renamed.')
+      setError(tr('The file was not renamed.'))
     } finally {
       setWorking(false)
     }
@@ -233,7 +234,7 @@ function Library({ share, back, done }: Host) {
       setPicked(next?.file ?? '')
       void engine.notifyLibrary().catch(() => {})
     } catch {
-      setError('The file was not deleted.')
+      setError(tr('The file was not deleted.'))
     } finally {
       setWorking(false)
     }
@@ -243,23 +244,23 @@ function Library({ share, back, done }: Host) {
   const ambient = selected ? pictureOf(selected.kind, selected.file, selected.thumbnail) : ''
   return <div className="tl-lib">
     {ambient && <div key={ambient} className="tl-ambient" aria-hidden="true" style={{ backgroundImage: `url(${JSON.stringify(ambient)})` }} />}
-    <aside className="tl-list" aria-label="Saved media">
+    <aside className="tl-list" aria-label={tr('Saved media')}>
       <div className="tl-seg" role="tablist">
-        <button type="button" role="tab" aria-selected={tab === 'clip'} onClick={() => switchTab('clip')}>Videos {count(videos)}</button>
-        <button type="button" role="tab" aria-selected={tab === 'screenshot'} onClick={() => switchTab('screenshot')}>Screenshots {count(shots)}</button>
+        <button type="button" role="tab" aria-selected={tab === 'clip'} onClick={() => switchTab('clip')}>{tr('Videos')}{' '}{count(videos)}</button>
+        <button type="button" role="tab" aria-selected={tab === 'screenshot'} onClick={() => switchTab('screenshot')}>{tr('Screenshots')}{' '}{count(shots)}</button>
       </div>
       <div className="tl-filter">
-        <input type="search" placeholder="Search" aria-label="Search" value={query} onChange={(event) => setQuery(event.target.value)} />
-        <select aria-label="Game" value={game} onChange={(event) => setGame(event.target.value)}>
-          <option value="">All games</option>
+        <input type="search" placeholder={tr('Search')} aria-label={tr('Search')} value={query} onChange={(event) => setQuery(event.target.value)} />
+        <select aria-label={tr('Game')} value={game} onChange={(event) => setGame(event.target.value)}>
+          <option value="">{tr('All games')}</option>
           {games.map((name) => <option key={name} value={name}>{name}</option>)}
         </select>
       </div>
       <div className="tl-rows">
         {all === null
-          ? <p className="tl-note">Loading…</p>
+          ? <p className="tl-note">{tr('Loading…')}</p>
           : items.length === 0
-            ? <p className="tl-note">{all.length ? 'Nothing matches' : tab === 'clip' ? 'No videos saved yet' : 'No screenshots saved yet'}</p>
+            ? <p className="tl-note">{all.length ? tr('Nothing matches') : tab === 'clip' ? tr('No videos saved yet') : tr('No screenshots saved yet')}</p>
             : groups.map((group) => <section key={group.label}>
               <h3>{group.label}</h3>
               <div className={tab === 'clip' ? 'tl-videos' : 'tl-shots'}>
@@ -278,7 +279,7 @@ function Library({ share, back, done }: Host) {
         {selected && !working
           ? <ClipView key={selected.file} path={selected.file} kind={selected.kind} details={info} actions={null}
               siblings={false} control={control} fullscreen={false} onStep={() => {}} embedded persistent />
-          : <p className="tl-note">{working ? 'Working…' : `Choose a ${tab === 'clip' ? 'video' : 'screenshot'}`}</p>}
+          : <p className="tl-note">{working ? tr('Working…') : tab === 'clip' ? tr('Choose a video') : tr('Choose a screenshot')}</p>}
       </div>
       {error && <p className="tl-note tl-error" role="alert">{error}</p>}
       {selected && <div className="tl-bar">
@@ -286,27 +287,27 @@ function Library({ share, back, done }: Host) {
           {renaming === null
             ? <>
               <strong title={stem(selected.name)}>{shownName(selected.name, selected.mtime)}</strong>
-              {selected.hdr && <span className="tl-bar-hdr">HDR</span>}
+              {selected.hdr && <span className="tl-bar-hdr">{tr('HDR')}</span>}
               <small role="status">{notice || [sourceOf(selected), shownName(selected.name, selected.mtime) === stem(selected.name) ? clockOf(selected) : '', bytes(selected.size)].filter(Boolean).join(' · ')}</small>
             </>
-            : <input className="tl-rename" aria-label="New name" autoFocus value={renaming}
+            : <input className="tl-rename" aria-label={tr('New name')} autoFocus value={renaming}
                 onChange={(event) => setRenaming(event.target.value)}
                 onFocus={(event) => event.currentTarget.select()}
                 onBlur={() => setRenaming(null)}
                 onKeyDown={(event) => { if (event.key === 'Enter') void rename() }} />}
         </div>
         <div className="tl-bar-step">
-          <button type="button" className="tl-act" aria-label="Previous" title="Previous" disabled={index <= 0} onClick={() => step(-1)}><Icon name="chevronLeft" size={16} /></button>
+          <button type="button" className="tl-act" aria-label={tr('Previous')} title={tr('Previous')} disabled={index <= 0} onClick={() => step(-1)}><Icon name="chevronLeft" size={16} /></button>
           <span>{index >= 0 ? `${index + 1} / ${items.length}` : ''}</span>
-          <button type="button" className="tl-act" aria-label="Next" title="Next" disabled={index < 0 || index >= items.length - 1} onClick={() => step(1)}><Icon name="chevronRight" size={16} /></button>
+          <button type="button" className="tl-act" aria-label={tr('Next')} title={tr('Next')} disabled={index < 0 || index >= items.length - 1} onClick={() => step(1)}><Icon name="chevronRight" size={16} /></button>
         </div>
         <div className="tl-bar-actions">
-          <Action icon="star" label={starred ? 'Remove from favorites' : 'Add to favorites'} pressed={starred} onClick={toggleStar} />
-          <Action icon="share" label="Share" onClick={() => share(selected)} />
-          <Action icon="copy" label="Copy" onClick={copy} />
-          <Action icon="folder" label="Show in folder (closes the Timeline)" onClick={reveal} />
-          <Action icon="edit" label="Rename" onClick={() => setRenaming(stem(selected.name))} />
-          <Action icon="trash" label={deleting ? 'Press again to delete' : 'Delete'} danger={deleting} onBlur={() => setDeleting(false)} onClick={() => (deleting ? void trash() : setDeleting(true))}>{deleting ? 'Delete?' : ''}</Action>
+          <Action icon="star" label={starred ? tr('Remove from favorites') : tr('Add to favorites')} pressed={starred} onClick={toggleStar} />
+          <Action icon="share" label={tr('Share')} onClick={() => share(selected)} />
+          <Action icon="copy" label={tr('Copy')} onClick={copy} />
+          <Action icon="folder" label={tr('Show in folder (closes the Timeline)')} onClick={reveal} />
+          <Action icon="edit" label={tr('Rename')} onClick={() => setRenaming(stem(selected.name))} />
+          <Action icon="trash" label={deleting ? tr('Press again to delete') : tr('Delete')} danger={deleting} onBlur={() => setDeleting(false)} onClick={() => (deleting ? void trash() : setDeleting(true))}>{deleting ? tr('Delete?') : ''}</Action>
         </div>
       </div>}
     </div>

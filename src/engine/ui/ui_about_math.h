@@ -6,6 +6,8 @@
 #include <cmath>
 #include <vector>
 
+#include "../../shared/l10n.h"
+
 namespace bx::ui {
 
 constexpr double kAboutHit = 0.75;      // the comet's run, to the hit
@@ -82,14 +84,14 @@ inline AboutFrame about_frame(const AboutPlay& play, double now, bool motion) {
   const double since_broke = now - play.broke;
   const bool clicking = !broken && play.clicks > 0 && now - play.last_click <= kAboutIdle;
   if (broken) {
-    f.line = since_broke < kAboutBack ? "Great. You broke it." : "Fine. I still love you.";
+    f.line = since_broke < kAboutBack ? tr("Great. You broke it.") : tr("Fine. I still love you.");
     f.shades = since_broke >= kAboutBack;
     if (since_broke >= kAboutToastAt && since_broke < kAboutToastEnd) f.toast = motion ? out(part(since_broke - kAboutToastAt, 0.3)) : 1;
   } else if (clicking) {
     f.heat = static_cast<float>(play.clicks) / kAboutBreak;
-    static const char* const quips[] = {"Yes, it clicks.", "Still clicking?", "The B has feelings,\nyou know.", "Four more and it snaps."};
+    static const char* const quips[] = {N_("Yes, it clicks."), N_("Still clicking?"), N_("The B has feelings,\nyou know."), N_("Four more and it snaps.")};
     // At presses 5, 12, 19 and 26: the last one is four short of the break.
-    if (play.clicks >= 5) f.line = quips[std::min((play.clicks - 5) / 7, 3)];
+    if (play.clicks >= 5) f.line = tr(quips[std::min((play.clicks - 5) / 7, 3)]);
   }
   // The count stays by the pointer while it is live, and its last number outlives the break for a moment.
   const double since_click = now - play.last_click, since_press = now - play.pressed;

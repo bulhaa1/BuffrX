@@ -24,6 +24,8 @@
 #include "game_only.h"
 #include "library_layout.h"
 #include "game_watch.h"
+#include "hotkey_chord.h"
+#include "launch_quiet.h"
 #include "gamepad_poll.h"
 #include "platform.h"
 #include "recovery_policy.h"
@@ -53,8 +55,8 @@ struct QueuedAction {
   bool hotkey = false;
   CaptureRecoveryTicket ticket{};
   // Payload for actions that describe one game: remember_captured_game (exe and window title).
-  std::string exe;
-  std::string title;
+  std::string exe{};
+  std::string title{};
 };
 
 // `engine.restart` used to rebuild the engine inside its own handler: ObsHost::shutdown, initialize and the buffer
@@ -126,6 +128,11 @@ public:
   // by the action worker, which calls pause_for_game_wait / resume_for_game; nothing more is asked until it has.
   buffrx::GameOnlyAction game_only_tick(uint32_t now_ms);
   void pause_for_game_wait();
+  // The launch pause of a tester build (launch_quiet.h). The tick asks for a step; the action worker carries it out.
+  buffrx::LaunchQuietStep launch_quiet_tick(uint32_t now_ms);
+  void begin_launch_quiet();
+  void end_launch_quiet();
+  bool launch_quiet_active() const { return launch_quiet_.active(); }
   // A detected game waiting for the action worker to add it to Remembered games.
   bool take_remembered_game(std::string& exe, std::string& title);
   void restore_remembered_game(std::string exe, std::string title);
@@ -199,6 +206,10 @@ public:
   void set_pad_sinks(PadPoller::ActionSink action, PadPoller::CaptureSink capture);
   // Controller navigation: the buttons that went down and came up, for the interface to move on.
   void set_nav_sink(PadPoller::NavSink sink) { pad_poller_.set_nav_sink(std::move(sink)); }
+  void set_scroll_sink(PadPoller::ScrollSink sink) { pad_poller_.set_scroll_sink(std::move(sink)); }
+  void stop_controllers() { pad_poller_.shutdown(); }  // before what its sinks reach goes away
+  void set_frame_sink(PadPoller::FrameSink sink) { pad_poller_.set_frame_sink(std::move(sink)); }
+  void set_notice_navigating(bool navigating) { pad_poller_.set_notice_navigating(navigating); }
   // The session is locked: reading the pads is pointless and a press behind the lock screen is not a save.
   void pause_controller_hotkeys(bool paused) { pad_poller_.set_paused(paused); }
   int controllers_connected() const { return pad_poller_.connected(); }
@@ -273,6 +284,7 @@ public:
   std::function<bool(QueuedAction)> action_queue;
   // Shows an engine notification card (title, one-line detail); set by main, may be empty.
   std::function<void(const std::string&, const std::string&)> notifier;
+  std::function<void(const std::string&, bool)> timeline_saved;
   // Hands files to an editor that is already open (true), or reports there is none (false); set by main.
   // Hands files to an editor that is already open; `preview` asks it to play them first.
   std::function<bool(const std::vector<std::string>&, bool preview)> editor_router;
@@ -356,12 +368,17 @@ private:
   // Detection for Remembered games runs whether or not anything captures. The watcher holds the foreground
   // game across settle time and is independent of the capture-switch state.
   GameCaptureState remember_watch_;
+  GameCaptureState launch_watch_;  // the launch pause's own look at the foreground: it also sees a game the capture is on already
   std::string remember_game_exe_, remember_game_title_;
   bool game_wait_ = false;          // games only paused the buffer, or a start found no game: it begins on the next one
+  buffrx::LaunchQuiet launch_quiet_;  // a new game is loading and the buffer stays out of its way
+  ProcessExitWatch launch_quiet_process_;
   bool game_only_pending_ = false;  // a pause or resume is queued on the action worker
   uint32_t game_only_asked_ms_ = 0; // when it was queued: a dropped action must not leave the policy waiting for ever
   uint32_t game_gone_since_ms_ = 0; // when the game was last seen to go (0: one is here)
   FolderSubject folder_subject_;  // the game last seen on screen, for the folder of a display capture's saves
+  static constexpr uint32_t kGameRefusedRetryMs = 5000;
+  uint32_t game_refused_ms_ = 0;   // when a capture change was last refused (a recording, a save); 0 = not waiting
   bool game_only_held_ = false;     // the game left and games only kept the capture on it (never the desktop) until the pause
   uint32_t game_only_starting_since_ms_ = 0;  // when the buffer began waiting for its first frame (0: it is not)
   uint32_t game_only_gave_up_ms_ = 0;         // when the policy last gave up on a game that never drew (0: never)
@@ -470,6 +487,7 @@ private:
   // the window's hotkeys use, so a pad press and Alt+1 are the same action.
   PadPoller pad_poller_;
   std::map<std::string, std::string> pad_problems_;
+  HeldKeys held_keys_;  // hotkeys.press
 };
 
 }  // namespace bx

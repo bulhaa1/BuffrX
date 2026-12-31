@@ -37,6 +37,7 @@
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 
+namespace bx { class Toast; }
 namespace bx::ui {
 
 struct UiWindow;
@@ -44,6 +45,7 @@ struct UiWindow;
 class UiHost : public UiCore {
 public:
   UiHost();
+  void bind_notifications(Toast& toast);
   ~UiHost() override;
 
   // `handler` is Protocol::handle; `font_dir` holds the TTF faces; `data_root` keeps ui.json.
@@ -87,6 +89,7 @@ public:
   void set_preview_fullscreen(bool on) override;
   void set_pinned(bool pinned) override;
   ClipPicture clip_picture(const std::string& file, const PixelRect& place, bool covered) override;
+  void clip_picture_control(const std::string& command) override;
   void clip_picture_close() override;
 
   static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
@@ -156,6 +159,7 @@ private:
 
   // The clip the panel plays (WebView2, on demand); released when the clip closes or the panel hides.
   WebClip web_clip_;
+  WebClip notice_clip_;
   // The sampled mark, made with the device and freed with it.
   ImTextureID mark_texture_ = 0;
   // any_visible() from the window thread's own view of `main_` and `tray_`, published for other

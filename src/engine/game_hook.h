@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "hook_files.h"
+#include "hdr_policy.h"
 
 namespace buffrx {
 
@@ -403,7 +404,15 @@ inline const char* hook_test_mode_name(HookTestMode mode) {
 
 inline bool hook_test_mode_allowed(bool data_root_is_set) { return data_root_is_set; }
 
-inline std::vector<CaptureSetting> game_capture_settings(const std::string& window, bool capture_cursor) {
+// win-capture 33 passes the texture format but no swap-chain colour space. Only RGB10A2 needs
+// a hint. Use the game's screen as the default, even for an SDR recording: libobs must decode
+// PQ before it can tone-map. The plugin handles 8-bit and linear scRGB independently.
+inline const char* game_rgb10a2_space(bx::HdrAutoScreen screen) {
+  return screen == bx::HdrAutoScreen::hdr ? "2100pq" : "srgb";
+}
+
+inline std::vector<CaptureSetting> game_capture_settings(const std::string& window, bool capture_cursor,
+                                                         bx::HdrAutoScreen screen) {
   std::vector<CaptureSetting> out;
   if (window.empty()) {
     out.push_back(setting_text("capture_mode", "any_fullscreen"));
@@ -421,7 +430,7 @@ inline std::vector<CaptureSetting> game_capture_settings(const std::string& wind
   out.push_back(setting_flag("allow_transparency", false));
   out.push_back(setting_flag("premultiplied_alpha", false));
   out.push_back(setting_flag("limit_framerate", false));
-  out.push_back(setting_text("rgb10a2_space", "srgb"));
+  out.push_back(setting_text("rgb10a2_space", game_rgb10a2_space(screen)));
   return out;
 }
 

@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import { Icon } from './icons'
 import type { MediaItem } from '../lib/api'
 import { call, thumbnailUrl, mediaUrl } from '../lib/bridge'
+import { tr } from '../lib/l10n.ts'
 
 export function Thumb({ item, className }: { item: Pick<MediaItem, 'kind' | 'file' | 'thumbnail' | 'hdr'>; className?: string }) {
   const [failed, setFailed] = useState(false)
@@ -41,9 +42,9 @@ export function Thumb({ item, className }: { item: Pick<MediaItem, 'kind' | 'fil
       {item.hdr && (
         <span
           className="pointer-events-none absolute left-1 top-1 z-10 border border-accent bg-canvas px-1 text-[10px] font-bold leading-[14px] text-ink"
-          title="HDR video"
+          title={tr('HDR video')}
         >
-          HDR
+          {tr('HDR')}
         </span>
       )}
     </div>
@@ -103,7 +104,7 @@ export function ClipThumb({ file, hdr, className }: { file: string; hdr?: boolea
   return (
     <div className={clsx('relative overflow-hidden bg-canvas', className)}>
       {url && <img src={url} alt="" draggable={false} className="h-full w-full object-cover" />}
-      {hdr && <span className="pointer-events-none absolute left-1 top-1 z-10 border border-accent bg-canvas px-1 text-[10px] font-bold leading-[14px] text-ink" title="HDR video">HDR</span>}
+      {hdr && <span className="pointer-events-none absolute left-1 top-1 z-10 border border-accent bg-canvas px-1 text-[10px] font-bold leading-[14px] text-ink" title={tr('HDR video')}>{tr('HDR')}</span>}
     </div>
   )
 }

@@ -109,7 +109,6 @@ void close_share(UiStore& store, PanelState& panel);
 std::string hotkey_label(const std::string& action);
 void hotkey_recorder(ViewEnv& env);
 void media_dialogs(ViewEnv& env);
-void open_import(ViewEnv& env);  // the sheet that brings in videos from other clip apps
 
 // The once-after-an-install changelog sheet: this build's release notes, or a button that asks GitHub for
 // them. Also the one place version_seen moves forward.

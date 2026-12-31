@@ -6,6 +6,7 @@ import { fromEngine } from '../lib/convert'
 import { bytes, duration, stem } from '../lib/format'
 import { pathKey } from '../lib/platform'
 import './share.css'
+import { locale, tr, trMessage, trf, trn } from '../lib/l10n.ts'
 
 interface Job {
   id: string; state: string; progress: number; error?: string; destination?: string; sourceBytes: number; bytes: number
@@ -121,12 +122,12 @@ function ShareSheet({ file, close, pending }: { file: string; close: () => void;
     setLink(next)
     await call('link.copy', { id: next.id })
     // The engine says why a share stayed on the long link; saying "copied" alone hides a failed shorten.
-    if (mounted.current) setNotice(made.note || 'Link copied. Paste it into a chat.')
+    if (mounted.current) setNotice(made.note ? trMessage(made.note) : tr('Link copied. Paste it into a chat.'))
   })
   const copyFile = () => void run(async () => {
     if (!job) return
     await call('share.copy', { id: job.id })
-    if (mounted.current) setNotice('Ready to paste into a chat or folder.')
+    if (mounted.current) setNotice(tr('Ready to paste into a chat or folder.'))
   })
   const post = () => void run(async () => {
     if (!job) return
@@ -147,29 +148,29 @@ function ShareSheet({ file, close, pending }: { file: string; close: () => void;
   const stop = () => void run(async () => {
     if (!link) return
     await call('link.stop', { id: link.id })
-    if (mounted.current) { setLink(null); setNotice('Link stopped.') }
+    if (mounted.current) { setLink(null); setNotice(tr('Link stopped.')) }
   })
   return <div className="timeline-share-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close() }}>
     <div ref={dialog} className="timeline-share" role="dialog" aria-modal="true" aria-labelledby="timeline-share-title" tabIndex={-1}>
-      <strong id="timeline-share-title">Share {image ? 'image' : 'clip'} //</strong>
+      <strong id="timeline-share-title">{image ? tr('Share image') : tr('Share clip')} //</strong>
       <div className="timeline-share-picture">
         {image ? <img src={mediaUrl(file)} alt="" /> : still ? <ClipThumb file={file} className="timeline-share-still" /> : <video src={mediaUrl(file)} muted autoPlay loop playsInline onError={() => setStill(true)} onLoadedMetadata={(event) => { if (!event.currentTarget.videoWidth) setStill(true) }} />}
         {job && job.duration > 0 && <span>{duration(job.duration)}</span>}
       </div>
       <div className="timeline-share-name"><strong title={stem(file)}>{stem(file)}</strong><span>{job ? bytes(job.sourceBytes) : ''}</span></div>
-      <div className="timeline-share-seg"><button aria-pressed={tab === 'link'} onClick={() => setTab('link')}>BuffrX link</button><button aria-pressed={tab === 'discord'} onClick={() => setTab('discord')}>Copy / Discord</button></div>
+      <div className="timeline-share-seg"><button aria-pressed={tab === 'link'} onClick={() => setTab('link')}>{tr('BuffrX link')}</button><button aria-pressed={tab === 'discord'} onClick={() => setTab('discord')}>{tr('Copy / Discord')}</button></div>
       {tab === 'link' ? <div className="timeline-share-content">
         {link
-          ? <><strong>Live · {link.watching ? `${link.watching} watching` : `${link.viewers} downloads`}</strong><p>Expires {new Date(link.expires * 1000).toLocaleString()}</p><input aria-label="BuffrX link" readOnly value={link.url} onFocus={(event) => event.currentTarget.select()} /></>
-          : <><span className="timeline-share-head">Link lasts</span><div className="timeline-share-seg">{[[60, '1 h'], [240, '4 h'], [720, '12 h'], [1440, '24 h']].map(([value, text]) => <button key={value} aria-pressed={minutes === value} onClick={() => setMinutes(Number(value))}>{text}</button>)}</div><p>Your friend needs BuffrX installed to open it.</p></>}
+          ? <><strong>{tr('Live')} · {link.watching ? trn('{n} watching', '{n} watching', link.watching) : trn('{n} download', '{n} downloads', link.viewers)}</strong><p>{trf('Expires {time}', { time: new Date(link.expires * 1000).toLocaleString(locale) })}</p><input aria-label={tr('BuffrX link')} readOnly value={link.url} onFocus={(event) => event.currentTarget.select()} /></>
+          : <><span className="timeline-share-head">{tr('Link lasts')}</span><div className="timeline-share-seg">{[60, 240, 720, 1440].map((value) => <button key={value} aria-pressed={minutes === value} onClick={() => setMinutes(value)}>{trf('{n} h', { n: value / 60 })}</button>)}</div><p>{tr('Your friend needs BuffrX installed to open it.')}</p></>}
       </div> : <div className="timeline-share-content">
-        <label><input type="checkbox" checked={fit} disabled={busy || job?.state === 'posting'} onChange={(event) => setFit(event.target.checked)} /> Shrink for Discord<select aria-label="Upload limit" value={limit ?? 20} disabled={!fit || busy || job?.state === 'posting'} onChange={(event) => setLimit(Number(event.target.value))}>{[20, 50, 100, 500, ...(limit && ![20, 50, 100, 500].includes(limit) ? [limit] : [])].map((size) => <option key={size} value={size}>{size} MB</option>)}</select></label>
-        <p role="status">{!job ? 'Checking the file…' : job.state === 'fitting' ? `Preparing ${Math.round(job.progress * 100)}%` : job.state === 'posting' ? job.progress >= 1 ? 'Upload sent. Waiting for Discord to confirm.' : `Uploading to ${job.destination}: ${Math.round(job.progress * 100)}%` : job.state === 'posted' ? `Posted to ${job.destination}. Discord confirmed the post.` : job.error ? `Post: ${job.error}` : job.state === 'failed' ? 'Could not prepare this file.' : fit && !job.planCopy ? `Made to fit ${limit} MB.` : 'It goes as it is.'}</p>
-        {hooks.length > 0 && <><label>Server <select value={webhookId} disabled={job?.state === 'posting'} onChange={(event) => setWebhookId(event.target.value)}>{hooks.map((hook) => <option key={hook.id} value={hook.id}>{hook.name}</option>)}</select></label><input aria-label="Discord message" placeholder="Message (optional)" value={message} maxLength={300} onChange={(event) => setMessage(event.target.value)} /></>}
-        {!hooks.length && <p>Set a Discord webhook in Settings to post directly.</p>}
+        <label><input type="checkbox" checked={fit} disabled={busy || job?.state === 'posting'} onChange={(event) => setFit(event.target.checked)} />{' '}{tr('Shrink for Discord')}<select aria-label={tr('Upload limit')} value={limit ?? 20} disabled={!fit || busy || job?.state === 'posting'} onChange={(event) => setLimit(Number(event.target.value))}>{[20, 50, 100, 500, ...(limit && ![20, 50, 100, 500].includes(limit) ? [limit] : [])].map((size) => <option key={size} value={size}>{trf('{n} MB', { n: size })}</option>)}</select></label>
+        <p role="status">{!job ? tr('Checking the file…') : job.state === 'fitting' ? trf('Preparing {percent}%', { percent: Math.round(job.progress * 100) }) : job.state === 'posting' ? job.progress >= 1 ? tr('Upload sent. Waiting for Discord to confirm.') : trf('Uploading to {destination}: {percent}%', { destination: job.destination ?? 'Discord', percent: Math.round(job.progress * 100) }) : job.state === 'posted' ? trf('Posted to {destination}. Discord confirmed the post.', { destination: job.destination ?? 'Discord' }) : job.error ? trf('Post: {error}', { error: trMessage(job.error) }) : job.state === 'failed' ? tr('Could not prepare this file.') : fit && !job.planCopy ? trf('Made to fit {limit} MB.', { limit: limit ?? 20 }) : tr('It goes as it is.')}</p>
+        {hooks.length > 0 && <><label>{tr('Server')}{' '}<select value={webhookId} disabled={job?.state === 'posting'} onChange={(event) => setWebhookId(event.target.value)}>{hooks.map((hook) => <option key={hook.id} value={hook.id}>{hook.name}</option>)}</select></label><input aria-label={tr('Discord message')} placeholder={tr('Message (optional)')} value={message} maxLength={300} onChange={(event) => setMessage(event.target.value)} /></>}
+        {!hooks.length && <p>{tr('Set a Discord webhook in Settings to post directly.')}</p>}
       </div>}
-      {error && <p className="timeline-share-error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
-      <footer><button onClick={close}>Close</button>{tab === 'link' ? <>{link && <button disabled={busy} onClick={stop}>Stop link</button>}<button className="primary" disabled={busy} onClick={copyLink}>{busy ? 'Making…' : 'Copy link'}</button></> : <><button className={hooks.length ? undefined : 'primary'} disabled={busy || (job?.state !== 'ready' && job?.state !== 'posted')} onClick={copyFile}>Copy {image ? 'image' : 'clip'}</button>{hooks.length > 0 && <button className="primary" disabled={busy || (job?.state !== 'ready' && job?.state !== 'posted') || !job.fitsLimit} onClick={post}>{job?.state === 'posting' ? 'Posting…' : job?.state === 'posted' ? 'Post again' : 'Post to Discord'}</button>}</>}</footer>
+      {error && <p className="timeline-share-error" role="alert">{trMessage(error)}</p>}{notice && <p role="status">{notice}</p>}
+      <footer><button onClick={close}>{tr('Close')}</button>{tab === 'link' ? <>{link && <button disabled={busy} onClick={stop}>{tr('Stop link')}</button>}<button className="primary" disabled={busy} onClick={copyLink}>{busy ? tr('Making…') : tr('Copy link')}</button></> : <><button className={hooks.length ? undefined : 'primary'} disabled={busy || (job?.state !== 'ready' && job?.state !== 'posted')} onClick={copyFile}>{image ? tr('Copy image') : tr('Copy clip')}</button>{hooks.length > 0 && <button className="primary" disabled={busy || (job?.state !== 'ready' && job?.state !== 'posted') || !job.fitsLimit} onClick={post}>{job?.state === 'posting' ? tr('Posting…') : job?.state === 'posted' ? tr('Post again') : tr('Post to Discord')}</button>}</>}</footer>
     </div>
   </div>
 }

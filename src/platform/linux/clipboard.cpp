@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "../../engine/platform.h"
 #include "../../shared/fs.h"
@@ -120,6 +121,9 @@ class WaylandClipboard {
     return wl_display_get_error(display_) == 0;
   }
 
+  // Asked of the compositor, so a copy made elsewhere a moment ago already counts.
+  bool holds() { return wl_display_roundtrip(display_) >= 0 && !offers_.empty(); }
+
  private:
   static void on_global(void* data, wl_registry* registry, uint32_t name, const char* interface, uint32_t) {
     auto& self = *static_cast<WaylandClipboard*>(data);
@@ -205,7 +209,15 @@ class X11Clipboard {
     xcb_get_selection_owner_reply_t* owner = xcb_get_selection_owner_reply(connection_, xcb_get_selection_owner(connection_, clipboard_), nullptr);
     const bool ours = owner && owner->owner == window_;
     std::free(owner);
-    on_ready(0, G_IO_IN, this);  // what came in between is in xcb's own queue
+    pump_now();  // what came in between is in xcb's own queue
+    return ours;
+  }
+
+  bool holds() {
+    xcb_get_selection_owner_reply_t* owner = xcb_get_selection_owner_reply(connection_, xcb_get_selection_owner(connection_, clipboard_), nullptr);
+    const bool ours = owner && owner->owner == window_;
+    std::free(owner);
+    pump_now();
     return ours;
   }
 
@@ -287,16 +299,23 @@ class X11Clipboard {
     }
   }
 
-  static gboolean on_ready(gint, GIOCondition, gpointer data) {
-    auto& self = *static_cast<X11Clipboard*>(data);
-    while (xcb_generic_event_t* event = xcb_poll_for_event(self.connection_)) {
+  void pump() {
+    while (xcb_generic_event_t* event = xcb_poll_for_event(connection_)) {
       const uint8_t kind = event->response_type & 0x7f;
-      if (kind == XCB_SELECTION_REQUEST) self.answer(reinterpret_cast<const xcb_selection_request_event_t&>(*event));
-      else if (kind == XCB_PROPERTY_NOTIFY) self.next_piece(reinterpret_cast<const xcb_property_notify_event_t&>(*event));
-      else if (kind == XCB_SELECTION_CLEAR) self.offer_.reset();  // somebody else copied; a paste under way keeps its own hold
+      if (kind == XCB_SELECTION_REQUEST) answer(reinterpret_cast<const xcb_selection_request_event_t&>(*event));
+      else if (kind == XCB_PROPERTY_NOTIFY) next_piece(reinterpret_cast<const xcb_property_notify_event_t&>(*event));
+      else if (kind == XCB_SELECTION_CLEAR) offer_.reset();  // somebody else copied; a paste under way keeps its own hold
       std::free(event);
     }
-    xcb_flush(self.connection_);
+    xcb_flush(connection_);
+  }
+  void pump_now() {
+    pump();
+    if (xcb_connection_has_error(connection_) && watch_) g_source_remove(std::exchange(watch_, 0));
+  }
+  static gboolean on_ready(gint, GIOCondition, gpointer data) {
+    auto& self = *static_cast<X11Clipboard*>(data);
+    self.pump();
     if (!xcb_connection_has_error(self.connection_)) return G_SOURCE_CONTINUE;
     self.watch_ = 0;
     return G_SOURCE_REMOVE;
@@ -310,6 +329,10 @@ class X11Clipboard {
   std::map<xcb_atom_t, std::string> types_;
   std::vector<Transfer> transfers_;
 };
+
+// The window thread's own.
+std::unique_ptr<WaylandClipboard> g_wayland;
+std::unique_ptr<X11Clipboard> g_x11;
 
 std::mutex g_copied_mutex;
 std::string g_copied;
@@ -329,14 +352,12 @@ bool put_on_window_thread(Offer offer) {
       nullptr, G_PRIORITY_HIGH,
       [](gpointer data) -> gboolean {
         Job& job = **static_cast<std::shared_ptr<Job>*>(data);
-        static std::unique_ptr<WaylandClipboard> wayland;
-        static std::unique_ptr<X11Clipboard> x11;
         bool ok = false;
-        if (wayland && !wayland->alive()) wayland.reset();
-        if (x11 && !x11->alive()) x11.reset();
-        if (!wayland && !x11 && !(wayland = WaylandClipboard::open())) x11 = X11Clipboard::open();
-        if (wayland) ok = wayland->put(job.offer);
-        else if (x11) ok = x11->put(job.offer);
+        if (g_wayland && !g_wayland->alive()) g_wayland.reset();
+        if (g_x11 && !g_x11->alive()) g_x11.reset();
+        if (!g_wayland && !g_x11 && !(g_wayland = WaylandClipboard::open())) g_x11 = X11Clipboard::open();
+        if (g_wayland) ok = g_wayland->put(job.offer);
+        else if (g_x11) ok = g_x11->put(job.offer);
         if (!ok) BX_LOG_WARN("this desktop has no clipboard BuffrX can write to");
         const std::lock_guard<std::mutex> lock(job.mutex);
         job.finished = true;
@@ -351,6 +372,10 @@ bool put_on_window_thread(Offer offer) {
 }
 
 }  // namespace
+
+bool clipboard_is_ours() {
+  return (g_wayland && g_wayland->alive() && g_wayland->holds()) || (g_x11 && g_x11->alive() && g_x11->holds());
+}
 
 bool copy_text_to_clipboard(const std::string& text) {
   {

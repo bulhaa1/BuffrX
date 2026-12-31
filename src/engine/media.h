@@ -94,6 +94,8 @@ MediaInfo media_probe(const std::string& path, std::chrono::seconds wait = kInte
 // Safe to call while holding media_lock(): the gate is recursive.
 bool media_keyframes(const std::string& path, std::vector<double>& times, std::string& error);
 
+// Whether a decoded picture's brightness plane is black all over: up to a little above video black (16 of 255), one sample in 16 each way.
+bool luma_is_black(const uint8_t* plane, int stride, int width, int height, int depth, int shift);
 // The thumbnail box: the requested width, the source's aspect ratio, never upscaled, always even.
 void thumbnail_size(int source_width, int source_height, int target_width, int& out_width, int& out_height);
 

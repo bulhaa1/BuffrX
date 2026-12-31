@@ -1,3 +1,4 @@
+#include "ui_script.h"
 #include "ui_parts.h"
 
 
@@ -31,13 +32,14 @@
 namespace bx::ui::parts {
 
 std::string hotkey_label(const std::string& action) {
-  if (action == "save_replay") return "Save clip";
-  if (action == "quick_clip") return "Save quick clip";
-  if (action == "screenshot") return "Screenshot";
-  if (action == "toggle_record") return "Start / stop recording";
-  if (action == "toggle_ui") return "Show / hide BuffrX";
-  if (action == "view_clip") return "Timeline";
-  if (action == "add_marker") return "Add timeline marker";
+  if (action == "save_replay") return tr("Save clip");
+  if (action == "quick_clip") return tr("Save quick clip");
+  if (action == "screenshot") return tr("Screenshot");
+  if (action == "toggle_record") return tr("Start / stop recording");
+  if (action == "toggle_ui") return tr("Show / hide BuffrX");
+  if (action == "view_clip") return tr("Timeline");
+  if (action == "add_marker") return tr("Add timeline marker");
+  if (action == "expand_notification") return per_system(tr("Expand notification"), tr("Open notification"));
   return action;
 }
 
@@ -61,7 +63,7 @@ void browse_program(UiStore& store, const char* title, std::function<void(const 
   args.set("title", Json(title));
   store.bridge_call("app.pick_file", args, [&store, chosen](bool ok, const Json& data, const std::string& error) {
     if (!ok) {
-      store.toast(UiToast::error, "The file picker did not open", error);
+      store.toast(UiToast::error, tr("The file picker did not open"), error);
       return;
     }
     const std::string path = data["path"].as_string();
@@ -73,7 +75,7 @@ std::string program_name(const std::string& exe) {
   std::string name = exe;
   const std::string lower = lower_text(name);
   if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) name.resize(name.size() - 4);
-  return name.empty() ? std::string("Application") : name;
+  return name.empty() ? std::string(tr("Application")) : name;
 }
 
 std::vector<Json> audio_program_choices(const Json& windows) {
@@ -169,8 +171,8 @@ void audio_speaker_icon(const Json& sessions, const std::string& exe, ImVec2 at,
 std::string audio_slot_hint(const Json& status, size_t index, bool game, const std::string& name) {
   const Json& audio = status["audio"];
   if (!audio["recorded"].as_bool(true)) {
-    return status["performance"]["active"].as_bool() ? "Not recorded while Performance mode runs"
-                                                     : "Saved; not recorded while Desktop audio is chosen";
+    return status["performance"]["active"].as_bool() ? tr("Not recorded while Performance mode runs")
+                                                     : tr("Saved; not recorded while Desktop audio is chosen");
   }
   Json slot = Json::object();
   const std::vector<Json>& slots = audio["slots"].items();
@@ -178,15 +180,15 @@ std::string audio_slot_hint(const Json& status, size_t index, bool game, const s
   const std::string state = slot["state"].as_string("waiting");
   const bool recording = status["buffering"].as_bool() || status["recording"].as_bool();
   if (state == "covered") {
-    if (!recording) return "Ready with the selected app when recording starts";
+    if (!recording) return tr("Ready with the selected app when recording starts");
     const std::string exe = slot["exe"].as_string();
-    return exe.empty() ? "Recorded with a selected app (one capture)"
-                       : "Recorded with " + program_name(exe) + " (one capture)";
+    return exe.empty() ? tr("Recorded with a selected app (one capture)")
+                       : trf("Recorded with {exe} (one capture)", {{"exe", program_name(exe)}});
   }
-  if (state == "connected") return recording ? "Recording now" : "Ready when recording starts";
-  if (state == "failed") return "Could not capture this app's audio";
-  if (game) return slot["exe"].as_string().empty() ? "No game captured yet" : "Connecting to the game";
-  return "Waiting for " + name + " to start";
+  if (state == "connected") return recording ? tr("Recording now") : tr("Ready when recording starts");
+  if (state == "failed") return tr("Could not capture this app's audio");
+  if (game) return slot["exe"].as_string().empty() ? tr("No game captured yet") : tr("Connecting to the game");
+  return trf("Waiting for {name} to start", {{"name", name}});
 }
 
 // ---------------------------------------------------------------- actions
@@ -200,7 +202,7 @@ void toggle_buffer(ViewEnv& env) {
     return;
   }
   env.store.attempt(on ? "buffer.stop" : "buffer.start", Json::object(),
-                    on ? "The buffer did not stop" : "The buffer did not start",
+                    on ? tr("The buffer did not stop") : tr("The buffer did not start"),
                     [&store = env.store](const Json& status) { store.status = status; });
 }
 
@@ -214,16 +216,16 @@ void save_clip(ViewEnv& env) {
     // reader looking for a switch that was already on.
     const std::string state = env.store.status["buffer_state"].as_string("off");
     const char* why = env.store.status["game_wait"].as_bool()
-                          ? "Waiting for a game. Choose its window in the buffer panel."
-                      : state == "starting"    ? "The buffer is still starting: its first frame has not arrived yet."
-                      : state == "stopping" ? "The buffer is still stopping. Try again in a moment."
-                                            : "The buffer is off. Start it and the last moments are kept.";
-    env.store.toast(UiToast::error, "Clip not saved", why);
+                          ? tr("Waiting for a game. Choose its window in the buffer panel.")
+                      : state == "starting"    ? tr("The buffer is still starting: its first frame has not arrived yet.")
+                      : state == "stopping" ? tr("The buffer is still stopping. Try again in a moment.")
+                                            : tr("The buffer is off. Start it and the last moments are kept.");
+    env.store.toast(UiToast::error, tr("Clip not saved"), why);
     return;
   }
   env.panel.saving = true;
   env.panel.saving_until = env.now_ms + 800;
-  env.store.attempt("buffer.save", Json::object(), "Clip not saved");
+  env.store.attempt("buffer.save", Json::object(), tr("Clip not saved"));
 }
 
 bool draw_save_feedback(ViewEnv& env, ImDrawList* draw, ImVec2 icon, float size, ImU32 color) {
@@ -247,24 +249,24 @@ void quick_clip(ViewEnv& env) {
   const QuickClipPress press = quick_clip_press(static_cast<int>(env.store.config["quick_clip_seconds"].as_int(20)),
                                                 static_cast<int>(env.store.config["buffer_seconds"].as_int(60)));
   if (press.seconds <= 0) {
-    env.store.toast(UiToast::error, "Quick clip not saved", press.refusal);
+    env.store.toast(UiToast::error, tr("Quick clip not saved"), press.refusal);
     return;
   }
   Json args = Json::object();
   args.set("seconds", Json(press.seconds));
-  env.store.attempt("buffer.save", args, "Clip not saved");
+  env.store.attempt("buffer.save", args, tr("Clip not saved"));
 }
 
 void screenshot(ViewEnv& env) {
   Json args = Json::object();
   args.set("format", Json("png"));
-  env.store.attempt("screenshot.take", args, "Screenshot not taken");
+  env.store.attempt("screenshot.take", args, tr("Screenshot not taken"));
 }
 
 void toggle_recording(ViewEnv& env) {
   const bool recording = env.store.status["recording"].as_bool();
   env.store.attempt(recording ? "recording.stop" : "recording.start", Json::object(),
-                    recording ? "The recording did not stop" : "The recording did not start",
+                    recording ? tr("The recording did not stop") : tr("The recording did not start"),
                     [&store = env.store](const Json& status) { store.status = status; });
 }
 
@@ -274,10 +276,10 @@ void open_editor(ViewEnv& env, const std::vector<std::string>& files, bool previ
   // rather than a message box: this runs in the frame the panel is drawing, and a modal box here would race
   // that frame's own window messages.
   if (!webview2_available()) {
-    env.store.toast(UiToast::error, per_system("The editor needs WebView2", "The editor needs WebKitGTK 4.1"),
-                    per_system("This PC does not have Microsoft's WebView2 runtime. Everything else still works; install it and "
-                               "open the editor again.",
-                               "This system does not have it. Everything else still works; install it and open the editor again."));
+    env.store.toast(UiToast::error, per_system(tr("The editor needs WebView2"), tr("The editor needs WebKitGTK 4.1")),
+                    per_system(tr("This PC does not have Microsoft's WebView2 runtime. Everything else still works; install it and "
+                               "open the editor again."),
+                               tr("This system does not have it. Everything else still works; install it and open the editor again.")));
     return;
   }
   Json list = Json::array();
@@ -285,7 +287,7 @@ void open_editor(ViewEnv& env, const std::vector<std::string>& files, bool previ
   Json args = Json::object();
   args.set("files", list);
   if (preview) args.set("preview", Json(true));
-  env.store.attempt("editor.open", args, preview ? "The preview did not open" : "The editor did not open");
+  env.store.attempt("editor.open", args, preview ? tr("The preview did not open") : tr("The editor did not open"));
 }
 
 void set(ViewEnv& env, const char* key, Json value) {
@@ -299,21 +301,12 @@ void timeline_action(ViewEnv& env) {
   // opens it on playable footage, closes one that is open, and falls back to the saved-clip viewer when there is none.
   Json args = Json::object();
   args.set("view", Json("timeline"));
-  env.store.attempt("ui.show", args, "The Timeline preview did not open");
+  env.store.attempt("ui.show", args, tr("The Timeline preview did not open"));
 }
-
-namespace {
-// How long a window is, said in a sentence: "30 minutes", "1 hour".
-std::string window_words(int minutes) {
-  if (minutes == 60) return "1 hour";
-  if (minutes == 120) return "2 hours";
-  return std::to_string(minutes) + " minutes";
-}
-}  // namespace
 
 void timeline_notices(UiStore& store) {
-  // Each writer state change earns one toast, and only a change: the first frame a window draws knows the state it
-  // finds and says nothing about it. `timeline.changed` is already unread by the store, and a status frame carries it.
+  // Only a stop that needs the person earns a toast; the Timeline pane shows every other state. The first frame a window draws
+  // knows the state it finds and says nothing about it. `timeline.changed` is already unread by the store, and a status frame carries it.
   static std::string last;
   if (!store.connected) return;
   const Json& timeline = store.status["timeline"];
@@ -322,13 +315,9 @@ void timeline_notices(UiStore& store) {
   const std::string before = last;
   last = state;
   if (before.empty()) return;  // what this window opened onto is not news
-  if (state == "writing" && before != "writing") {
-    const int minutes = static_cast<int>(timeline["minutes"].as_int(0));
-    store.toast(UiToast::success, "Timeline started",
-                "It keeps the last " + window_words(minutes) + " on the disk while a game and the buffer run.");
-  } else if (state == "paused_disk") {
-    store.toast(UiToast::error, "Timeline stopped",
-                "Free space on the clip drive is low. Erase Timeline footage in Settings, or free some space.");
+  if (state == "paused_disk") {
+    store.toast(UiToast::error, tr("Timeline stopped"),
+                tr("Free space on the clip drive is low. Erase Timeline footage in Settings, or free some space."));
   }
 }
 
@@ -349,7 +338,7 @@ void chip(const std::string& word, ImU32 fill, ImU32 ink) {
   const ImVec2 size(text_width(font, word) + px(16), font->LegacySize + px(8));
   ImDrawList* draw = ImGui::GetWindowDrawList();
   draw->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), fill);
-  draw->AddText(font, font->LegacySize, ImVec2(at.x + px(8), at.y + px(4)), ink, word.c_str());
+  put_text(draw, font, font->LegacySize, ImVec2(at.x + px(8), at.y + px(4)), ink, word.c_str());
   ImGui::Dummy(size);
 }
 
@@ -359,15 +348,15 @@ bool recording_now(const UiStore& store) {
 
 // What a restart would cost right now, in one line, and whether it is someone's loss. Empty when nothing.
 std::pair<std::string, bool> restart_cost(const UiStore& store) {
-  if (recording_now(store)) return {"Stop the recording first: a restart would cut the file.", true};
+  if (recording_now(store)) return {tr("Stop the recording first: a restart would cut the file."), true};
   for (const Json& receive : store.links["receives"].items()) {
     const std::string state = receive["state"].as_string();
-    if (state != "failed" && state != "done") return {"A clip is still arriving. It goes on after the restart.", false};
+    if (state != "failed" && state != "done") return {tr("A clip is still arriving. It goes on after the restart."), false};
   }
   for (const Json& link : store.links["links"].items()) {
-    if (link["watching"].as_int(0) > 0) return {"A friend is still downloading. Restarting interrupts it.", true};
+    if (link["watching"].as_int(0) > 0) return {tr("A friend is still downloading. Restarting interrupts it."), true};
   }
-  if (store.status["buffering"].as_bool()) return {"Restarting empties the replay buffer.", false};
+  if (store.status["buffering"].as_bool()) return {tr("Restarting empties the replay buffer."), false};
   return {std::string(), false};
 }
 
@@ -437,11 +426,11 @@ std::string update_state_text(const ViewEnv& env) {
   const bool failed = state == "failed";
   const bool manual = state == "manual" && update_should_badge(update["version"].as_string(), running);
   if (!(update_should_badge(env.panel.update_latest, running) || downloading || installing || ready || failed || manual)) return {};
-  if (ready) return "UPDATE READY";
-  if (downloading) return "GETTING UPDATE " + std::to_string(update_percent(update)) + "%";
-  if (installing) return "INSTALLING UPDATE";
-  if (failed) return "UPDATE FAILED";
-  return "UPDATE AVAILABLE";
+  if (ready) return tr("UPDATE READY");
+  if (downloading) return trf("GETTING UPDATE {n}%", {{"n", std::to_string(update_percent(update))}});
+  if (installing) return tr("INSTALLING UPDATE");
+  if (failed) return tr("UPDATE FAILED");
+  return tr("UPDATE AVAILABLE");
 }
 
 bool update_badge(ViewEnv& env, bool compact, bool with_label) {
@@ -454,17 +443,17 @@ bool update_badge(ViewEnv& env, bool compact, bool with_label) {
   const bool failed = state == "failed";
   const std::string label = update_state_text(env);
   if (label.empty()) return false;
-  const std::string tip = ready ? "Update ready: restart to install"
-                                : downloading || installing || failed ? label : "A new update is available";
+  const std::string tip = ready ? tr("Update ready: restart to install")
+                                : downloading || installing || failed ? label : tr("A new update is available");
   const ImU32 accent = pal().accent;
   // In the titlebar the words and the icon are one button, filled once the update only waits for a restart.
   const float side = px(compact ? 22 : 28), tile = px(compact ? 17 : 22), glyph = px(compact ? 12 : 16);
-  const float words = with_label ? text_width(fonts().label, downloading ? "GETTING UPDATE 100%" : label) + px(10) : 0.0f;
+  const float words = with_label ? text_width(fonts().label, downloading ? tr("GETTING UPDATE 100%") : label) + px(10) : 0.0f;
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const bool pressed = ImGui::InvisibleButton("##update", ImVec2(words + side, side), ImGuiButtonFlags_EnableNav);
   const bool visible = ImGui::IsItemVisible();
   const bool hovered = ImGui::IsItemHovered();
-  const float hover = anim_item((hovered || ImGui::IsItemFocused()) ? 1.0f : 0.0f, kRateHover);
+  const float hover = anim_item((hovered || item_focus_visible()) ? 1.0f : 0.0f, kRateHover);
   const float sink = px(1) * press_t();
   env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
   tooltip(tip.c_str());
@@ -498,7 +487,7 @@ bool update_badge(ViewEnv& env, bool compact, bool with_label) {
   }
   const auto draw_content = [&](ImU32 ink) {
     if (with_label) {
-      draw->AddText(fonts().label, fonts().label->LegacySize,
+      put_text(draw, fonts().label, fonts().label->LegacySize,
                     ImVec2(at.x + px(8), at.y + (side - fonts().label->LegacySize) / 2), ink, label.c_str());
     }
     draw_icon(draw, "update", ImVec2(at.x + words + (side - glyph) / 2 + sink, at.y + (side - glyph) / 2 + sink - lift),
@@ -533,58 +522,58 @@ bool update_badge(ViewEnv& env, bool compact, bool with_label) {
     const auto releases = [&env] {
       Json args = Json::object();
       args.set("url", Json(kReleasesUrl));
-      env.store.attempt("app.open_url", args, "The page did not open");
+      env.store.attempt("app.open_url", args, tr("The page did not open"));
       ImGui::CloseCurrentPopup();
     };
     if (ready) {
       const auto [cost, serious] = restart_cost(env.store);
-      update_summary("Ready to install", running, to, cost.empty() ? "BuffrX restarts and installs it." : cost, serious,
+      update_summary(tr("Ready to install"), running, to, cost.empty() ? tr("BuffrX restarts and installs it.") : cost, serious,
                      content);
       ImGui::Dummy(ImVec2(0, px(8)));
-      if (button("Restart now##restart_now", Variant::primary, "refresh", recording_now(env.store), primary, 30, focus_ring)) {
+      if (button(tr("Restart now##restart_now"), Variant::primary, "refresh", recording_now(env.store), primary, 30, focus_ring)) {
         env.shell.install_update();
         ImGui::CloseCurrentPopup();
       }
       ImGui::SameLine(0, px(8));
-      if (button("Later##later", Variant::normal, nullptr, false, secondary, 30, focus_ring)) {
+      if (button(tr("Later##later"), Variant::normal, nullptr, false, secondary, 30, focus_ring)) {
         env.panel.update_prompted = update["version"].as_string();
         env.panel.update_restart_open = false;
         later();
       }
     } else if (downloading) {
       const int percent = update_percent(update);
-      update_summary("Downloading " + std::to_string(percent) + "%", running, to, "Keep playing. BuffrX says when it is ready.",
+      update_summary(trf("Downloading {n}%", {{"n", std::to_string(percent)}}), running, to, tr("Keep playing. BuffrX says when it is ready."),
                      false, content);
       ImGui::Dummy(ImVec2(0, px(4)));
       ImGui::PushStyleColor(ImGuiCol_PlotHistogram, pal().accent);
       ImGui::ProgressBar(static_cast<float>(percent) / 100.0f, ImVec2(content, px(6)), "");
       ImGui::PopStyleColor();
       ImGui::Dummy(ImVec2(0, px(4)));
-      if (button("Hide##later", Variant::normal, nullptr, false, unpx(content), 30, focus_ring)) later();
+      if (button(tr("Hide##later"), Variant::normal, nullptr, false, unpx(content), 30, focus_ring)) later();
     } else if (installing) {
-      update_summary("Installing", running, to, "BuffrX will reopen when Setup finishes.", false, content);
+      update_summary(tr("Installing"), running, to, tr("BuffrX will reopen when Setup finishes."), false, content);
     } else if (failed) {
       const std::string why = update["error"].as_string();
-      update_summary("Did not finish", running, to, why.empty() ? "Try again in a moment." : why, true, content);
+      update_summary(tr("Did not finish"), running, to, why.empty() ? tr("Try again in a moment.") : why, true, content);
       ImGui::Dummy(ImVec2(0, px(8)));
       const float half = unpx((content - px(8)) / 2);
-      if (button("Try again##retry", Variant::primary, "refresh", false, half, 30, focus_ring)) {
+      if (button(tr("Try again##retry"), Variant::primary, "refresh", false, half, 30, focus_ring)) {
         env.shell.check_update(true);
         ImGui::CloseCurrentPopup();
       }
       ImGui::SameLine(0, px(8));
-      if (button("Release page##rel", Variant::normal, "external", false, half, 30, focus_ring)) releases();
+      if (button(tr("Release page##rel"), Variant::normal, "external", false, half, 30, focus_ring)) releases();
     } else {
       // "manual": this build will not run it (no digest, or three installs that did not take), and says why.
       const std::string why = state == "manual" ? update["error"].as_string() : std::string();
-      update_summary("New version", running, to, why.empty() ? "Get it from the release page." : why, !why.empty(), content);
+      update_summary(tr("New version"), running, to, why.empty() ? tr("Get it from the release page.") : why, !why.empty(), content);
       ImGui::Dummy(ImVec2(0, px(8)));
-      if (button("Release page##now", Variant::primary, "external", false, primary, 30, focus_ring)) releases();
+      if (button(tr("Release page##now"), Variant::primary, "external", false, primary, 30, focus_ring)) releases();
       ImGui::SameLine(0, px(8));
-      if (button("Later##later", Variant::normal, nullptr, false, secondary, 30, focus_ring)) later();
+      if (button(tr("Later##later"), Variant::normal, nullptr, false, secondary, 30, focus_ring)) later();
     }
     if (has_release_notes(env.panel, to)) {
-      if (button(("What's new in " + to + "##badge_notes").c_str(), Variant::ghost, "star", false, unpx(content), 30,
+      if (button((trf("What's new in {to}##badge_notes", {{"to", to}})).c_str(), Variant::ghost, "star", false, unpx(content), 30,
                  focus_ring)) {
         preview_release_notes(env.panel, to);
         ImGui::CloseCurrentPopup();
@@ -599,7 +588,7 @@ bool update_badge(ViewEnv& env, bool compact, bool with_label) {
 void apply_profile(ViewEnv& env, int index) {
   Json args = Json::object();
   args.set("index", Json(index));
-  env.store.attempt("profiles.apply", args, "Profile not applied", [&store = env.store](const Json&) {
+  env.store.attempt("profiles.apply", args, tr("Profile not applied"), [&store = env.store](const Json&) {
     store.refresh_profiles();
     store.refresh_config();
   });
@@ -634,11 +623,11 @@ void draw_module(ImDrawList* draw, ImVec2 min, float height, const Module& m) {
     x += px(13);
   }
   if (!m.strong.empty()) {
-    draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(x, cy - fonts().strong->LegacySize / 2), p.ink, m.strong.c_str());
+    put_text(draw, fonts().strong, fonts().strong->LegacySize, ImVec2(x, cy - fonts().strong->LegacySize / 2), p.ink, m.strong.c_str());
     x += text_width(fonts().strong, m.strong) + px(6);
   }
   if (!m.rest.empty()) {
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(x, cy - fonts().small->LegacySize / 2), p.muted, m.rest.c_str());
+    put_text(draw, fonts().small, fonts().small->LegacySize, ImVec2(x, cy - fonts().small->LegacySize / 2), p.muted, m.rest.c_str());
   }
 }
 
@@ -667,14 +656,16 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
     ImGui::SetCursorScreenPos(min);
     ImGui::PushID(index);
     ImGui::BeginDisabled(!profile);
-    const bool pressed = ImGui::InvisibleButton("##workspace", ImVec2(box, box));
+    const bool pressed = ImGui::InvisibleButton("##workspace", ImVec2(box, box), ImGuiButtonFlags_EnableNav);
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = item_focus_visible() && profile != nullptr;
     ImGui::EndDisabled();
     ImGui::PopID();
     env.shell.no_drag(min, max);
     const bool on = index == active;
     if (on) draw->AddRectFilled(min, max, p.accent);
-    else if (hovered) draw->AddRectFilled(min, max, p.raised);
+    else if (hovered || focused) draw->AddRectFilled(min, max, p.raised);
+    draw_focus_ring(draw, min, max, focused);
     // B3: applying a profile pulses its chip once (a flash of the ink that settles on the base token; the appear slot restarts each
     // time the chip stops being the applied one).
     if (on) {
@@ -686,9 +677,14 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
     const std::string digit = std::to_string(index + 1);
     const float digit_size = px(15);  // the same glyph size as the view buttons beside the window keys
     const float tw = text_width(fonts().strong, digit);
-    draw->AddText(fonts().strong, digit_size, ImVec2(min.x + (box - tw) / 2, min.y + (box - digit_size) / 2),
+    put_text(draw, fonts().strong, digit_size, ImVec2(min.x + (box - tw) / 2, min.y + (box - digit_size) / 2),
                   on ? p.on_accent : (profile ? (hovered ? p.ink : p.muted) : with_alpha(p.muted, 0.4f)), digit.c_str());
-    if (profile) tooltip("Profile " + digit + " \xC2\xB7 " + format_span(profile->buffer_seconds) + " \xC2\xB7 " + std::to_string(profile->capture_fps) + " fps");
+    if (profile) {
+      const std::string pname = profile->name.empty() ? (trf("Profile {digit}", {{"digit", digit}})) : (digit + " \xC2\xB7 " + profile->name);
+      const std::string res = profile->output_height > 0 ? (" \xC2\xB7 " + std::to_string(profile->output_height) + "p") : std::string();
+      tooltip(pname + " \xC2\xB7 " + format_span(profile->buffer_seconds) + " \xC2\xB7 " +
+              trf("{n} fps", {{"n", std::to_string(profile->capture_fps)}}) + res);
+    }
     if (pressed && profile && !on) apply_profile(env, index);
   }
   draw->AddRect(ImVec2(x, top), ImVec2(x + box * 4, top + box), p.line);
@@ -711,11 +707,11 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
     const bool on = state == "on" && capture["width"].as_int() > 0;
     // Games only says what the buffer waits for instead of "buffer off", which read as a switch that had been left off.
     const buffrx::GameOnlyShow games = game_only_state(env.store.status, env.store.config);
-    const std::string idle_word = games == buffrx::GameOnlyShow::waiting ? "waiting for a game"
-                                  : games == buffrx::GameOnlyShow::armed ? "games only \xC2\xB7 buffer off"
-                                  : state == "off"                       ? "buffer off"
-                                  : state == "starting"                  ? "starting"
-                                                                         : "connecting";
+    const std::string idle_word = games == buffrx::GameOnlyShow::waiting ? tr("waiting for a game")
+                                  : games == buffrx::GameOnlyShow::armed ? tr("games only \xC2\xB7 buffer off")
+                                  : state == "off"                       ? tr("buffer off")
+                                  : state == "starting"                  ? tr("starting")
+                                                                         : tr("connecting");
     ImFont* small = fonts().small;
     const float size = small->LegacySize, pad = px(12), tail = px(18);
     const float y = origin.y + (height - size) / 2;
@@ -724,14 +720,14 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
     const float room = region_r - region_l;
     float total = 0.0f;
     std::string target, resolution, rate;
-    const std::string perf_label = "performance mode on";
+    const std::string perf_label = tr("performance mode on");
     bool with_name = false, with_rate = false;
     if (on && perf) {
       total = text_width(fonts().strong, perf_label);
     } else if (on) {
       target = capture["target"].as_string();
       resolution = std::to_string(capture["width"].as_int()) + " x " + std::to_string(capture["height"].as_int());
-      rate = std::to_string(capture["fps"].as_int()) + " FPS";
+      rate = trf("{n} FPS", {{"n", std::to_string(capture["fps"].as_int())}});
       const float res_w = text_width(small, resolution), fps_w = text_width(small, rate), name_w = target.empty() ? 0.0f : text_width(fonts().strong, target);
       with_rate = res_w + pad * 2 + 1 + fps_w <= room;
       with_name = !target.empty() && name_w + pad * 2 + 1 + res_w + (with_rate ? pad * 2 + 1 + fps_w : 0.0f) <= room;
@@ -747,25 +743,25 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
       };
       float cursor = left;
       if (on && perf) {
-        draw->AddText(fonts().strong, fonts().strong->LegacySize,
+        put_text(draw, fonts().strong, fonts().strong->LegacySize,
                       ImVec2(cursor, origin.y + (height - fonts().strong->LegacySize) / 2), p.accent, perf_label.c_str());
       } else if (on) {
         if (with_name) {
-          draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(cursor, origin.y + (height - fonts().strong->LegacySize) / 2), p.ink, target.c_str());
+          put_text(draw, fonts().strong, fonts().strong->LegacySize, ImVec2(cursor, origin.y + (height - fonts().strong->LegacySize) / 2), p.ink, target.c_str());
           cursor += text_width(fonts().strong, target) + pad;
           divider(cursor);
           cursor += pad + 1;
         }
-        draw->AddText(small, size, ImVec2(cursor, y), p.ink, resolution.c_str());
+        put_text(draw, small, size, ImVec2(cursor, y), p.ink, resolution.c_str());
         cursor += text_width(small, resolution);
         if (with_rate) {
           cursor += pad;
           divider(cursor);
-          draw->AddText(small, size, ImVec2(cursor + pad + 1, y), p.muted, rate.c_str());
+          put_text(draw, small, size, ImVec2(cursor + pad + 1, y), p.muted, rate.c_str());
         }
       } else {
         // Waiting for a game is a live state, not an off one: it is lit in the accent like the buffer's own switch.
-        draw->AddText(small, size, ImVec2(cursor, y), games == buffrx::GameOnlyShow::waiting ? p.accent : p.muted, idle_word.c_str());
+        put_text(draw, small, size, ImVec2(cursor, y), games == buffrx::GameOnlyShow::waiting ? p.accent : p.muted, idle_word.c_str());
       }
       for (const float edge : {left - tail, left + total + tail})
         draw->AddLine(ImVec2(edge - px(5), origin.y + height - px(10)), ImVec2(edge + px(5), origin.y + px(10)), p.accent, px(2));
@@ -792,9 +788,9 @@ void titlebar(ViewEnv& env, const std::string& title, const std::function<void()
   draw->AddLine(ImVec2(separator.x + px(6), origin.y + px(10)), ImVec2(separator.x + px(6), origin.y + height - px(10)), p.line);
   ImGui::Dummy(ImVec2(px(13), button));
   ImGui::SameLine();
-  if (bar_button(env, "##min", "minus", "Minimise")) env.shell.minimise();
+  if (bar_button(env, "##min", "minus", tr("Minimise"))) env.shell.minimise();
   ImGui::SameLine();
-  if (icon_button("##close", "close", "Close", false, 28, 15, true)) env.shell.close_window();
+  if (icon_button("##close", "close", tr("Close"), false, 28, 15, true)) env.shell.close_window();
   env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
   ImGui::EndGroup();
   ImGui::PopStyleVar();
@@ -943,7 +939,7 @@ void hdr_mark(ImDrawList* draw, ImVec2 at) {
   const ImVec2 max(at.x + w, at.y + h);
   draw->AddRectFilled(at, max, with_alpha(pal().canvas, 0.92f));
   draw->AddRect(at, max, with_alpha(pal().accent, 0.9f));
-  draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(at.x + px(5), at.y + px(3)), pal().ink, text);
+  put_text(draw, fonts().small, fonts().small->LegacySize, ImVec2(at.x + px(5), at.y + px(3)), pal().ink, text);
 }
 
 const UiMedia* find_media(const ViewEnv& env, const std::string& file) {
@@ -979,7 +975,7 @@ void favorite_button(ViewEnv& env, const char* id, const std::string& file, floa
   if (hover > 0.0f) draw->AddRectFilled(pos, ImVec2(pos.x + side, pos.y + side), with_alpha(pal().raised, hover));
   const ImU32 color = on ? pal().accent : mix(pal().muted, pal().ink, hover);
   draw_star(draw, ImVec2(pos.x + side / 2, pos.y + side / 2), px(glyph), color, on);
-  tooltip(on ? "Remove from favorites" : "Add to favorites");
+  tooltip(on ? tr("Remove from favorites") : tr("Add to favorites"));
   if (pressed) toggle_favorite(env, UiMedia{file});
 }
 
@@ -1005,13 +1001,13 @@ std::vector<LinkView> link_views(const Json& state) {
 void copy_link(UiStore& store, const std::string& url) {
   store.copied_link = url;  // set first: the clipboard watcher must not offer this PC its own link
   if (url.empty() || !copy_text_to_clipboard(url)) {
-    store.toast(UiToast::error, "Link not copied", "The clipboard could not be set");
+    store.toast(UiToast::error, tr("Link not copied"), tr("The clipboard could not be set"));
     return;
   }
   const bool page_set = store.links["page_set"].as_bool();
-  store.toast(UiToast::success, "Link copied",
-              page_set ? "Paste it anywhere - it opens in your friend's BuffrX"
-                       : "Your friend copies it and opens BuffrX, which offers to open the clip");
+  store.toast(UiToast::success, tr("Link copied"),
+              page_set ? tr("Paste it anywhere - it opens in your friend's BuffrX")
+                       : tr("Your friend copies it and opens BuffrX, which offers to open the clip"));
 }
 
 void link_stop_button(ViewEnv& env, const char* id, const LinkView& link, float size, float icon_size, bool framed) {
@@ -1022,13 +1018,13 @@ void link_stop_button(ViewEnv& env, const char* id, const LinkView& link, float 
     ImGui::GetWindowDrawList()->AddRect(pos, ImVec2(pos.x + side, pos.y + side), armed ? pal().danger : pal().line, 0, 0,
                                         px(1));
   }
-  if (!icon_button(id, "stop", armed ? "Press again to stop the link" : "Stop link", armed, size, icon_size, true, armed)) {
+  if (!icon_button(id, "stop", armed ? tr("Press again to stop the link") : tr("Stop link"), armed, size, icon_size, true, armed)) {
     return;
   }
   if (!link_stop_confirm(env.panel.link_stop, link.id, env.now_ms)) return;
   Json args = Json::object();
   args.set("id", link.id);
-  env.store.attempt("link.stop", args, "The link did not stop");
+  env.store.attempt("link.stop", args, tr("The link did not stop"));
 }
 
 void open_preview(ViewEnv& env, const UiMedia& item, const std::vector<UiMedia>& list) {
@@ -1062,20 +1058,24 @@ void run_media_action(ViewEnv& env, const std::string& action, const UiMedia& it
     Json copy = Json::object();
     copy.set("files", files);
     const bool clip = item.clip;
-    env.store.attempt("clips.copy", copy, "Not copied", [&store = env.store, clip](const Json&) {
-      store.toast(UiToast::success, clip ? "Clip copied" : "Image copied", "Paste it into Discord, a chat or a folder");
+    env.store.attempt("clips.copy", copy, tr("Not copied"), [&store = env.store, clip](const Json&) {
+      store.toast(UiToast::success, clip ? tr("Clip copied") : tr("Image copied"), tr("Paste it into Discord, a chat or a folder"));
     });
   } else if (action == "share") {
     open_share(env, item);
   } else if (action == "reveal") {
-    env.store.attempt(item.clip ? "clips.reveal" : "screenshots.reveal", args, "The folder did not open");
+    env.store.attempt(item.clip ? "clips.reveal" : "screenshots.reveal", args, tr("The folder did not open"));
   } else if (action == "open") {
-    env.store.attempt("clips.open", args, "The file did not open");
+    env.store.attempt("clips.open", args, tr("The file did not open"));
   } else if (action == "rename") {
     env.panel.renaming = item;
     env.panel.rename_text = file_stem(item.file);
     env.panel.rename_problem_text.clear();
     env.panel.rename_open = true;
+  } else if (action == "select") {
+    env.panel.select_mode = true;
+    selection_toggle(env.panel.selected_files, item.file);
+    env.panel.select_anchor = item.file;
   } else if (action == "delete") {
     env.panel.removing = item;
     env.panel.remove_open = true;
@@ -1098,16 +1098,17 @@ void media_menu(ViewEnv& env, const char* popup_id, const UiMedia& item, const s
       bool lead;  // the action a clip is made for: lit at rest, so it reads without a hover
     };
     const bool favorite = favorite_has(env.store.favorites, item.file);
-    const std::string favorite_label = favorite ? "Remove from favorites" : "Add to favorites";
+    const std::string favorite_label = favorite ? tr("Remove from favorites") : tr("Add to favorites");
     const Entry entries[] = {
-        {"share", "Share\xE2\x80\xA6", "share", false, true},
+        {"share", tr("Share\xE2\x80\xA6"), "share", false, true},
         {"favorite", favorite_label.c_str(), "star", false, false},
-        {"edit", item.clip ? "Trim in editor" : "Edit in editor", "scissors", false, false},
-        {"copy", item.clip ? (item.recording ? "Copy recording" : "Copy clip") : "Copy image", "copy", false, false},
-        {"reveal", "Show in folder", "folder", false, false},
-        {"open", "Open file", "external", false, false},
-        {"rename", "Rename", "edit", false, false},
-        {"delete", per_system("Delete", "Move to Trash"), "trash", true, false},
+        {"edit", item.clip ? tr("Trim in editor") : tr("Edit in editor"), "scissors", false, false},
+        {"copy", item.clip ? (item.recording ? tr("Copy recording") : tr("Copy clip")) : tr("Copy image"), "copy", false, false},
+        {"reveal", tr("Show in folder"), "folder", false, false},
+        {"open", tr("Open file"), "external", false, false},
+        {"rename", tr("Rename"), "edit", false, false},
+        {"select", tr("Select multiple"), "checklist", false, false},
+        {"delete", per_system(tr("Delete"), tr("Move to Trash")), "trash", true, false},
     };
     float menu_width = px(150);
     for (const Entry& entry : entries) {
@@ -1116,14 +1117,16 @@ void media_menu(ViewEnv& env, const char* popup_id, const UiMedia& item, const s
     for (const Entry& entry : entries) {
       const ImVec2 pos = ImGui::GetCursorScreenPos();
       const float w = menu_width, h = px(23);
-      if (ImGui::InvisibleButton(entry.id, ImVec2(w, h))) {
+      if (ImGui::InvisibleButton(entry.id, ImVec2(w, h), ImGuiButtonFlags_EnableNav)) {
         run_media_action(env, entry.id, item, list);
         close_sheet();
       }
       const bool hovered = ImGui::IsItemHovered();
-      const float hover = anim_item(hovered ? 1.0f : 0.0f, kRateHover);
+      const bool focused = item_focus_visible();
+      const float hover = anim_item(hovered || focused ? 1.0f : 0.0f, kRateHover);
       ImDrawList* draw = ImGui::GetWindowDrawList();
       if (hover > 0.0f) draw->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), with_alpha(pal().raised, hover));
+      draw_focus_ring(draw, pos, ImVec2(pos.x + w, pos.y + h), focused);
       // The lead row: an accent bar on its left edge and a seam under it, in the gap the rows leave between them.
       if (entry.lead) {
         draw->AddRectFilled(pos, ImVec2(pos.x + px(2), pos.y + h), pal().accent);
@@ -1137,7 +1140,7 @@ void media_menu(ViewEnv& env, const char* popup_id, const UiMedia& item, const s
       } else {
         draw_icon(draw, entry.icon, ImVec2(pos.x + px(8), pos.y + (h - px(13)) / 2), px(13), glyph);
       }
-      draw->AddText(fonts().body, fonts().body->LegacySize, ImVec2(pos.x + px(28), pos.y + (h - fonts().body->LegacySize) / 2), color,
+      put_text(draw, fonts().body, fonts().body->LegacySize, ImVec2(pos.x + px(28), pos.y + (h - fonts().body->LegacySize) / 2), color,
                     entry.label);
     }
     ImGui::EndDisabled();
@@ -1165,10 +1168,10 @@ void session_menu(ViewEnv& env, const char* popup_id, bool armed, const std::fun
       bool danger;
     };
     const Entry entries[] = {
-        {"preview", "Preview", "play", false},
-        {"trim", "Trim in editor", "scissors", false},
-        {armed ? "erase" : "arm", armed ? "Erase now - it cannot be undone" : "Erase the footage\xE2\x80\xA6", "trash", true},
-        {"folder", "Show in folder", "folder", false},
+        {"preview", tr("Preview"), "play", false},
+        {"trim", tr("Trim in editor"), "scissors", false},
+        {armed ? "erase" : "arm", armed ? tr("Erase now - it cannot be undone") : tr("Erase the footage\xE2\x80\xA6"), "trash", true},
+        {"folder", tr("Show in folder"), "folder", false},
     };
     float menu_width = px(armed ? 215 : 150);
     for (const Entry& entry : entries) {
@@ -1177,19 +1180,21 @@ void session_menu(ViewEnv& env, const char* popup_id, bool armed, const std::fun
     for (const Entry& entry : entries) {
       const ImVec2 pos = ImGui::GetCursorScreenPos();
       const float w = menu_width, h = px(23);
-      if (ImGui::InvisibleButton(entry.id, ImVec2(w, h))) {
+      if (ImGui::InvisibleButton(entry.id, ImVec2(w, h), ImGuiButtonFlags_EnableNav)) {
         run(entry.id);
         // Arming keeps the menu open, so the same row reads "Erase now" on the next frame. Closing on the first
         // press looked like nothing had happened.
         if (std::string(entry.id) != "arm") close_sheet();
       }
       const bool hovered = ImGui::IsItemHovered();
-      const float hover = anim_item(hovered ? 1.0f : 0.0f, kRateHover);
+      const bool focused = item_focus_visible();
+      const float hover = anim_item(hovered || focused ? 1.0f : 0.0f, kRateHover);
       ImDrawList* draw = ImGui::GetWindowDrawList();
       if (hover > 0.0f) draw->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), with_alpha(pal().raised, hover));
+      draw_focus_ring(draw, pos, ImVec2(pos.x + w, pos.y + h), focused);
       draw_icon(draw, entry.icon, ImVec2(pos.x + px(8), pos.y + (h - px(13)) / 2), px(13),
                 entry.danger ? pal().danger : pal().muted);
-      draw->AddText(fonts().body, fonts().body->LegacySize, ImVec2(pos.x + px(28), pos.y + (h - fonts().body->LegacySize) / 2),
+      put_text(draw, fonts().body, fonts().body->LegacySize, ImVec2(pos.x + px(28), pos.y + (h - fonts().body->LegacySize) / 2),
                     entry.danger ? pal().danger : pal().ink, entry.label);
     }
     ImGui::EndDisabled();
@@ -1232,8 +1237,12 @@ bool& dialog_scroll_open() {
 // A dialog's button: `button`, plus the ring and Enter.
 bool dialog_button(const char* label, Variant variant = Variant::normal, const char* icon = nullptr, bool disabled = false,
                    float width = 0, float height = 32) {
-  const bool pressed = button(label, variant, icon, disabled, width, height);
+  bool pressed = button(label, variant, icon, disabled, width, height);
   if (!disabled && ImGui::IsItemFocused()) {
+    // ImGui presses the focused item only after an arrow or Tab has shown its cursor. The ring is here from the start.
+    if (!ImGui::GetIO().NavVisible && !dialog_leaving()) {
+      pressed |= ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
+    }
     const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
     ImGui::GetWindowDrawList()->AddRect(ImVec2(min.x - px(2), min.y - px(2)), ImVec2(max.x + px(2), max.y + px(2)), pal().accent, 0, 0,
                                         px(2));
@@ -1287,7 +1296,7 @@ bool begin_dialog(const char* id, const std::string& title, bool& open, float wi
     ImGui::Dummy(ImVec2(0, px(2)));
     if (height > 0) {
       // The body scrolls inside the sheet (wheel included); the button row is drawn outside it, at the foot.
-      ImGui::BeginChild("##dialogbody", ImVec2(0, -px(footer)), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
+      ImGui::BeginChild("##dialogbody", ImVec2(0, -px(footer)), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoScrollWithMouse);
       // J2: a sheet's body glides on the wheel like the library (only while the pointer is over it).
       smooth_scroll(px(96));
       dialog_scroll_open() = true;
@@ -1319,12 +1328,12 @@ void end_dialog() {
   if (!title.empty()) {
     ImFont* font = fonts().strong;
     const float x = min.x + px(16), w = text_width(font, title);
-    const bool share = title == "share clip" || title == "share image";
+    const bool share = title == lower_ascii(tr("Share clip")) || title == lower_ascii(tr("Share image"));
     const float mark = share ? text_width(font, " //") : 0;
     draw->AddRectFilled(ImVec2(x - px(6), min.y - font->LegacySize / 2), ImVec2(x + w + mark + px(6), min.y + border + 1), pal().surface);
     const float y = std::floor(min.y - font->LegacySize / 2 - px(1));
-    draw->AddText(font, font->LegacySize, ImVec2(x, y), pal().accent, title.c_str());
-    if (share) draw->AddText(font, font->LegacySize, ImVec2(x + w, y), pal().accent, " //");
+    put_text(draw, font, font->LegacySize, ImVec2(x, y), pal().accent, title.c_str());
+    if (share) put_text(draw, font, font->LegacySize, ImVec2(x + w, y), pal().accent, " //");
   }
   draw->PopClipRect();
   fade_in_from(ImGui::GetForegroundDrawList(), min, max, pal().surface, dialog_arrival());  // the sheet's body and frame come in from its own ground
@@ -1341,43 +1350,80 @@ void align_right(float width) {
   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - width));
 }
 
+enum class DeleteAnswer { none, keep, remove };
+
+// The two buttons under a delete question. The highlight starts on the second, so Enter (a controller's A) deletes until it is
+// moved to the first; then it keeps.
+DeleteAnswer delete_answer(const char* keep_label, const std::string& remove_label) {
+  const auto width = [](const std::string& label) { return text_width(fonts().strong, label.substr(0, label.find("##"))) + px(24); };
+  align_right(width(keep_label) + ImGui::GetStyle().ItemSpacing.x + width(remove_label));
+  const bool keep = dialog_button(keep_label, Variant::ghost);
+  ImGui::SameLine();
+  const bool remove = dialog_button(remove_label.c_str(), Variant::danger);
+  ImGui::SetItemDefaultFocus();
+  if (keep || cancel_pressed()) return DeleteAnswer::keep;
+  return remove ? DeleteAnswer::remove : DeleteAnswer::none;
+}
+
 }  // namespace
 
 void hotkey_recorder(ViewEnv& env) {
   PanelState& panel = env.panel;
-  // The input the modal listens to can be swapped while it is open: the keyboard's own capture and the
-  // pad's report are each turned on by one, and off by the other, so a row can be tried either way.
+  // Formats a stored chord ("Pad:RB+VIEW" or "Alt+1") into spaced human text ("VIEW + RB" / "ALT + 1"),
+  // keeping VIEW first for controller combos so they always read consistently.
+  auto format_combo = [](const std::string& chord, bool pad) -> std::string {
+    const std::string rest = (pad && chord.rfind("Pad:", 0) == 0) ? chord.substr(4) : chord;
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= rest.size()) {
+      size_t plus = rest.find('+', start);
+      if (plus == std::string::npos) plus = rest.size();
+      if (plus > start) parts.push_back(rest.substr(start, plus - start));
+      if (plus == rest.size()) break;
+      start = plus + 1;
+    }
+    if (pad) {
+      std::stable_partition(parts.begin(), parts.end(), [](const std::string& s) {
+        return s == "VIEW" || s == "View" || s == "view";
+      });
+    }
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) out += " + ";
+      out += parts[i];
+    }
+    return out;
+  };
   auto begin_input = [&](bool controller) {
     panel.recorded_chord.clear();
     panel.recorded_problem.clear();
     panel.recorder_preview.clear();
-    env.store.pad_capture.clear();
+    panel.recorder_press = RecorderPress::none;
+    panel.recorder_ready = false;
+    env.store.pad_captures.clear();
     if (controller) {
       Json args = Json::object();
       args.set("on", Json(true));
-      env.store.attempt("hotkeys.capture", args, "Controller buttons stayed on their actions");
+      env.store.attempt("hotkeys.capture", args, tr("Controller buttons stayed on their actions"));
     } else {
       env.shell.capture_keys(true);
     }
   };
   auto end_input = [&](bool controller) {
     env.shell.capture_keys(false);
-    env.store.pad_capture.clear();
+    env.store.pad_captures.clear();
     if (controller) {
       Json args = Json::object();
       args.set("on", Json(false));
-      env.store.attempt("hotkeys.capture", args, "Controller buttons did not go back to their actions");
+      env.store.attempt("hotkeys.capture", args, tr("Controller buttons did not go back to their actions"));
     }
   };
   bool open = !panel.recording.empty();
   if (open && !panel.recorder_open) {
-    // The engine lets go of every hotkey while one is recorded, so pressing the old chord to rebind it
-    // does not also save a clip. A pad binding is recorded the same way: hotkeys.capture makes the pads
-    // report their buttons instead of running their action.
     begin_input(panel.recorder_controller);
     Json args = Json::object();
     args.set("suspended", Json(true));
-    env.store.attempt("hotkeys.suspend", args, "Hotkeys stayed on while recording");
+    env.store.attempt("hotkeys.suspend", args, tr("Hotkeys stayed on while recording"));
   }
   panel.recorder_open = open;
   if (!open) return;
@@ -1387,26 +1433,45 @@ void hotkey_recorder(ViewEnv& env) {
     end_input(panel.recorder_controller);
     Json args = Json::object();
     args.set("suspended", Json(false));
-    env.store.attempt("hotkeys.suspend", args, "Hotkeys did not come back on");
+    env.store.attempt("hotkeys.suspend", args, tr("Hotkeys did not come back on"));
     panel.recorder_open = false;
     close_sheet();
   };
+  if (panel.settings != "hotkeys") {
+    close();
+    return;
+  }
   const std::string label = hotkey_label(panel.recording);
   const bool controller = panel.recorder_controller;
-  const std::string title = controller ? "Set controller hotkey: " + label : "Set hotkey: " + label;
-  if (begin_dialog("##recorder", title, open)) {
+  if (begin_dialog("##recorder", label, open, 404)) {
+    // Allow Esc on keyboard to dismiss cleanly in both keyboard and controller modes.
+    if (!panel.recorder_saving && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      close();
+      end_dialog();
+      return;
+    }
     if (controller) {
-      const std::string live = env.store.pad_capture;
-      if (!live.empty() && live != panel.recorded_chord) {
+      for (const std::string& live : std::exchange(env.store.pad_captures, {})) {
+        if (panel.recorder_saving) break;
+        const RecorderPress press = recorder_press(panel.recorder_press, live, panel.recorder_ready);
+        panel.recorder_press = press;
+        if (press == RecorderPress::save_now) break;
+        if (press == RecorderPress::cancel_now) {
+          close();
+          end_dialog();
+          return;
+        }
+        if (press != RecorderPress::chord || live == panel.recorded_chord) continue;
         panel.recorded_chord = live;
         panel.recorded_problem.clear();
+        parse_pad_chord(live, panel.recorded_problem);
+        panel.recorder_ready = false;  // until the clash check below has seen it
       }
     } else {
       bool ctrl, alt, shift, win, down;
       unsigned key;
       while (!panel.recorder_saving && env.shell.take_key(ctrl, alt, shift, win, key, down)) {
         if (!down) {
-          // A modifier let go before any key arrived: the box drops it again.
           if (panel.recorded_chord.empty()) panel.recorder_preview = chord_preview(ctrl, alt, shift, win);
           continue;
         }
@@ -1425,85 +1490,203 @@ void hotkey_recorder(ViewEnv& env) {
         panel.recorder_preview.clear();
       }
     }
-    // Which input this row is being set for. Swapping mid-recording clears the half-typed chord and
-    // hands the pads and the keyboard back and forth, so the value saved is always the one on screen.
-    int chosen = panel.recorder_controller ? 1 : 0;
-    if (segmented("##input", {"Keyboard", "Controller"}, chosen, px(104), 24, fonts().small)) {
-      const bool next = chosen == 1;
-      if (next != panel.recorder_controller) {
+
+    // Live conflict check against every other action so mistakes are caught before pressing Save.
+    std::string conflict_msg;
+    if (!panel.recorded_chord.empty() && panel.recorded_problem.empty()) {
+      if (controller) {
+        std::string pe;
+        if (const auto ours = parse_pad_chord(panel.recorded_chord, pe); ours && *ours) {
+          for (const HotkeyDefault& other : kHotkeyDefaults) {
+            if (panel.recording == other.action) continue;
+            const std::string oc = env.store.chord(other.action, true);
+            std::string oe;
+            if (const auto theirs = parse_pad_chord(oc, oe); theirs && *theirs && pad_chords_conflict(*ours, *theirs)) {
+              conflict_msg = trf("Conflicts with {action} ({combo})", {{"action", hotkey_label(other.action)}, {"combo", format_pad_combo(oc)}});
+              break;
+            }
+          }
+        }
+      } else {
+        const std::string lower_ours = lower_ascii(panel.recorded_chord);
+        for (const HotkeyDefault& other : kHotkeyDefaults) {
+          if (panel.recording == other.action) continue;
+          const std::string oc = env.store.chord(other.action, false);
+          if (!oc.empty() && lower_ascii(oc) == lower_ours) {
+            conflict_msg = trf("Already used by {action}", {{"action", hotkey_label(other.action)}});
+            break;
+          }
+        }
+      }
+    }
+
+    const Palette& p = pal();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    const ImVec2 top_pos = ImGui::GetCursorScreenPos();
+
+    // ---- Flush 2-Column Top Tab Bar (KEYBOARD | CONTROLLER) with 2 px bottom accent indicator ----
+    const float tab_h = px(32);
+    const float half_w = avail_w * 0.5f;
+    draw->AddRectFilled(top_pos, ImVec2(top_pos.x + avail_w, top_pos.y + tab_h), p.canvas);
+    draw->AddRect(top_pos, ImVec2(top_pos.x + avail_w, top_pos.y + tab_h), p.line);
+    draw->AddLine(ImVec2(top_pos.x + half_w, top_pos.y), ImVec2(top_pos.x + half_w, top_pos.y + tab_h), p.line);
+    for (int i = 0; i < 2; ++i) {
+      const bool on = (i == 1) == panel.recorder_controller;
+      const ImVec2 tmin(top_pos.x + i * half_w, top_pos.y);
+      const ImVec2 tmax(tmin.x + half_w, top_pos.y + tab_h);
+      ImGui::SetCursorScreenPos(tmin);
+      ImGui::PushID(i == 0 ? "##rec_kb" : "##rec_pad");
+      const bool clicked = ImGui::InvisibleButton("##rectab", ImVec2(half_w, tab_h), ImGuiButtonFlags_EnableNav);
+      const bool hov = ImGui::IsItemHovered();
+      const bool foc = ImGui::IsItemFocused();
+      ImGui::PopID();
+      if (on) {
+        draw->AddRectFilled(ImVec2(tmin.x + 1, tmin.y + 1), ImVec2(tmax.x - 1, tmax.y - 1), p.surface);
+        draw->AddRectFilled(ImVec2(tmin.x + 1, tmax.y - px(2)), ImVec2(tmax.x - 1, tmax.y), p.accent);
+      } else if (hov) {
+        draw->AddRectFilled(ImVec2(tmin.x + 1, tmin.y + 1), ImVec2(tmax.x - 1, tmax.y - 1), with_alpha(p.raised, 0.7f));
+      }
+      draw_focus_ring(draw, tmin, tmax, foc);
+      const char* tlbl = i == 0 ? tr("Keyboard") : tr("Controller");
+      const float lw = text_width(fonts().strong, tlbl);
+      put_text(draw, fonts().strong, fonts().strong->LegacySize,
+                    ImVec2(tmin.x + (half_w - lw) * 0.5f, tmin.y + (tab_h - fonts().strong->LegacySize) * 0.5f),
+                    on ? p.ink : hov ? p.ink : p.muted, tlbl);
+      if (clicked && !on) {
+        const bool next = i == 1;
         end_input(panel.recorder_controller);
         panel.recorder_controller = next;
         begin_input(next);
       }
     }
-    ImGui::Dummy(ImVec2(0, px(8)));
-    const ImVec2 pos = ImGui::GetCursorScreenPos();
-    const float w = ImGui::GetContentRegionAvail().x, h = px(80);
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), pal().canvas);
-    draw->AddRect(pos, ImVec2(pos.x + w, pos.y + h), pal().line_strong);
-    // The modifiers held now, before a key completes the chord: the box answers at once instead of
-    // standing still until a whole combination arrives.
+    ImGui::SetCursorScreenPos(ImVec2(top_pos.x, top_pos.y + tab_h + px(16)));
+
+    // ---- Centered Current Binding Kicker ----
+    const std::string current = env.store.chord(panel.recording, controller);
+    const std::string nice_current = current.empty() ? std::string(tr("Not set"))
+                                                     : (controller ? format_pad_combo(current) : format_combo(current, false));
+    const std::string cur_line = trf("CURRENT  \xC2\xB7  {keys}", {{"keys", nice_current}});
+    const float cur_w = text_width(fonts().label, cur_line);
+    const ImVec2 cur_pos = ImGui::GetCursorScreenPos();
+    put_text(draw, fonts().label, fonts().label->LegacySize,
+                  ImVec2(cur_pos.x + (avail_w - cur_w) * 0.5f, cur_pos.y), p.muted, cur_line.c_str());
+    ImGui::Dummy(ImVec2(avail_w, fonts().label->LegacySize + px(14)));
+
+    // ---- Centered Floating Viewfinder Corner-Bracket Capture Stage (Option C) ----
+    const bool has_error = !panel.recorded_problem.empty() || !conflict_msg.empty();
+    const bool captured = !panel.recorded_chord.empty() && !has_error;
+    panel.recorder_ready = captured;
+    const ImU32 brk_col = has_error ? p.warn : captured ? p.ok : p.accent;
+    const float stage_h = px(68);
+    const float stage_w = std::min(avail_w - px(24), px(252));
+    const ImVec2 stage_row = ImGui::GetCursorScreenPos();
+    const ImVec2 bmin(stage_row.x + (avail_w - stage_w) * 0.5f, stage_row.y);
+    const ImVec2 bmax(bmin.x + stage_w, bmin.y + stage_h);
+    const float arm = px(11), thick = px(2.0f);
+    // 4 crisp viewfinder L-brackets (zero heavy outer box).
+    draw->AddLine(bmin, ImVec2(bmin.x + arm, bmin.y), brk_col, thick);
+    draw->AddLine(bmin, ImVec2(bmin.x, bmin.y + arm), brk_col, thick);
+    draw->AddLine(ImVec2(bmax.x - arm, bmin.y), ImVec2(bmax.x, bmin.y), brk_col, thick);
+    draw->AddLine(ImVec2(bmax.x, bmin.y), ImVec2(bmax.x, bmin.y + arm), brk_col, thick);
+    draw->AddLine(ImVec2(bmin.x, bmax.y - arm), ImVec2(bmin.x, bmax.y), brk_col, thick);
+    draw->AddLine(ImVec2(bmin.x, bmax.y), ImVec2(bmin.x + arm, bmax.y), brk_col, thick);
+    draw->AddLine(ImVec2(bmax.x - arm, bmax.y), bmax, brk_col, thick);
+    draw->AddLine(ImVec2(bmax.x, bmax.y - arm), bmax, brk_col, thick);
+
     const std::string value = panel.recorded_chord.empty() && !controller ? panel.recorder_preview : panel.recorded_chord;
+    const float mid_y = bmin.y + stage_h * 0.5f;
     if (value.empty()) {
-      const std::string prompt = controller ? "Press controller buttons" : "Press the keys for " + label;
-      const float tw = text_width(fonts().body, prompt);
-      draw->AddText(fonts().body, fonts().body->LegacySize, ImVec2(pos.x + (w - tw) / 2, pos.y + (h - fonts().body->LegacySize) / 2),
-                    pal().faint, prompt.c_str());
-      ImGui::Dummy(ImVec2(w, h));
+      const char* prompt = controller ? tr("Press buttons\xE2\x80\xA6") : tr("Press keys\xE2\x80\xA6");
+      const float pw = text_width(fonts().body, prompt);
+      put_text(draw, fonts().body, fonts().body->LegacySize,
+                    ImVec2(bmin.x + (stage_w - pw) * 0.5f, mid_y - fonts().body->LegacySize * 0.5f), p.muted, prompt);
+      ImGui::Dummy(ImVec2(avail_w, stage_h));
     } else {
-      ImGui::Dummy(ImVec2(w, h));
+      ImGui::Dummy(ImVec2(avail_w, stage_h));
       const ImVec2 after = ImGui::GetCursorScreenPos();
-      // The box holds the four buttons a chord may take. More are still recorded (the save refuses
-      // them and says why), but drawing them all ran them out of the box.
-      std::string shown = controller && value.size() > 4 ? value.substr(4) : value;
-      const std::vector<std::string> parts = keycaps(shown);
-      if (controller && parts.size() > kPadMaxChordButtons) {
-        shown.clear();
-        for (size_t i = 0; i < kPadMaxChordButtons; ++i) shown += (i == 0 ? "" : "+") + parts[i];
+      std::vector<std::string> parts = controller ? split_pad_combo(value) : keycaps(value);
+      if (controller && parts.size() > kPadMaxChordButtons) parts.resize(kPadMaxChordButtons);
+      const float cap_h = px(30);
+      const float sep_w = text_width(fonts().label, "+") + px(10);
+      float total_w = 0.0f;
+      std::vector<float> widths;
+      widths.reserve(parts.size());
+      for (size_t i = 0; i < parts.size(); ++i) {
+        const float cw = std::max(px(34), text_width(fonts().strong, parts[i]) + px(18));
+        widths.push_back(cw);
+        total_w += cw;
+        if (i > 0) total_w += sep_w;
       }
-      float caps_w = 0;
-      for (const std::string& cap : keycaps(shown)) caps_w += std::max(px(28), text_width(fonts().label, cap) + px(16)) + px(3);
-      ImGui::SetCursorScreenPos(ImVec2(pos.x + (w - caps_w) / 2, pos.y + (h - px(28)) / 2));
-      // V8: a cap pops from 0.96 to 1 as it joins the chord (the string is the key of the arrival), and a refused chord shakes 4 px, two
-      // cycles, 160 ms.
       const int caps_v = draw->VtxBuffer.Size;
-      chord_button("##recorded", shown, "", false, 28);
-      const ImVec2 caps_center(pos.x + w / 2, pos.y + h / 2);
-      scale_since(draw, caps_v, caps_center, 0.96f + 0.04f * appear(ImGui::GetID(("##cap" + shown).c_str()), kDurFast));
-      if (!panel.recorded_problem.empty()) {
-        const float shake = appear(ImGui::GetID(("##shake" + panel.recorded_problem).c_str()), 0.16f);
-        shift_since(draw, caps_v, std::sin(shake * 4.0f * IM_PI) * px(4) * (1.0f - shake), 0.0f);
+      float cx = bmin.x + (stage_w - total_w) * 0.5f;
+      const ImU32 cap_fill = has_error ? with_alpha(p.warn, 0.16f)
+                             : captured ? with_alpha(p.ok, 0.15f)
+                                        : p.raised;
+      const ImU32 cap_edge = has_error ? p.warn : captured ? p.ok : p.accent;
+      const ImU32 cap_fg = has_error ? p.warn : captured ? p.ok : p.ink;
+      for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) {
+          const float sw = text_width(fonts().label, "+");
+          put_text(draw, fonts().label, fonts().label->LegacySize,
+                        ImVec2(cx + (sep_w - sw) * 0.5f, mid_y - fonts().label->LegacySize * 0.5f), p.faint, "+");
+          cx += sep_w;
+        }
+        const ImVec2 cmin(cx, mid_y - cap_h * 0.5f), cmax(cx + widths[i], mid_y + cap_h * 0.5f);
+        draw->AddRectFilled(cmin, cmax, cap_fill);
+        draw->AddRect(cmin, cmax, cap_edge, 0.0f, 0, px(1.4f));
+        const float lw = text_width(fonts().strong, parts[i]);
+        put_text(draw, fonts().strong, fonts().strong->LegacySize,
+                      ImVec2(cmin.x + (widths[i] - lw) * 0.5f, mid_y - fonts().strong->LegacySize * 0.5f),
+                      cap_fg, parts[i].c_str());
+        cx += widths[i];
       }
-      if (panel.recorded_chord.empty()) {
-        // Still waiting for the key that completes it.
-        draw->AddText(fonts().label, fonts().label->LegacySize,
-                      ImVec2(pos.x + (w + caps_w) / 2 + px(6), pos.y + (h - fonts().label->LegacySize) / 2), pal().faint, "+");
+      const ImVec2 caps_center(bmin.x + stage_w * 0.5f, mid_y);
+      scale_since(draw, caps_v, caps_center, 0.96f + 0.04f * appear(ImGui::GetID(("##cap" + value).c_str()), kDurFast));
+      if (has_error) {
+        const std::string err_key = !panel.recorded_problem.empty() ? panel.recorded_problem : conflict_msg;
+        const float shake = appear(ImGui::GetID(("##shake" + err_key).c_str()), 0.16f);
+        shift_since(draw, caps_v, std::sin(shake * 4.0f * IM_PI) * px(4) * (1.0f - shake), 0.0f);
       }
       ImGui::SetCursorScreenPos(after);
     }
-    // What a chord may be, said in the place one is chosen, not on the page behind it.
-    const std::string limits = controller ? "Max 4 buttons" : "Max 3 keys";
-    const float limits_w = text_width(fonts().small, limits);
-    draw->AddText(fonts().small, fonts().small->LegacySize,
-                  ImVec2(pos.x + w - limits_w - px(10), pos.y + h - fonts().small->LegacySize - px(6)), pal().faint,
-                  limits.c_str());
-    const std::string current = env.store.chord(panel.recording, controller);
-    if (!panel.recorded_problem.empty()) text_wrapped(fonts().small, pal().warn, panel.recorded_problem, ImGui::GetContentRegionAvail().x);
-    else text(fonts().small, pal().faint, "Now: " + (current.empty() ? std::string("not set") : current));
-    // A lone key is allowed only for the keys lone_key_allowed names, and is saved only after the row says what it
-    // costs: it fires in every app, the game included, and can take another app's own shortcut with it.
+
+    // ---- Single Centered Status Line ----
+    ImGui::Dummy(ImVec2(0, px(12)));
+    const std::string status_txt = !panel.recorded_problem.empty() ? panel.recorded_problem
+                                   : !conflict_msg.empty()         ? conflict_msg
+                                   : captured && controller        ? std::string(tr("A save \xC2\xB7 B cancel"))
+                                   : captured                      ? std::string(tr("Ready to save"))
+                                   : controller                    ? std::string(tr("Hold buttons together \xC2\xB7 B cancel"))
+                                                                   : std::string(tr("Press key combination \xC2\xB7 Esc cancel"));
+    const ImU32 status_col = has_error ? p.warn : captured ? p.ok : p.muted;
+    const float st_w = text_width(fonts().small, status_txt);
+    const ImVec2 st_pos = ImGui::GetCursorScreenPos();
+    if (st_w <= avail_w) {
+      put_text(draw, fonts().small, fonts().small->LegacySize,
+                    ImVec2(st_pos.x + (avail_w - st_w) * 0.5f, st_pos.y), status_col, status_txt.c_str());
+      ImGui::Dummy(ImVec2(avail_w, fonts().small->LegacySize));
+    } else {
+      text_wrapped(fonts().small, status_col, status_txt, avail_w);
+    }
+
     uint32_t lone_modifiers = 0, lone_key = 0;
     std::string lone_problem;
-    const bool lone = !controller && !panel.recorded_chord.empty() && panel.recorded_problem.empty() &&
+    const bool lone = !controller && !panel.recorded_chord.empty() && !has_error &&
                       parse_chord(panel.recorded_chord, lone_modifiers, lone_key, lone_problem) &&
                       (lone_modifiers & ~mod::no_repeat) == 0;
     if (lone) {
-      text_wrapped(fonts().small, pal().warn, lone_key_warning(lone_key), ImGui::GetContentRegionAvail().x);
+      ImGui::Dummy(ImVec2(0, px(4)));
+      text_wrapped(fonts().small, p.warn, lone_key_warning(lone_key), avail_w);
     }
-    align_right(px(268));
-    // Default puts this action's shipped chord back on this input and stays here, the way Clear does.
-    if (dialog_button("Default##recorder", Variant::ghost, nullptr, panel.recorder_saving)) {
+
+    // Balanced footer: crisp rule, Default/Clear on left, Cancel/Save on right.
+    ImGui::Dummy(ImVec2(0, px(14)));
+    const ImVec2 foot_line = ImGui::GetCursorScreenPos();
+    draw->AddLine(foot_line, ImVec2(foot_line.x + avail_w, foot_line.y), p.line);
+    ImGui::Dummy(ImVec2(0, px(10)));
+    const float foot_y = ImGui::GetCursorScreenPos().y;
+    if (dialog_button(tr("Default##recorder"), Variant::ghost, nullptr, panel.recorder_saving)) {
       const std::string shipped = default_hotkey(panel.recording, controller);
       panel.recorder_saving = true;
       Json args = Json::object();
@@ -1517,17 +1700,14 @@ void hotkey_recorder(ViewEnv& env) {
           return;
         }
         store.hotkeys = data;
-        store.refresh_hotkeys(350);
       });
       panel.recorded_chord = shipped;
       panel.recorder_preview.clear();
       panel.recorded_problem.clear();
-      env.store.pad_capture.clear();
+      env.store.pad_captures.clear();
     }
     ImGui::SameLine();
-    // Clear never leaves the row: it empties the board, and turns the stored binding off when there is one.
-    // Pressing it again on an empty board simply keeps it empty, so the button has no state in which it vanishes.
-    if (dialog_button("Clear##recorder", Variant::ghost, nullptr, panel.recorder_saving)) {
+    if (dialog_button(tr("Clear##recorder"), Variant::ghost, nullptr, panel.recorder_saving)) {
       if (!current.empty()) {
         panel.recorder_saving = true;
         Json args = Json::object();
@@ -1541,21 +1721,22 @@ void hotkey_recorder(ViewEnv& env) {
             return;
           }
           store.hotkeys = data;
-          store.refresh_hotkeys(350);
         });
       }
       panel.recorded_chord.clear();
       panel.recorder_preview.clear();
       panel.recorded_problem.clear();
-      env.store.pad_capture.clear();
+      env.store.pad_captures.clear();
     }
-    ImGui::SameLine();
-    if (dialog_button("Cancel##recorder", Variant::ghost)) {
+    const float right_w = px(78) + ImGui::GetStyle().ItemSpacing.x + px(78);
+    ImGui::SetCursorScreenPos(ImVec2(foot_line.x + avail_w - right_w, foot_y));
+    if (dialog_button(tr("Cancel##recorder"), Variant::normal, nullptr, false, 78)) {
       close();
     } else {
       ImGui::SameLine();
-      if (dialog_button("Save##recorder", Variant::primary, nullptr,
-                        panel.recorded_chord.empty() || !panel.recorded_problem.empty() || panel.recorder_saving)) {
+      const bool pad_save = captured && panel.recorder_press == RecorderPress::save_now;  // opening it again starts over
+      if (dialog_button(tr("Save##recorder"), Variant::primary, nullptr,
+                        panel.recorded_chord.empty() || has_error || panel.recorder_saving, 78) || pad_save) {
         panel.recorder_saving = true;
         Json args = Json::object();
         args.set("action", Json(panel.recording));
@@ -1565,15 +1746,13 @@ void hotkey_recorder(ViewEnv& env) {
         env.store.bridge_call("hotkeys.set", args, [&panel = env.panel, &store = env.store, action](bool ok, const Json& data, const std::string& error) {
           panel.recorder_saving = false;
           if (!ok) {
-            panel.recorded_problem = error;
+            // Save already closed the recorder, so an inline error would be invisible.
+            store.toast(UiToast::error, tr("Hotkey was not changed"), error);
             return;
           }
           store.hotkeys = data;
-          // The engine registers hotkeys on its own window thread a moment after it answers; read them back
-          // and say so if Windows refused the chord.
           panel.check_hotkey = action;
           panel.check_hotkey_version = store.hotkeys_version;
-          store.refresh_hotkeys(350);
         });
         close();
       }
@@ -1617,7 +1796,7 @@ void share_sheet(ViewEnv& env) {
   UiStore& store = env.store;
   // The sheet is as tall as its content; a short window shrinks the preview instead of scrolling.
   const bool hook = store.webhook["set"].as_bool();
-  if (!begin_dialog("##share", panel.sharing.clip ? "Share clip" : "Share image", panel.share_open, 380, 0, 46)) return;
+  if (!begin_dialog("##share", panel.sharing.clip ? tr("Share clip") : tr("Share image"), panel.share_open, 380, 0, 46)) return;
   if (!panel.share_open) {
     close_sheet();
     end_dialog();
@@ -1665,11 +1844,11 @@ void share_sheet(ViewEnv& env) {
       const bool fits = job["fits_limit"].as_bool(true);
       store.bridge_call("share.copy", args, [&store, &panel, fits](bool ok, const Json&, const std::string& error) {
         if (!ok) {
-          store.toast(UiToast::error, "Not copied", error);
+          store.toast(UiToast::error, tr("Not copied"), error);
           return;
         }
-        store.toast(UiToast::success, "Ready to paste",
-                    fits ? "Ctrl+V in a Discord chat - it fits the upload limit" : "Ctrl+V into a chat or a folder");
+        store.toast(UiToast::success, tr("Ready to paste"),
+                    fits ? tr("Ctrl+V in a Discord chat - it fits the upload limit") : tr("Ctrl+V into a chat or a folder"));
         close_share(store, panel);
       });
     } else if (action == "post" && hook) {
@@ -1696,8 +1875,8 @@ void share_sheet(ViewEnv& env) {
     } else if (const ShareSite* site = share_site(action)) {
       args.set("site", Json(site->id));
       const std::string name = site->name, hint = site->hint;
-      store.attempt("share.site", args, name + " did not open", [&store, name, hint](const Json&) {
-        store.toast(UiToast::success, name + " opened", hint);
+      store.attempt("share.site", args, trf("{name} did not open", {{"name", name}}), [&store, name, hint](const Json&) {
+        store.toast(UiToast::success, trf("{name} opened", {{"name", name}}), hint);
       });
     }
   }
@@ -1772,7 +1951,7 @@ void share_sheet(ViewEnv& env) {
     const std::string length = format_duration(panel.sharing.duration > 0 ? panel.sharing.duration : job["duration"].as_double());
     const float lw = text_width(fonts().strong, length) + px(12), lh = fonts().strong->LegacySize + px(4);
     draw->AddRectFilled(ImVec2(top.x, bottom.y - lh), ImVec2(top.x + lw, bottom.y), with_alpha(pal().canvas, 0.92f));
-    draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(top.x + px(6), bottom.y - lh + px(2)), pal().ink, length.c_str());
+    put_text(draw, fonts().strong, fonts().strong->LegacySize, ImVec2(top.x + px(6), bottom.y - lh + px(2)), pal().ink, length.c_str());
   }
   if (panel.sharing.clip && panel.sharing.hdr) hdr_mark(draw, ImVec2(top.x + px(6), top.y + px(6)));
   if (working) {
@@ -1799,18 +1978,18 @@ void share_sheet(ViewEnv& env) {
     std::string facts = format_bytes(size);
     ImU32 facts_color = pal().muted;
     if (state == "preparing") {
-      facts = "Looking\xE2\x80\xA6";
+      facts = tr("Looking\xE2\x80\xA6");
     } else if (state == "fitting") {
-      facts = "Fitting " + std::to_string(static_cast<int>(job["progress"].as_double() * 100)) + "%";
+      facts = trf("Fitting {n}%", {{"n", std::to_string(static_cast<int>(job["progress"].as_double() * 100))}});
     } else if (state == "failed") {
-      facts = "Not prepared";
+      facts = tr("Not prepared");
       facts_color = pal().danger;
     } else if (const std::string made = format_bytes(job["bytes"].as_double()); !job["copy"].as_bool() && job["bytes"].as_double() > 0 && made != facts) {
-      facts += " to " + made;
+      facts = trf("{size} to {made}", {{"size", facts}, {"made", made}});
     }
     const float facts_w = text_width(fonts().small, facts);
     text_ellipsis(fonts().strong, pal().ink, file_stem(panel.sharing.file), std::max(px(40), width - facts_w - px(12)));
-    draw->AddText(fonts().small, fonts().small->LegacySize,
+    put_text(draw, fonts().small, fonts().small->LegacySize,
                   ImVec2(at.x + width - facts_w, at.y + (fonts().strong->LegacySize - fonts().small->LegacySize) / 2), facts_color,
                   facts.c_str());
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + fonts().strong->LegacySize + px(12)));
@@ -1826,7 +2005,7 @@ void share_sheet(ViewEnv& env) {
   const std::string& pending = panel.share_action;
   const bool fits_limit = source_bytes <= static_cast<int64_t>(panel.share_limit) * 1024 * 1024;
   const bool too_long = panel.sharing.clip && !fits_limit && !job["plan_possible"].as_bool(true);
-  const std::string limit_text = std::to_string(panel.share_limit) + " MB";
+  const std::string limit_text = trf("{n} MB", {{"n", std::to_string(panel.share_limit)}});
 
   const float row_h = px(46), tile = px(28);
   const ImVec2 list_at = ImGui::GetCursorScreenPos();
@@ -1868,19 +2047,19 @@ void share_sheet(ViewEnv& env) {
 
   // Copy: the clip as it is, or made to fit an upload limit first.
   {
-    std::string detail = "Paste it anywhere";
+    std::string detail = tr("Paste it anywhere");
     ImU32 color = pal().faint;
     if (pending == "copy" && working) {
-      detail = state == "fitting" ? "Shrinking " + percent : "Getting it ready\xE2\x80\xA6";
+      detail = state == "fitting" ? trf("Shrinking {percent}", {{"percent", percent}}) : tr("Getting it ready\xE2\x80\xA6");
       color = pal().accent;
     } else if (panel.share_size > 0) {
-      if (state == "preparing") detail = "Checking the size\xE2\x80\xA6";
-      else if (fits_limit) detail = "Fits " + limit_text + " as it is";
-      else if (too_long) detail = "Too long for " + limit_text + ". Trim it first", color = pal().warn;
-      else if (job["plan_height"].as_int() > 0) detail = "Shrinks to " + std::to_string(job["plan_height"].as_int()) + "p";
+      if (state == "preparing") detail = tr("Checking the size\xE2\x80\xA6");
+      else if (fits_limit) detail = trf("Fits {limit} as it is", {{"limit", limit_text}});
+      else if (too_long) detail = trf("Too long for {limit}. Trim it first", {{"limit", limit_text}}), color = pal().warn;
+      else if (job["plan_height"].as_int() > 0) detail = trf("Shrinks to {n}p", {{"n", std::to_string(job["plan_height"].as_int())}});
     }
     const float control = panel.sharing.clip ? px(118) : 0.0f;
-    if (place("##copyrow", "copy", panel.sharing.clip ? "Copy clip" : "Copy image", detail, color, control, true,
+    if (place("##copyrow", "copy", panel.sharing.clip ? tr("Copy clip") : tr("Copy image"), detail, color, control, true,
               posting || (panel.share_size > 0 && too_long))) {
       press("copy");
     }
@@ -1890,7 +2069,7 @@ void share_sheet(ViewEnv& env) {
       std::vector<std::string> labels;
       int selected = 0;
       for (size_t i = 0; i < sizes.size(); ++i) {
-        labels.push_back(sizes[i] ? std::to_string(sizes[i]) + " MB" : "Original");
+        labels.push_back(sizes[i] ? trf("{n} MB", {{"n", std::to_string(sizes[i])}}) : tr("Original"));
         if (sizes[i] == panel.share_size) selected = static_cast<int>(i);
       }
       if (picker("##sharesize", labels, selected, 108, posting)) {
@@ -1899,15 +2078,15 @@ void share_sheet(ViewEnv& env) {
         panel.share_fit = panel.share_site_copy = false;
         open_share(env, panel.sharing, panel.share_size);  // what this size would make of it
       }
-      tooltip("Discord takes 20 MB for free, 50 or 100 MB on boosted servers, 500 MB with Nitro.");
+      tooltip(tr("Discord takes 20 MB for free, 50 or 100 MB on boosted servers, 500 MB with Nitro."));
     }
   }
 
   // A BuffrX link: made and copied in one press; a live one is copied again.
   {
-    std::string detail = "For friends with BuffrX";
+    std::string detail = tr("For friends with BuffrX");
     ImU32 color = pal().faint;
-    if (panel.link_busy) detail = "Making it\xE2\x80\xA6", color = pal().accent;
+    if (panel.link_busy) detail = tr("Making it\xE2\x80\xA6"), color = pal().accent;
     if (is_live) {
       const int64_t watching = live["watching"].as_int();
       detail = link_activity(static_cast<int>(watching), static_cast<int>(live["viewers"].as_int())) + ", " + link_expiry(live["expires"].as_int() - now);
@@ -1916,7 +2095,7 @@ void share_sheet(ViewEnv& env) {
       const std::string advice = link_advice(watching > 0, live["via"].as_string(), store.config["share_upload_kbps"].as_int(0));
       if (!advice.empty()) note = advice, note_color = live["via"].as_string() == "relay" ? pal().warn : pal().faint;
     }
-    if (place("##linkrow", "link", is_live ? "Copy link again" : "BuffrX link", detail, color, is_live ? px(76) : px(88), false, panel.link_busy)) {
+    if (place("##linkrow", "link", is_live ? tr("Copy link again") : tr("BuffrX link"), detail, color, is_live ? px(76) : px(88), false, panel.link_busy)) {
       if (is_live) {
         copy_link(store, live["url"].as_string());
         leave = true;  // the sheet's one job is done; the link stays live
@@ -1928,24 +2107,24 @@ void share_sheet(ViewEnv& env) {
         store.bridge_call("link.share", args, [&store, &panel](bool ok, const Json& data, const std::string& error) {
           panel.link_busy = false;
           if (!ok) {
-            store.toast(UiToast::error, "No link made", error);
+            store.toast(UiToast::error, tr("No link made"), error);
             return;
           }
           copy_link(store, data["url"].as_string());
           // A short link is an improvement on the long one, never a prerequisite: when the service did
           // not answer, the sheet says so instead of pretending the short link was used.
           const std::string note = data["note"].as_string();
-          if (!note.empty()) store.toast(UiToast::info, "Long link used", note);
+          if (!note.empty()) store.toast(UiToast::info, tr("Long link used"), note);
           store.refresh_links();
           close_share(store, panel);  // a copied link leaves the sheet; the link itself keeps serving
         });
       }
     }
     if (is_live) {
-      if (dialog_button("Stop##link", Variant::normal, nullptr, false, 66, 28)) {
+      if (dialog_button(tr("Stop##link"), Variant::normal, nullptr, false, 66, 28)) {
         Json args = Json::object();
         args.set("id", live["id"]);
-        store.attempt("link.stop", args, "The link did not stop");
+        store.attempt("link.stop", args, tr("The link did not stop"));
       }
     } else {
       const int windows[4] = {60, 240, 720, 1440};
@@ -1953,26 +2132,26 @@ void share_sheet(ViewEnv& env) {
       for (int i = 0; i < 4; ++i) {
         if (panel.link_minutes == windows[i]) choice = i;
       }
-      if (picker("##linkminutes", {"1 h", "4 h", "12 h", "24 h"}, choice, 78, panel.link_busy)) panel.link_minutes = windows[choice];
-      tooltip("How long the link works.");
+      if (picker("##linkminutes", {trf("{n} h", {{"n", "1"}}), trf("{n} h", {{"n", "4"}}), trf("{n} h", {{"n", "12"}}), trf("{n} h", {{"n", "24"}})}, choice, 78, panel.link_busy)) panel.link_minutes = windows[choice];
+      tooltip(tr("How long the link works."));
     }
   }
 
   // Discord: posted by a server's webhook, made to fit first when it is over the limit.
   {
     const bool choose = hook_names.size() > 1;  // the picker beside it names the server
-    std::string detail = !hook ? "Add a server first" : choose ? "Posts it for you" : "Posts to " + hook_names[chosen_hook];
+    std::string detail = !hook ? tr("Add a server first") : choose ? tr("Posts it for you") : trf("Posts to {server}", {{"server", hook_names[chosen_hook]}});
     ImU32 color = hook ? pal().faint : pal().accent;
     const bool ours = pending == "post" && working;
     const bool posted = state == "posted";
-    if (ours) detail = state == "fitting" ? "Shrinking " + percent : "Getting it ready\xE2\x80\xA6", color = pal().accent;
-    else if (posting) detail = job["progress"].as_double() >= 1.0 ? "Waiting for Discord" : "Uploading " + percent, color = pal().accent;
-    else if (posted) detail = "Posted to " + job["destination"].as_string(), color = pal().ok;
-    else if (hook && too_long) detail = "Too long for " + limit_text + ". Trim it first", color = pal().warn;
-    else if (hook && !fits_limit && !panel.sharing.clip) detail = "Over " + limit_text, color = pal().warn;
-    else if (hook && !fits_limit) detail = "Shrinks to " + limit_text;
+    if (ours) detail = state == "fitting" ? trf("Shrinking {percent}", {{"percent", percent}}) : tr("Getting it ready\xE2\x80\xA6"), color = pal().accent;
+    else if (posting) detail = job["progress"].as_double() >= 1.0 ? tr("Waiting for Discord") : trf("Uploading {percent}", {{"percent", percent}}), color = pal().accent;
+    else if (posted) detail = trf("Posted to {server}", {{"server", job["destination"].as_string()}}), color = pal().ok;
+    else if (hook && too_long) detail = trf("Too long for {limit}. Trim it first", {{"limit", limit_text}}), color = pal().warn;
+    else if (hook && !fits_limit && !panel.sharing.clip) detail = trf("Over {limit}", {{"limit", limit_text}}), color = pal().warn;
+    else if (hook && !fits_limit) detail = trf("Shrinks to {limit}", {{"limit", limit_text}});
     const bool blocked = hook && (posting || (!fits_limit && (too_long || !panel.sharing.clip)));
-    if (place("##discordrow", "discord", posted ? "Post again" : "Discord", detail, color, choose ? px(130) : px(36), false, blocked)) {
+    if (place("##discordrow", "discord", posted ? tr("Post again") : "Discord", detail, color, choose ? px(130) : px(36), false, blocked)) {
       if (hook) {
         press("post");
       } else {
@@ -1992,7 +2171,7 @@ void share_sheet(ViewEnv& env) {
   draw->AddRect(list_at, ImVec2(list_at.x + width, list_at.y + list_h), pal().line_strong);
   ImGui::SetCursorScreenPos(ImVec2(list_at.x, list_at.y + list_h + px(8)));
   if (hook) {
-    text_field("##sharemessage", panel.share_message, unpx(width), "Discord message (optional)", 300);
+    text_field("##sharemessage", panel.share_message, unpx(width), tr("Discord message (optional)"), 300);
     ImGui::SetCursorScreenPos(ImVec2(list_at.x, list_at.y + list_h + px(8) + ImGui::GetItemRectSize().y + px(8)));
   }
 
@@ -2019,20 +2198,20 @@ void share_sheet(ViewEnv& env) {
       draw->AddRectFilled(min, max, with_alpha(pal().raised, hover));
       draw->AddRect(min, max, waiting ? pal().accent : mix(pal().line, pal().muted, hover), 0, 0, waiting ? px(2) : 1.0f);
       draw_icon(draw, site.id, ImVec2((min.x + max.x) / 2 - px(10), (min.y + max.y) / 2 - px(10)), px(20), pal().ink);
-      if (lit && note.empty()) note = std::string(site.name) + ": " + site.hint;
+      if (lit && note.empty()) note = std::string(site.name) + ": " + tr(site.hint);
       if (pressed) press(site.id);
-      if (waiting) note = std::string("Making a copy for ") + site.name + (state == "fitting" ? " " + percent : "\xE2\x80\xA6"), note_color = pal().accent;
+      if (waiting) note = state == "fitting" ? trf("Making a copy for {site} {percent}", {{"site", site.name}, {"percent", percent}}) : trf("Making a copy for {site}\xE2\x80\xA6", {{"site", site.name}}), note_color = pal().accent;
     }
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + h + px(8)));
   }
   // One line for whatever is worth saying now, so the sheet never changes height under the pointer.
-  if (state == "failed") note = job["error"].as_string("It could not be prepared"), note_color = pal().danger;
-  else if (state == "ready" && job.has("error")) note = "Not posted: " + job["error"].as_string(), note_color = pal().warn;
-  if (note.empty()) note = "A site opens in your browser. Drag the file in.";
+  if (state == "failed") note = tr_message(job["error"].as_string("It could not be prepared")), note_color = pal().danger;
+  else if (state == "ready" && job.has("error")) note = trf("Not posted: {error}", {{"error", tr_message(job["error"].as_string())}}), note_color = pal().warn;
+  if (note.empty()) note = tr("A site opens in your browser. Drag the file in.");
   text_wrapped(fonts().small, note_color, note, width);
 
   align_right(px(90));
-  if (dialog_button("Close##share", Variant::ghost, nullptr, false, 90, 32) || ImGui::IsKeyPressed(ImGuiKey_Escape) || leave) {
+  if (dialog_button(tr("Close##share"), Variant::ghost, nullptr, false, 90, 32) || cancel_pressed() || leave) {
     close_share(store, panel);
     close_sheet();
   }
@@ -2040,204 +2219,10 @@ void share_sheet(ViewEnv& env) {
 }
 
 // A BuffrX link a friend sent, found on the clipboard: one question, and nothing happens without a yes.
-// Videos from other clip apps (import_clips.h). The engine looks and counts; here the person ticks an app or single games, and
-// points a row at a folder when the app was not found. It runs on when the sheet is put away.
-void import_sheet(ViewEnv& env) {
-  UiStore& store = env.store;
-  PanelState& panel = env.panel;
-  store.import_watched = panel.import_open;
-  const std::string step = store.imports["state"].as_string();
-  if (!begin_dialog("##import", "Import videos", panel.import_open, 520, step == "importing" || step == "done" ? 0.0f : 560.0f, 52)) return;
-  if (!panel.import_open) {
-    close_sheet();
-    end_dialog();
-    return;
-  }
-  const Json job = store.imports;  // a copy: an event can replace the store's between two lines of this frame
-  const std::string state = job["state"].as_string();
-  const bool looking = state.empty() || state == "idle" || state == "scanning";
-  const bool importing = state == "importing", done = state == "done";
-  const float width = ImGui::GetContentRegionAvail().x;
-  ImDrawList* draw = ImGui::GetWindowDrawList();
-  const auto choose = [&](const std::string& app) {
-    Json args = Json::object();
-    args.set("app", Json(app));
-    store.attempt("import.choose", args, "That folder cannot be used");
-  };
-  const auto look = [&] {
-    panel.import_picked.clear();
-    store.attempt("import.scan", Json::object(), "The search did not start");
-  };
-  const auto close = [&] {
-    panel.import_open = false;
-    close_sheet();
-  };
-  const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape);
-
-  if (importing || done) {
-    const int total = static_cast<int>(job["total"].as_int()), at = static_cast<int>(job["done"].as_int());
-    ImGui::Dummy(ImVec2(0, px(8)));
-    text(fonts().strong, pal().ink, importing ? std::to_string(at) + " of " + std::to_string(total) : import_result_title(static_cast<int>(job["added"].as_int())));
-    ImGui::Dummy(ImVec2(0, px(4)));
-    if (importing) {
-      level_bar(unpx(width), total > 0 ? static_cast<float>((at + job["file_progress"].as_double()) / total) : 0.0f, 6);
-      ImGui::Dummy(ImVec2(0, px(4)));
-      text_ellipsis(fonts().small, pal().faint, job["file"].as_string(), width);
-    } else {
-      text_wrapped(fonts().small, job.has("error") || job["failed"].as_int() > 0 ? pal().warn : pal().faint, import_result_detail(job), width);
-    }
-    const float gap = ImGui::GetStyle().ItemSpacing.x;
-    align_right(px(110) + px(90) + gap);
-    if (importing) {
-      if (dialog_button("Stop##import", Variant::ghost, nullptr, false, 90)) store.attempt("import.cancel", Json::object(), "The import did not stop");
-      ImGui::SameLine();
-      if (dialog_button("Hide##import", Variant::normal, nullptr, false, 110) || escape) close();
-    } else {
-      if (dialog_button("Back##import", Variant::ghost, nullptr, false, 90)) look();
-      ImGui::SameLine();
-      if (dialog_button("Done##import", Variant::primary, nullptr, false, 110) || escape) close();
-    }
-    end_dialog();
-    return;
-  }
-
-  int picked_videos = 0;
-  double picked_bytes = 0, copied_bytes = 0;
-  const float row_h = px(46), game_h = px(30), box = px(20);
-  for (const Json& app : job["apps"].items()) {
-    const std::string id = app["id"].as_string();
-    const auto& groups = app["groups"].items();
-    const bool found = !app["folders"].items().empty();
-    int videos = 0, already = 0, picked = 0, open_groups = 0;
-    double bytes = 0;
-    for (const Json& group : groups) {
-      const int count = static_cast<int>(group["videos"].as_int());
-      videos += count;
-      already += static_cast<int>(group["already"].as_int());
-      bytes += group["bytes"].as_double();
-      if (count == 0) continue;
-      ++open_groups;
-      if (!panel.import_picked.count(group["key"].as_string())) continue;
-      ++picked;
-      picked_videos += count;
-      picked_bytes += group["bytes"].as_double();
-      if (app["needs_space"].as_bool()) copied_bytes += group["bytes"].as_double();
-    }
-    ImGui::PushID(id.c_str());
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    const bool unfolded = panel.import_unfolded.count(id) != 0 && open_groups > 1;
-    const bool usable = videos > 0 && !looking;
-    const float control = found ? (open_groups > 1 ? px(68) : px(38)) : px(132);
-    ImGui::BeginDisabled(!usable);
-    const bool pressed = ImGui::InvisibleButton("##app", ImVec2(width - control, row_h), ImGuiButtonFlags_EnableNav);
-    ImGui::EndDisabled();
-    const bool hovered = ImGui::IsItemHovered() && usable, focused = (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
-    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    if (hovered || focused) draw->AddRectFilled(at, ImVec2(at.x + width - control, at.y + row_h), pal().raised);
-    if (pressed) {
-      for (const Json& group : groups) {
-        if (group["videos"].as_int() == 0) continue;
-        if (picked == open_groups) panel.import_picked.erase(group["key"].as_string());
-        else panel.import_picked.insert(group["key"].as_string());
-      }
-    }
-    // The tick says all, some or none of the app's games.
-    const auto tick = [&](ImVec2 min, int have, int of, float alpha) {
-      const ImVec2 max(min.x + box, min.y + box);
-      const bool any = have > 0;
-      draw->AddRectFilled(min, max, with_alpha(any ? pal().accent : pal().canvas, alpha));
-      draw->AddRect(min, max, with_alpha(any ? pal().accent : pal().line_strong, alpha));
-      if (any) draw_icon(draw, have == of ? "check" : "minus", ImVec2(min.x + px(3), min.y + px(3)), px(14), with_alpha(pal().on_accent, alpha), 2.2f);
-    };
-    tick(ImVec2(at.x + px(10), at.y + (row_h - box) / 2), picked, open_groups, usable ? 1.0f : 0.4f);
-    const float text_x = at.x + px(42), room = at.x + width - control - px(8) - text_x;
-    const float top = at.y + (row_h - fonts().strong->LegacySize - px(2) - fonts().small->LegacySize) / 2;
-    ImGui::SetCursorScreenPos(ImVec2(text_x, top));
-    text_ellipsis(fonts().strong, usable || looking ? pal().ink : pal().muted, app["name"].as_string(), room);
-    ImGui::SetCursorScreenPos(ImVec2(text_x, top + fonts().strong->LegacySize + px(2)));
-    text_ellipsis(fonts().small, pal().faint, looking ? std::string("Looking\xE2\x80\xA6") : import_app_line(found, videos, bytes, already), room);
-    // Every row can be pointed somewhere else; one that was not found says so with a button of its own.
-    ImGui::SetCursorScreenPos(ImVec2(at.x + width - control + px(4), at.y + (row_h - px(28)) / 2));
-    if (found) {
-      std::string where = "Choose another folder. Now:";
-      for (const Json& folder : app["folders"].items()) where += "\n" + folder.as_string();
-      if (open_groups > 1) {
-        if (icon_button("##games", unfolded ? "chevronUp" : "chevronDown", unfolded ? "Hide the games" : "Choose single games", false, 28, 13)) {
-          if (unfolded) panel.import_unfolded.erase(id);
-          else panel.import_unfolded.insert(id);
-        }
-        ImGui::SameLine(0, px(2));
-      }
-      if (icon_button("##where", "folder", where, false, 28, 14) && !looking) choose(id.rfind("folder", 0) == 0 ? "folder" : id);
-    } else if (dialog_button("Choose folder##where", Variant::normal, nullptr, looking, 124, 28)) {
-      choose(id);
-    }
-    float y = at.y + row_h;
-    if (unfolded) {
-      for (const Json& group : groups) {
-        const int count = static_cast<int>(group["videos"].as_int());
-        if (count == 0) continue;
-        const std::string key = group["key"].as_string();
-        const ImVec2 line(at.x + px(32), y);
-        ImGui::SetCursorScreenPos(line);
-        ImGui::PushID(key.c_str());
-        if (ImGui::InvisibleButton("##game", ImVec2(width - px(32), game_h), ImGuiButtonFlags_EnableNav)) {
-          if (!panel.import_picked.erase(key)) panel.import_picked.insert(key);
-        }
-        if (ImGui::IsItemHovered() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)) draw->AddRectFilled(line, ImVec2(at.x + width, y + game_h), pal().raised);
-        ImGui::PopID();
-        tick(ImVec2(line.x + px(10), y + (game_h - box) / 2), panel.import_picked.count(key) ? 1 : 0, 1, 1.0f);
-        const std::string size = std::to_string(count) + "  " + format_bytes(group["bytes"].as_double());
-        const float size_w = text_width(fonts().small, size);
-        const float words_y = y + (game_h - fonts().small->LegacySize) / 2;
-        draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(at.x + width - size_w - px(8), words_y), pal().faint, size.c_str());
-        ImGui::SetCursorScreenPos(ImVec2(line.x + px(40), words_y));
-        text_ellipsis(fonts().small, pal().ink, group["name"].as_string(), width - px(32) - px(40) - size_w - px(16));
-        y += game_h;
-      }
-      y += px(4);
-    }
-    draw->AddLine(ImVec2(at.x, y), ImVec2(at.x + width, y), pal().line, 1.0f);
-    ImGui::SetCursorScreenPos(ImVec2(at.x, y + 1.0f));
-    ImGui::PopID();
-  }
-  if (job["apps"].items().empty()) {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    spinner(draw, ImVec2(at.x + px(7), at.y + fonts().body->LegacySize / 2), px(6), pal().accent);
-    ImGui::SetCursorScreenPos(ImVec2(at.x + px(20), at.y));
-    text(fonts().body, pal().muted, "Looking for your videos\xE2\x80\xA6");
-  }
-  ImGui::Dummy(ImVec2(0, px(4)));
-  text_wrapped(fonts().small, pal().faint,
-               copied_bytes > 0 ? "Originals stay where they are. The copies need " + format_bytes(copied_bytes) + "."
-                                : "Originals stay where they are.", width);
-
-  // The foot: another folder at the left, then Close and the one action.
-  const float gap = ImGui::GetStyle().ItemSpacing.x;
-  const bool narrow = unpx(width) < 420;
-  const float other_w = narrow ? px(34) : px(140), close_w = px(70), import_w = std::min(px(180), width - other_w - close_w - gap * 2);
-  align_right(width);
-  if (dialog_button(narrow ? "##other" : "Another folder##other", Variant::ghost, narrow ? "folder" : nullptr, looking, unpx(other_w), 34)) choose("folder");
-  if (narrow) tooltip("Another folder");
-  ImGui::SameLine(0, width - other_w - close_w - import_w - gap);
-  if (dialog_button("Close##import", Variant::ghost, nullptr, false, unpx(close_w), 34) || escape) close();
-  ImGui::SameLine();
-  const std::string label = picked_videos == 0 ? "Import##go" : "Import " + std::to_string(picked_videos) + "##go";
-  if (dialog_button(label.c_str(), Variant::primary, "import", looking || picked_videos == 0, unpx(import_w), 34)) {
-    Json keys = Json::array();
-    for (const std::string& key : panel.import_picked) keys.push(Json(key));
-    Json args = Json::object();
-    args.set("groups", keys);
-    store.attempt("import.start", args, "The import did not start");
-  }
-  if (picked_videos > 0) tooltip(format_bytes(picked_bytes));
-  end_dialog();
-}
-
 void link_offer_sheet(ViewEnv& env) {
   PanelState& panel = env.panel;
   bool open = !panel.link_offer.empty();
-  if (!begin_dialog("##linkoffer", "Open the clip a friend sent?", open, 440)) return;
+  if (!begin_dialog("##linkoffer", tr("Open the clip a friend sent?"), open, 440)) return;
   if (!open) {
     close_sheet();
     end_dialog();
@@ -2246,9 +2231,9 @@ void link_offer_sheet(ViewEnv& env) {
   const int64_t left = panel.link_offer_expires - static_cast<int64_t>(std::time(nullptr));
   const float width = ImGui::GetContentRegionAvail().x;
   if (left <= 0) {
-    text_wrapped(fonts().body, pal().muted, "You copied a BuffrX link, but it has expired. Ask your friend for a new one.", width);
+    text_wrapped(fonts().body, pal().muted, tr("You copied a BuffrX link, but it has expired. Ask your friend for a new one."), width);
     align_right(px(90));
-    if (dialog_button("OK##linkoffer", Variant::primary, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (dialog_button(tr("OK##linkoffer"), Variant::primary, nullptr, false, 90) || cancel_pressed()) {
       panel.link_offer.clear();
       close_sheet();
     }
@@ -2256,18 +2241,18 @@ void link_offer_sheet(ViewEnv& env) {
     return;
   }
   text_wrapped(fonts().body, pal().muted,
-               "You copied a BuffrX link. The clip comes straight from your friend's PC while it is on (" + link_expiry(left) + ").",
+               trf("You copied a BuffrX link. The clip comes straight from your friend's PC while it is on ({expiry}).", {{"expiry", link_expiry(left)}}),
                width);
   align_right(px(90) + px(120) + ImGui::GetStyle().ItemSpacing.x);
-  if (dialog_button("Not now##linkoffer", Variant::ghost, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+  if (dialog_button(tr("Not now##linkoffer"), Variant::ghost, nullptr, false, 90) || cancel_pressed()) {
     panel.link_offer.clear();
     close_sheet();
   } else {
     ImGui::SameLine();
-    if (dialog_button("Open clip##linkoffer", Variant::primary, "play", false, 120)) {
+    if (dialog_button(tr("Open clip##linkoffer"), Variant::primary, "play", false, 120)) {
       Json args = Json::object();
       args.set("url", Json(panel.link_offer));
-      env.store.attempt("link.open", args, "The link did not open");
+      env.store.attempt("link.open", args, tr("The link did not open"));
       panel.link_offer.clear();
       close_sheet();
     }
@@ -2278,10 +2263,10 @@ void link_offer_sheet(ViewEnv& env) {
 // The failing reasons that are the engine's own (link.cpp), in words. Everything else the sheet knows
 // is link_failure()'s.
 std::string receive_failure_text(const std::string& reason) {
-  if (reason == "unresponsive") return "Your friend's PC stopped responding, so the clip did not arrive. Try again.";
-  if (reason == "incomplete") return "The clip arrived incomplete, so it was thrown away. Try again.";
-  if (reason == "corrupt") return "The clip arrived damaged, so it was thrown away. Try again.";
-  if (reason == "helper") return "Sharing stopped unexpectedly. Try again.";
+  if (reason == "unresponsive") return tr("Your friend's PC stopped responding, so the clip did not arrive. Try again.");
+  if (reason == "incomplete") return tr("The clip did not arrive whole. Try again.");
+  if (reason == "corrupt") return tr("The clip arrived damaged, so it was thrown away. Try again.");
+  if (reason == "helper") return tr("Sharing stopped unexpectedly. Try again.");
   return link_failure(reason);
 }
 
@@ -2302,7 +2287,7 @@ void receive_sheet(ViewEnv& env) {
   // bottom carries it, and brings the sheet back.
   const bool under_way = shown["state"].as_string() != "asking" && shown["state"].as_string() != "failed";
   bool open = !shown["id"].as_string().empty() && !(under_way && env.panel.receive_hidden == shown["id"].as_string());
-  if (!begin_dialog("##receive", "Incoming clip", open, 440)) return;
+  if (!begin_dialog("##receive", tr("Incoming clip"), open, 440)) return;
   if (!open) {
     close_sheet();
     end_dialog();
@@ -2317,14 +2302,14 @@ void receive_sheet(ViewEnv& env) {
     Json args = Json::object();
     args.set("id", Json(id));
     if (with_answer) args.set("accept", Json(accept));
-    store.attempt(name, args, std::string(name) == "link.cancel" ? "The clip could not be cancelled" : "The answer was not sent");
+    store.attempt(name, args, std::string(name) == "link.cancel" ? tr("The clip could not be cancelled") : tr("The answer was not sent"));
   };
   // Hide and Cancel, the same pair for every step of a download.
   const auto hide_or_cancel = [&] {
     align_right(px(90) + px(90) + ImGui::GetStyle().ItemSpacing.x);
-    if (dialog_button("Cancel##receive", Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
+    if (dialog_button(tr("Cancel##receive"), Variant::ghost, nullptr, false, 90)) command("link.cancel", false, false);
     ImGui::SameLine();
-    if (dialog_button("Hide##receive", Variant::ghost, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (dialog_button(tr("Hide##receive"), Variant::ghost, nullptr, false, 90) || cancel_pressed()) {
       env.panel.receive_hidden = id;
     }
     ImGui::SetItemDefaultFocus();  // Enter puts the sheet away; it must not throw away what has arrived
@@ -2345,15 +2330,15 @@ void receive_sheet(ViewEnv& env) {
     ImGui::SetCursorScreenPos(ImVec2(at.x + px(20), at.y));
     text(fonts().body, pal().muted, receive_line(shown));
     if (shown["waiting"].as_bool()) {
-      text_wrapped(fonts().small, pal().faint, "It may be off or asleep. The clip comes when it is back.", width);
+      text_wrapped(fonts().small, pal().faint, tr("It may be off or asleep. The clip comes when it is back."), width);
     }
     hide_or_cancel();
   } else if (state == "asking") {
-    text_wrapped(fonts().body, pal().muted, "This clip is " + format_bytes(size) + ". Download it to your clips?", width);
+    text_wrapped(fonts().body, pal().muted, trf("This clip is {size}. Download it to your clips?", {{"size", format_bytes(size)}}), width);
     align_right(px(90) + px(110) + ImGui::GetStyle().ItemSpacing.x);
-    if (dialog_button("Not now##receive", Variant::ghost, nullptr, false, 90)) command("link.answer", false, true);
+    if (dialog_button(tr("Not now##receive"), Variant::ghost, nullptr, false, 90)) command("link.answer", false, true);
     ImGui::SameLine();
-    if (dialog_button("Download##receive", Variant::primary, nullptr, false, 110)) command("link.answer", true, true);
+    if (dialog_button(tr("Download##receive"), Variant::primary, nullptr, false, 110)) command("link.answer", true, true);
   } else if (state == "receiving") {
     const double bytes = shown["bytes"].as_double();
     const std::string phase = shown["phase"].as_string();
@@ -2364,22 +2349,22 @@ void receive_sheet(ViewEnv& env) {
     if (phase == "verifying" || phase == "saving") {
       text(fonts().small, pal().faint, receive_line(shown));
     } else {
-      text(fonts().small, pal().faint, format_bytes(bytes) + " of " + format_bytes(size) + link_speed(rate, size - bytes));
+      text(fonts().small, pal().faint, trf("{done} of {total}", {{"done", format_bytes(bytes)}, {"total", format_bytes(size)}}) + link_speed(rate, size - bytes));
     }
     if (via == "relay" && phase.empty()) {
       const std::string hint = shown["network_hint"].as_string();
       const char* slow_text = hint == "udp_blocked"
-                                  ? "Slow route: your network blocks direct connections (firewall or proxy)."
+                                  ? tr("Slow route: your network blocks direct connections (firewall or proxy).")
                                   : hint == "strict_nat"
-                                        ? "Slow route: strict routers blocked a direct connection."
-                                        : "Slow route: your networks block a direct connection.";
+                                        ? tr("Slow route: strict routers blocked a direct connection.")
+                                        : tr("Slow route: your networks block a direct connection.");
       text_wrapped(fonts().small, pal().warn, slow_text, width);
     }
     hide_or_cancel();
   } else {
     std::string words = receive_failure_text(shown["error"].as_string());
     if (shown["bytes"].as_double() > 0 && size > 0) {
-      words += " " + std::to_string(static_cast<int>(shown["bytes"].as_double() * 100 / size)) + "% is here and is kept.";
+      words += " " + trf("{n}% is here and is kept.", {{"n", std::to_string(static_cast<int>(shown["bytes"].as_double() * 100 / size))}});
     }
     text_wrapped(fonts().body, pal().muted, words, width);
     // The ticket the engine kept for this receive: the same link, dialled again, and the failed entry
@@ -2387,19 +2372,19 @@ void receive_sheet(ViewEnv& env) {
     const std::string url = shown["url"].as_string();
     if (!url.empty()) {
       align_right(px(100) + px(90) + ImGui::GetStyle().ItemSpacing.x);
-      if (dialog_button("Close##receive", Variant::ghost, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      if (dialog_button(tr("Close##receive"), Variant::ghost, nullptr, false, 90) || cancel_pressed()) {
         command("link.cancel", false, false);
       }
       ImGui::SameLine();
-      if (dialog_button(shown["bytes"].as_double() > 0 ? "Continue##receive" : "Try again##receive", Variant::primary, "share", false, 100)) {
+      if (dialog_button(shown["bytes"].as_double() > 0 ? tr("Continue##receive") : tr("Try again##receive"), Variant::primary, "share", false, 100)) {
         // The engine goes on with this entry and what it already has.
         Json args = Json::object();
         args.set("url", Json(url));
-        store.attempt("link.open", args, "The link did not open");
+        store.attempt("link.open", args, tr("The link did not open"));
       }
     } else {
       align_right(px(90));
-      if (dialog_button("OK##receive", Variant::primary, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      if (dialog_button(tr("OK##receive"), Variant::primary, nullptr, false, 90) || cancel_pressed()) {
         command("link.cancel", false, false);  // a finished entry leaves the list
       }
     }
@@ -2472,7 +2457,7 @@ void open_share(UiStore& store, PanelState& panel, const UiMedia& item, int limi
 // it; Esc or the button closes it.
 void keys_sheet(ViewEnv& env) {
   PanelState& panel = env.panel;
-  if (!begin_dialog("##keys", "Help", panel.keys_open, 760, 0, 46, panel.help_height)) return;
+  if (!begin_dialog("##keys", tr("Help"), panel.keys_open, 760, 0, 46, panel.help_height)) return;
   struct Step {
     const char* title;
     const char* body;
@@ -2487,123 +2472,141 @@ void keys_sheet(ViewEnv& env) {
     const char* tips;
   };
   static const Step capture_steps[] = {
-      {"Set the buffer length.",
-       "Use the BUFFER LIMIT chips in OPTIONS, or open Settings > Capture for the exact length."},
-      {"Turn the buffer on.",
-       "Press START in the BUFFER pane. ON means it is buffering, and the pane says how much play it keeps."},
-      {"Save a moment.", "Press Alt+1 (Save clip). The clip appears in the library and a notice says it was saved."},
-      {"Record or take a screenshot.",
-       "Alt+3 starts and stops a manual recording. Alt+2 takes a screenshot of the game."},
+      {N_("Set the buffer length."),
+       N_("Use the BUFFER LIMIT chips in OPTIONS, or open Settings > Capture for the exact length.")},
+      {N_("Turn the buffer on."),
+       N_("Press START in the BUFFER pane. ON means it is buffering, and the pane says how much play it keeps.")},
+      {N_("Save a moment."),
+       N_("Press Alt+1 (or View+RB on a controller). A notification card appears and the clip lands in the library.")},
+      {per_system(N_("Expand notification cards."), N_("Use the notification.")),
+       per_system(N_("Press Alt+C (or View+LB) while a save card is up to preview, star, copy or share without leaving your game."),
+                  N_("Share, copy or star a clip from its notification. Click it, or press Alt+C (or View+LB), to play the clip in BuffrX."))},
   };
   static const Step timeline_steps[] = {
-      {"Set the length.",
-       "In the TIMELINE pane choose OFF, 30M, 1H or 2H. Timeline writes only while a game is detected."},
-      {"Open the timeline.",
-       "Press Alt+4 or the TIMELINE button. The overlay opens on the newest footage with a clip already chosen."},
-      {"Find the moment.",
-       "Drag the bar, wheel to zoom, and click the bar to move. I and O set the clip's start and end; , and . step a "
-       "frame."},
-      {"Save the clip.",
-       "Press Enter to save, E to save and edit, or Shift+Enter to save and go back to the game."},
+      {N_("Set the length."),
+       N_("In the TIMELINE pane choose OFF, 30M, 1H or 2H. Timeline writes only while a game is detected.")},
+      {N_("Open the timeline."),
+       N_("Press Alt+4 (or View+X on a controller) or the TIMELINE button to scrub recent play over your game.")},
+      {N_("Find the moment."),
+       N_("Drag the bar, wheel to zoom, and click to seek. I and O set start and end; , and . step one frame.")},
+      {N_("Save or mark moments."),
+       N_("Press Enter to save, E to save and edit, or Alt+5 (View+LS) while playing to drop a marker.")},
   };
   static const Step library_steps[] = {
-      {"Open the panel.",
-       per_system("Use Alt+X or the tray icon. The library is on the right: CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED.",
-                  "Use Alt+X, the tray icon if your desktop has one, or your app menu. The library is on the right: CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED.")},
-      {"Preview a card.",
-       "Click a card or press Enter. Clips, recordings and screenshots open in BuffrX's preview. Click a card's star to keep it in Favorites."},
-      {"Manage a card.",
-       "E edits, S shares, C copies and F shows the file. F2 renames the selected card and Del deletes it."},
-      {"Move around.",
-       "Tab walks the deck and the library, the arrows move between cards, and Esc steps back."},
+      {N_("Open the panel."),
+       per_system(N_("Use Alt+X (or View+Y on a controller) or the tray icon. Tabs hold CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED."),
+                  N_("Use Alt+X (or View+Y on a controller), the tray icon if your desktop has one, or your app menu. Tabs hold CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED."))},
+      {N_("Preview and favorite."),
+       N_("Click a card or press Enter / A to play clips and view screenshots here. Click the star to filter Favorites.")},
+      {N_("Select & mass delete."),
+       per_system(N_("Click the Select button, Ctrl+Click cards, Shift+Click a range, or press Ctrl+A (X on a controller) to select multiple items and move them to the Recycle Bin at once."),
+                  N_("Click the Select button, Ctrl+Click cards, Shift+Click a range, or press Ctrl+A (X on a controller) to select multiple items and move them to the Trash at once."))},
+      {N_("Quick actions."),
+       N_("E edits, S shares, C copies, F shows the file, F2 renames and Del deletes. Right-click or press Y on a controller for the card menu.")},
   };
   static const Step editor_steps[] = {
-      {"Open the editor.",
-       "Press E on a clip, click Trim in the preview, or use Edit in a card's menu."},
-      {"Add clips.",
-       "Drop clips from the library rail onto the sequence, or use Import for videos from OBS and other apps. The same rail opens screenshots in the image "
-       "editor."},
-      {"Trim and arrange.",
-       "Drag a clip's edge to trim, split at the playhead, and drag clips along the sequence to reorder. Edit, Color, "
-       "Speed and Export are the tabs."},
-      {"Export.",
-       "Open Export, choose the size and quality, then Save. The finished file is added to the library."},
+      {N_("Open the editor."),
+       N_("Press E on a clip, click Edit in the preview, or use Trim in a card's menu.")},
+      {N_("Add clips."),
+       N_("Drop clips from the library rail onto the sequence, or use Import for videos from OBS and other apps. The same rail opens screenshots in the image "
+       "editor.")},
+      {N_("Trim and arrange."),
+       N_("Drag a clip's edge to trim, split at the playhead, and drag clips along the sequence to reorder. Edit, Color, Speed and Export are the tabs.")},
+      {N_("Export."),
+       N_("Open Export, choose the size and quality, then Save. The finished file is added to the library.")},
   };
   static const Step share_steps[] = {
-      {"Pick the clip.", "Use a library card's menu, the preview's Share button, or Share in the tray."},
-      {"Make a BuffrX link.",
-       "BuffrX link creates a private link that opens in BuffrX. Copy or send it, and use Stop to end it early."},
-      {"Post to Discord.",
-       "Add a server once in Settings > Sharing. Then press Discord: a clip over the upload limit is made smaller first."},
-      {"Receive a link.",
-       "Open a buffrx:// link and accept the clip. It is checked, then appears in Received."},
+      {N_("Pick the clip."),
+       per_system(N_("Share directly from an expanded notification card, a library card's menu, the preview bar, or the quick panel."),
+                  N_("Share from a notification, a library card's menu, the preview bar, or the quick panel."))},
+      {N_("Make a BuffrX link."),
+       N_("BuffrX link creates an encrypted, expiring app-to-app link with no cloud upload. Stop ends it early.")},
+      {N_("Post to Discord."),
+       N_("Add a server once in Settings > Sharing. Then press Discord: a clip over the upload limit is made smaller first.")},
+      {N_("Receive a link."),
+       N_("Open a buffrx:// link and accept the clip. It is verified and lands in Shared.")},
   };
   static const Step settings_steps[] = {
-      {"Open Settings.", "Press , or the gear in the panel. The sections are on the left, and Esc returns to the panel."},
-      {"Capture and Audio.",
-       "Choose the game or display source, buffer length, desktop sound and the microphone."},
-      {"Video.",
-       "Pick Low, Standard, High, Highest or Custom, then a codec, resolution and frame rate. PERFORMANCE MODE is in OPTIONS."},
-      {"Storage.",
-       "Set the clips folder and how long footage is kept. Timeline length is under Capture > Timeline. A clip is filed "
-       "under its game, a recording under Recordings; screenshots and edits have their own folders."},
+      {N_("Open Settings."), N_("Press , (or Menu on a controller) or click the gear. LB/RB or 1-9 switch sections, Esc / B returns.")},
+      {N_("Capture, Audio & Video."),
+       N_("Pick your capture source, buffer length, per-app audio mixer, codec (H.264/HEVC/AV1), HDR and quality preset.")},
+      {N_("Named Profiles."),
+       N_("Settings > Profiles holds up to four named presets (buffer, frame rate, resolution, quality) you can switch anytime with 1-4 or LT/RT.")},
+      {N_("Simplified Notifications."),
+       N_("Settings > System > Notifications lets you pick Off, Sound, Cards or All in one switch and toggle which events notify you.")},
+  };
+  static const Step controller_steps[] = {
+      {N_("Non-gaming global chords."),
+       per_system(N_("Every shipped pad shortcut pairs VIEW (Back/Select) with another button so it never collides with gameplay: View+RB saves, View+LB expands notices, View+RS screenshots, View+Menu records."),
+                  N_("Every shipped pad shortcut pairs VIEW (Back/Select) with another button so it never collides with gameplay: View+RB saves, View+LB opens notices, View+RS screenshots, View+Menu records."))},
+      {per_system(N_("Save, expand & watch."), N_("Save & watch.")),
+       per_system(N_("Press View+RB to save a clip, tap View+LB to expand the notification over your game, then press A to watch, X to star, Y to share or B to return to the game."),
+                  N_("Press View+RB to save a clip, then View+LB to play it in BuffrX: X stars it, Y shares it and B goes back."))},
+      {N_("Navigate inside BuffrX."),
+       N_("Left stick or D-pad moves, right stick scrolls, A opens/plays, B goes back, X selects clips, Y opens the card menu or deletes selected items, LB/RB switch tabs and sections.")},
+      {N_("Shortcuts inside Preview & Settings."),
+       N_("In Preview: A pauses/plays, LT/RT seek 5s, LB/RB step clips, X stars, Y shares, Menu edits. In the panel: LT/RT cycle profiles, Menu opens Settings, tap View for Help.")},
   };
   static const Step keys_steps[] = {
-      {"Change a binding.", "Open Settings > Hotkeys. Every action has a keyboard row and a controller chip."},
-      {"Record a chord.",
-       "Click the row and press the whole chord. Keyboard / Controller switches the input; Clear turns it off."},
-      {"Use a controller.",
-       "D-pad or left stick moves, A presses, B goes back, and View opens this help."},
-      {"Defaults.",
-       "Alt+1 saves, Ctrl+Alt+1 quick clip, Alt+2 screenshot, Alt+3 record, Alt+X panel, Alt+4 timeline, Alt+5 marker."},
+      {N_("Change any binding."), N_("Open Settings > Hotkeys. Keyboard shortcuts sit at the top, and every controller hotkey lives on the interactive Controller map below.")},
+      {N_("Record a chord."),
+       N_("Click any keyboard shortcut or controller callout to rebind it. The recorder checks for conflicts before saving.")},
+      {N_("Keyboard defaults."),
+       per_system("Alt+1 save, Ctrl+Alt+1 quick clip, Alt+2 screenshot, Alt+3 record, Alt+X panel, Alt+4 timeline, Alt+5 marker, Alt+C expand notification.",
+                  "Alt+1 save, Ctrl+Alt+1 quick clip, Alt+2 screenshot, Alt+3 record, Alt+X panel, Alt+4 timeline, Alt+5 marker, Alt+C open notification.")},
+      {N_("Controller defaults."),
+       per_system(N_("View+RB save, View+LB expand notification, View+RS screenshot, View+Menu record, View+Y panel, View+X timeline, View+LS marker."),
+                  N_("View+RB save, View+LB open notification, View+RS screenshot, View+Menu record, View+Y panel, View+X timeline, View+LS marker."))},
   };
   static const Guide guides[] = {
-      {"capture", "record", "Save moments or record.",
-       "BuffrX buffers a rolling stretch of play in the background. Save it after something good happens, or record a "
-       "normal clip from start to stop.",
-       capture_steps, 4, "Quick clip (Ctrl+Alt+1) saves the shorter quick length. The buffer must be ON for Save clip."},
-      {"timeline", "history", "Save moments from play.",
-       "Timeline keeps your recent play ready in the background, so you can go back further than the buffer and save a "
-       "moment after it passed. It runs only while a game is open, and only clips you save join the library.",
+      {N_("capture"), "record", N_("Save moments or record."),
+       per_system(N_("BuffrX buffers a rolling stretch of play in memory. Save it after something great happens, expand the notification card right over your game, or record from start to stop."),
+                  N_("BuffrX buffers a rolling stretch of play in memory. Save it after something great happens, or record from start to stop.")),
+       capture_steps, 4, N_("Quick clip (Ctrl+Alt+1) saves the shorter quick length. Alt+2 (View+RS) takes a screenshot and Alt+3 (View+Menu) toggles manual recording.")},
+      {N_("timeline"), "history", N_("Save moments from play."),
+       N_("Timeline keeps your recent play ready on disk so you can go back further than the buffer and clip any moment. Only clips you save join the library."),
        timeline_steps, 4,
-       "The default clip is the 30 seconds before the playhead. Alt+5 adds a marker while you play; select one and use "
-       "Remove marker."},
-      {"library", "film", "View and manage saves.",
-       "The library is every clip, recording and screenshot BuffrX saved. Clips, recordings, screenshots, Timeline and Shared each have a tab, and favorites filter any of them.",
-       library_steps, 4, "Import, at the top right, brings in videos from NVIDIA App, OBS, Medal and others, or from any folder. "
-                         "Your originals stay where they are."},
-      {"editor", "scissors", "Trim, crop and export.",
-       "The editor trims, splits, crops, stitches and exports clips. It opens as its own window and closes when you are "
-       "done.",
+       per_system(N_("The default clip is 30 seconds before the playhead. Drop a marker with Alt+5 (View+LS) and expand its card to undo if needed."),
+                  N_("The default clip is 30 seconds before the playhead. Drop a marker with Alt+5 (View+LS). Its notification has an Undo button."))},
+      {N_("library"), "film", N_("View, select and manage saves."),
+       N_("Every clip, recording and screenshot BuffrX saved lives here, organized by game. Filter by Favorites, search, sort, or select multiple items to mass delete."),
+       library_steps, 4, per_system(N_("Use Ctrl+A or the Select button to pick multiple clips and move them to the Recycle Bin in one step. Settings > Storage brings in videos from NVIDIA App, OBS, Medal and others."),
+                                    N_("Use Ctrl+A or the Select button to pick multiple clips and move them to the Trash in one step. Settings > Storage brings in videos from OBS and other recorders."))},
+      {N_("editor"), "scissors", N_("Trim, crop and export."),
+       N_("The one-screen editor trims, splits, crops, stitches and exports clips and edits screenshots. It opens on demand and closes cleanly when you finish."),
        editor_steps, 4,
-       "Color and crop apply to every clip in the sequence. Speed and volume are set per clip."},
-      {"share", "share", "Share clips and links.",
-       "Share sends a clip without cloud storage. A BuffrX link goes app to app, and Discord gets a webhook post. "
-       "The logos open YouTube, TikTok and other sites and show your file, ready to drag in.",
+       N_("Color and crop apply across the sequence. Speed and volume are set per clip.")},
+      {N_("share"), "share", N_("Share clips with no server."),
+       N_("Share sends clips directly without cloud storage: encrypted peer-to-peer BuffrX links or direct Discord webhook posts. "
+       "The logos open YouTube, TikTok and other sites and show your file, ready to drag in."),
        share_steps, 4,
-       "Links carry no IP address and expire on their own. The LIVE LINK pane shows who is watching or downloading."},
-      {"settings", "settings", "Buffer, quality, controls.",
-       "Settings holds the engine's real controls: capture, audio, video, profiles, storage, hotkeys, sharing, theme "
-       "and system.",
+       N_("Links carry no IP address and expire automatically. The LIVE LINK pane shows active downloads and lets you stop a link early.")},
+      {N_("settings"), "settings", N_("Profiles, notifications, controls."),
+       N_("Settings holds the engine's real controls: capture, audio, video, named profiles, storage, hotkeys, sharing, themes and system."),
        settings_steps, 4,
-       "Hotkeys sets a keyboard chord and a controller binding for every action. Profiles save a whole setup, and "
-       "Theme repaints every BuffrX window."},
-      {"keybindings", "keyboard", "Shortcuts and controller.",
-       "Every action has a keyboard shortcut and an optional controller binding. Change either in Settings > Hotkeys.",
+       per_system(N_("Change the Expand notification hotkey in Settings > Hotkeys, and pick custom notification sounds in Settings > Theme."),
+                  N_("Change the Open notification hotkey in Settings > Hotkeys, and pick custom notification sounds in Settings > Theme."))},
+      {N_("controller"), "game", N_("Native gamepad support."),
+       per_system(N_("BuffrX is built to feel native on a controller: non-conflicting VIEW chords while gaming, full navigation inside the app, and controller playback right inside expanded notifications."),
+                  N_("BuffrX is built to feel native on a controller: non-conflicting VIEW chords while gaming, and full navigation and playback inside the app.")),
+       controller_steps, 4,
+       N_("Right stick scrolls long lists and Settings pages. Pressing any controller button switches on-screen hints to gamepad prompts automatically.")},
+      {N_("keybindings"), "keyboard", N_("Shortcuts and rebinding."),
+       N_("Every action has a keyboard shortcut and a controller chord. Customize or clear either in Settings > Hotkeys."),
        keys_steps, 4,
-       "F1 or ? opens this help anywhere in the panel. , opens Settings, Esc steps back. Settings > Hotkeys > View all "
-       "keybinds shows the full list in one place."},
+       N_("F1, ? or a View tap opens Help anywhere in the panel. Settings > Hotkeys > View all keybinds shows every shortcut on one sheet.")},
   };
   constexpr int guide_count = static_cast<int>(sizeof(guides) / sizeof(guides[0]));
   // A real control for every step: the same icon the panel draws for that action, in the order of the steps above.
   static const char* step_icons[guide_count][4] = {
-      {"settings", "power", "save", "record"},
+      {"settings", "power", "save", "expand"},
       {"sliders", "history", "play", "save"},
-      {"expand", "play", "dots", "keyboard"},
+      {"expand", "play", "check", "dots"},
       {"scissors", "plus", "edit", "save"},
       {"share", "external", "external", "folder"},
-      {"settings", "mic", "sliders", "hdd"},
-      {"keyboard", "record", "game", "keyboard"},
+      {"settings", "mic", "layers", "info"},
+      {"game", "play", "sliders", "settings"},
+      {"keyboard", "record", "keyboard", "game"},
   };
 
   const float body_w = ImGui::GetContentRegionAvail().x;
@@ -2612,8 +2615,8 @@ void keys_sheet(ViewEnv& env) {
   const Palette& p = pal();
 
   auto put = [&](ImFont* font, ImU32 color, ImVec2 at, const char* value, float wrap) {
-    draw->AddText(font, font->LegacySize, at, color, value, nullptr, wrap);
-    return font->CalcTextSizeA(font->LegacySize, FLT_MAX, wrap, value).y;
+    put_text(draw, font, font->LegacySize, at, color, value, nullptr, wrap);
+    return text_size(font, font->LegacySize, wrap, value).y;
   };
 
   const float nav_w = px(222);
@@ -2624,7 +2627,7 @@ void keys_sheet(ViewEnv& env) {
   const float nav_gap = px(4);
 
   auto heading = [&](const char* value, ImVec2 at, float width, ImU32 color) {
-    draw->AddText(fonts().label, fonts().label->LegacySize, at, color, value);
+    put_text(draw, fonts().label, fonts().label->LegacySize, at, color, value);
     const float text_w = text_width(fonts().label, value);
     const float line_y = at.y + fonts().label->LegacySize * 0.5f;
     draw->AddLine(ImVec2(at.x + text_w + px(10), line_y), ImVec2(at.x + width, line_y), p.line, 1.0f);
@@ -2633,16 +2636,19 @@ void keys_sheet(ViewEnv& env) {
   // The sheet's own name and promise, in the section column, as a guide's cover. The right side starts at the same
   // height so the two columns read across.
   float nav_y = start.y;
-  draw->AddText(fonts().title, fonts().title->LegacySize, ImVec2(start.x, nav_y), p.ink, "buffrx help");
+  put_text(draw, fonts().title, fonts().title->LegacySize, ImVec2(start.x, nav_y), p.ink, tr("buffrx help"));
   nav_y += fonts().title->LegacySize + px(4);
-  nav_y += put(fonts().small, p.muted, ImVec2(start.x, nav_y), "Quick guides for every part of BuffrX.", nav_w);
+  // Two lines even where one is enough: the guide's cover beside it takes its height from here.
+  nav_y += std::max(put(fonts().small, p.muted, ImVec2(start.x, nav_y), tr("Quick guides for every part of BuffrX."), nav_w), 2 * fonts().small->LegacySize);
   nav_y += px(13);
   draw->AddLine(ImVec2(start.x, nav_y), ImVec2(start.x + nav_w, nav_y), p.line, 1.0f);
   const float underline_y = nav_y;  // the cover card ends on this line, not below it
   nav_y += px(14);
-  heading("sections", ImVec2(start.x, nav_y), nav_w, p.muted);
+  heading(tr("sections"), ImVec2(start.x, nav_y), nav_w, p.muted);
   const float top = nav_y + px(20);
 
+  if (panel.pad.lb) panel.help_section = (panel.help_section + guide_count - 1) % guide_count;
+  if (panel.pad.rb) panel.help_section = (panel.help_section + 1) % guide_count;
   panel.help_section = std::clamp(panel.help_section, 0, guide_count - 1);
   const Guide& g = guides[panel.help_section];
   const float dx = start.x + nav_w + gap;
@@ -2666,9 +2672,9 @@ void keys_sheet(ViewEnv& env) {
   const float title_h = fonts().display->LegacySize;
   const float text_h = title_h + px(4) + fonts().small->LegacySize;
   const float text_y = y + (cover_h - text_h) * 0.5f;
-  draw->AddText(fonts().display, title_h, ImVec2(text_x, text_y), p.ink, g.title);
-  draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(text_x, text_y + title_h + px(4)), p.muted,
-                g.subtitle, nullptr, detail_w - (text_x - dx) - cover_pad);
+  put_text(draw, fonts().display, title_h, ImVec2(text_x, text_y), p.ink, tr(g.title));
+  put_text(draw, fonts().small, fonts().small->LegacySize, ImVec2(text_x, text_y + title_h + px(4)), p.muted,
+                tr(g.subtitle), nullptr, detail_w - (text_x - dx) - cover_pad);
   y += cover_h + px(12);
 
   // A section header opens and closes its body. The chevron and the cursor are the only states it needs.
@@ -2676,51 +2682,52 @@ void keys_sheet(ViewEnv& env) {
     const ImVec2 at(dx, y);
     ImGui::SetCursorScreenPos(at);
     ImGui::PushID(index + 100);
-    if (ImGui::InvisibleButton("##help-section", ImVec2(detail_w, px(38)), ImGuiButtonFlags_EnableNav)) {
+    if (ImGui::InvisibleButton("##help-section", ImVec2(detail_w, px(32)), ImGuiButtonFlags_EnableNav)) {
       panel.help_open[index] = !panel.help_open[index];
     }
     const bool hovered = ImGui::IsItemHovered();
     ImGui::PopID();
     const bool open = panel.help_open[index];
-    draw->AddRectFilled(at, ImVec2(dx + detail_w, y + px(38)),
-                        with_alpha(p.accent, hovered ? 0.12f : 0.07f));
-    draw->AddRect(at, ImVec2(dx + detail_w, y + px(38)), p.line, 0, 0, 1.0f);
-    draw_icon(draw, icon, ImVec2(dx + px(12), y + px(11)), px(16), p.accent);
-    draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(dx + px(38), y + px(10)), p.ink, title);
-    draw_icon(draw, open ? "chevronUp" : "chevronDown", ImVec2(dx + detail_w - px(22), y + px(12)), px(14),
+    draw->AddRectFilled(at, ImVec2(dx + detail_w, y + px(32)),
+                        hovered ? p.raised : with_alpha(p.surface, 0.72f));
+    draw->AddRect(at, ImVec2(dx + detail_w, y + px(32)), p.line, 0, 0, 1.0f);
+    draw_icon(draw, icon, ImVec2(dx + px(12), y + px(9)), px(14), p.accent);
+    put_text(draw, fonts().label, fonts().label->LegacySize,
+                  ImVec2(dx + px(34), y + (px(32) - fonts().label->LegacySize) * 0.5f), p.muted, title);
+    draw_icon(draw, open ? "chevronUp" : "chevronDown", ImVec2(dx + detail_w - px(22), y + px(9)), px(14),
               hovered ? p.ink : p.muted, 1.4f);
-    y += px(38);
+    y += px(32);
     return open;
   };
 
-  if (section(0, "layers", "overview")) {
+  if (section(0, "layers", tr("overview"))) {
     const float inner_w = detail_w - px(24);
-    const float text_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, inner_w, g.overview).y;
+    const float text_h = text_size(fonts().small, fonts().small->LegacySize, inner_w, tr(g.overview)).y;
     const float box_h = text_h + px(24);
     draw->AddRectFilled(ImVec2(dx, y), ImVec2(dx + detail_w, y + box_h), p.canvas);
     draw->AddRect(ImVec2(dx, y), ImVec2(dx + detail_w, y + box_h), p.line, 0, 0, 1.0f);
-    put(fonts().small, p.muted, ImVec2(dx + px(12), y + px(12)), g.overview, inner_w);
+    put(fonts().small, p.muted, ImVec2(dx + px(12), y + px(12)), tr(g.overview), inner_w);
     y += box_h + px(10);
   } else {
     y += px(10);
   }
 
-  if (section(1, "sliders", "steps")) {
+  if (section(1, "sliders", tr("steps"))) {
     const float tile_sz = px(38);
     const float text_x = dx + px(12) + tile_sz + px(12);
     const float text_w = detail_w - (text_x - dx) - px(12);
     for (int i = 0; i < g.step_count; ++i) {
       const Step& step = g.steps[i];
       const float title_h = fonts().strong->LegacySize;
-      const float body_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, text_w, step.body).y;
+      const float body_h = text_size(fonts().small, fonts().small->LegacySize, text_w, tr(step.body)).y;
       const float card_h = std::max(tile_sz, title_h + px(6) + body_h) + px(24);
       draw->AddRectFilled(ImVec2(dx, y), ImVec2(dx + detail_w, y + card_h), p.canvas);
       draw->AddRect(ImVec2(dx, y), ImVec2(dx + detail_w, y + card_h), p.line, 0, 0, 1.0f);
       const ImVec2 tile(dx + px(12), y + (card_h - tile_sz) * 0.5f);
       draw->AddRectFilled(tile, ImVec2(tile.x + tile_sz, tile.y + tile_sz), with_alpha(p.accent, 0.10f));
       draw_icon(draw, step_icons[panel.help_section][i], ImVec2(tile.x + px(10), tile.y + px(10)), px(18), p.accent);
-      draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(text_x, y + px(12)), p.ink, step.title);
-      put(fonts().small, p.muted, ImVec2(text_x, y + px(12) + title_h + px(6)), step.body, text_w);
+      put_text(draw, fonts().strong, fonts().strong->LegacySize, ImVec2(text_x, y + px(12)), p.ink, tr(step.title));
+      put(fonts().small, p.muted, ImVec2(text_x, y + px(12) + title_h + px(6)), tr(step.body), text_w);
       y += card_h + px(8);
     }
     y += px(2);
@@ -2728,15 +2735,15 @@ void keys_sheet(ViewEnv& env) {
     y += px(10);
   }
 
-  if (section(2, "info", "tips")) {
+  if (section(2, "info", tr("tips"))) {
     const float text_x = dx + px(28);
     const float inner_w = detail_w - px(40);
-    const float text_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, inner_w, g.tips).y;
+    const float text_h = text_size(fonts().small, fonts().small->LegacySize, inner_w, tr(g.tips)).y;
     const float box_h = text_h + px(24);
     draw->AddRectFilled(ImVec2(dx, y), ImVec2(dx + detail_w, y + box_h), p.canvas);
     draw->AddRect(ImVec2(dx, y), ImVec2(dx + detail_w, y + box_h), p.line, 0, 0, 1.0f);
     draw->AddRectFilled(ImVec2(dx + px(14), y + px(17)), ImVec2(dx + px(19), y + px(22)), p.accent);
-    put(fonts().small, p.muted, ImVec2(text_x, y + px(12)), g.tips, inner_w);
+    put(fonts().small, p.muted, ImVec2(text_x, y + px(12)), tr(g.tips), inner_w);
     y += box_h + px(10);
   }
 
@@ -2752,21 +2759,23 @@ void keys_sheet(ViewEnv& env) {
     // the focus ring on open.
     if (ImGui::InvisibleButton("##help-nav", ImVec2(nav_w, nav_row_h), ImGuiButtonFlags_EnableNav)) panel.help_section = i;
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = item_focus_visible();
     const bool selected = panel.help_section == i;
     // Open on the chosen section rather than on the first control ImGui finds.
     if (selected && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
     ImGui::PopID();
     const ImVec2 a(start.x, row_y), b(start.x + nav_w, row_y + nav_row_h);
-    draw->AddRectFilled(a, b, selected ? with_alpha(p.accent, 0.10f) : hovered ? with_alpha(p.raised, 0.7f) : p.canvas);
+    draw->AddRectFilled(a, b, selected ? with_alpha(p.accent, 0.10f) : (hovered || focused) ? with_alpha(p.raised, 0.7f) : p.canvas);
     draw->AddRect(a, b, selected ? p.accent : p.line, 0, 0, selected ? 1.5f : 1.0f);
+    draw_focus_ring(draw, a, b, focused);
     const ImVec2 tile(start.x + px(10), row_y + (nav_row_h - px(34)) * 0.5f);
     draw->AddRectFilled(tile, ImVec2(tile.x + px(34), tile.y + px(34)),
                         selected ? with_alpha(p.accent, 0.16f) : p.raised);
     draw_icon(draw, guides[i].icon, ImVec2(tile.x + px(8), tile.y + px(8)), px(18),
               selected ? p.accent : p.muted);
-    draw->AddText(fonts().strong, fonts().strong->LegacySize,
+    put_text(draw, fonts().strong, fonts().strong->LegacySize,
                   ImVec2(tile.x + px(46), row_y + (nav_row_h - fonts().strong->LegacySize) * 0.5f),
-                  selected ? p.accent : p.ink, guides[i].title);
+                  selected ? p.accent : p.ink, tr(guides[i].title));
     if (selected || hovered) {
       draw_icon(draw, "chevronRight", ImVec2(start.x + nav_w - px(18), row_y + (nav_row_h - px(12)) * 0.5f), px(12),
                 selected ? p.accent : p.muted, 1.4f);
@@ -2784,7 +2793,12 @@ void keys_sheet(ViewEnv& env) {
   // Both actions sit on one line: align_right adds its own top gap, which put Close lower than Replay.
   const float buttons_y = footer_y + px(12);
   ImGui::SetCursorScreenPos(ImVec2(start.x, buttons_y));
-  if (dialog_button("Show first-launch guide##keys", Variant::normal, "refresh", false, 190)) {
+  // The foot has room to spare: a longer language gets a wider button before smaller letters.
+  const auto fitted = [](const std::string& label, float least, float most) {
+    return std::clamp(unpx(text_width(fonts().strong, label.substr(0, label.find("##")))) + 40.0f, least, most);
+  };
+  const float replay_w = fitted(tr("Show first-launch guide##keys"), 196, 290), binds_w = fitted(tr("View all keybinds##keys"), 168, 230);
+  if (dialog_button(tr("Show first-launch guide##keys"), Variant::normal, "refresh", false, replay_w)) {
     panel.welcomed = false;
     panel.guide_step = 0;
     panel.guide_replay = true;
@@ -2795,8 +2809,14 @@ void keys_sheet(ViewEnv& env) {
     env.shell.save_layout();
     close_sheet();
   }
+  ImGui::SetCursorScreenPos(ImVec2(start.x + px(replay_w + 8), buttons_y));
+  if (dialog_button(tr("View all keybinds##keys"), Variant::normal, "keyboard", false, binds_w)) {
+    panel.keys_open = false;
+    panel.keybinds_open = true;
+    close_sheet();
+  }
   ImGui::SetCursorScreenPos(ImVec2(start.x + body_w - px(90), buttons_y));
-  if (dialog_button("Close##keys", Variant::primary, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+  if (dialog_button(tr("Close##keys"), Variant::primary, nullptr, false, 90) || cancel_pressed()) {
     panel.keys_open = false;
     close_sheet();
   }
@@ -2807,134 +2827,228 @@ void keys_sheet(ViewEnv& env) {
   end_dialog();
 }
 
-// The whole control surface in one place: the settings rows are for changing a binding, this is for reading them.
+// Clean, scannable keybinds reference sheet: split into Keyboard and Controller tabs so controls are
+// never mashed together, rendered with crisp right-aligned keycap badges inside quiet category cards.
 void keybinds_sheet(ViewEnv& env) {
-  struct Bind {
-    const char* key;
-    const char* what;
-  };
-  struct Group {
-    const char* title;
-    const Bind* binds;
-    int count;
-  };
-  static const Bind panel_binds[] = {
-      {"tab", "deck, clips, recordings, screenshots, timeline, shared"}, {"shift+tab", "the other way"},
-      {"up / down", "the deck's actions"}, {"enter / space", "press the action"},
-      {"1-4", "apply a profile"},          {",", "settings"},
-      {"f1 or ?", "this help"},            {"esc", "back, then hide"},
-  };
-  static const Bind library_binds[] = {
-      {"arrows", "move over the cards"}, {"enter", "play or open"}, {"tab", "next library tab"},
-      {"e", "edit"},                     {"s", "share"},           {"c", "copy"},
-      {"f", "show in folder"},           {"f2", "rename"},         {"del", per_system("delete", "move to trash")},
-  };
-  static const Bind settings_binds[] = {
-      {"up / down or 1-9", "another section"}, {"tab", "next field"}, {"esc", "back to the panel"},
-  };
-  static const Group groups[] = {
-      {"panel", panel_binds, 8},
-      {"library", library_binds, 9},
-      {"settings", settings_binds, 3},
+  struct Row {
+    const char* action;
+    std::vector<std::string> caps;
+    const char* sep;  // "+" for combos, "/" for alternatives, " " for sequential
   };
 
   PanelState& panel = env.panel;
-  if (!begin_dialog("##keybinds", "Keybinds", panel.keybinds_open, 900)) return;
+  if (!panel.keybinds_open) {
+    panel.keybinds_tab = -1;
+    return;
+  }
+  if (panel.keybinds_tab < 0) panel.keybinds_tab = panel.pad_active ? 1 : 0;
+  if (!begin_dialog("##keybinds", tr("Keybinds"), panel.keybinds_open, 840)) return;
+
+  if (panel.pad.lb || panel.pad.rb) panel.keybinds_tab = 1 - panel.keybinds_tab;
+
   ImDrawList* draw = ImGui::GetWindowDrawList();
   const Palette& p = pal();
   const ImVec2 start = ImGui::GetCursorScreenPos();
   const float body_w = ImGui::GetContentRegionAvail().x;
-  const float row_h = px(28);
-  const float nav_h = px(22);
-  const float key_w = px(132);
-  const float col_gap = px(40);
+
+  // Header bar: clean Keyboard | Controller segmented tab on left, short subtitle on right.
+  int tab = panel.keybinds_tab;
+  if (segmented("##keybindstab", {tr("Keyboard"), tr("Controller")}, tab, px(110), 26.0f, fonts().small, 12.0f)) {
+    panel.keybinds_tab = tab;
+  }
+  const char* sub = tab == 0 ? tr("Global hotkeys and keyboard navigation across BuffrX.")
+                             : tr("In-game VIEW combos and native controller navigation.");
+  const float sub_w = text_width(fonts().small, sub);
+  put_text(draw, fonts().small, fonts().small->LegacySize,
+                ImVec2(start.x + body_w - sub_w, start.y + (px(26) - fonts().small->LegacySize) * 0.5f),
+                p.muted, sub);
+
+  ImGui::Dummy(ImVec2(0, px(12)));
+  const float top_y = ImGui::GetCursorScreenPos().y;
+  const float col_gap = px(18);
   const float col_w = (body_w - col_gap) * 0.5f;
   const float left_x = start.x;
   const float right_x = start.x + col_w + col_gap;
-  const float seam_x = start.x + col_w + col_gap * 0.5f;
+  const float row_h = px(32);
 
-  draw->AddText(fonts().small, fonts().small->LegacySize, start, p.muted,
-                "Every way to control BuffrX from a keyboard, grouped by where it works.");
-  float ly = start.y + fonts().small->LegacySize + px(12);
-  float ry = ly;
-
-  auto heading = [&](const char* title, float x, float& y) {
-    y += px(10);
-    draw->AddText(fonts().label, fonts().label->LegacySize, ImVec2(x, y), p.ink, title);
-    const float text_w = text_width(fonts().label, title);
-    draw->AddLine(ImVec2(x + text_w + px(10), y + fonts().label->LegacySize * 0.5f),
-                  ImVec2(x + col_w, y + fonts().label->LegacySize * 0.5f), p.line, 1.0f);
-    y += px(18);
+  // Draws crisp right-aligned framed keycap chips inside a card row.
+  auto draw_caps_right = [&](float right_edge, float mid_y, const std::vector<std::string>& caps, const char* sep,
+                             bool accent_tint) {
+    if (caps.empty()) {
+      const char* none = tr("Not set");
+      const float nw = text_width(fonts().label, none);
+      put_text(draw, fonts().label, fonts().label->LegacySize,
+                    ImVec2(right_edge - nw, mid_y - fonts().label->LegacySize * 0.5f), p.faint, none);
+      return;
+    }
+    const float cap_h = px(20);
+    const float sep_w = sep && sep[0] ? text_width(fonts().label, sep) + px(8) : px(5);
+    float total_w = 0.0f;
+    std::vector<float> widths;
+    widths.reserve(caps.size());
+    for (size_t i = 0; i < caps.size(); ++i) {
+      const float cw = std::max(px(24), text_width(fonts().label, caps[i]) + px(12));
+      widths.push_back(cw);
+      total_w += cw;
+      if (i > 0) total_w += sep_w;
+    }
+    float x = right_edge - total_w;
+    for (size_t i = 0; i < caps.size(); ++i) {
+      if (i > 0) {
+        if (sep && sep[0]) {
+          const float sw = text_width(fonts().label, sep);
+          put_text(draw, fonts().label, fonts().label->LegacySize,
+                        ImVec2(x + (sep_w - sw) * 0.5f, mid_y - fonts().label->LegacySize * 0.5f), p.faint, sep);
+        }
+        x += sep_w;
+      }
+      const ImVec2 cmin(x, mid_y - cap_h * 0.5f), cmax(x + widths[i], mid_y + cap_h * 0.5f);
+      draw->AddRectFilled(cmin, cmax, accent_tint ? with_alpha(p.accent, 0.14f) : p.surface);
+      draw->AddRect(cmin, cmax, accent_tint ? with_alpha(p.accent, 0.55f) : p.line_strong);
+      const float lw = text_width(fonts().label, caps[i]);
+      put_text(draw, fonts().label, fonts().label->LegacySize,
+                    ImVec2(cmin.x + (widths[i] - lw) * 0.5f, mid_y - fonts().label->LegacySize * 0.5f),
+                    accent_tint ? p.accent : p.ink, caps[i].c_str());
+      x += widths[i];
+    }
   };
-  auto nav_row = [&](const Bind& bind, float x, float& y) {
-    const float text_x = x + key_w + px(8);
-    const float wrap_w = std::max(0.0f, col_w - key_w - px(16));
-    const float text_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, wrap_w, bind.what).y;
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(x + px(8), y + px(4)), p.accent, bind.key);
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(text_x, y + px(4)), p.muted, bind.what, nullptr, wrap_w);
-    y += std::max(nav_h, text_h + px(8));
-    draw->AddLine(ImVec2(x, y), ImVec2(x + col_w, y), with_alpha(p.line, 0.35f), 1.0f);
+
+  auto draw_card = [&](const char* title, const std::vector<Row>& rows, float x, float& y, bool accent_caps) {
+    const float head_h = px(28);
+    const float card_h = head_h + static_cast<float>(rows.size()) * row_h + px(6);
+    const ImVec2 cmin(x, y), cmax(x + col_w, y + card_h);
+    draw->AddRectFilled(cmin, cmax, p.canvas);
+    draw->AddRect(cmin, cmax, p.line);
+    // Subtle header band inside the card.
+    draw->AddRectFilled(cmin, ImVec2(cmax.x, cmin.y + head_h), with_alpha(p.surface, 0.72f));
+    draw->AddLine(ImVec2(cmin.x, cmin.y + head_h), ImVec2(cmax.x, cmin.y + head_h), p.line);
+    put_text(draw, fonts().label, fonts().label->LegacySize,
+                  ImVec2(cmin.x + px(14), cmin.y + (head_h - fonts().label->LegacySize) * 0.5f), p.muted, title);
+    float ry = cmin.y + head_h + px(3);
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (i > 0) {
+        draw->AddLine(ImVec2(cmin.x + px(12), ry), ImVec2(cmax.x - px(12), ry), with_alpha(p.line, 0.45f));
+      }
+      const float mid_y = ry + row_h * 0.5f;
+      put_text(draw, fonts().small, fonts().small->LegacySize,
+                    ImVec2(cmin.x + px(14), mid_y - fonts().small->LegacySize * 0.5f), p.ink, rows[i].action);
+      draw_caps_right(cmax.x - px(14), mid_y, rows[i].caps, rows[i].sep, accent_caps);
+      ry += row_h;
+    }
+    y += card_h + px(14);
   };
 
-  heading("hotkeys", left_x, ly);
-  draw->AddText(fonts().label, fonts().label->LegacySize, ImVec2(left_x + px(8), ly), p.muted, "action");
-  draw->AddText(fonts().label, fonts().label->LegacySize, ImVec2(left_x + px(160), ly), p.muted, "keyboard");
-  draw->AddText(fonts().label, fonts().label->LegacySize, ImVec2(left_x + px(270), ly), p.muted, "controller");
-  ly += px(18);
-  for (const HotkeyDefault& row : kHotkeyDefaults) {
-    const char* action = row.action;
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(left_x + px(8), ly + px(6)), p.ink,
-                  hotkey_label(action).c_str());
-    const std::string key = env.store.chord(action);
-    const std::string pad = env.store.chord(action, true);
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(left_x + px(160), ly + px(6)),
-                  key.empty() ? p.faint : p.ink, key.empty() ? "unset" : key.c_str());
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(left_x + px(270), ly + px(6)),
-                  pad.empty() ? p.faint : p.muted, pad.empty() ? "unset" : pad.c_str());
-    ly += row_h;
-    draw->AddLine(ImVec2(left_x, ly), ImVec2(left_x + col_w, ly), with_alpha(p.line, 0.45f), 1.0f);
+  // Build In-Game Hotkeys from live config (formatted cleanly, never raw "PAD:").
+  std::vector<Row> hotkey_rows;
+  std::vector<std::string> owned_labels;
+  owned_labels.reserve(8);
+  for (const HotkeyDefault& def : kHotkeyDefaults) {
+    owned_labels.push_back(hotkey_label(def.action));
   }
-  heading("panel", left_x, ly);
-  for (int i = 0; i < groups[0].count; ++i) nav_row(groups[0].binds[i], left_x, ly);
+  for (size_t i = 0; i < owned_labels.size(); ++i) {
+    const std::string chord = env.store.chord(kHotkeyDefaults[i].action, tab == 1);
+    std::vector<std::string> caps = chord.empty() ? std::vector<std::string>{}
+                                                  : (tab == 1 ? split_pad_combo(chord) : keycaps(chord));
+    hotkey_rows.push_back({owned_labels[i].c_str(), std::move(caps), "+"});
+  }
 
-  heading("library", right_x, ry);
-  for (int i = 0; i < groups[1].count; ++i) nav_row(groups[1].binds[i], right_x, ry);
-  heading("settings", right_x, ry);
-  for (int i = 0; i < groups[2].count; ++i) nav_row(groups[2].binds[i], right_x, ry);
+  float ly = top_y;
+  float ry = top_y;
 
-  const float body_bottom = std::max(ly, ry);
-  draw->AddLine(ImVec2(seam_x, start.y + fonts().small->LegacySize + px(12)), ImVec2(seam_x, body_bottom), p.line, 1.0f);
-  const float footer_y = body_bottom + px(14);
-  draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(start.x, footer_y), p.muted,
-                "Click a row in Settings > Hotkeys to change a hotkey.");
-  const float buttons_y = footer_y + px(24);
-  ImGui::SetCursorScreenPos(ImVec2(start.x + body_w - px(90), buttons_y));
-  if (dialog_button("Close##keybinds", Variant::primary, nullptr, false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+  if (tab == 0) {
+    // ---- KEYBOARD TAB ----
+    draw_card(tr("In-game hotkeys"), hotkey_rows, left_x, ly, true);
+    draw_card(tr("Panel & Settings"),
+              {
+                  {tr("Switch library tab"), {"[", "]"}, "/"},
+                  {tr("Switch profile"), {"1 - 4"}, ""},
+                  {tr("Move focus"), {"TAB", tr("ARROWS")}, "/"},
+                  {tr("Open Settings"), {","}, ""},
+                  {tr("Open Help"), {"F1"}, ""},
+                  {tr("Back or close"), {"ESC"}, ""},
+              },
+              left_x, ly, false);
+
+    draw_card(tr("Library"),
+              {
+                  {tr("Play or select clip"), {"ENTER"}, ""},
+                  {tr("Select for mass delete"), {"SPACE"}, ""},
+                  {tr("Select all visible"), {"CTRL", "A"}, "+"},
+                  {tr("Search library"), {"/"}, ""},
+                  {tr("Edit / Share / Copy"), {"E", "S", "C"}, "/"},
+                  {tr("Rename / Delete"), {"F2", "DEL"}, "/"},
+              },
+              right_x, ry, false);
+    draw_card(tr("Buffer & Audio"),
+              {
+                  {tr("Toggle buffer"), {"B"}, ""},
+                  {tr("Mute microphone"), {"M"}, ""},
+                  {per_system(tr("Expand notification"), tr("Open notification")), {"ALT", "C"}, "+"},
+                  {tr("Close notification"), {"ESC"}, ""},
+              },
+              right_x, ry, false);
+  } else {
+    // ---- CONTROLLER TAB ----
+    draw_card(tr("In-game hotkeys (Hold VIEW)"), hotkey_rows, left_x, ly, true);
+    draw_card(tr("Panel & Settings"),
+              {
+                  {tr("Move focus"), {"LS", "DPAD"}, "/"},
+                  {tr("Scroll lists & pages"), {"RS"}, ""},
+                  {tr("Switch tab or section"), {"LB", "RB"}, "/"},
+                  {tr("Switch profile (1-4)"), {"LT", "RT"}, "/"},
+                  {tr("Open Settings"), {"MENU"}, ""},
+                  {tr("Open Help"), {"VIEW"}, ""},
+                  {tr("On PlayStation, VIEW is"), {"CREATE"}, ""},
+                  {tr("and MENU is"), {"OPTIONS"}, ""},
+              },
+              left_x, ly, false);
+
+    draw_card(tr("Library & Clips"),
+              {
+                  {tr("Play or activate"), {"A"}, ""},
+                  {tr("Back or cancel"), {"B"}, ""},
+                  {tr("Select for mass delete"), {"X"}, ""},
+                  {tr("Clip menu / Delete selected"), {"Y"}, ""},
+              },
+              right_x, ry, false);
+    draw_card(per_system(tr("Expanded Notifications & Preview"), tr("Preview")),
+              {
+                  {tr("Play or pause preview"), {"A"}, ""},
+                  {tr("Seek -5s / +5s"), {"LT", "RT"}, "/"},
+                  {tr("Star clip"), {"X"}, ""},
+                  {tr("Share clip"), {"Y"}, ""},
+                  {tr("Close card or preview"), {"B"}, ""},
+              },
+              right_x, ry, false);
+  }
+
+  // Footer band: clean rule, hint on left, primary Close button on right.
+  const float footer_y = std::max(ly, ry);
+  draw->AddLine(ImVec2(start.x, footer_y), ImVec2(start.x + body_w, footer_y), p.line);
+  const float btn_y = footer_y + px(12);
+  put_text(draw, fonts().small, fonts().small->LegacySize,
+                ImVec2(start.x, btn_y + (px(30) - fonts().small->LegacySize) * 0.5f), p.muted,
+                tr("Change any shortcut in Settings > Hotkeys."));
+  ImGui::SetCursorScreenPos(ImVec2(start.x + body_w - px(92), btn_y));
+  if (dialog_button(tr("Close##keybinds"), Variant::primary, nullptr, false, 92) ||
+      cancel_pressed()) {
     panel.keybinds_open = false;
     close_sheet();
   }
   end_dialog();
 }
 
-void open_import(ViewEnv& env) {
-  env.panel.import_open = true;
-  const std::string state = env.store.imports["state"].as_string();
-  if (state == "importing") return;  // it shows how far the running one is
-  env.panel.import_picked.clear();
-  env.store.attempt("import.scan", Json::object(), "The search did not start");
-}
-
 void media_dialogs(ViewEnv& env) {
+  env.store.import_watched = env.panel.settings == "storage";
   keys_sheet(env);
   keybinds_sheet(env);
   share_sheet(env);
-  import_sheet(env);
   receive_sheet(env);
   link_offer_sheet(env);
   PanelState& panel = env.panel;
-  if (begin_dialog("##stopbuffer", "Stop buffer?", panel.buffer_stop_open, 560)) {
+  if (begin_dialog("##stopbuffer", tr("Stop buffer?"), panel.buffer_stop_open, 560)) {
     text_wrapped(fonts().body, pal().muted,
-                 "Stopping the buffer also ends this Timeline session. Footage already recorded stays in Timeline and can still be saved.",
+                 tr("Stopping the buffer also ends this Timeline session. Footage already recorded stays in Timeline and can still be saved."),
                  ImGui::GetContentRegionAvail().x);
     // The compact panel is narrower than the two buttons together: there they take the sheet's width and stack,
     // so neither label is cut off at the border.
@@ -2944,22 +3058,22 @@ void media_dialogs(ViewEnv& env) {
     const float keep_w = stacked ? avail : px(150);
     const float stop_w = stacked ? avail : px(270);
     align_right(stacked ? keep_w : keep_w + gap + stop_w);
-    if (dialog_button("Keep buffer on##stopbuffer", Variant::ghost, nullptr, false, unpx(keep_w)) ||
-        ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (dialog_button(tr("Keep buffer on##stopbuffer"), Variant::ghost, nullptr, false, unpx(keep_w)) ||
+        cancel_pressed()) {
       panel.buffer_stop_open = false;
       close_sheet();
     } else {
       if (!stacked) ImGui::SameLine();
-      if (dialog_button("Stop buffer and end Timeline##stopbuffer", Variant::danger, nullptr, false, unpx(stop_w))) {
+      if (dialog_button(tr("Stop buffer and end Timeline##stopbuffer"), Variant::danger, nullptr, false, unpx(stop_w))) {
         panel.buffer_stop_open = false;
         close_sheet();
-        env.store.attempt("buffer.stop", Json::object(), "The buffer did not stop",
+        env.store.attempt("buffer.stop", Json::object(), tr("The buffer did not stop"),
                           [&store = env.store](const Json& status) { store.status = status; });
       }
     }
     end_dialog();
   }
-  if (begin_dialog("##rename", panel.renaming.recording ? "Rename recording" : panel.renaming.clip ? "Rename clip" : "Rename screenshot", panel.rename_open)) {
+  if (begin_dialog("##rename", panel.renaming.recording ? tr("Rename recording") : panel.renaming.clip ? tr("Rename clip") : tr("Rename screenshot"), panel.rename_open)) {
     const std::string name = file_name(panel.renaming.file);
     const std::string extension = name.substr(file_stem(panel.renaming.file).size());
     static bool was_away = false;  // coming back from another window goes on typing where it stopped
@@ -2978,13 +3092,13 @@ void media_dialogs(ViewEnv& env) {
     text(fonts().body, pal().faint, extension);
     if (!panel.rename_problem_text.empty()) text(fonts().small, pal().danger, panel.rename_problem_text);
     align_right(px(180));
-    if (dialog_button("Cancel##rename", Variant::ghost) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (dialog_button(tr("Cancel##rename"), Variant::ghost) || cancel_pressed()) {
       panel.rename_open = false;
       close_sheet();
     } else {
       ImGui::SameLine();
       const std::string problem = rename_problem(panel.rename_text);
-      if ((dialog_button(panel.rename_busy ? "Saving\xE2\x80\xA6##rename" : "Rename##rename", Variant::primary, nullptr,
+      if ((dialog_button(panel.rename_busy ? tr("Saving\xE2\x80\xA6##rename") : tr("Rename##rename"), Variant::primary, nullptr,
                          panel.rename_busy || !problem.empty()) ||
            (enter && problem.empty())) && !panel.rename_busy) {
         panel.rename_busy = true;
@@ -2998,7 +3112,7 @@ void media_dialogs(ViewEnv& env) {
                               [&panel = env.panel, &store = env.store, shell = &env.shell](bool ok, const Json& reply, const std::string&) {
                                 panel.rename_busy = false;
                                 if (!ok) {
-                                  panel.rename_problem_text = "That name is taken, or the file is in use";
+                                  panel.rename_problem_text = tr("That name is taken, or the file is in use");
                                   return;
                                 }
                                 // The same file under a new name: every place holding its path follows it, so an open preview
@@ -3036,23 +3150,18 @@ void media_dialogs(ViewEnv& env) {
     end_dialog();
   }
 
-  if (begin_dialog("##delete", per_system("Delete", "Move to Trash"), panel.remove_open)) {
-    text_wrapped(fonts().body, pal().muted, file_name(panel.removing.file) + per_system(" moves to the Recycle Bin.", " moves to the Trash."),
+  if (begin_dialog("##delete", per_system(tr("Delete"), tr("Move to Trash")), panel.remove_open)) {
+    text_wrapped(fonts().body, pal().muted, trf(per_system(N_("{file} moves to the Recycle Bin."), N_("{file} moves to the Trash.")), {{"file", file_name(panel.removing.file)}}),
                  ImGui::GetContentRegionAvail().x);
-    align_right(px(170));
-    if (dialog_button("Keep it##delete", Variant::ghost) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    const DeleteAnswer answer = delete_answer(tr("Keep it##delete"), std::string(per_system(tr("Delete"), tr("Move to Trash"))) + "##delete");
+    if (answer != DeleteAnswer::none) {
       panel.remove_open = false;
       close_sheet();
-    } else {
-      ImGui::SameLine();
-      // Enter answers the question the same as the button: every other action in this panel is reachable
-      // from the keyboard, and Escape already means "keep it".
-      if (dialog_button((std::string(per_system("Delete", "Move to Trash")) + "##delete").c_str(), Variant::danger) ||
-          ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+      if (answer == DeleteAnswer::remove) {
         Json args = Json::object();
         args.set("file", Json(panel.removing.file));
         const std::string file = panel.removing.file;
-        env.store.attempt(panel.removing.clip ? "clips.trash" : "screenshots.trash", args, "Not deleted",
+        env.store.attempt(panel.removing.clip ? "clips.trash" : "screenshots.trash", args, tr("Not deleted"),
                           [&store = env.store, shell = &env.shell, file](const Json&) {
                             favorite_remove(store.favorites, file);
                             shell->save_layout();
@@ -3072,8 +3181,47 @@ void media_dialogs(ViewEnv& env) {
             panel.preview_fullscreen = false;
           } else panel.preview_index = std::clamp(panel.preview_index, 0, static_cast<int>(files.size()) - 1);
         }
-        panel.remove_open = false;
-        close_sheet();
+      }
+    }
+    end_dialog();
+  }
+
+  if (begin_dialog("##delete_batch", per_system(tr("Delete selected"), tr("Move selected to Trash")), panel.remove_batch_open)) {
+    const size_t count = panel.removing_batch.size();
+    int64_t total_bytes = 0;
+    for (const UiMedia& item : panel.removing_batch) total_bytes += item.size;
+    text_wrapped(fonts().body, pal().muted,
+                 trn(per_system(N_("{n} item ({size}) moves to the Recycle Bin."), N_("{n} item ({size}) moves to the Trash.")),
+                     per_system(N_("{n} items ({size}) move to the Recycle Bin."), N_("{n} items ({size}) move to the Trash.")),
+                     static_cast<int64_t>(count), {{"size", format_bytes(static_cast<double>(total_bytes))}}),
+                 ImGui::GetContentRegionAvail().x);
+    const DeleteAnswer answer = delete_answer(count == 1 ? tr("Keep it##delbatch") : tr("Keep them##delbatch"), trf("Delete {n}##delbatch", {{"n", std::to_string(count)}}));
+    if (answer != DeleteAnswer::none) {
+      panel.remove_batch_open = false;
+      close_sheet();
+      if (answer == DeleteAnswer::remove) {
+        Json files = Json::array();
+        for (const UiMedia& item : panel.removing_batch) files.push(Json(item.file));
+        Json args = Json::object();
+        args.set("files", std::move(files));
+        env.store.attempt(
+            panel.removing_batch.front().clip ? "clips.trash" : "screenshots.trash", args, tr("Nothing was deleted"),
+            [&store = env.store, &panel = env.panel, shell = &env.shell](const Json& reply) {
+              // What could not be moved (open in another app) stays picked, so it can be tried again.
+              const size_t moved = reply["trashed"].items().size();
+              for (const Json& path : reply["trashed"].items()) {
+                favorite_remove(store.favorites, path.as_string());
+                panel.selected_files.erase(path.as_string());
+              }
+              const int64_t failed = reply["failed"].as_int(0);
+              if (failed == 0) panel.clear_selection();
+              shell->save_layout();
+              store.refresh_library(0);
+              store.toast(failed > 0 ? UiToast::error : UiToast::success,
+                          trn("Deleted {n} item", "Deleted {n} items", static_cast<int64_t>(moved)),
+                          failed > 0 ? trn("{n} could not be moved. Close the app that uses it and try again.", "{n} could not be moved. Close the app that uses them and try again.", failed)
+                                     : std::string(per_system(tr("Moved to the Recycle Bin"), tr("Moved to the Trash"))));
+            });
       }
     }
     end_dialog();
@@ -3096,14 +3244,11 @@ bool notes_heading_has_body(const std::vector<NoteRow>& rows, size_t index) {
 // Wrapped text with air between its lines; returns its height. With `draw` off it only measures.
 float notes_text(ImFont* font, ImU32 color, const std::string& words, ImVec2 at, float width, bool draw) {
   const float size = font->LegacySize;
-  const char* from = words.c_str();
-  const char* const end = from + words.size();
+  const bool rtl = l10n::active() && l10n::active()->language.rtl && has_rtl(words);
   float height = 0.0f;
-  while (from < end) {
-    const char* to = font->CalcWordWrapPosition(size, from, end, width);
-    if (draw) ImGui::GetWindowDrawList()->AddText(font, size, ImVec2(at.x, at.y + height), ImGui::GetColorU32(color), from, to);
-    from = to;
-    while (from < end && *from == ' ') ++from;
+  for (const std::string& line : text_lines(font, size, words, width)) {
+    const float x = rtl ? width - text_width(font, line) : 0.0f;
+    if (draw) put_text(ImGui::GetWindowDrawList(), font, size, ImVec2(at.x + x, at.y + height), ImGui::GetColorU32(color), line.c_str());
     height += size * kNotesLine;
   }
   return height;
@@ -3130,8 +3275,9 @@ float notes_body(const std::vector<NoteRow>& rows, ImVec2 origin, float width, b
         const ImVec2 at(origin.x, origin.y + y);
         list->AddRectFilled(at, ImVec2(at.x + width, at.y + height), ImGui::GetColorU32(pal().raised));
         list->AddRectFilled(at, ImVec2(at.x + px(2), at.y + height), ImGui::GetColorU32(pal().accent));
-        list->AddText(fonts().title, fonts().title->LegacySize, ImVec2(at.x + px(12), at.y + px(kNotesSectionPadding)),
-                      ImGui::GetColorU32(pal().ink), row.text.c_str());
+        put_text(list, fonts().title, fonts().title->LegacySize, ImVec2(at.x + px(12), at.y + px(kNotesSectionPadding)),
+                      ImGui::GetColorU32(pal().ink),
+                      row.text == "Highlights" ? tr_as("Highlights", N_("Main changes")) : tr(row.text.c_str()));  // alone it is the bright part of a picture
       }
       y += height + px(kNotesHeadingGap);
     } else if (row.kind == NoteKind::bullet) {
@@ -3141,8 +3287,8 @@ float notes_body(const std::vector<NoteRow>& rows, ImVec2 origin, float width, b
         if (draw) {
           const ImU32 color = ImGui::GetColorU32(tag == "New" ? pal().accent : pal().muted);
           const float line = origin.y + y + strong->LegacySize / 2;
-          list->AddText(strong, strong->LegacySize, ImVec2(origin.x, origin.y + y), color, tag.c_str());
-          list->AddLine(ImVec2(origin.x + text_width(strong, tag) + px(10), line), ImVec2(origin.x + width, line),
+          put_text(list, strong, strong->LegacySize, ImVec2(origin.x, origin.y + y), color, tr(tag.c_str()));
+          list->AddLine(ImVec2(origin.x + text_width(strong, tr(tag)) + px(10), line), ImVec2(origin.x + width, line),
                         ImGui::GetColorU32(pal().line), px(1));
         }
         y += strong->LegacySize + px(kNotesRowGap);
@@ -3157,14 +3303,14 @@ float notes_body(const std::vector<NoteRow>& rows, ImVec2 origin, float width, b
       // Notes written before the tags open some items with a bold lead: it keeps its own line.
       const auto [lead, rest] = tag.empty() ? note_lead(row) : std::make_pair(std::string(), words);
       if (!lead.empty()) {
-        y += notes_text(strong, pal().ink, lead, ImVec2(origin.x + indent, origin.y + y), width - indent, draw) +
+        y += notes_text(strong, pal().ink, tr(lead), ImVec2(origin.x + indent, origin.y + y), width - indent, draw) +
              px(kNotesDetailGap);
       }
-      y += notes_text(reading, lead.empty() ? pal().ink : pal().muted, rest, ImVec2(origin.x + indent, origin.y + y),
+      y += notes_text(reading, lead.empty() ? pal().ink : pal().muted, tr(rest), ImVec2(origin.x + indent, origin.y + y),
                       width - indent, draw);
       y += px(kNotesRowGap);
     } else {
-      y += notes_text(reading, pal().muted, row.text, ImVec2(origin.x, origin.y + y), width, draw) + px(kNotesRowGap);
+      y += notes_text(reading, pal().muted, tr(row.text), ImVec2(origin.x, origin.y + y), width, draw) + px(kNotesRowGap);
     }
   }
   return y;
@@ -3186,16 +3332,16 @@ void update_restart_dialog(ViewEnv& env) {
     panel.update_prompted = version;
     panel.update_restart_open = true;
   }
-  if (!begin_dialog("##update_restart", "BuffrX update", panel.update_restart_open, 420)) return;
+  if (!begin_dialog("##update_restart", tr("BuffrX update"), panel.update_restart_open, 420)) return;
   const float width = ImGui::GetContentRegionAvail().x;
   const std::string to = update_version_text(version);
   const auto [cost, serious] = restart_cost(env.store);
-  update_summary("Ready to install", env.store.hello["engine"].as_string(), to,
-                 cost.empty() ? "BuffrX restarts and installs it." : cost, serious, width);
+  update_summary(tr("Ready to install"), env.store.hello["engine"].as_string(), to,
+                 cost.empty() ? tr("BuffrX restarts and installs it.") : cost, serious, width);
   ImGui::Dummy(ImVec2(0, px(8)));
   align_right(width);
   if (has_release_notes(panel, to)) {
-    if (dialog_button("What's new##update_notes", Variant::ghost, nullptr, false, 116)) {
+    if (dialog_button(tr("What's new##update_notes"), Variant::ghost, nullptr, false, 116)) {
       panel.update_restart_open = false;
       preview_release_notes(panel, to);
     }
@@ -3204,13 +3350,13 @@ void update_restart_dialog(ViewEnv& env) {
   } else {
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, width - px(140 + 8 + 80)));
   }
-  if (dialog_button("Restart now##update_restart", Variant::primary, "refresh", recording_now(env.store), 140)) {
+  if (dialog_button(tr("Restart now##update_restart"), Variant::primary, "refresh", recording_now(env.store), 140)) {
     panel.update_restart_open = false;
     env.shell.install_update();
   }
   ImGui::SameLine(0, px(8));
-  if (dialog_button("Later##update_later", Variant::normal, nullptr, false, 80) ||
-      ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+  if (dialog_button(tr("Later##update_later"), Variant::normal, nullptr, false, 80) ||
+      cancel_pressed()) {
     panel.update_restart_open = false;
     panel.update_offered = version;
     env.shell.save_layout();
@@ -3259,7 +3405,7 @@ void whats_new(ViewEnv& env) {
   const float body_width = std::max(1.0f, dialog_width - 2 * px(20) - ImGui::GetStyle().ScrollbarSize);
   const float notes = fonts().display->LegacySize + px(12) + 2 * ImGui::GetStyle().ItemSpacing.y + notes_body(rows, ImVec2(), body_width, false);
   const float height = std::clamp(unpx(notes + ImGui::GetStyle().ItemSpacing.y) + 96.0f, 220.0f, 680.0f);
-  if (!begin_dialog("##whats_new", "What's new", panel.notes_open, 640, height, 54)) return;
+  if (!begin_dialog("##whats_new", tr("What's new"), panel.notes_open, 640, height, 54)) return;
   if (!panel.notes_open) {  // the sheet is on its exit fade; its owner has stopped drawing it
     close_sheet();
     end_dialog();
@@ -3280,24 +3426,24 @@ void whats_new(ViewEnv& env) {
                                       px(1));
   const float right = upcoming ? px(140 + 8 + 80) : px(96);
   if (foot >= px(140 + 8) + right) {  // the quick panel is too narrow for all three
-    if (dialog_button("Release page##notes", Variant::ghost, "external", false, 140)) {
+    if (dialog_button(tr("Release page##notes"), Variant::ghost, "external", false, 140)) {
       Json args = Json::object();
       args.set("url", Json(kReleasesUrl));
-      env.store.attempt("app.open_url", args, "The page did not open");
+      env.store.attempt("app.open_url", args, tr("The page did not open"));
     }
     ImGui::SameLine(0, 0);
   }
   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - right));
   if (upcoming) {
-    if (dialog_button("Restart now##notes_restart", Variant::primary, "refresh", recording_now(env.store), 140)) {
+    if (dialog_button(tr("Restart now##notes_restart"), Variant::primary, "refresh", recording_now(env.store), 140)) {
       env.shell.install_update();
     }
     ImGui::SameLine(0, px(8));
   }
-  const bool close = dialog_button("Close##notes", upcoming ? Variant::normal : Variant::primary,
+  const bool close = dialog_button(tr("Close##notes"), upcoming ? Variant::normal : Variant::primary,
                                    upcoming ? nullptr : "check", false, upcoming ? 80 : 96);
   ImGui::SetItemDefaultFocus();
-  if (close || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+  if (close || cancel_pressed()) {
     if (!preview) panel.version_seen = running;
     panel.notes_preview_version.clear();
     panel.notes_preview_body.clear();

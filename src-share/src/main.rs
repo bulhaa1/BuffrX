@@ -323,9 +323,9 @@ fn hash_entry_current(entry: Option<&(u64, u128, String)>, size: u64, modified: 
 }
 
 /// A share's hash, computed once: whichever of the background warm-up or the first download gets there
-/// first computes it and every later download reuses it. `Err` is why the file cannot be hashed; no
-/// header is ever sent without a hash.
-type HashSlot = Arc<OnceCell<Result<String, String>>>;
+/// first computes it and every later download reuses it. A read that failed is not remembered, so a file
+/// that could not be opened for a moment is served to the next download. No header is ever sent without a hash.
+type HashSlot = Arc<OnceCell<String>>;
 
 struct Share {
     path: PathBuf,
@@ -694,33 +694,37 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
         }
     };
 
-    let (status, granted) = {
+    let (status, granted, valid_token) = {
         let mut shares = state.shares.lock().unwrap();
         match shares.get_mut(&share_id) {
             Some(share) if bool::from(share.token.ct_eq(&token)) => {
                 if now_unix() >= share.expires {
-                    (EXPIRED, None)
-                } else if share.active >= share.max_active || (share.total >= share.max_total && !share.sent.contains_key(&peer)) {
-                    (FULL, None)
+                    (EXPIRED, None, true)
+                } else if share.total >= share.max_total && !share.sent.contains_key(&peer) {
+                    // A link whose downloads are all given out is refused, not "full": full makes
+                    // a new receiver keep retrying until the link expires.
+                    (REFUSED, None, true)
+                } else if share.active >= share.max_active {
+                    (FULL, None, true)
                 } else if file_stamp(&share.path) != share.stamp {
                     // Deleted or rewritten since the link was made: what was promised is not there.
-                    (GONE, None)
+                    (GONE, None, true)
                 } else {
                     // A slot is held while the file is offered to the receiver; `total` is counted only
                     // once it actually starts downloading (below), so a peer that never answers cannot
                     // spend the link's budget.
                     share.active += 1;
-                    (OK, Some((share.path.clone(), share.name.clone(), share.size, share.hash.clone(), share.expires, share.poster.clone(), share.cancel.clone(), share.stopped.clone())))
+                    (OK, Some((share.path.clone(), share.name.clone(), share.size, share.hash.clone(), share.expires, share.poster.clone(), share.cancel.clone(), share.stopped.clone())), true)
                 }
             }
             // Present the token check as the same work for a link that does not exist.
             _ => {
                 let _ = [0u8; 16].ct_eq(&token);
-                (REFUSED, None)
+                (REFUSED, None, false)
             }
         }
     };
-    if status == REFUSED {
+    if status == REFUSED && !valid_token {
         state.strike(peer);
     } else {
         state.guards.lock().unwrap().forgive(peer);
@@ -737,7 +741,7 @@ async fn serve(state: Arc<State>, connection: iroh::endpoint::Connection) -> Res
     // one always does; a file that cannot be read is not offered at all. GONE is a reason the engine
     // already knows: what the link promised is not there.
     let share_hex_for_hash = hex::encode(share_id);
-    let hash = match hash.get_or_init(|| init_hash(&state, Some(&share_hex_for_hash), &path)).await {
+    let hash = match hash.get_or_try_init(|| init_hash(&state, Some(&share_hex_for_hash), &path)).await {
         Ok(hash) => hash.clone(),
         Err(e) => {
             log(format!("link {}: {e}", hex::encode(share_id)));
@@ -1171,28 +1175,9 @@ async fn fetch_inner(
         file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|_| "io".to_string())?;
         file
     } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true).mode(0o600);
-            tokio::fs::OpenOptions::from(options)
-                .open(&request.dest)
-                .await
-                .map_err(|_| "io".to_string())?
-        }
-        #[cfg(not(unix))]
-        {
-            tokio::fs::File::create(&request.dest).await.map_err(|_| "io".to_string())?
-        }
+        // It waits in a folder only this person can open, and becomes a clip like the others: with the usual rights.
+        tokio::fs::File::create(&request.dest).await.map_err(|_| "io".to_string())?
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|_| "io".to_string())?;
-    }
     let mut buffer = vec![0u8; CHUNK];
     let mut received: u64 = offset;
     let mut last_report = Instant::now();
@@ -1566,7 +1551,7 @@ async fn main() {
                     })
                 });
                 if let Some(hash_hex) = cached {
-                    let _ = hash.set(Ok(hash_hex));
+                    let _ = hash.set(hash_hex);
                 } else {
                     let hashing = state.clone();
                     let hashing_path = path.clone();
@@ -1574,7 +1559,7 @@ async fn main() {
                     // Through the slot, so a download that arrives mid-read waits for this one read
                     // instead of starting its own.
                     tokio::spawn(async move {
-                        let _ = hashing_slot.get_or_init(|| init_hash(&hashing, Some(&share_hex), &hashing_path)).await;
+                        let _ = hashing_slot.get_or_try_init(|| init_hash(&hashing, Some(&share_hex), &hashing_path)).await;
                     });
                 }
                 state.shares.lock().unwrap().insert(
@@ -1702,6 +1687,15 @@ mod tests {
         assert!(parse_proxy("socks5://host:1080").is_none());
         assert!(parse_proxy("socks5h://host:1080").is_none());
         assert!(parse_proxy("   ").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_clip_that_could_not_be_read_once_is_hashed_for_the_next_download() {
+        let state = test_state(fast_waits());
+        let (path, slot) = (scratch("unread"), HashSlot::default());
+        assert_eq!(slot.get_or_try_init(|| init_hash(&state, None, &path)).await, Err("gone".to_string()));
+        tokio::fs::write(&path, b"buffrx clip bytes").await.unwrap();
+        assert_eq!(slot.get_or_try_init(|| init_hash(&state, None, &path)).await, Ok(&hash_of(b"buffrx clip bytes")));
     }
 
     #[tokio::test]
@@ -2206,6 +2200,26 @@ mod tests {
         timeout(Duration::from_secs(10), newcomer.recv.read_exact(&mut status)).await.expect("a status").unwrap();
         assert_eq!(status[0], FULL);
         assert_eq!(reason_for(status[0]), "full", "the answer an older receiver already understood");
+    }
+
+    #[tokio::test]
+    async fn a_spent_link_refuses_a_new_peer_instead_of_asking_it_to_retry() {
+        let state = Arc::new(test_state(fast_waits()));
+        offered(&state, scratch("spent-src"), 1).await;
+        {
+            let mut shares = state.shares.lock().unwrap();
+            let share = shares.get_mut(&SHARE).unwrap();
+            share.max_total = 1;
+            share.total = 1;
+        }
+        let (client, addr) = link(state.clone()).await;
+        let mut newcomer = ask(&client, &addr).await;
+        let mut status = [0u8; 1];
+        timeout(Duration::from_secs(10), newcomer.recv.read_exact(&mut status)).await.expect("a status").unwrap();
+        assert_eq!(status[0], REFUSED, "a spent link refuses a new peer instead of retrying until it expires");
+        assert_eq!(reason_for(status[0]), "refused");
+        assert!(state.guards.lock().unwrap().rows.values().all(|guard| guard.strikes == 0),
+                "a real link whose downloads are used up is not a wrong guess");
     }
 
     #[tokio::test]

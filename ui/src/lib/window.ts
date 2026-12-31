@@ -68,7 +68,7 @@ export function switchFullscreen(on: boolean, show: () => void) {
     const fade = (opacity: string) => {
       void cover.offsetWidth  // the transition starts from the opacity drawn so far
       cover.style.opacity = opacity
-      return atMost(400, Promise.all(cover.getAnimations().map((a) => a.finished)))
+      return atMost(400, Promise.allSettled(cover.getAnimations().map((a) => a.finished)))  // a cancelled one rejects
     }
     await fade('1')
     await atMost(100, frame().then(frame))  // on the screen before the window moves

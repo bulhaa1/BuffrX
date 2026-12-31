@@ -3,6 +3,7 @@ import { onShell, setMediaRoots, shell, type MediaRoot } from '../lib/bridge'
 import { themeId } from '../lib/themes'
 import { previewCommand } from '../lib/preview'
 import { ClipView, type Control } from './Preview'
+import { tr } from '../lib/l10n.ts'
 
 // The clip the panel plays: this page runs in WebView2 inside the engine's own window, so there is no window of its
 // own and nothing to close but the clip. The engine names the file; the page tells the engine when the picture can
@@ -11,6 +12,7 @@ export function PanelClip() {
   const [path, setPath] = useState('')
   const [failed, setFailed] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
+  const [canFullscreen, setCanFullscreen] = useState(true)
   const control = useRef<Control | null>(null)
   // The file goes with the report: a late one about the clip before must not count against this one.
   const report = useCallback((state: 'ready' | 'broken', why = '', about = '') => {
@@ -22,13 +24,14 @@ export function PanelClip() {
 
   useEffect(() => {
     let live = true
-    void shell<{ files?: string[]; media?: MediaRoot[]; theme?: string }>('get_launch')
+    void shell<{ files?: string[]; media?: MediaRoot[]; theme?: string; canFullscreen?: boolean }>('get_launch')
       .then((launch) => {
         if (!live) return
         // The folders and the theme come first: the picture's URL is built from the folders, and the page wears the
         // panel's own theme (the ids themes.css keys by).
         setMediaRoots(launch.media ?? [])
         document.documentElement.dataset.theme = themeId(launch.theme)
+        setCanFullscreen(launch.canFullscreen !== false)
         const first = launch.files?.[0]
         if (first) setPath(first)
         else {
@@ -48,10 +51,19 @@ export function PanelClip() {
       setPath(list[0])
     })
     const offFullscreen = onShell('preview-fullscreen', (on) => setFullscreen(on === true))
+    const offControl = onShell('clip-control', (cmd) => {
+      if (typeof cmd !== 'string') return
+      control.current?.reveal()
+      if (cmd === 'toggle') control.current?.toggle()
+      else if (cmd === 'seek-back') control.current?.seekBy(-5000)
+      else if (cmd === 'seek-forward') control.current?.seekBy(5000)
+      else if (cmd === 'mute') control.current?.mute()
+    })
     return () => {
       live = false
       off()
       offFullscreen()
+      offControl()
     }
   }, [report])
 
@@ -65,7 +77,7 @@ export function PanelClip() {
         return
       }
       // Full screen works even after a transport button took focus; no text field lives on this page.
-      if ((event.key === 'f' || event.key === 'F') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (canFullscreen && (event.key === 'f' || event.key === 'F') && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault()
         control.current?.reveal()
         toggleFullscreen()
@@ -82,25 +94,25 @@ export function PanelClip() {
       else if (command.kind === 'seek') control.current?.seekBy(command.deltaMs)
       else if (command.kind === 'seekTo') control.current?.seekTo(command.edge)
       else if (command.kind === 'mute') control.current?.mute()
-      else if (command.kind === 'fullscreen') toggleFullscreen()
+      else if (command.kind === 'fullscreen' && canFullscreen) toggleFullscreen()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [path])
+  }, [path, canFullscreen, toggleFullscreen])
 
   const onState = report
 
-  if (!path) return failed ? <div className="preview-root"><div className="preview-notice preview-glass">This clip could not be shown here.</div></div> : null
+  if (!path) return failed ? <div className="preview-root"><div className="preview-notice preview-glass">{tr('This clip could not be shown here.')}</div></div> : null
   return (
     <ClipView
       key={path}
       path={path}
-      kind="clip"
+      kind={/\.(png|jpe?g)$/i.test(path) ? 'screenshot' : 'clip'}
       actions={null}
       siblings={false}
       control={control}
       fullscreen={fullscreen}
-      onFullscreen={toggleFullscreen}
+      onFullscreen={canFullscreen ? toggleFullscreen : undefined}
       onStep={() => undefined}
       embedded
       persistent

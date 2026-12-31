@@ -709,6 +709,7 @@ def step_package(packages_dir):
         r"^buffrx_.+_amd64\.deb$",
         r"^buffrx-.+-1\.x86_64\.rpm$",
         r"^buffrx-bin-.+-1-x86_64\.pkg\.tar\.zst$",
+        r"^install\.sh$",
         r"^PKGBUILD$",
         r"^\.SRCINFO$",
     )
@@ -766,7 +767,7 @@ def step_update(runtime, out_dir):
         proc = subprocess.run(cmd, cwd=ROOT, stdout=lf, stderr=subprocess.STDOUT, timeout=600)
     out = log_path.read_text("utf-8", "replace")
     passed = len(re.findall(r"(?m)^PASS ", out))
-    if proc.returncode != 0 or passed < 7:
+    if proc.returncode != 0 or passed < 9:
         tail = "\n".join(out.splitlines()[-20:])
         raise Failed(f"update-test.py failed (exit {proc.returncode}, passed={passed})\n{tail}")
     return {"update cases": passed}

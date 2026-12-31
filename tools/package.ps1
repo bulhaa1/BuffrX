@@ -43,7 +43,7 @@ $required = @(
 # checked for presence.
 $producers = @{
   'runtime\bin\64bit\buffrx-engine.exe'   = @('src\engine', 'src\shared', 'CMakeLists.txt')
-  'runtime\bin\64bit\buffrx-launcher.exe' = @('src\launcher', 'CMakeLists.txt')
+  'runtime\bin\64bit\buffrx-launcher.exe' = @('src\launcher', 'src\shared\l10n.h', 'src\platform\win\fs.cpp', 'CMakeLists.txt')
   'runtime\bin\64bit\buffrx-share.exe'    = @('src-share\src', 'src-share\Cargo.toml', 'src-share\Cargo.lock')
   'runtime\bin\64bit\buffrx-ui.exe'       = @('src-tauri\src', 'src-tauri\Cargo.toml', 'src-tauri\Cargo.lock',
                                              'ui\src', 'ui\index.html', 'ui\timeline.html', 'ui\package.json',

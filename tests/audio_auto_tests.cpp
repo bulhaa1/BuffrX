@@ -1669,7 +1669,7 @@ int test_audio_auto() {
     bx::MixerSource automatic = source("auto-1", "auto", true);
     config.audio_sources = {output, input1, input2, automatic};
     bx::migrate_config(config, true);
-    expect(failures, config.config_version == 16 && config.audio_sources.size() == 3 &&
+    expect(failures, config.config_version == bx::Config::kConfigVersion && config.audio_sources.size() == 3 &&
                          config.audio_sources[0].id == "desktop-1" &&
                          config.audio_sources[0].kind == "desktop" &&
                          config.audio_sources[0].name == "Desktop" && config.audio_sources[0].enabled &&
@@ -1809,7 +1809,7 @@ int test_audio_auto() {
     expect(failures, bx::write_file_atomic(v13_path, bx::config_to_json(v13).dump()),
            "a version 13 config file is written");
     bx::Config loaded13;
-    expect(failures, bx::load_config(v13_path, loaded13, error) && loaded13.config_version == 16 &&
+    expect(failures, bx::load_config(v13_path, loaded13, error) && loaded13.config_version == bx::Config::kConfigVersion &&
                          loaded13.mixer_enabled && loaded13.audio_sources.size() == 2 &&
                          loaded13.audio_sources[0].kind == "desktop" &&
                          loaded13.audio_sources[0].enabled && loaded13.audio_sources[0].volume == 0.4 &&
@@ -1828,7 +1828,7 @@ int test_audio_auto() {
     expect(failures, bx::write_file_atomic(v15_path, bx::config_to_json(raw15).dump()),
            "a version 15 file with an Auto source is written");
     bx::Config loaded15;
-    expect(failures, bx::load_config(v15_path, loaded15, error) && loaded15.config_version == 16 &&
+    expect(failures, bx::load_config(v15_path, loaded15, error) && loaded15.config_version == bx::Config::kConfigVersion &&
                          loaded15.audio_sources.size() == 1 &&
                          loaded15.audio_sources[0].kind == "desktop" &&
                          loaded15.audio_sources[0].enabled && loaded15.audio_sources[0].volume == 0.25 &&

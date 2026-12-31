@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 
 namespace bx {
 namespace {
@@ -142,10 +143,52 @@ uint32_t pad_mask_from_xinput(uint16_t buttons, uint8_t left_trigger, uint8_t ri
   return mask;
 }
 
+uint32_t pad_stick_nav_mask(int16_t lx, int16_t ly, uint32_t held_nav) {
+  // Engage at ~47% deflection (15500/32767) for snappy thumb flicks, release at ~32% (10500)
+  // so a generous 5000 hysteresis band prevents snap-back double-triggers.
+  constexpr int kEngage = 15500;
+  constexpr int kRelease = 10500;
+  const int ax = lx < 0 ? -static_cast<int>(lx) : static_cast<int>(lx);
+  const int ay = ly < 0 ? -static_cast<int>(ly) : static_cast<int>(ly);
+  const int x_line = (held_nav & (pad_left | pad_right)) ? kRelease : kEngage;
+  const int y_line = (held_nav & (pad_up | pad_down)) ? kRelease : kEngage;
+  const bool want_x = ax >= x_line;
+  const bool want_y = ay >= y_line;
+  if (!want_x && !want_y) return 0;
+  if (want_x && (!want_y || ax >= ay)) return lx < 0 ? pad_left : pad_right;
+  return ly > 0 ? pad_up : pad_down;
+}
+
+void pad_frame_add(PadFrame64& frame, uint32_t mask, const PadReading& reading) {
+  const auto most = [](int& now, int next) {
+    if (std::abs(next) > std::abs(now)) now = next;
+  };
+  ++frame.pads;
+  frame.buttons |= mask;
+  most(frame.lt, reading.left_trigger * 64 / 255);
+  most(frame.rt, reading.right_trigger * 64 / 255);
+  most(frame.lx, reading.thumb_lx / 512);
+  most(frame.ly, reading.thumb_ly / 512);
+  most(frame.rx, reading.thumb_rx / 512);
+  most(frame.ry, reading.thumb_ry / 512);
+}
+
+float pad_stick_scroll(int16_t ry) {
+  constexpr float kDeadzone = 10000.0f;
+  constexpr float kMax = 32767.0f;
+  const float v = static_cast<float>(ry);
+  const float mag = v < 0.0f ? -v : v;
+  if (mag <= kDeadzone) return 0.0f;
+  const float norm = std::min(1.0f, (mag - kDeadzone) / (kMax - kDeadzone));
+  // Smooth quadratic response: gentle push scrolls slowly, full push scrolls swiftly.
+  const float curved = norm * norm;
+  return v > 0.0f ? curved : -curved;
+}
+
 std::vector<PadFire> PadRouter::update(size_t pad, uint32_t mask, const std::vector<uint32_t>& combos,
                                        bool capturing, uint64_t now_ms) {
   std::vector<PadFire> fired;
-  if (pad >= 4) return fired;
+  if (pad >= kPads) return fired;
   PadState& state = pads[pad];
   const uint32_t newly = mask & ~state.held;
   state.held = mask;
@@ -183,6 +226,14 @@ std::vector<PadFire> PadRouter::update(size_t pad, uint32_t mask, const std::vec
     fired.push_back({i, combo});
   }
   return fired;
+}
+
+void PadRouter::meet(size_t pad, uint32_t mask, const std::vector<uint32_t>& combos) {
+  if (pad >= kPads) return;
+  pads[pad] = PadState{};
+  pads[pad].held = mask;
+  for (size_t i = 0; i < combos.size() && i < 32; ++i)
+    if (pad_chord_held(combos[i], mask)) pads[pad].held_on |= uint32_t{1} << i;
 }
 
 uint32_t PadRouter::captured() const {

@@ -103,6 +103,12 @@ void picked_saved(void*, calldata_t* data) {
   if (source && !g_reading) obs_queue_task(OBS_TASK_DESTROY, read_token, obs_source_get_ref(source), false);
 }
 
+bool session_closed(obs_source_t* source) {
+  obs_data_t* facts = obs_source_get_private_settings(source);
+  const bool closed = obs_data_get_bool(facts, "SessionClosed");
+  obs_data_release(facts);
+  return closed;
+}
 void let_go(Picked& picked) {
   signal_handler_disconnect(obs_source_get_signal_handler(picked.source), "save", picked_saved, nullptr);
   obs_source_release(picked.source);
@@ -115,7 +121,8 @@ obs_source* picked_source(const char* type, const char* name, obs_data* settings
   {
     std::lock_guard<std::mutex> lock(g_picked_mutex);
     const auto kept = g_picked.find(name);
-    if (kept != g_picked.end() && kept->second.type == type && kept->second.signature == signature) {
+    // One the desktop has closed (GNOME closes them all as it locks) never gives a picture again.
+    if (kept != g_picked.end() && kept->second.type == type && kept->second.signature == signature && !session_closed(kept->second.source)) {
       obs_source_update(kept->second.source, settings);
       return obs_source_get_ref(kept->second.source);
     }
@@ -177,9 +184,7 @@ void pick_screens_again(bool only_failed) {
           ++entry;
           continue;
         }
-        obs_data_t* facts = obs_source_get_private_settings(entry->second.source);
-        const bool ended = obs_data_get_bool(facts, "SessionClosed");
-        obs_data_release(facts);
+        const bool ended = session_closed(entry->second.source);
         const bool first_frame_overdue =
             !entry->second.seen &&
             std::chrono::steady_clock::now() - entry->second.started_at > std::chrono::seconds(20);
@@ -196,7 +201,7 @@ void pick_screens_again(bool only_failed) {
   for (Picked& picked : dropped) let_go(picked);
 }
 
-PickedScreens picked_screens_now() {
+PickedScreens picked_screens_now(bool locked) {
   static int known = 0;               // desktop_returns() as last seen
   static uint64_t again_at = 0;       // the desktop's portal needs a moment after its compositor
   const uint64_t now = uptime_ms();
@@ -213,6 +218,16 @@ PickedScreens picked_screens_now() {
       again_at = now + 3000;
       for (auto& [name, picked] : g_picked) picked.lost = picked.seen;
     }
+    if (locked) {
+      // GNOME closes every screen session as it locks. Nobody stopped sharing: the screen is asked for again after the unlock.
+      for (auto& [name, picked] : g_picked) {
+        if (!picked.seen || obs_source_get_width(picked.source) > 0) continue;
+        picked.lost = true;
+        picked.ended_at = 0;
+        again_at = now + 1000;
+      }
+      return PickedScreens::fine;
+    }
     bool lost = false;
     for (auto& [name, picked] : g_picked) {
       if (obs_source_get_width(picked.source) > 0) {
@@ -221,9 +236,7 @@ PickedScreens picked_screens_now() {
         picked.refused = false;
         picked.seen = showing = true;
       } else if (!picked.lost && !again_at) {
-        obs_data_t* facts = obs_source_get_private_settings(picked.source);
-        const bool ended = obs_data_get_bool(facts, "SessionClosed");
-        obs_data_release(facts);
+        const bool ended = session_closed(picked.source);
         if (!picked.seen) {
           picked.refused = picked.refused || ended;
           refused = refused || picked.refused;

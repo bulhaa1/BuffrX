@@ -1,6 +1,6 @@
 <div align="center">
 
-<img width="1200" height="630" alt="image" src="https://github.com/user-attachments/assets/b1595b67-0dfb-4ed2-9baa-c339d6d74705" />
+<img src="assets/banner.jpg" alt="BuffrX. Clip it. Cut it. Send it. Free game clipping for Windows. No account. No ads. No telemetry." width="100%">
 
 &nbsp;
 
@@ -12,6 +12,7 @@ No account. No ads. No watermark. No telemetry.
 &nbsp;
 
 [![Download for Windows](https://img.shields.io/badge/Download-for%20Windows-ff6b2c?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/bulhaa1/BuffrX/releases/latest)
+[![Install on Linux](https://img.shields.io/badge/Install-on%20Linux-ff6b2c?style=for-the-badge&logo=linux&logoColor=white)](#install-linux)
 [![Try the demo](https://img.shields.io/badge/Try-the%20demo-1c1e21?style=for-the-badge)](https://bulhaa1.github.io/BuffrX/)
 [![Website](https://img.shields.io/badge/buffrx.app-website-1c1e21?style=for-the-badge)](https://buffrx.app)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/Tce2cPmyPD)
@@ -31,7 +32,7 @@ No account. No ads. No watermark. No telemetry.
 
 &nbsp;
 
- **Status:** in active development. Windows 10 and 11 are available. The Linux port is in testing, and the Timeline is in beta.
+ **Status:** in active development, on Windows 10 and 11 and on Linux. The Linux version and the Timeline are in beta.
 
 </div>
 
@@ -51,6 +52,8 @@ on NVIDIA, AMD and Intel graphics. [What is BuffrX?](https://buffrx.app/about/) 
 | **[BuffrX-Setup.exe](https://github.com/bulhaa1/BuffrX/releases/latest)**<br><sub>from the latest release</sub> | **Install and start**<br><sub>no account, nothing to set up</sub> | **In any game**<br><sub>your last minute is saved</sub> |
 
 </div>
+
+On Linux, one command installs it on any distribution: [Install on Linux](#install-linux).
 
 Want a look first? [Try the demo in your browser](https://bulhaa1.github.io/BuffrX/). No install.
 
@@ -187,22 +190,25 @@ Everything stays on your PC until you press **Share**. There is no BuffrX server
   the games you pick.
 - **Profiles.** One for ranked, one for chill. Switch in a click.
 - **Controller support.** Clip, screenshot and record from your pad. It also moves around the app.
-- **Fourteen themes**, dark and light.
+  Xbox, PlayStation and Switch Pro controllers, on Windows and Linux.
+- **Sixteen themes**, dark and light.
+- **29 languages**, from Español to 日本語 and العربية. BuffrX starts in the one your system uses.
 
 <a id="hotkeys"></a>
 <h2><img src="assets/readme/h-hotkeys.png" alt="Hotkeys" width="100%"></h2>
 
 | Action | Keyboard | Controller |
 | :--- | :---: | :---: |
-| Save clip (the buffer's last stretch) | `Alt+1` | `LB+RB` |
+| Save clip (the buffer's last stretch) | `Alt+1` | `View+RB` |
 | Quick clip (the last 20 seconds, or your own length) | `Ctrl+Alt+1` | *yours to bind* |
-| Screenshot | `Alt+2` | `LS+RS` |
+| Screenshot | `Alt+2` | `View+RS` |
 | Start or stop recording | `Alt+3` | `View+Menu` |
-| Open the Timeline | `Alt+4` | *yours to bind* |
-| Add a marker | `Alt+5` | *yours to bind* |
-| Show or hide the panel | `Alt+X` | `Y+View` |
+| Open the Timeline | `Alt+4` | `View+X` |
+| Add a marker | `Alt+5` | `View+LS` |
+| Open the notification | `Alt+C` | `View+LB` |
+| Show or hide the panel | `Alt+X` | `View+Y` |
 
-Every hotkey can be changed in Settings, and every action can be bound to a controller chord. The ones marked *yours to bind* are free for you to set.
+Every hotkey can be changed in Settings, and every action can be bound to a controller chord. The one marked *yours to bind* is free for you to set.
 
 <a id="the-five-pillars"></a>
 <h2><img src="assets/readme/h-pillars.png" alt="The five pillars" width="100%"></h2>
@@ -225,7 +231,7 @@ Every change to BuffrX has to pass all five.
 | Nothing to sign up for. | No analytics code at all. | Stored on your disk, filed by game. | Recording and editing never need the internet. | Sharing goes from your PC to theirs, encrypted. |
 
 The daily update check can download the installer from this repository's own release. Nothing listens
-for connections except the sharing helper, and only while a BuffrX link you made is live.
+for connections except the sharing helper, and only while a BuffrX link you made is live or a clip is arriving.
 
 <a id="install"></a>
 <h2><img src="assets/readme/h-install.png" alt="Install" width="100%"></h2>
@@ -237,11 +243,21 @@ for connections except the sharing helper, and only while a BuffrX link you made
 2. Run it.
 3. Press `Alt+1` in a game.
 
-**Linux port**
+<a id="install-linux"></a>
+**Linux (beta)**
 
-Linux branch builds produce an AppImage, `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/Nobara/openSUSE),
-Arch package (`buffrx-bin`), and portable `.tar.zst` archive. See [INSTALL_LINUX.md](INSTALL_LINUX.md)
-for install commands, Wayland and X11 notes, and current limits.
+Paste this in a terminal. It is the same on every distribution:
+
+```bash
+curl -fsSL https://github.com/bulhaa1/BuffrX/releases/latest/download/install.sh | bash
+```
+
+It adds the libraries your system does not have yet, puts BuffrX in your home folder and your app menu, and starts it.
+BuffrX then updates itself. Run it again to repair it, or with `bash -s -- --uninstall` at the end to remove it.
+You can [read the script](src/platform/linux/package/install.sh.in) first.
+
+It needs a distribution from 2024 or newer: Ubuntu 24.04, Zorin OS 18, Linux Mint 22, Debian 13, Fedora 40, openSUSE Tumbleweed, Arch
+and what is built on them. Gaming distributions such as CachyOS and Bazzite use the same command; on Bazzite it needs no password. Packages (`.deb`, `.rpm`, Arch) and hotkey notes for each desktop are in [INSTALL_LINUX.md](INSTALL_LINUX.md).
 
 > **"Windows protected your PC"?** Early releases may not be code-signed yet, so SmartScreen can show
 > that notice for any new app. Choose **More info**, then **Run anyway**. The source is public, so you
@@ -288,13 +304,18 @@ No. No accounts, no telemetry, no analytics, no crash reporting.
 
 | Shipped | Next | Later (ideas, not promises) |
 | :--- | :--- | :--- |
-| Save, record and screenshot | Linux | HDR and 10-bit colour |
-| Timeline (beta) | Favourites | Watch a share link in a browser |
-| Editor built in | Sorting and filters | More audio sources |
-| Quick Share and Discord | Hold for 2x in previews | Captions in the editor |
-| Shorter share links | | Your own sounds |
+| Save, record and screenshot | Linux out of beta, by 1.0 | Watch a share link in a browser |
+| Timeline (beta) | Hold for 2x in previews | Captions in the editor |
+| Editor with music, transitions, Shorts export | | |
+| Library search, favourites, sorting | | |
+| HDR recording | | |
+| Multiple mics and outputs | | |
+| All displays side by side | | |
+| Your own sounds | | |
+| Quick Share and Discord | | |
+| Shorter share links | | |
 | Controller support | | |
-| Fourteen themes | | |
+| Sixteen themes | | |
 
 <a id="build-from-source"></a>
 <h2><img src="assets/readme/h-build.png" alt="Build from source" width="100%"></h2>

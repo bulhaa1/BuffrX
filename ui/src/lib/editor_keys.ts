@@ -2,6 +2,7 @@
 // The letters, the arrows and the Ctrl chords follow what video editors share (Premiere, Resolve, CapCut,
 // Final Cut): Space plays, S / C / B cut at the playhead, Delete removes what is selected, I / O set the
 // ends of a part, Up / Down step between clips, Ctrl+Z undoes. Pure, so the table is tested without a window.
+import { tr } from './l10n.ts'
 
 export type EditorAction =
   | 'play'
@@ -107,52 +108,52 @@ export interface Shortcut {
 
 export const SHORTCUTS: { group: string; items: Shortcut[] }[] = [
   {
-    group: 'Playback',
+    group: tr('Playback'),
     items: [
-      { keys: 'Space', label: 'Play or pause', action: 'play', press: { key: ' ' } },
-      { keys: 'F / Esc', label: 'Full screen, and back', action: 'fullscreen', press: { key: 'f' } },
-      { keys: 'V', label: 'Compare with the original', action: 'compare', press: { key: 'v' } },
-      { keys: 'P', label: 'Save the frame as a screenshot', action: 'snapshot', press: { key: 'p' } },
-      { keys: 'Left / Right', label: 'Back or forward 1 s', action: 'back1', press: { key: 'ArrowLeft' } },
-      { keys: 'Shift+Left / Right', label: 'Back or forward 5 s', action: 'back5', press: { key: 'ArrowLeft', shiftKey: true } },
-      { keys: ', / .', label: 'One frame back or forward', action: 'frameBack', press: { key: ',' } },
-      { keys: 'Up / Down', label: 'Previous or next clip', action: 'previousClip', press: { key: 'ArrowUp' } },
-      { keys: 'Home / End', label: 'Start or end of the selection, or of the clip', action: 'clipStart', press: { key: 'Home' } },
-      { keys: 'Ctrl+Home / End', label: 'Sequence start or end', action: 'sequenceStart', press: { key: 'Home', ctrlKey: true } },
+      { keys: 'Space', label: tr('Play or pause'), action: 'play', press: { key: ' ' } },
+      { keys: 'F / Esc', label: tr('Toggle fullscreen'), action: 'fullscreen', press: { key: 'f' } },
+      { keys: 'V', label: tr('Compare with original'), action: 'compare', press: { key: 'v' } },
+      { keys: 'P', label: tr('Save frame screenshot'), action: 'snapshot', press: { key: 'p' } },
+      { keys: '← / →', label: tr('Seek back or forward 1 s'), action: 'back1', press: { key: 'ArrowLeft' } },
+      { keys: 'Shift+← / →', label: tr('Seek back or forward 5 s'), action: 'back5', press: { key: 'ArrowLeft', shiftKey: true } },
+      { keys: ', / .', label: tr('Step one frame'), action: 'frameBack', press: { key: ',' } },
+      { keys: '↑ / ↓', label: tr('Previous or next clip'), action: 'previousClip', press: { key: 'ArrowUp' } },
+      { keys: 'Home / End', label: tr('Clip or part start / end'), action: 'clipStart', press: { key: 'Home' } },
+      { keys: 'Ctrl+Home / End', label: tr('Sequence start / end'), action: 'sequenceStart', press: { key: 'Home', ctrlKey: true } },
     ],
   },
   {
-    group: 'Edit',
+    group: tr('Editing'),
     items: [
-      { keys: 'S / C / B', label: 'Cut at the playhead', action: 'split', press: { key: 'c' } },
-      { keys: 'Delete', label: 'Delete the part (the clip if alone)', action: 'delete', press: { key: 'Delete' } },
-      { keys: 'Shift+Delete', label: 'Remove the clip', action: 'removeClip', press: { key: 'Delete', shiftKey: true } },
-      { keys: 'I / O', label: 'Set start or end at the playhead', action: 'markIn', press: { key: 'i' } },
-      { keys: 'R', label: 'Reset the trim', action: 'resetTrim', press: { key: 'r' } },
-      { keys: 'Drag a kept part', label: 'Slide it through the clip' },
-      { keys: 'Alt+drag an end', label: 'Snap it to a keyframe' },
-      { keys: 'Alt+Left / Right', label: 'Move the clip earlier or later', action: 'earlier', press: { key: 'ArrowLeft', altKey: true } },
-      { keys: 'Ctrl+Z', label: 'Undo', action: 'undo', press: { key: 'z', ctrlKey: true } },
-      { keys: 'Ctrl+Y / Ctrl+Shift+Z', label: 'Redo', action: 'redo', press: { key: 'y', ctrlKey: true } },
+      { keys: 'S / C / B', label: tr('Split at playhead'), action: 'split', press: { key: 'c' } },
+      { keys: 'Delete', label: tr('Delete selected part'), action: 'delete', press: { key: 'Delete' } },
+      { keys: 'Shift+Delete', label: tr('Remove whole clip'), action: 'removeClip', press: { key: 'Delete', shiftKey: true } },
+      { keys: 'I / O', label: tr('Set start / end point'), action: 'markIn', press: { key: 'i' } },
+      { keys: 'R', label: tr('Reset trim'), action: 'resetTrim', press: { key: 'r' } },
+      { keys: tr('Drag part'), label: tr('Slide kept range') },
+      { keys: tr('Alt+Drag edge'), label: tr('Snap edge to keyframe') },
+      { keys: 'Alt+← / →', label: tr('Move clip earlier / later'), action: 'earlier', press: { key: 'ArrowLeft', altKey: true } },
+      { keys: 'Ctrl+Z', label: tr('Undo'), action: 'undo', press: { key: 'z', ctrlKey: true } },
+      { keys: 'Ctrl+Y / Ctrl+Shift+Z', label: tr('Redo'), action: 'redo', press: { key: 'y', ctrlKey: true } },
     ],
   },
   {
-    group: 'Mouse wheel',
+    group: tr('Mouse wheel'),
     items: [
-      { keys: 'Scroll', label: 'Move the playhead' },
-      { keys: 'Shift+Scroll', label: 'One frame at a time' },
-      { keys: 'Ctrl+Scroll', label: 'Zoom around the playhead' },
+      { keys: tr('Scroll'), label: tr('Scrub playhead') },
+      { keys: tr('Shift+Scroll'), label: tr('Step one frame') },
+      { keys: tr('Ctrl+Scroll'), label: tr('Zoom at playhead') },
     ],
   },
   {
-    group: 'Timeline and files',
+    group: tr('Timeline & files'),
     items: [
-      { keys: '+ / -', label: 'Zoom in or out', action: 'zoomIn', press: { key: '=' } },
-      { keys: '\\', label: 'Fit the whole clip', action: 'zoomFit', press: { key: '\\' } },
-      { keys: 'Ctrl+O', label: 'Import files', action: 'browse', press: { key: 'o', ctrlKey: true } },
-      { keys: 'Ctrl+S', label: 'Save a copy', action: 'saveCopy', press: { key: 's', ctrlKey: true } },
-      { keys: 'Ctrl+Shift+S', label: 'Save and share', action: 'saveShare', press: { key: 's', ctrlKey: true, shiftKey: true } },
-      { keys: '?', label: 'This list', action: 'help', press: { key: '?', shiftKey: true } },
+      { keys: '+ / -', label: tr('Zoom in or out'), action: 'zoomIn', press: { key: '=' } },
+      { keys: '\\', label: tr('Fit timeline to view'), action: 'zoomFit', press: { key: '\\' } },
+      { keys: 'Ctrl+O', label: tr('Import files'), action: 'browse', press: { key: 'o', ctrlKey: true } },
+      { keys: 'Ctrl+S', label: tr('Save a copy'), action: 'saveCopy', press: { key: 's', ctrlKey: true } },
+      { keys: 'Ctrl+Shift+S', label: tr('Save and share'), action: 'saveShare', press: { key: 's', ctrlKey: true, shiftKey: true } },
+      { keys: '?', label: tr('Keyboard shortcuts'), action: 'help', press: { key: '?', shiftKey: true } },
     ],
   },
 ]

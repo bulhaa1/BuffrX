@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../../shared/json.h"
+#include "../../shared/l10n.h"
 #include "ui_bridge.h"
 #include "ui_library_math.h"
 
@@ -42,10 +43,17 @@ struct UiSession {
 
 struct UiProfile {
   int index = 0;
+  std::string name;
   int buffer_seconds = 60;
+  int quick_clip_seconds = 20;
   int capture_fps = 60;
+  int output_width = 0;
+  int output_height = 0;
+  std::string codec = "h264";
+  std::string dynamic_range = "sdr";
   std::string quality = "high";  // the profile's quality level (a version 3 tier reads as its level)
   std::string preset = "high";   // low | standard | high | highest | custom, the Video preset it saves
+  Json patch;
 };
 
 struct UiToast {
@@ -61,7 +69,7 @@ public:
 
   void initialise();
   void handle_event(const std::string& name, const Json& data);
-  // Timers: toasts expiring, the debounced library refresh, the late hotkey read-back.
+  // Timers: toasts expiring and the debounced library refresh.
   // True when something visible changed.
   bool tick(uint32_t now_ms);
   // Milliseconds until the earliest timer tick() owns is due (a toast expiring, a read waiting for its delay), 60 s when none.
@@ -74,7 +82,7 @@ public:
   void refresh_sessions(uint32_t delay_ms = 0);
   // One session's poster (timeline.poster), asked for once per session for the whole session.
   void refresh_poster(const std::string& id);
-  void refresh_hotkeys(uint32_t delay_ms = 0);
+  void refresh_hotkeys();
   void refresh_profiles();
   // Writes settings: shown at once, put back if the engine refuses (with a toast saying so).
   void set_config(const Json& patch);
@@ -109,8 +117,8 @@ public:
   std::string chord(const std::string& action, bool controller = false) const {
     return hotkeys[controller ? action + "_pad" : action].as_string();
   }
-  // The chord the pads are holding while a controller binding records (hotkeys.captured).
-  std::string pad_capture;
+  // The chords the pads held while a controller binding records, oldest first; empty is all let go (hotkeys.captured).
+  std::vector<std::string> pad_captures;
   int selftest_percent = 0;  // the running GPU self-test, from `diagnostics.progress`
   bool buffer_on() const { return status["buffer_state"].as_string() == "on"; }
 
@@ -140,7 +148,7 @@ public:
   Json webhook;
   // Videos from other apps (import_clips.h), as import.changed last said; null until the sheet first asked.
   Json imports;
-  bool import_watched = false;  // the import sheet is up, and says the result itself
+  bool import_watched = false;  // Settings, Storage is up, and says the result itself
   // BuffrX links ({links, receives, page_set}), as link.changed last said; null until first read.
   Json links;
   void refresh_links();
@@ -175,7 +183,6 @@ private:
   UiBridge& bridge_;
   int toast_id_ = 0;
   uint32_t library_due_ = 0;
-  uint32_t hotkeys_due_ = 0;
   bool sessions_pending_ = false;
   uint32_t sessions_due_ = 0;
   uint32_t retry_due_ = 0;
@@ -184,7 +191,6 @@ private:
   // probe cache fills, a listing that learned something schedules the next one; one that learned nothing
   // stops, so a clip that cannot be probed costs one attempt instead of a loop.
   int library_unknown_ = -1;
-  bool hotkeys_pending_ = false;
   std::string exclusions_key_;  // the user's list as `exclusions` was last read for it
   bool loading_ = false;
   std::map<std::string, std::pair<Json, int>> unsettled_;  // field -> (value written, writes not yet answered)

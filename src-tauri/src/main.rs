@@ -25,6 +25,7 @@ mod pipe;
 mod pool;
 #[cfg_attr(not(windows), allow(dead_code))]  // the window over the game is placed by Wayland there
 mod timeline_window;
+mod words;
 
 fn data_root() -> PathBuf {
     if let Ok(v) = env::var("BUFFRX_DATA_ROOT") {
@@ -105,15 +106,17 @@ struct Launch {
     timeline: bool,      // `--timeline [session]`: the on-demand Timeline preview
     timeline_session: String, // the session it opens on, empty for its empty state
     parent: isize,
+    language: String,    // `--language <file>`: the words of the person's language, empty for English
 }
 
 fn parse_launch(args: &[String]) -> Launch {
-    let mut launch = Launch { editor: false, view: "editor".into(), files: Vec::new(), timeline: false, timeline_session: String::new(), parent: 0 };
+    let mut launch = Launch { editor: false, view: "editor".into(), files: Vec::new(), timeline: false, timeline_session: String::new(), parent: 0, language: String::new() };
     let mut section = "files";
     for arg in args.iter().skip(1) {
         match arg.as_str() {
             "--editor" => launch.editor = true,
             "--parent" => section = "parent",
+            "--language" => section = "language",
             "--preview" => {
                 launch.editor = true;
                 launch.view = "preview".into();
@@ -126,6 +129,10 @@ fn parse_launch(args: &[String]) -> Launch {
             other if !other.starts_with("--") => match section {
                 "parent" => {
                     launch.parent = other.parse().unwrap_or(0);
+                    section = "files";
+                }
+                "language" => {
+                    launch.language = other.to_string();
                     section = "files";
                 }
                 "timeline" => {
@@ -337,11 +344,16 @@ fn run_self_test() {
 /// setting is taken from it here, and the windows zoom their whole page, as far as it still has the room its layout is made for.
 #[cfg(unix)]
 fn take_text_scale() -> f64 {
-    use gtk::prelude::GtkSettingsExt;
-    let Some(settings) = gtk::Settings::default() else { return 1.0 };
-    let scale = settings.gtk_xft_dpi() as f64 / 1024.0 / 96.0;
-    settings.set_gtk_xft_dpi(96 * 1024);
-    if (0.5..=4.0).contains(&scale) { scale } else { 1.0 }
+    // Read once: the desktop value is reset below so WebKit does not grow text out of its places, and a second
+    // window in this process (Timeline after the editor, or the reverse) must get the same scale, not 1.0.
+    static TEXT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *TEXT.get_or_init(|| {
+        use gtk::prelude::GtkSettingsExt;
+        let Some(settings) = gtk::Settings::default() else { return 1.0 };
+        let scale = settings.gtk_xft_dpi() as f64 / 1024.0 / 96.0;
+        settings.set_gtk_xft_dpi(96 * 1024);
+        if (0.5..=4.0).contains(&scale) { scale } else { 1.0 }
+    })
 }
 
 /// The page's scale in a window of this size: the text size wanted, as far as the layout has `roomy` space for it. A tiling
@@ -356,8 +368,7 @@ fn page_zoom(text: f64, window: (f64, f64), roomy: (f64, f64), least: (f64, f64)
 fn editor_text() -> f64 {
     #[cfg(unix)]
     {
-        static TEXT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-        *TEXT.get_or_init(take_text_scale)
+        take_text_scale()
     }
     #[cfg(not(unix))]
     1.0
@@ -664,6 +675,7 @@ fn main() {
         return;
     }
     let launch = parse_launch(&args);
+    words::open(&launch.language);
     if launch.timeline {
         run_timeline(launch);
         return;
@@ -785,7 +797,7 @@ fn main() {
             #[cfg(unix)]
             let zoom;
             let mut editor = WebviewWindowBuilder::new(app, "editor", WebviewUrl::App("index.html".into()))
-                .title(if launch.view == "preview" { "BuffrX Preview" } else { "BuffrX Editor" })
+                .title(if launch.view == "preview" { words::tr("BuffrX Preview") } else { words::tr("BuffrX Editor") })
                 .inner_size(start.0, start.1)
                 .maximizable(false)
                 .decorations(false)
@@ -794,6 +806,7 @@ fn main() {
                 // 4G: the window's own ground, the default theme's (Clutch, the page's first paint), so the frame never shows
                 // WebView2's white before the page has painted. The editor and the preview are opaque; only the Timeline is not.
                 .background_color(tauri::window::Color(11, 12, 13, 255))
+                .initialization_script(words::script())
                 .initialization_script(&format!("{}window.__BUFFRX_EMBEDDED={};", view_script(&launch.view), launch.parent != 0));
             #[cfg(windows)]
             if launch.parent != 0 {
@@ -901,10 +914,8 @@ fn main() {
             // The engine hid its panel for this window, so the box is the only way the person learns why it never came.
             start_failed(
                 "BuffrX",
-                &format!(
-                    "The editor did not open.\n\nRecording, clips, screenshots and the panel keep working.\n\nThe details are in this file:\n{}",
-                    data_root().join("logs").join("engine.log").display()
-                ),
+                &words::tr("The editor did not open.\n\nRecording, clips, screenshots and the panel keep working.\n\nThe details are in this file:\n{path}")
+                    .replace("{path}", &data_root().join("logs").join("engine.log").display().to_string()),
             );
         }
     }
@@ -943,7 +954,8 @@ fn run_timeline(launch: Launch) {
             app.manage(pipe.clone());
             pipe.start();
             let mut preview = WebviewWindowBuilder::new(app, "timeline", WebviewUrl::App("timeline.html".into()))
-                .title("BuffrX Timeline")
+                .title(words::tr("BuffrX Timeline"))
+                .initialization_script(words::script())
                 .inner_size(1440.0, 900.0)
                 // The slide preview: no frame, no shadow (an undecorated window keeps 8 white pixels around the page),
                 // always above the game, out of the taskbar. Created hidden; timeline_window shows it where it belongs.
@@ -1011,10 +1023,8 @@ fn run_timeline(launch: Launch) {
             pipe::write_log(&data_root(), &format!("timeline preview could not start: {e}"));
             start_failed(
                 "BuffrX",
-                &format!(
-                    "The Timeline preview did not open.\n\nFootage and recording keep working.\n\nThe details are in this file:\n{}",
-                    data_root().join("logs").join("engine.log").display()
-                ),
+                &words::tr("The Timeline preview did not open.\n\nFootage and recording keep working.\n\nThe details are in this file:\n{path}")
+                    .replace("{path}", &data_root().join("logs").join("engine.log").display().to_string()),
             );
         }
     }
@@ -1340,7 +1350,7 @@ async fn pick_clips(app: AppHandle) -> Result<Vec<String>, String> {
     }
     #[cfg(unix)]
     {
-        pick_files(app, "Choose files", "Videos and pictures", &["mp4", "mkv", "mov", "webm", "m4v", "avi", "png", "jpg", "jpeg"], true, media::import_folder(&data_root())).await
+        pick_files(app, words::tr("Choose files"), words::tr("Videos and pictures"), &["mp4", "mkv", "mov", "webm", "m4v", "avi", "png", "jpg", "jpeg"], true, media::import_folder(&data_root())).await
     }
 }
 
@@ -1350,7 +1360,7 @@ async fn pick_music(app: AppHandle) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
         let paths = tauri::async_runtime::spawn_blocking(|| {
-            open_dialog("Music\0*.mp3;*.m4a;*.wav;*.ogg;*.flac;*.aac\0All files\0*.*\0\0", "Choose music\0", env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Music")))
+            open_dialog(&words::tr("Music"), "*.mp3;*.m4a;*.wav;*.ogg;*.flac;*.aac", &words::tr("Choose music"), env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Music")))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -1361,31 +1371,31 @@ async fn pick_music(app: AppHandle) -> Result<Option<String>, String> {
     }
     #[cfg(unix)]
     {
-        Ok(pick_files(app, "Choose music", "Music", &["mp3", "m4a", "wav", "ogg", "flac", "aac"], false, None).await?.into_iter().next())
+        Ok(pick_files(app, words::tr("Choose music"), words::tr("Music"), &["mp3", "m4a", "wav", "ogg", "flac", "aac"], false, None).await?.into_iter().next())
     }
 }
 
 /// The desktop's own open dialog. Cancelled: no error and no files.
 #[cfg(unix)]
-async fn pick_files(app: AppHandle, title: &'static str, kind: &'static str, endings: &'static [&'static str], many: bool, folder: Option<PathBuf>) -> Result<Vec<String>, String> {
+async fn pick_files(app: AppHandle, title: String, kind: String, endings: &'static [&'static str], many: bool, folder: Option<PathBuf>) -> Result<Vec<String>, String> {
     use gtk::prelude::*;
     let (sender, answer) = tokio::sync::oneshot::channel::<Vec<PathBuf>>();
     app.run_on_main_thread(move || {
         gtk::glib::MainContext::default().spawn_local(async move {
             let owner = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).find(|w| w.is_active());
-            let dialog = gtk::FileChooserNative::new(Some(title), owner.as_ref(), gtk::FileChooserAction::Open, None, None);
+            let dialog = gtk::FileChooserNative::new(Some(&title), owner.as_ref(), gtk::FileChooserAction::Open, None, None);
             dialog.set_select_multiple(many);
             if let Some(folder) = folder {
                 dialog.set_current_folder(folder);
             }
             let chosen = gtk::FileFilter::new();
-            chosen.set_name(Some(kind));
+            chosen.set_name(Some(&kind));
             for ending in endings {
                 chosen.add_pattern(&format!("*.{ending}"));
                 chosen.add_pattern(&format!("*.{}", ending.to_uppercase()));
             }
             let all = gtk::FileFilter::new();
-            all.set_name(Some("All files"));
+            all.set_name(Some(&words::tr("All files")));
             all.add_pattern("*");
             dialog.add_filter(chosen);
             dialog.add_filter(all);
@@ -1433,11 +1443,11 @@ struct OpenFileNameW {
 fn open_clips_dialog() -> Result<Vec<String>, String> {
     // Videos first, because that is what the editor joins; "All files" is there for a container the
     // filter forgot, and the page decides what it can read.
-    open_dialog("Videos and pictures\0*.mp4;*.mkv;*.mov;*.webm;*.m4v;*.avi;*.png;*.jpg;*.jpeg\0All files\0*.*\0\0", "Choose files\0", media::import_folder(&data_root()))
+    open_dialog(&words::tr("Videos and pictures"), "*.mp4;*.mkv;*.mov;*.webm;*.m4v;*.avi;*.png;*.jpg;*.jpeg", &words::tr("Choose files"), media::import_folder(&data_root()))
 }
 
 #[cfg(windows)]
-fn open_dialog(filter: &str, title: &str, folder: Option<PathBuf>) -> Result<Vec<String>, String> {
+fn open_dialog(kind: &str, endings: &str, title: &str, folder: Option<PathBuf>) -> Result<Vec<String>, String> {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
@@ -1453,8 +1463,8 @@ fn open_dialog(filter: &str, title: &str, folder: Option<PathBuf>) -> Result<Vec
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
     const OFN_HIDEREADONLY: u32 = 0x0000_0004;
-    let filter: Vec<u16> = filter.encode_utf16().collect();
-    let title: Vec<u16> = title.encode_utf16().collect();
+    let filter: Vec<u16> = format!("{kind}\0{endings}\0{}\0*.*\0\0", words::tr("All files")).encode_utf16().collect();
+    let title: Vec<u16> = format!("{title}\0").encode_utf16().collect();
     // Start in the folder the person chose for their clips (or their music folder), not wherever the last dialog left off.
     let start_dir: Option<Vec<u16>> = folder
         .filter(|dir| dir.is_dir())
@@ -1629,6 +1639,14 @@ mod tests {
         let launch = parse_launch(&launch_args(&["--editor", "--parent", "12345", "clip.mp4"]));
         assert_eq!(launch.parent, 12345);
         assert_eq!(launch.files, vec!["clip.mp4"]);
+    }
+
+    #[test]
+    fn the_language_file_is_not_treated_as_a_file_to_open() {
+        let launch = parse_launch(&launch_args(&["--editor", "clip.mp4", "--language", "C:\\words\\de.json", "other.mp4"]));
+        assert_eq!(launch.language, "C:\\words\\de.json");
+        assert_eq!(launch.files, vec!["clip.mp4", "other.mp4"]);
+        assert_eq!(parse_launch(&launch_args(&["--timeline", "--language", "de.json"])).timeline_session, "");
     }
 
     #[test]

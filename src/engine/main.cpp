@@ -78,6 +78,8 @@ void restore_shutdown_signals();
 #include "speed_check.h"
 #include "screenshot.h"
 #include "toast.h"
+#include "capture_enum.h"
+#include "game_watch.h"
 #include "ui/ui_format.h"
 #include "rec_mark.h"
 #include "rec_mark_math.h"
@@ -149,6 +151,7 @@ int main(int argc, char** argv) {
     if (!action.empty()) {
       Json args = Json::object();
       args.set("action", Json(action));
+      args.set("at", Json(static_cast<int64_t>(uptime_ms())));  // a desktop runs this again and again while a key is held
       Json request = Json::object();
       request.set("id", Json(1));
       request.set("cmd", Json("hotkeys.press"));
@@ -197,6 +200,18 @@ int main(int argc, char** argv) {
     std::printf("BuffrX engine %s\n", kEngineVersion);
     return 0;
   }
+  if (argc == 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
+    std::printf("%s", switch_help().c_str());
+    return 0;
+  }
+
+  // The words come first: even "BuffrX cannot save its settings here" is said in the person's language.
+  std::string runtime_root = executable_directory();
+  // Packaged layout keeps the engine beside the OBS binaries (bin/64bit on Windows, bin on Linux), so the runtime root is above
+  // it; a development build sits in the repository root instead.
+  if (const std::string packaged = packaged_runtime_root(runtime_root); !packaged.empty()) runtime_root = packaged;
+  if (const std::string runtime_override = environment("BUFFRX_RUNTIME_ROOT"); !runtime_override.empty()) runtime_root = runtime_override;
+  if (l10n::open(runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "locales")) l10n::use("auto");
 
   std::string data_root;
   bool portable = false;
@@ -214,12 +229,11 @@ int main(int argc, char** argv) {
     data_root = override_root;
     fs::make_dir(data_root);
   }
-  std::string runtime_root = executable_directory();
-  // Packaged layout keeps the engine beside the OBS binaries (bin/64bit on Windows, bin on Linux), so the runtime root is above
-  // it; a development build sits in the repository root instead.
-  if (const std::string packaged = packaged_runtime_root(runtime_root); !packaged.empty()) runtime_root = packaged;
-  const std::string runtime_override = environment("BUFFRX_RUNTIME_ROOT");
-  if (!runtime_override.empty()) runtime_root = runtime_override;
+#ifndef _WIN32
+  // Share links, logs and settings are the person's own: other accounts on the computer cannot look in.
+  std::error_code kept;
+  std::filesystem::permissions(data_root, std::filesystem::perms::owner_all, kept);
+#endif
 
   fs::make_dir(data_root + fs::kSep + "logs");
   Log::instance().open(data_root + fs::kSep + "logs" + fs::kSep + (speed_check_child ? "speed_check.log" : "engine.log"));
@@ -244,7 +258,8 @@ int main(int argc, char** argv) {
     return 0;
   }
   const uint64_t engine_started_ms = uptime_ms();
-  {
+  // A media job is not a run of BuffrX: a line for each one buried the runs.
+  if (argc < 2 || !std::string_view(argv[1]).starts_with("--media-")) {
     // One line at the top of every log file the run writes: which build this is, on what.
     char header[320];
     std::snprintf(header, sizeof(header), "BuffrX %s started, portable=%s, %s, test data root=%s", kEngineVersion,
@@ -738,6 +753,7 @@ int main(int argc, char** argv) {
     std::string startup_error;
     if (load_config(data_root + fs::kSep + "config.json", startup_config, startup_error)) {
       apply_path_defaults(startup_config, data_root);
+      l10n::use(startup_config.language);
       if (startup_config.start_buffering && startup_config.codec_auto_picked && startup_config.codec_h264_default_migrated)
         bx::run_startup_speed_check(data_root, startup_config);
     }
@@ -758,6 +774,7 @@ int main(int argc, char** argv) {
                                "BuffrX could not read its settings, so it started with the defaults. The old file is kept as config.json.unreadable.");
   }
   Config& config = protocol.config();
+  BX_LOG_INFO("interface language: %s (setting %s)", l10n::use(config.language).c_str(), config.language.c_str());
   // Every entry point reaches this check, including Windows startup and buffrx:// links which start
   // the engine directly. A second launch was handed to the existing instance before this point.
   const bool utility = package_smoke || capture_smoke || has_argument(argc, argv, "--benchmark-seconds") || has_argument(argc, argv, "--compat-report");
@@ -946,20 +963,91 @@ int main(int argc, char** argv) {
   auto ui_settings = [ui_config] { return ui_config->get(); };
   // A notice makes a sound only when it asks for one (`chime`): a background notice is a card and nothing else.
   // Whether the asked-for chime plays (the sound setting, or a card skipped over a game) is the toast's call.
-  // `panel_in_front`: a BuffrX window is really in front of the user (ui_host.foreground_is_ours()) and draws its own
-  // card for a saved clip or screenshot. A panel that is merely open does not count: it used to swallow the card.
+  // Save cards are anchored to a foreground panel. Other views can suppress a duplicate card with panel_in_front.
   // `capture_active`: the buffer, a recording or Timeline is writing, so the chime follows Sound while recording (the
   // card still draws when cards are enabled). The master switch stays the first gate: a legacy profile with
   // notifications off remains fully muted even when its stored sound preference is still true. With hidden cards on,
   // no card draws and requested chimes still follow the sound and recording flags; hiding never forces sound.
   auto notify = [&, ui_config](ToastKind kind, const std::string& title, const std::string& detail,
-                               ToastChime chime = ToastChime::none, bool panel_in_front = false) {
+                               ToastChime chime = ToastChime::none, bool panel_in_front = false, NoticeData payload = {}) {
     const Config settings = ui_config->get();
     if (!settings.notifications) return;
     toast.show(kind, title, detail, chime, settings.notification_sound, toast_colors(settings.theme),
-               settings.notify_over_fullscreen, panel_in_front, false,
-               host.buffer_wanted() || host.recording_busy() || host.timeline_writer_active(),
-               settings.notify_sound_while_recording, !settings.hide_notification_cards);
+               settings.notify_over_fullscreen && !buffrx::kLaunchQuietBuild, panel_in_front, false,
+               host.capture_wanted() || host.timeline_writer_active(),
+               settings.notify_sound_while_recording, !settings.hide_notification_cards, settings.notification_seconds,
+               std::move(payload));
+  };
+  // Session membership follows the game's lifetime. Losing focus (including to this card) is not an exit.
+  struct GameRun {
+    ProcessExitWatch watch;
+    bool watching = false;
+    uintptr_t hwnd = 0;
+    uint64_t started = 0, ended = 0;
+    NoticeData saves;
+  };
+  std::mutex runs_mutex;
+  std::map<uint32_t, GameRun> runs;
+  uint32_t recent_game = 0;
+  uint32_t last_notice_poll = 0;
+  auto poll_sessions = [&](uint32_t now) {
+    if (now - last_notice_poll < 500) return;
+    last_notice_poll = now;
+    std::lock_guard<std::mutex> guard(runs_mutex);
+    if (!config.notifications || config.hide_notification_cards || (!config.notify_game && !config.notify_session)) {
+      runs.clear();
+      recent_game = 0;
+      return;
+    }
+    const auto time = uptime_ms();
+    for (auto it = runs.begin(); it != runs.end();) {
+      auto& run = it->second;
+      uint32_t exit_code = 0;
+      if (!config.notify_session) run.saves.files.clear();
+      if (!run.ended && (run.watching ? run.watch.exited(exit_code) : !window_still_exists(run.hwnd))) run.ended = time;
+      if (!run.ended || time - run.ended < 2000) { ++it; continue; }
+      if (config.notify_session && run.saves.recap()) {
+        const std::string detail = run.saves.game + " \xC2\xB7 " + recap_time(run.ended - run.started);
+        notify(ToastKind::info, "Session complete", detail, ToastChime::none, false, std::move(run.saves));
+      }
+      if (it->first == recent_game) recent_game = 0;
+      it = runs.erase(it);
+    }
+    ForegroundWindow front;
+    if (!foreground_window(front) || front.exe.empty()) return;
+    if (!notice_matches_capture(config.capture_mode, config.auto_game_capture, config.window_id, config.game_title, front.exe)) return;
+    const bool included = (config.capture_mode == "game" && !config.auto_game_capture && !config.game_title.empty()) ||
+                          game_process_included(front.exe, config.game_inclusions, config.game_exclusions) ||
+                          ((config.timeline_windowed_games || (config.game_only && config.auto_game_capture)) &&
+                           game_windowed_eligible(front.exe, config.game_inclusions, config.game_exclusions));
+    auto label = screenshot_game_title(front.exe, front.title, front.fullscreen || included, config.game_exclusions);
+    if (label.empty()) return;
+    const uint32_t pid = window_pid(front.hwnd);
+    if (!pid || pid == process_id()) return;
+    recent_game = pid;
+    auto [it, fresh] = runs.try_emplace(pid);
+    auto& run = it->second;
+    run.hwnd = front.hwnd;
+    if (!run.watching) run.ended = 0;
+    if (!fresh) return;
+    run.watching = run.watch.open(pid);
+    run.started = time;
+    run.saves.game = label;
+    if (config.notify_game && !buffrx::kLaunchQuietBuild) notify(ToastKind::info, "Game detected", label);
+  };
+  auto saved_notice = [&](SaveKind kind, const std::string& file, const std::string& title,
+                          const std::string& detail, ToastChime chime, bool show = true) {
+    const Config prefs = ui_settings();
+    if (file.empty() || !prefs.notifications) return;
+    if (prefs.notify_session && !prefs.hide_notification_cards) {
+      std::lock_guard<std::mutex> guard(runs_mutex);
+      const auto it = runs.find(recent_game);
+      if (it != runs.end()) it->second.saves.add(file,kind);
+    }
+    if (!show || !prefs.notify_saves) return;
+    NoticeData data;
+    data.add(file,kind);
+    notify(ToastKind::success, title, detail, chime, false, std::move(data));
   };
   auto folder_of = [](const std::string& path) {
     const size_t slash = path.find_last_of("\\/");
@@ -977,22 +1065,25 @@ int main(int argc, char** argv) {
     emit(Protocol::make_event("clip.saved", data));
     char length[32];
     std::snprintf(length, sizeof(length), "%d:%02d", static_cast<int>(seconds) / 60, static_cast<int>(seconds) % 60);
-    // The panel draws its own card for the same save when it is the window in front; the desktop card is for every
-    // other case, including a panel left open behind the game.
+    // The same card follows the foreground panel or sits over the game.
     const Config settings = ui_config->get();
     const bool quick = host.last_clip_seconds() == settings.quick_clip_seconds;
-    notify(ToastKind::success, quick ? "Quick clip saved" : "Clip saved", ui::clip_saved_detail(folder_of(path), length),
-           quick ? ToastChime::quick : ToastChime::saved,
-           ui_host.foreground_is_ours());
+    saved_notice(SaveKind::clip, path, quick ? "Quick clip saved" : "Clip saved",
+                 ui::clip_saved_detail(folder_of(path), length), quick ? ToastChime::quick : ToastChime::saved);
     emit(Protocol::make_event("library.changed", Json::object()));
   };
   host.on_screenshot_saved = [&](const std::string& path) {
     Json data = Json::object();
     data.set("file", Json(path));
     emit(Protocol::make_event("screenshot.saved", data));
-    notify(ToastKind::success, "Screenshot saved", folder_of(path), ToastChime::shot,
-           ui_host.foreground_is_ours());
+    saved_notice(SaveKind::shot, path, "Screenshot saved", folder_of(path), ToastChime::shot);
     emit(Protocol::make_event("library.changed", Json::object()));
+  };
+  host.on_recording_saved = [&](const std::string& path) {
+    saved_notice(SaveKind::recording, path, "Recording saved", folder_of(path), ToastChime::stopped);
+  };
+  protocol.timeline_saved = [&](const std::string& file, bool show) {
+    saved_notice(SaveKind::clip, file, "Clip saved", folder_of(file), ToastChime::saved, show);
   };
   host.on_error = [&](const std::string& component, const std::string& message) {
     Json data = Json::object();
@@ -1014,8 +1105,8 @@ int main(int argc, char** argv) {
       const Config settings = ui_config->get();
       if (settings.notifications)
         toast.show(ToastKind::update, title, detail, ToastChime::none, false, toast_colors(settings.theme),
-                   settings.notify_over_fullscreen, ui_host.foreground_is_ours(), false, false, false,
-                   !settings.hide_notification_cards);
+                   settings.notify_over_fullscreen && !buffrx::kLaunchQuietBuild, ui_host.foreground_is_ours(), false, false, false,
+                   !settings.hide_notification_cards, settings.notification_seconds);
     }
     else notify(ToastKind::info, title, detail);
   };
@@ -1078,7 +1169,7 @@ int main(int argc, char** argv) {
   host.on_session_changed = [&](const std::string&, bool) {
     emit(Protocol::make_event("library.changed", Json::object()));
   };
-  host.on_marker_added =[&](const std::string& session_id, const SessionMarker& marker) {
+  host.on_marker_added = [&](const std::string& session_id, const SessionMarker& marker) {
     Json data = Json::object();
     data.set("id", Json(session_id));
     data.set("at_ms", Json(static_cast<int64_t>(marker.at_ms)));
@@ -1112,8 +1203,9 @@ int main(int argc, char** argv) {
     emit(Protocol::make_event(name, data));
     // A clip that arrived while the panel was hidden or another app was in front still says so.
     if (name == "link.received" && !data["file"].as_string().empty() && !data["id"].as_string().empty()) {
-      notify(ToastKind::success, "Clip from a friend", "In your clips, under Received", ToastChime::saved,
-             ui_host.foreground_is_ours());
+      NoticeData received;
+      received.add(data["file"].as_string(), SaveKind::clip);
+      notify(ToastKind::success, "Clip from a friend", "Received", ToastChime::saved, false, std::move(received));
     }
     // A clip over 300 MB waits for a yes: if no window is on screen the question has nowhere to be asked.
     if (name == "link.changed" && !ui_host.any_visible()) {
@@ -1185,10 +1277,11 @@ int main(int argc, char** argv) {
                     // to name it only sends that command down the slower lane.
                     [](const std::string& payload) { return payload.find("\"timeline.save\"") != std::string::npos; })) {
     BX_LOG_ERROR("protocol server could not start");
+    const std::string log_file = data_root + fs::kSep + "logs" + fs::kSep + "engine.log";
     fatal_notice(std::string("Another copy of BuffrX may already be running.\n\n") +
                  per_system("Look for it in the tray, next to the clock. To start this copy instead, right-click that icon, choose Quit, then open BuffrX again.",
                             "Quit it from the tray menu or end the buffrx-engine process, then open BuffrX again.") +
-                 "\n\nDetails are in: " + data_root + fs::kSep + "logs" + fs::kSep + "engine.log");
+                 "\n\nDetails are in: " + log_file);
     return 5;
   }
   BX_LOG_INFO("protocol listening on %s", pipe_name().c_str());
@@ -1214,7 +1307,7 @@ int main(int argc, char** argv) {
       PendingSuccessor successor;
       const char* exe = !override_root.empty() && !environment("BUFFRX_TEST_RESTART_SPAWN_FAIL").empty()
                                ? "Z:/buffrx-nonexistent-restart-test.exe" : "";
-      if (launch_clean_successor(host.buffer_wanted() || protocol.game_waiting(), ui_host.any_visible(),
+      if (launch_clean_successor(host.buffer_wanted() || protocol.game_waiting() || protocol.launch_quiet_active(), ui_host.any_visible(),
                                  successor, restart_error, exe, 5000, chain, record)) {
         clean_restart_quit.store(true);
         successor.commit();
@@ -1336,6 +1429,9 @@ int main(int argc, char** argv) {
                ui_host.foreground_is_ours());
       } else if (host.save_clip(press.seconds, action_error) == 0) {
         protocol.mark("buffer.save", std::to_string(press.seconds) + " s");
+      } else if (protocol.launch_quiet_active()) {
+        action_error.clear();
+        notify(ToastKind::warning, "Clip not saved", "The game is still loading. The buffer starts in a moment.", ToastChime::alert);
       } else if (job.hotkey && action_error == "the buffer is not running") {
         action_error.clear();
         enable_off_feature(false);
@@ -1456,6 +1552,10 @@ int main(int argc, char** argv) {
       }
     } else if (action == "remember_captured_game") {
       protocol.remember_captured_game(job.exe, job.title);
+    } else if (action == "launch_quiet_begin") {
+      protocol.begin_launch_quiet();
+    } else if (action == "launch_quiet_end") {
+      protocol.end_launch_quiet();
     } else if (action == "game_only_pause") {
       protocol.pause_for_game_wait();
     } else if (action == "game_only_resume") {
@@ -1508,14 +1608,20 @@ int main(int argc, char** argv) {
     } else if (action == "add_marker") {
       std::string session_id;
       SessionMarker marker;
+      uint32_t session_start = 0;
       if (job.hotkey && config.timeline_minutes <= 0) {
         enable_off_feature(true);
       } else if (job.hotkey && !host.buffer_wanted()) {
         enable_off_feature(false);
-      } else if (host.timeline_state() == TimelineState::Writing && host.add_marker("marker", "", session_id, marker, action_error)) {
-        if (config.notifications) toast.show(ToastKind::info, "Marked", "", ToastChime::none, false,
-                                              toast_colors(config.theme), config.notify_over_fullscreen, false, true, false,
-                                              true, !config.hide_notification_cards);
+      } else if (host.timeline_state() == TimelineState::Writing &&
+                 host.add_marker("marker", "", session_id, marker, action_error, &session_start)) {
+        if (config.notifications && config.notify_marker) {
+          NoticeData data;
+          data.session = session_id;
+          data.marker = marker.id;
+          const auto elapsed = marker_elapsed_ms(marker.at_ms, session_start);
+          notify(ToastKind::info, "Marker added", ui::format_duration(elapsed / 1000.0), ToastChime::none, false, std::move(data));
+        }
       } else {
         if (action_error.empty()) action_error = "Timeline is not recording";
         notify(ToastKind::warning, "Marker not added", action_error);
@@ -1547,22 +1653,61 @@ int main(int argc, char** argv) {
   auto queue_action = [&](const std::string& action) {
     if (!actions.push(QueuedAction{action})) BX_LOG_WARN("the %s action was dropped: too many waiting", action.c_str());
   };
-  auto queue_hotkey = [&](const std::string& action) {
+  std::atomic<bool> last_hotkey_pad{false};
+  auto queue_hotkey_key = [&](const std::string& action) {
+    last_hotkey_pad.store(false, std::memory_order_relaxed);
+    if (action == "expand_notification") { toast.toggle(); return; }
+    if (!actions.push(QueuedAction{action, false, true})) BX_LOG_WARN("the %s hotkey was dropped: too many waiting", action.c_str());
+  };
+  auto queue_hotkey_pad = [&](const std::string& action) {
+    last_hotkey_pad.store(true, std::memory_order_relaxed);
+    if (action == "expand_notification") { toast.toggle(true); return; }
     if (!actions.push(QueuedAction{action, false, true})) BX_LOG_WARN("the %s hotkey was dropped: too many waiting", action.c_str());
   };
   // The command side of the same queue (engine.restart): it answers the client as soon as the job is here.
-  protocol.action_queue = [&](QueuedAction action) { return actions.push(std::move(action)); };
+  protocol.action_queue = [&](QueuedAction action) {
+    if (action.name == "expand_notification") {
+      toast.toggle();
+      return true;
+    }
+    return actions.push(std::move(action));
+  };
   // A controller press runs the same action the window's hotkey does, on the same queue. The recorder's
   // live chord rides the event stream the panel already listens to.
-  protocol.set_pad_sinks(queue_hotkey, [&](const std::string& chord) {
+  protocol.set_pad_sinks(queue_hotkey_pad, [&](const std::string& chord) {
     Json data = Json::object();
     data.set("chord", Json(chord));
     emit(Protocol::make_event("hotkeys.captured", data));
   });
-  // The interface's own navigation: the panel turns a button edge into the key it stands for, so one
-  // keyboard path moves both.
-  protocol.set_nav_sink([&](uint32_t pressed, uint32_t released) { ui_host.pad_event(pressed, released); });
+  // The interface's own navigation: expanded notification cards take priority over the game,
+  // otherwise the panel turns a button edge into the key/intent it stands for.
+  protocol.set_nav_sink([&](uint32_t pressed, uint32_t released) {
+    if (toast.expanded()) {
+      if (const uint32_t buttons = pressed & ~kPadChordUsed) toast.pad_input(buttons);
+      pressed = 0;  // the panel still hears what is let go, or it goes on moving
+    }
+    if (pressed || released) ui_host.pad_event(pressed, released);
+  });
+  protocol.set_frame_sink([&](const PadFrame64& frame) {
+    Json data = Json::object();
+    data.set("pads", Json(static_cast<int64_t>(frame.pads)));
+    data.set("buttons", Json(static_cast<int64_t>(frame.buttons)));
+    const std::pair<const char*, int> axes[] = {{"lt", frame.lt}, {"rt", frame.rt}, {"lx", frame.lx},
+                                                {"ly", frame.ly}, {"rx", frame.rx}, {"ry", frame.ry}};
+    for (const auto& [name, value] : axes) data.set(name, Json(value / 64.0));
+    server.broadcast_async(Protocol::make_event("pad.frame", data), false);  // a page's: the panel has its own reading
+  });
+  protocol.set_scroll_sink([&](float delta_x, float delta_y) {
+    if (!toast.expanded()) ui_host.pad_scroll(delta_x, delta_y);
+  });
 
+  auto quit_now = [&] {
+    queue_action("quit_now");
+    // Quit means all of BuffrX: the interface and the editor are told first, so none of them
+    // starts the engine again.
+    emit(Protocol::make_event("app.quit", Json::object()));
+    quit_app();
+  };
   auto run_command = [&](int command) {
     switch (command) {
       case PlatformWindow::kDisplayChanged: host.mark_capture_topology_dirty(); break;
@@ -1587,14 +1732,8 @@ int main(int argc, char** argv) {
         // cannot be intercepted: the fragmented containers and the recovery tail make that survivable, not prevented.
         // The box stays here on the window thread; the stops it agrees to take the engine lock and libobs, so they
         // are queued for the action worker, which the shutdown below waits for.
-        if (buffrx::quit_needs_confirm(host.recording_busy(), host.timeline_writer_active())) {
-          if (!confirm_quit_while_writing()) break;
-        }
-        queue_action("quit_now");
-        // Quit means all of BuffrX: the interface and the editor are told first, so none of them
-        // starts the engine again.
-        emit(Protocol::make_event("app.quit", Json::object()));
-        quit_app();
+        if (buffrx::quit_needs_confirm(host.recording_busy(), host.timeline_writer_active())) ask_before_quit(quit_now);
+        else quit_now();
         break;
       case PlatformWindow::kMenuQuitNow:
         // Windows is ending the session (WM_ENDSESSION), with no box. It may end this process as soon as the message
@@ -1630,12 +1769,12 @@ int main(int argc, char** argv) {
 
   // "BuffrX Engine", not "BuffrX": the interface window carries that title, and a window search must
   // never find this hidden one.
-  if (!window.create("BuffrX Engine", queue_hotkey, run_command)) {
+  if (!window.create("BuffrX Engine", queue_hotkey_key, run_command)) {
     BX_LOG_ERROR("message window could not be created");
     // Without this window the tray icon and every hotkey are gone: say so instead of leaving a process
     // with no interface and no capture.
-    fatal_notice("BuffrX could not finish starting.\n\nRestart BuffrX. If it happens again, restart your PC.\n\nDetails are in: " +
-                 data_root + fs::kSep + "logs" + fs::kSep + "engine.log");
+    const std::string log_file = data_root + fs::kSep + "logs" + fs::kSep + "engine.log";
+    fatal_notice("BuffrX could not finish starting.\n\nRestart BuffrX. If it happens again, restart your PC.\n\nDetails are in: " + log_file);
     return 3;
   }
   window.set_menu_font_dir(runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts");
@@ -1656,10 +1795,17 @@ int main(int argc, char** argv) {
   window.add_tray_icon("BuffrX - buffering");
   const auto tray_added = bx::uptime_ms();
   bool tray_checked = false;
-  // A click on a notification brings BuffrX forward.
-  if (!toast.create([&] { show_ui("main"); }, runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts")) {
+  if (!toast.create(runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts")) {
     BX_LOG_WARN("notification window could not be created");
   }
+  toast.on_expanded_change = [&](bool open) { protocol.set_notice_navigating(open); };
+  toast.expand_key = [&] {
+    const std::string pad_key = protocol.controllers_connected() > 0 ? ui_settings().hotkey_expand_pad : std::string();
+    if (last_hotkey_pad.load(std::memory_order_relaxed) && !pad_key.empty()) return pad_key;
+    for (const auto& binding : window.hotkeys())
+      if (binding.action == "expand_notification" && binding.registered) return binding.chord;
+    return pad_key;
+  };
   toast.set_sound_resolver([ui_config, data_root](ToastChime chime) -> bx::SoundBytes {
     bx::SoundEvent event = bx::SoundEvent::saved;
     if (!bx::sound_event_of(chime, event)) return nullptr;
@@ -1976,6 +2122,7 @@ int main(int argc, char** argv) {
   // starting BuffrX at sign-in opens the panel unless the user chose to start in the tray.
   ui_host.start([&](const std::string& payload) { return protocol.handle(payload); }, data_root,
                 runtime_root + fs::kSep + "data" + fs::kSep + "buffrx" + fs::kSep + "fonts", config.ui_scale_percent);
+  ui_host.bind_notifications(toast);
   protocol.ui_capturer = [&](const std::string& view, const std::string& path, std::string& capture_error) {
     return ui_host.capture(view, path, capture_error);
   };
@@ -2046,6 +2193,13 @@ int main(int argc, char** argv) {
     heartbeat = now;
     if (now - last_tick >= 250) {
       last_tick = now;
+      // Releasing the preview may call Windows. Always do that outside the engine lock.
+      bool hide_cards;
+      {
+        std::lock_guard<std::mutex> guard(ui_config->mutex);
+        hide_cards = !ui_config->value.notifications || ui_config->value.hide_notification_cards;
+      }
+      if (hide_cards) toast.disable();
       // A worker can hold the engine lock through a rebuild. Keep pumping the window in the meantime.
       std::unique_lock<std::mutex> engine_lock(protocol.engine_mutex(), std::try_to_lock);
       if (!engine_lock.owns_lock()) return;
@@ -2058,7 +2212,7 @@ int main(int argc, char** argv) {
       guarded("the engine tick", [&] {
         host.tick();
         // Both stay due until the worker has run them: a few slots at most, so a save key is never crowded out.
-        if (const PickedScreens screens = picked_screens_now(); screens != PickedScreens::fine)
+        if (const PickedScreens screens = picked_screens_now(host.recovery_paused()); screens != PickedScreens::fine)
           queue_action(screens == PickedScreens::lost ? "capture_again" : screens == PickedScreens::ended ? "sharing_ended" : "sharing_refused");
         if (host.mic_recovery_due()) actions.push_if_below(QueuedAction{"recover_mic"}, 4);
         if (host.device_reset_recovery_due()) actions.push_if_below(QueuedAction{"recover_capture_device"}, 5);
@@ -2178,6 +2332,7 @@ int main(int argc, char** argv) {
         if (host.take_recording_start_due()) queue_action("start_recording");
         const uint32_t poll_started = bx::tick_ms();
         protocol.poll_game(now);
+        poll_sessions(now);
         {
           std::string remember_exe, remember_title;
           if (protocol.take_remembered_game(remember_exe, remember_title)) {
@@ -2196,6 +2351,11 @@ int main(int argc, char** argv) {
           case buffrx::GameOnlyAction::pause: queue_action("game_only_pause"); break;
           case buffrx::GameOnlyAction::resume: queue_action("game_only_resume"); break;
           case buffrx::GameOnlyAction::none: break;
+        }
+        switch (protocol.launch_quiet_tick(now)) {
+          case buffrx::LaunchQuietStep::begin: queue_action("launch_quiet_begin"); break;
+          case buffrx::LaunchQuietStep::end: queue_action("launch_quiet_end"); break;
+          case buffrx::LaunchQuietStep::none: break;
         }
         // The Timeline preview is its own process: its id goes when its window does.
         protocol.poll_timeline_preview(now);
@@ -2364,10 +2524,10 @@ int main(int argc, char** argv) {
     }
     ui_host.set_buffer_active(stats.buffer_active);
     if (send) emit(Protocol::make_event("status", status), true);
-    std::string tooltip = stats.buffer_active ? "BuffrX - buffering" : game_wait ? "BuffrX - waiting for a game" : "BuffrX - buffer stopped";
-    if (stats.recording) tooltip += " + recording";
-    tooltip += " | " + std::to_string(static_cast<int>(stats.capture_fps)) + " fps";
-    if (stats.dropped_frames > 0) tooltip += " | " + std::to_string(stats.dropped_frames) + " dropped";
+    std::string tooltip = stats.buffer_active ? tr("BuffrX - buffering") : game_wait ? tr("BuffrX - waiting for a game") : tr("BuffrX - buffer stopped");
+    if (stats.recording) tooltip += std::string(" + ") + tr("recording");
+    tooltip += " | " + trf("{n} fps", {{"n", std::to_string(static_cast<int>(stats.capture_fps))}});
+    if (stats.dropped_frames > 0) tooltip += " | " + trf("{n} dropped", {{"n", std::to_string(stats.dropped_frames)}});
     window.update_tray_tooltip(tooltip);
     window.set_tray_activity(stats.recording ? 2 : stats.buffer_active ? 1 : 0);
     // What the tray menu shows next time it opens: it is drawn from this, never from the engine.
@@ -2384,8 +2544,6 @@ int main(int argc, char** argv) {
     // One place says it: the key, the panel button and a share receiver all end in the same state change.
     if (stats.recording && !last_recording) {
       notify(ToastKind::success, "Recording started", recording_target, ToastChime::started);
-    } else if (!stats.recording && last_recording) {
-      notify(ToastKind::success, "Recording saved", recording_target, ToastChime::stopped);
     }
     last_recording = stats.recording;
   };
@@ -2468,6 +2626,7 @@ int main(int argc, char** argv) {
     if (pumped.quit) quit = true;
     const uint32_t messages = pumped.messages;  // a stall line says whether the pump or the frame held it
     const uint32_t frame_started = bx::tick_ms();
+    if (window.take_hotkey_update()) ui_host.refresh_hotkeys();
     ui_host.frame();
     if (bx::tick_ms() - frame_started > 100) {
       BX_LOG_WARN("the interface took %u ms to draw: %s", bx::tick_ms() - frame_started, ui_host.last_frame_report().c_str());
@@ -2505,9 +2664,9 @@ int main(int argc, char** argv) {
       const int64_t floor = static_cast<int64_t>(std::max(1, min_free_gb)) * 1024 * 1024 * 1024;
       if (free_bytes > 0 && free_bytes < floor && !low_disk_warned) {
         low_disk_warned = true;
-        char detail[96];
-        std::snprintf(detail, sizeof(detail), "%.1f GB left on the drive with your clips", free_bytes / 1073741824.0);
-        notify(ToastKind::warning, "Low disk space", detail, ToastChime::alert);
+        char gb[32];
+        std::snprintf(gb, sizeof(gb), "%.1f", free_bytes / 1073741824.0);
+        notify(ToastKind::warning, "Low disk space", std::string(gb) + " GB left on the drive with your clips", ToastChime::alert);
       } else if (free_bytes > floor + 1073741824LL) {
         low_disk_warned = false;
       }
@@ -2519,7 +2678,7 @@ int main(int argc, char** argv) {
       const std::string told = data_root + fs::kSep + "no-tray.txt";
       if (window.tray_missing() && !fs::exists(told)) {
         const std::string key = ui_settings().hotkey_toggle_ui;
-        notify(ToastKind::info, "BuffrX is running", "This desktop shows no tray icons. Open BuffrX again" + (key.empty() ? std::string() : " or press " + key) + " to see it.");
+        notify(ToastKind::info, "BuffrX is running", key.empty() ? std::string("This desktop shows no tray icons. Open BuffrX again to see it.") : "This desktop shows no tray icons. Open BuffrX again or press " + key + " to see it.");
         write_file_atomic(told, "This desktop shows no tray icons.");
       }
     }
@@ -2591,8 +2750,10 @@ int main(int argc, char** argv) {
     std::lock_guard<std::mutex> engine_lock(protocol.engine_mutex());
     host.drain_saves(bx::kQuitDrainMs);
   }
+  toast.disable();
   ui_host.stop();
   server.stop();
+  protocol.stop_controllers();
   protocol.set_share(nullptr);
   share->shutdown();
   protocol.set_import(nullptr);

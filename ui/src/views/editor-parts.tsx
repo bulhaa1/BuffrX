@@ -13,6 +13,7 @@ import { cancelEngine, runEngine } from '../lib/media'
 import { pathKey } from '../lib/platform'
 import clsx from 'clsx'
 import { dragCrop, type Crop } from '../lib/sequence'
+import { tr } from '../lib/l10n.ts'
 
 /** One audio track of a file, as the engine reports it (src/engine/media_export.cpp). */
 export type { AudioTrack }
@@ -84,8 +85,8 @@ export async function loadDetails(path: string): Promise<MediaDetails> {
 }
 
 export const ASPECTS: { value: string; label: string; ratio: number | null }[] = [
-  { value: 'off', label: 'Off', ratio: null },
-  { value: 'free', label: 'Free', ratio: null },
+  { value: 'off', label: tr('Off'), ratio: null },
+  { value: 'free', label: tr('Free'), ratio: null },
   { value: '16:9', label: '16:9', ratio: 16 / 9 },
   { value: '9:16', label: '9:16', ratio: 9 / 16 },
   { value: '1:1', label: '1:1', ratio: 1 },
@@ -107,7 +108,10 @@ export function centredCrop(width: number, height: number, ratio: number | null)
 /** `none` for an untouched clip: any filter, even one that changes nothing, takes an HDR picture down to SDR. */
 
 const CORNERS = ['nw', 'ne', 'se', 'sw']
-const HANDLE_NAMES: Record<string, string> = { n: 'top', e: 'right', s: 'bottom', w: 'left', nw: 'top left', ne: 'top right', se: 'bottom right', sw: 'bottom left' }
+const HANDLE_NAMES: Record<string, string> = {
+  n: tr('Move the top edge of the crop'), e: tr('Move the right edge of the crop'), s: tr('Move the bottom edge of the crop'), w: tr('Move the left edge of the crop'),
+  nw: tr('Move the top left corner of the crop'), ne: tr('Move the top right corner of the crop'), se: tr('Move the bottom right corner of the crop'), sw: tr('Move the bottom left corner of the crop'),
+}
 
 export function CropOverlay({ frame, crop, onCrop, ratio }: {
   frame: { width: number; height: number } // source pixels
@@ -194,7 +198,7 @@ export function CropOverlay({ frame, crop, onCrop, ratio }: {
       <div
         role="group"
         tabIndex={0}
-        aria-label="Move crop"
+        aria-label={tr('Move crop')}
         className="absolute cursor-move border border-white/80 focus-visible:border-accent"
         style={{
           left: pct(crop.x, frame.width),
@@ -215,7 +219,7 @@ export function CropOverlay({ frame, crop, onCrop, ratio }: {
             key={h}
             role="button"
             tabIndex={0}
-            aria-label={`Resize crop from the ${HANDLE_NAMES[h]}`}
+            aria-label={HANDLE_NAMES[h]}
             onPointerDown={onDown(h)}
             onKeyDown={onKey(h)}
             className={clsx('crop-grip', `crop-grip-${h}`)}
@@ -271,10 +275,10 @@ export function useFitted(container: React.RefObject<HTMLDivElement | null>, wid
 }
 
 export const QUALITY: { value: number; label: string; hint: string }[] = [
-  { value: 0, label: 'Original', hint: 'No quality loss' },
-  { value: 0.9, label: 'High', hint: '90% of the bitrate' },
-  { value: 0.65, label: 'Medium', hint: '65%, about a third smaller' },
-  { value: 0.4, label: 'Low', hint: '40%, smallest for sharing' },
+  { value: 0, label: tr('Original'), hint: tr('No quality loss') },
+  { value: 0.9, label: tr('High'), hint: tr('90% of the bitrate') },
+  { value: 0.65, label: tr('Medium'), hint: tr('65%, about a third smaller') },
+  { value: 0.4, label: tr('Low'), hint: tr('40%, smallest for sharing') },
 ]
 
 /** One speed for a whole clip: a clip that ran fast halfway is two edits, not one. */
@@ -487,7 +491,7 @@ export function useTrackMix(
           ids.push(id)
           const answer = (await runEngine(['--media-audio', path, String(track), file], id)) as { ok: boolean; error?: string }
           if (gone) return
-          if (!answer.ok) throw new Error(answer.error ?? 'the track could not be read')
+          if (!answer.ok) throw new Error(answer.error ?? tr('the track could not be read'))
           const audio = new Audio()
           audio.crossOrigin = 'anonymous'
           audio.preload = 'auto'
@@ -565,11 +569,11 @@ export function useTrackMix(
  *  numbers and froze the window. */
 export async function blobBase64(canvas: HTMLCanvasElement, type: 'image/png' | 'image/jpeg'): Promise<string> {
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, 0.95))
-  if (!blob) throw new Error('the image could not be encoded')
+  if (!blob) throw new Error(tr('the image could not be encoded'))
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''))
-    reader.onerror = () => reject(reader.error ?? new Error('the image could not be read'))
+    reader.onerror = () => reject(reader.error ?? new Error(tr('the image could not be read')))
     reader.readAsDataURL(blob)
   })
 }

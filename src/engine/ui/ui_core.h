@@ -22,6 +22,7 @@
 #include "ui_window_math.h"
 
 struct ImGuiContext;
+namespace bx { class Toast; }
 
 namespace bx::ui {
 
@@ -48,6 +49,7 @@ struct UiSurface {
   bool visible = false;
   bool dirty = true;
   bool fonts_stale = true;
+  uint32_t language = 0;  // l10n::version() the fonts were built for
   // A DPI change marks the fonts due: the atlas is rebuilt by the frame that follows, never inside the DPI message
   // (a cross-DPI drag used to spend 300-640 ms rebuilding it in the message, with the window frozen).
   bool fonts_due = false;
@@ -104,6 +106,9 @@ public:
   bool input(const Json& args, std::string& error);
   // From another thread: controller button edges for the interface's own navigation.
   void pad_event(uint32_t pressed, uint32_t released);
+  // From another thread: right-stick 2D scroll/scrub delta while navigating.
+  void pad_scroll(float delta_x, float delta_y);
+  void refresh_hotkeys() { if (store_.connected) store_.refresh_hotkeys(); }
 
   // UiShell
   void no_drag(ImVec2 min, ImVec2 max) override;
@@ -122,7 +127,11 @@ protected:
   virtual void check_clipboard_for_link() = 0;
   virtual bool editor_open() const = 0;
 
+  // What a notification asks of the interface, whatever draws it: commands, stars and a save's picture.
+  void bind_toast(Toast& toast);
   void cancel_recorder();
+  // Whether the pad moves the interface now: tells the poller, and drops presses that were not meant for it.
+  void sync_pad_nav();
   // The pad's buttons as the keys they stand for, queued into ImGui before the frame is built.
   void inject_pad_nav();
   // ui.share (the editor's preview): the panel comes forward with the Share sheet open on that file.
@@ -156,7 +165,7 @@ protected:
   std::atomic<bool> started_{false};
   UiSurface* drawing_ = nullptr;  // the window a view is drawing into right now
   std::string offered_link_;
-  std::string received_preview_;
+  std::vector<std::string> received_preview_;  // the panel opens on these once a listing has the first
   uint32_t received_preview_until_ = 0;  // a received clip that never reaches a listing is dropped, not latched
   bool editor_return_quick_ = false;
   bool editor_loading_ = false;
@@ -196,6 +205,8 @@ protected:
   // Controller navigation: edges from the poller's thread, held buttons, and the held direction's repeat.
   std::mutex pad_mutex_;
   std::vector<std::pair<uint32_t, uint32_t>> pad_events_;
+  float pad_scroll_x_ = 0.0f;
+  float pad_scroll_y_ = 0.0f;
   // A pad edge arrived and no frame has drawn it yet: the next pass draws at once instead of waiting
   // for something else to change. Without it a press sat until an unrelated repaint, which read as lag.
   std::atomic<bool> pad_pending_{false};
@@ -203,8 +214,15 @@ protected:
   std::atomic<int64_t> pad_edge_ms_{0};
   int64_t pad_log_ms_ = 0;
   bool pad_nav_on_ = false;
+  bool pad_nav_acted_ = false;
+  bool kb_nav_acted_ = false;
+  bool nav_moved_ = false;   // the frame just built answered a key or a pad press, or moved the focus
+  bool nav_queued_ = false;  // it queued a focus move that only the next frame can show
   uint32_t pad_nav_held_ = 0;
+  uint32_t pad_nav_lost_ = 0;  // held when it stopped moving the interface: let go in the next frame
   uint32_t pad_nav_dir_ = 0;
+  bool pad_view_held_ = false;
+  bool pad_view_dirty_ = false;
   int64_t pad_nav_first_ms_ = 0;
   int64_t pad_nav_last_ms_ = 0;
   // Set by an injected wheel and cleared after the frame it applies to, so ui.input can scroll the

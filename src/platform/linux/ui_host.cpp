@@ -18,6 +18,7 @@
 #include "../../engine/ui/ui_anim.h"
 #include "../../engine/ui/ui_format.h"
 #include "../../engine/ui/ui_icons.h"
+#include "../../engine/ui/ui_pad_nav.h"
 #include "../../engine/ui/ui_theme.h"
 #include "../../engine/ui/ui_widgets.h"
 #include "../../engine/ui/ui_window_math.h"
@@ -26,6 +27,7 @@
 #include "../../shared/fs.h"
 #include "../../shared/log.h"
 #include "app_wait.h"
+#include "clipboard_offer.h"
 #include "graphics_display.h"
 #include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_sdlrenderer3.h"
@@ -244,14 +246,14 @@ void ClipUi::draw(UiHost& host, const PixelRect& place, bool fullscreen) {
     const ImVec2 chip_max(chip_min.x + chip_w, chip_min.y + chip_h);
     draw_list->AddRectFilled(chip_min, chip_max, with_alpha(pal().surface, 0.72f));
     draw_list->PushClipRect(ImVec2(chip_min.x + pad_x, chip_min.y), ImVec2(chip_min.x + pad_x + name_w, chip_max.y), true);
-    draw_list->AddText(small, small->LegacySize, ImVec2(chip_min.x + pad_x, chip_min.y + (chip_h - small->LegacySize) / 2), pal().ink,
+    put_text(draw_list, small, small->LegacySize, ImVec2(chip_min.x + pad_x, chip_min.y + (chip_h - small->LegacySize) / 2), pal().ink,
                        name.c_str());
     draw_list->PopClipRect();
     if (player.hdr()) {
       const ImVec2 hdr_min(chip_min.x + pad_x + name_w + hdr_gap, chip_min.y + (chip_h - small->LegacySize) / 2 - px(2));
       const ImVec2 hdr_max(hdr_min.x + hdr_w, hdr_min.y + small->LegacySize + px(4));
       draw_list->AddRect(hdr_min, hdr_max, pal().accent);
-      draw_list->AddText(small, small->LegacySize, ImVec2(hdr_min.x + px(5), chip_min.y + (chip_h - small->LegacySize) / 2), pal().ink, "HDR");
+      put_text(draw_list, small, small->LegacySize, ImVec2(hdr_min.x + px(5), chip_min.y + (chip_h - small->LegacySize) / 2), pal().ink, "HDR");
     }
     chip_max_x = chip_max.x;
     chip_max_y = chip_max.y;
@@ -348,9 +350,9 @@ void ClipUi::draw(UiHost& host, const PixelRect& place, bool fullscreen) {
     const float ty = row_center - small->LegacySize / 2;
     const float cur_w = text_width(small, current_text);
     const float sep_w = text_width(small, " / ");
-    draw_list->AddText(small, small->LegacySize, ImVec2(x, ty), pal().ink, current_text.c_str());
-    draw_list->AddText(small, small->LegacySize, ImVec2(x + cur_w, ty), pal().muted, " / ");
-    draw_list->AddText(small, small->LegacySize, ImVec2(x + cur_w + sep_w, ty), pal().muted, total_text.c_str());
+    put_text(draw_list, small, small->LegacySize, ImVec2(x, ty), pal().ink, current_text.c_str());
+    put_text(draw_list, small, small->LegacySize, ImVec2(x + cur_w, ty), pal().muted, " / ");
+    put_text(draw_list, small, small->LegacySize, ImVec2(x + cur_w + sep_w, ty), pal().muted, total_text.c_str());
   }
   x += time_w + gap;
 
@@ -420,7 +422,7 @@ void ClipUi::draw(UiHost& host, const PixelRect& place, bool fullscreen) {
       const float label_y = seek_y - label_h - px(2);
       draw_list->AddRectFilled(ImVec2(label_x, label_y), ImVec2(label_x + label_w, label_y + label_h), pal().surface);
       draw_list->AddRect(ImVec2(label_x, label_y), ImVec2(label_x + label_w, label_y + label_h), pal().line_strong);
-      draw_list->AddText(small, small->LegacySize, ImVec2(label_x + px(7), label_y + (label_h - small->LegacySize) / 2), pal().ink,
+      put_text(draw_list, small, small->LegacySize, ImVec2(label_x + px(7), label_y + (label_h - small->LegacySize) / 2), pal().ink,
                          label.c_str());
     }
   }
@@ -521,7 +523,7 @@ void ClipUi::draw(UiHost& host, const PixelRect& place, bool fullscreen) {
   if (!io.WantTextInput && !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
       !io.KeyCtrl && !io.KeySuper) {
     auto pressed = [](ImGuiKey key) { return ImGui::IsKeyPressed(key, false); };
-    if (pressed(ImGuiKey_Space)) {
+    if (pressed(ImGuiKey_Space) && !ImGui::GetCurrentContext()->NavActivateId) {  // Space on a focused button presses that button
       player.toggle_play();
       anim_touch();
     }
@@ -634,6 +636,26 @@ ClipPicture UiHost::clip_picture(const std::string& file, const PixelRect& place
   return state;
 }
 
+void UiHost::clip_picture_control(const std::string& command) {
+  if (!clip_ui_ || !clip_ui_->active()) return;
+  ClipPlayer& player = clip_ui_->player;
+  if (command == "toggle") player.toggle_play();
+  else if (command == "seek-back") player.seek_relative(-5000.0);
+  else if (command == "seek-forward") player.seek_relative(5000.0);
+  else if (command == "mute") player.toggle_mute();
+  anim_touch();
+}
+
+void UiHost::bind_notifications(Toast& toast) {
+  bind_toast(toast);
+  toast.open = [this](const std::vector<std::string>& files, bool share) {
+    if (share && !files.empty()) return open_share_for(files.front());
+    received_preview_ = files;
+    received_preview_until_ = tick_ms() + 15000;
+    request("main");
+  };
+}
+
 void UiHost::clip_picture_close() {
   if (clip_ui_ && (clip_ui_->active() || clip_ui_->texture || clip_ui_->failed || clip_ui_->ready)) clip_ui_->close();
 }
@@ -703,8 +725,13 @@ bool UiHost::open_window(bool tray) {
   ImGuiIO& io = ImGui::GetIO();
   io.IniFilename = nullptr;
   io.LogFilename = nullptr;
-  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+  io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+  io.ConfigNavCursorVisibleAuto = true;
+  io.KeyRepeatDelay = 0.26f;
+  io.KeyRepeatRate = 0.08f;
   ImGui_ImplSDL3_InitForSDLRenderer(window->sdl, window->renderer);
+  ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);  // the engine's own poller feeds the pad (inject_pad_nav)
   ImGui_ImplSDLRenderer3_Init(window->renderer);
   ImGui::SetCurrentContext(nullptr);
   window_ = std::move(window);
@@ -856,7 +883,7 @@ void UiHost::process_requests() {
         files.swap(editor_files_);
       }
       unsigned long pid = 0;
-      if (!launch_editor(files, data_root_, pid)) store_.toast(UiToast::error, "The editor did not open", "Try opening the editor again.");
+      if (!launch_editor(files, data_root_, pid)) store_.toast(UiToast::error, tr("The editor did not open"), tr("Try opening the editor again."));
     } else if (view == "main") {
       show_window(false);
     } else if (view == "compact") {
@@ -930,7 +957,7 @@ void UiHost::sync_fullscreen() {
 bool UiHost::audio_meter_visible() const {
   const bool visible = showing(false);
   const bool minimized = visible && (SDL_GetWindowFlags(window_->sdl) & SDL_WINDOW_MINIMIZED);
-  const bool view = !panel_.preview_open && !panel_.share_open && !panel_.import_open && (panel_.settings.empty() || panel_.settings == "audio");
+  const bool view = !panel_.preview_open && !panel_.share_open && (panel_.settings.empty() || panel_.settings == "audio");
   return audio_meter_wanted(visible, minimized, view, visible && window_->closing);
 }
 
@@ -964,7 +991,9 @@ void UiHost::save_layout() {
 void UiHost::check_clipboard_for_link() {
   if (!clipboard_changed_) return;
   clipboard_changed_ = false;
-  if (!SDL_HasClipboardText()) return;
+  // Never BuffrX's own copy: this thread is the one that hands it out, so reading it here waits for itself, and SDL then
+  // gives up after a second and puts an empty text on the clipboard in its place.
+  if (clipboard_is_ours() || !SDL_HasClipboardText()) return;
   char* text = SDL_GetClipboardText();
   if (text && std::strlen(text) < 2048) offer_link(text);  // a link is a few hundred characters
   SDL_free(text);
@@ -1058,7 +1087,12 @@ void UiHost::handle(SDL_Event& event) {
   if (!pointer_move_wakes(window.pointer_only, window.focused)) return;
   window.dirty = true;
   window.settle_us = now_us() + kSettleUs;
-  if (deliberate) window.input_fresh = true;
+  if (deliberate) {
+    window.input_fresh = true;
+    panel_.pad_active = false;
+    if (kind != InputKind::key) panel_.kb_active = false;
+    else if (event.type == SDL_EVENT_KEY_DOWN) panel_.kb_active = kb_nav_acted_ = true;
+  }
   note_input(kind);
 }
 
@@ -1115,7 +1149,12 @@ void UiHost::frame() {
     retire_ = window_->retire_on_hide;
   }
   apply_inputs();
-  const bool pad_urgent = pad_pending_.exchange(false);
+  sync_pad_nav();
+  // A pad press is input like a keystroke: the pass that wakes for it draws it. A held direction repeats.
+  const bool pad_held = pad_nav_on_ && pad_nav_dir_ != 0;
+  if (pad_held) wait_hint_ms_ = 16;
+  const bool pad_urgent = pad_pending_.exchange(false) ||
+                          (pad_held && pad_nav_repeat_due(static_cast<int64_t>(uptime_ms()), pad_nav_first_ms_, pad_nav_last_ms_));
   if (pad_urgent && window_) window_->dirty = true;
 
   // A capture opens what it needs and waits for the images on it to load (or a second and a half).
@@ -1240,6 +1279,8 @@ bool UiHost::render(bool for_capture, std::string& error) {
   drawing_ = &window;
   ImGuiIO& io = ImGui::GetIO();
   const std::string theme = store_.theme();
+  if (window.language != l10n::version()) window.fonts_stale = true;
+  window.language = l10n::version();
   if (window.fonts_stale) {
     ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
     if (!build_fonts(io.Fonts, font_dir_, window.scale, glyphs_, window.glyph_ranges, window.fonts)) {
@@ -1264,33 +1305,43 @@ bool UiHost::render(bool for_capture, std::string& error) {
   window.theme = theme;
   window.fonts_stale = window.fonts_due = false;
   set_theme(&palette, &window.fonts, window.scale);
-  window.drag.clear();
-  window.no_drag.clear();
-
-  const int64_t started = now_us();
-  inject_pad_nav();
-  ImGui_ImplSDLRenderer3_NewFrame();
-  ImGui_ImplSDL3_NewFrame();
-  // The views lay out in pixels on every system; the pointer's place is turned into them in handle().
   int width = 0, height = 0;
   SDL_GetWindowSizeInPixels(window.sdl, &width, &height);
-  io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
-  io.DisplayFramebufferScale = ImVec2(1, 1);
-  ImGui::NewFrame();
   int display_w = 0, display_h = 0;
   if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.sdl))) {
     display_w = static_cast<int>(std::lround(mode->w * mode->pixel_density));
     display_h = static_cast<int>(std::lround(mode->h * mode->pixel_density));
   }
-  const bool just_opened = window.opening;
-  build_view(window, palette, display_w, display_h, for_capture);
-  shift_draw_data(ImGui::GetDrawData(), 0.0f, rise_);
-  const int64_t built = now_us();
-
   const ImVec4 ground = to_vec(palette.canvas);
   const float clear[4] = {ground.x, ground.y, ground.z, 1.0f};
-  const uint64_t digest = draw_digest(ImGui::GetDrawData(), clear);
-  const bool same = !for_capture && frame_is_repeat(window.digest_valid, digest, window.digest, just_opened, false, window.moving);
+  const int64_t started = now_us();
+  uint64_t digest = 0;
+  bool same = false, again = false;
+  // ImGui answers a key or a pad press at the end of a frame, so the moved focus is in the next one. A first pass that drew nothing new
+  // is built once more right away, and the press is on the screen with this frame.
+  for (int pass = 0; pass < 2; ++pass) {
+    window.drag.clear();
+    window.no_drag.clear();
+    if (pass == 0) inject_pad_nav();
+    else panel_.pad = PadFrame{};
+    ImGui_ImplSDLRenderer3_NewFrame();
+    ImGui_ImplSDL3_NewFrame();
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;  // SDL knows of none: the pads come from the engine's own poller
+    // The views lay out in pixels on every system; the pointer's place is turned into them in handle().
+    io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
+    io.DisplayFramebufferScale = ImVec2(1, 1);
+    ImGui::NewFrame();
+    const bool just_opened = window.opening;
+    build_view(window, palette, display_w, display_h, for_capture);
+    shift_draw_data(ImGui::GetDrawData(), 0.0f, rise_);
+    digest = draw_digest(ImGui::GetDrawData(), clear);
+    same = !for_capture && frame_is_repeat(window.digest_valid, digest, window.digest, just_opened, false, window.moving);
+    again = pass == 0 && nav_queued_;  // it changed something and queued a move as well: one more frame shows that
+    if (!same || !nav_moved_) break;
+    window.digest = digest;
+    window.digest_valid = true;
+  }
+  const int64_t built = now_us();
   bool ok = true;
   if (!same) {
     SDL_SetRenderDrawColorFloat(window.renderer, clear[0], clear[1], clear[2], 1.0f);
@@ -1324,7 +1375,7 @@ bool UiHost::render(bool for_capture, std::string& error) {
   window.digest = digest;
   window.digest_valid = !for_capture;
   wheel_this_frame_ = false;
-  window.dirty = false;
+  window.dirty = !same && again && !for_capture;
   window.last_present_us = now_us();
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);

@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Installs BuffrX @VERSION@ on any 64-bit Linux desktop, for the person who runs it:
+#
+#   curl -fsSL https://github.com/bulhaa1/BuffrX/releases/latest/download/install.sh | bash
+#   curl -fsSL https://github.com/bulhaa1/BuffrX/releases/latest/download/install.sh | bash -s -- --uninstall
+#
+# It adds the system libraries that are missing with the distribution's own package tool (the only step that asks for a password),
+# puts BuffrX in ~/.local/bin and starts it. BuffrX then keeps itself up to date. Running this again updates or repairs it.
+# tools/linux/package.sh fills in the version, the checksum and the libraries, which are the ones the .deb, .rpm and Arch packages ask for.
+set -uo pipefail
+
+version='@VERSION@'
+sha256='@SHA256@'
+deb_libraries='@DEB_LIBRARIES@'
+rpm_libraries='@RPM_LIBRARIES@'
+rpm_extras='@RPM_EXTRAS@'
+arch_libraries='@ARCH_LIBRARIES@'
+file="BuffrX-$version-linux-x86_64.AppImage"
+from="${BUFFRX_FROM:-https://github.com/bulhaa1/BuffrX/releases/download/v$version}"
+
+bin="$HOME/.local/bin"
+app="$bin/BuffrX.AppImage"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+[[ "$data" = /* ]] || data="$HOME/.local/share"
+[[ "$config" = /* ]] || config="$HOME/.config"
+new=''
+
+say() { printf '\033[1;33m>\033[0m %s\n' "$*"; }
+note() { printf '  %s\n' "$*"; }
+stop() { printf '\033[1;31mBuffrX was not %s:\033[0m %s\n' "$doing" "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+as_root() {
+  if [ "$(id -u)" = 0 ]; then "$@"
+  elif have sudo; then sudo "$@"
+  elif have doas; then doas "$@"
+  else note "There is no sudo here. As root, run: $*"; return 1; fi
+}
+
+running_pid() {
+  local pid
+  { read -r pid < "$data/buffrx/engine.running"; } 2>/dev/null || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" == */buffrx-engine* ]] || return 1
+  printf '%s\n' "$pid"
+}
+running() { running_pid >/dev/null; }
+
+# BuffrX asks you on the screen before it stops something it is still recording, and that answer is the person's.
+close_buffrx() {
+  local pid
+  pid=$(running_pid) || return 0
+  say "Closing BuffrX. If it is still recording, it asks you on the screen first."
+  if [ ! -x "$app" ] || ! "$app" --quit >/dev/null 2>&1; then
+    "/proc/$pid/exe" --quit >/dev/null 2>&1 || true
+  fi
+  for _ in $(seq 75); do running || return 0; sleep 1; done
+  return 1
+}
+
+# The library names of a list like "one two|older-two" that this system does not have, picked by its own package tool.
+missing_libraries() {
+  local wanted name found
+  for wanted in $1; do
+    found=
+    for name in ${wanted//|/ }; do
+      case $family in
+        debian) [ "$(dpkg-query -W -f='${db:Status-Status}' "$name" 2>/dev/null)" = installed ] ;;
+        arch) pacman -T "$name" >/dev/null 2>&1 ;;
+        *) rpm -q --whatprovides "$name" >/dev/null 2>&1 ;;
+      esac && found=1 && break
+    done
+    [ -n "$found" ] && continue
+    case $family in
+      # One that other packages only mention is known to apt, and has no version to install.
+      debian) for name in ${wanted//|/ }; do LC_ALL=C apt-cache policy "$name" 2>/dev/null | grep -q 'Candidate: [0-9]' && break; done ;;
+      suse) name=${wanted##*|} ;;  # the lists name Fedora's package first
+      *) name=${wanted%%|*} ;;
+    esac
+    printf '%s ' "$name"
+  done
+}
+
+install_packages() {
+  case $family in
+    debian) as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" ;;
+    fedora) as_root dnf install -y "$@" ;;
+    suse) as_root zypper --non-interactive install --no-recommends "$@" ;;
+    arch) as_root pacman -S --needed --noconfirm "$@" ;;
+  esac
+}
+
+# What the graphics card needs to encode, where the distribution has it.
+card_packages() {
+  local vendors
+  vendors=$(cat /sys/class/drm/card*/device/vendor 2>/dev/null)
+  case $family in
+    debian)
+      [[ $vendors == *0x8086* ]] && printf 'intel-media-va-driver-non-free|intel-media-va-driver '
+      [[ $vendors == *0x1002* ]] && printf 'mesa-va-drivers ' ;;
+    arch) [[ $vendors == *0x8086* ]] && printf 'intel-media-driver ' ;;
+    suse) [[ $vendors == *0x8086* ]] && printf 'intel-media-driver ' ;;
+    fedora)
+      if [ -e /etc/yum.repos.d/rpmfusion-free.repo ]; then
+        [[ $vendors == *0x8086* ]] && printf 'intel-media-driver '
+        [[ $vendors == *0x1002* ]] && printf 'mesa-va-drivers-freeworld '
+      elif [[ $vendors == *0x8086* || $vendors == *0x1002* ]]; then
+        note "Fedora leaves H.264 encoding out of its graphics driver. For less load while you play, add RPM Fusion" >&2
+        note "(https://rpmfusion.org/Configuration) and run this again. BuffrX works without it." >&2
+      fi ;;
+  esac
+}
+
+add_libraries() {
+  local ID='' ID_LIKE='' PRETTY_NAME='this system' libraries extras='pipewire xdg-desktop-portal' needed extra name
+  # shellcheck disable=SC1091
+  . /etc/os-release 2>/dev/null
+  family=
+  # An image-based system (Bazzite, SteamOS, ChimeraOS) comes with its libraries, and an update takes away what is added to it.
+  if [ ! -e /run/ostree-booted ] && [ "$ID" != steamos ] && [ -z "${BUFFRX_NO_PACKAGES:-}" ] &&
+     [[ ",$(findmnt -n -o OPTIONS -T /usr 2>/dev/null)," != *,ro,* ]]; then
+    case " $ID $ID_LIKE " in
+      *debian*|*ubuntu*) family=debian libraries=$deb_libraries ;;
+      *fedora*) family=fedora libraries=$rpm_libraries extras=$rpm_extras ;;
+      *suse*) family=suse libraries=$rpm_libraries extras=$rpm_extras ;;
+      *arch*) family=arch libraries=$arch_libraries ;;
+    esac
+  fi
+  if [ -z "$family" ]; then
+    say "$PRETTY_NAME: using the libraries it has"
+    return
+  fi
+  have "$( [ "$family" = debian ] && echo dpkg-query || { [ "$family" = arch ] && echo pacman || echo rpm; } )" || return
+  needed=$(missing_libraries "$libraries")
+  extra=$(missing_libraries "$(card_packages) $extras")
+  if [ -z "$needed$extra" ]; then
+    say "$PRETTY_NAME has everything BuffrX needs"
+    return
+  fi
+  say "Adding what $PRETTY_NAME does not have yet. This may ask for your password and take a few minutes."
+  note "$needed$extra"
+  if [ "$family" = debian ]; then
+    as_root apt-get update -q >/dev/null || note "The package lists could not be refreshed."
+    # Names an old or empty list did not know can be told apart now.
+    needed=$(missing_libraries "$libraries")
+    extra=$(missing_libraries "$(card_packages 2>/dev/null) $extras")
+  fi
+  # shellcheck disable=SC2086
+  if [ -n "$needed" ] && ! install_packages $needed; then
+    note "Some of them could not be added."
+    [ "$family" = arch ] && note "Update the system first (sudo pacman -Syu), then run this again."
+  fi
+  # One by one: a driver the distribution does not have must not take the others with it.
+  for name in $extra; do install_packages "$name" >/dev/null 2>&1 || note "Not added: $name"; done
+}
+
+fetch() {
+  if have curl; then curl -fL --retry 3 --progress-bar "$1" -o "$2"
+  elif have wget; then wget -q --show-progress -O "$2" "$1"
+  else stop "it needs curl or wget to download."; fi
+}
+
+start_buffrx() {
+  if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+    note "Start it from your desktop with: $app"
+    return
+  fi
+  (cd "$HOME" && setsid -f "$app" --show >/dev/null 2>&1 </dev/null)
+  say "BuffrX is starting. Press Alt+1 in a game to save the last minute, and Alt+X to open BuffrX."
+  note "It is in your app menu too, and updates itself."
+}
+
+install_buffrx() {
+  local libc problem link
+  doing=installed
+  [ "$(uname -m)" = x86_64 ] || stop "it needs a 64-bit x86 processor, and this one is $(uname -m)."
+  libc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed 's/^glibc //')
+  [ -n "$libc" ] || stop "this distribution does not use glibc."
+  [ "$(printf '2.39\n%s\n' "$libc" | sort -V | head -1)" = 2.39 ] ||
+    stop "this distribution is too old (glibc $libc, and BuffrX needs 2.39). Ubuntu 24.04, Debian 13, Mint 22, Zorin 18 and Fedora 40 or newer have it."
+  if [ -e /usr/lib/buffrx/package ]; then
+    stop "it is here already as a system package. Remove that one first ($(remove_package)), then run this again. Your clips and settings stay."
+  fi
+  [ ! -d "$app" ] || stop "$app is a folder. Move it away first."
+  mkdir -p "$bin" || stop "$bin could not be made."
+  new=$(mktemp "$bin/.buffrx.XXXXXX") || stop "$bin cannot be written."
+  trap 'if [ -n "${new:-}" ]; then rm -f -- "$new"; fi' EXIT
+
+  add_libraries
+
+  say "Downloading BuffrX $version"
+  fetch "$from/$file" "$new" || stop "the download failed. Check the connection and run this again."
+  [ "$(sha256sum "$new" | cut -d' ' -f1)" = "$sha256" ] || stop "the download is damaged (its checksum is wrong). Run this again."
+  chmod 755 "$new" || stop "$new could not be made runnable."
+  # The AppImage opens itself with FUSE; on a system without it, it can still say its version by unpacking.
+  if ! problem=$("$new" --version 2>&1); then
+    note "$problem"
+    stop "it does not start on this system. The lines above say what is missing."
+  fi
+  close_buffrx || note "BuffrX is still open: the new version starts the next time you open it."
+  mv -fT "$new" "$app" || stop "$app could not be written."
+  new=''
+  link="$bin/buffrx"
+  if [ -L "$link" ] && [ "$(readlink "$link")" = BuffrX.AppImage ]; then
+    ln -sfn BuffrX.AppImage "$link" || note "$link could not be made; run $app instead."
+  elif [ -L "$link" ] && [ "$(readlink -f "$link" 2>/dev/null)" = "$app" ]; then
+    :  # already points at this AppImage
+  elif [ ! -e "$link" ] && [ ! -L "$link" ]; then
+    ln -s BuffrX.AppImage "$link" || note "$link could not be made; run $app instead."
+  else
+    note "$link is not BuffrX's own and was left alone; run $app instead."
+  fi
+  say "BuffrX $version is installed"
+  [[ "$(PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null)" == *libwebkit2gtk-4.1.so.0* ]] ||
+    note "The editor and the Timeline need WebKitGTK 4.1, which this system does not have. Recording, saving and playing clips work without it."
+  running || start_buffrx
+}
+
+remove_package() {
+  case $(cat /usr/lib/buffrx/package 2>/dev/null) in
+    deb) echo 'sudo apt remove buffrx' ;;
+    arch) echo 'sudo pacman -R buffrx-bin' ;;
+    *) have zypper && echo 'sudo zypper remove buffrx' || echo 'sudo dnf remove buffrx' ;;
+  esac
+}
+
+# Only an entry BuffrX itself wrote for this AppImage: a hand-made one has no TryExec line and stays.
+entry_is_ours() {
+  case "$1" in
+    */autostart/*) grep -qsxF "Exec=\"$app\" --autostart" "$1" ;;
+    */buffrx-gamemode.service) grep -qsxF "ExecStart=\"$app\" --autostart" "$1" ;;
+    *) grep -qsxF "TryExec=$app" "$1" ;;
+  esac
+}
+
+uninstall_buffrx() {
+  local entry link want manifest script
+  doing=removed
+  if [ ! -e "$app" ] && [ ! -L "$app" ]; then
+    [ -e /usr/lib/buffrx/package ] && stop "it is a system package here. Remove it with: $(remove_package)"
+    stop "it is not in $bin."
+  fi
+  close_buffrx || stop "it is still open. Close it and run this again."
+  # Only what stands for this copy: an entry made by hand, or for another copy, stays.
+  for entry in "$data/applications/app.buffrx.BuffrX.desktop" "$data/applications/app.buffrx.BuffrX.link.desktop" \
+               "$config/autostart/app.buffrx.BuffrX.desktop" "$config/systemd/user/buffrx-gamemode.service"; do
+    [ -f "$entry" ] && [ ! -L "$entry" ] && entry_is_ours "$entry" && rm -f -- "$entry"
+  done
+  if [ ! -e "$config/systemd/user/buffrx-gamemode.service" ]; then
+    for want in "$config"/systemd/user/gamescope-session*.wants/buffrx-gamemode.service; do
+      [ -L "$want" ] && [ "$(readlink "$want")" = ../buffrx-gamemode.service ] && rm -f -- "$want"
+    done
+  fi
+  [ -e "$data/applications/app.buffrx.BuffrX.desktop" ] || rm -f -- "$data/icons/hicolor/256x256/apps/app.buffrx.BuffrX.png"
+  for manifest in "$data/vulkan/implicit_layer.d/buffrx_game_capture.json" "$data/vulkan/implicit_layer.d/buffrx_game_capture_32.json"; do
+    if [ -f "$manifest" ] && [ ! -L "$manifest" ] && grep -qsF "VK_LAYER_BUFFRX_game_capture" "$manifest" &&
+       grep -qsF "libbuffrx_game_vk.so" "$manifest"; then
+      rm -f -- "$manifest"
+    fi
+  done
+  script="$bin/buffrx-game"
+  if [ -f "$script" ] && [ ! -L "$script" ] && grep -qsF "export BUFFRX_GAME=1" "$script" && grep -qsF "libbuffrx_game_gl.so" "$script"; then
+    rm -f -- "$script"
+  fi
+  if [ -d "$data/buffrx" ] && [ ! -L "$data/buffrx" ]; then
+    if [ -d "$data/buffrx/program" ] && [ ! -L "$data/buffrx/program" ]; then rm -rf -- "$data/buffrx/program"; fi
+    if [ -d "$data/buffrx/game" ] && [ ! -L "$data/buffrx/game" ]; then rm -rf -- "$data/buffrx/game"; fi
+  fi
+  link="$bin/buffrx"
+  if [ -L "$link" ] && { [ "$(readlink "$link")" = BuffrX.AppImage ] || [ "$(readlink -f "$link" 2>/dev/null)" = "$app" ]; }; then
+    rm -f -- "$link"
+  fi
+  rm -f -- "$app" || stop "$app could not be removed."
+  have update-desktop-database && update-desktop-database -q "$data/applications" 2>/dev/null
+  say "BuffrX is removed"
+  note "Your clips stay where they are. Your settings are in $data/buffrx: delete that folder to forget them."
+}
+
+# Called on the last line, so a download that breaks off half way runs nothing.
+main() {
+  doing=installed
+  [ -n "${HOME:-}" ] || stop "HOME is not set."
+  [[ "$HOME" = /* ]] || stop "HOME is not an absolute path."
+  [ -z "${SUDO_USER:-}" ] || [ "$(id -u)" != 0 ] || stop "run it without sudo. It asks for the password itself when it needs one."
+  case "${1:-}" in
+    '') install_buffrx ;;
+    --uninstall) uninstall_buffrx ;;
+    *) echo "Use no option to install or update BuffrX, or --uninstall." >&2; exit 2 ;;
+  esac
+}
+main "$@"

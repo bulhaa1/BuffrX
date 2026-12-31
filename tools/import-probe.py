@@ -41,6 +41,7 @@ def check(ok, what):
 
 
 OLD = 1735000000
+made = {}  # when each video was made: no two share a second, as no two real ones do
 
 
 def video(path, seconds=2, audio=2, container=None):
@@ -49,7 +50,8 @@ def video(path, seconds=2, audio=2, container=None):
     command += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}"]
     command += ["-map", "0:v"] + ["-map", "1:a"] * audio + ["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"]
     subprocess.run(command + (["-f", container] if container else []) + [str(path)], check=True)
-    os.utime(path, (OLD, OLD))
+    made[path.stem] = OLD + 60 * len(made)
+    os.utime(path, (made[path.stem],) * 2)
     return path
 
 
@@ -57,13 +59,16 @@ root = here / "apps"
 sources = [video(root / "NVIDIA/Rocket League/Rocket League 2024.12.24 - 01.mp4", 4), video(root / "NVIDIA/Rocket League/Rocket League 2024.12.24 - 02.mp4"),
            video(root / "NVIDIA/Desktop/Desktop 2024.12.24.mp4"), video(root / "ObsRecordings/2024-12-24 01-00-00.mkv"),
            video(root / "ObsRecordings/2024-12-24 02-00-00.flv", audio=1), video(root / "ObsRecordings/2024-12-24 03-00-00.ts"),
-           video(root / "Somewhere/Medal/Clips/Valorant/Ace.mp4"), video(other / "Old clips/Minecraft/House.mp4")]
+           video(root / "Somewhere/Medal/Clips/Valorant/Ace.mp4"),
+           video(root / "ObsRecordings/VALORANT   2024-12-24 04-00-00.mp4"), video(root / "Drive/Videos/SteelSeries Moments/Marvel-Rivals__2024-12-21__18-14-20.mp4"),
+           video(root / "Videos/Unknown app/Hades/Run.mp4"), video(other / "Old clips/Minecraft/House.mp4")]
 broken = root / "ObsRecordings/Broken.flv"
 broken.write_bytes(b"FLV\x01 not a video" * 200)
 profile = root / "Roaming/obs-studio/basic/profiles/Untitled"
 profile.mkdir(parents=True)
 (profile / "basic.ini").write_text("[SimpleOutput]\nFilePath=" + (root / "ObsRecordings").as_posix() + "\n", "utf-8")
-(root / "Videos").mkdir()
+cut_off = root / "ObsRecordings/VALORANT 2024-12-24 05-00-00.mp4"  # what a crash leaves: the pictures without their list
+cut_off.write_bytes(b"\0\0\0\x18ftypisom\0\0\0\0isommp42" + (1 << 20).to_bytes(4, "big") + b"mdat" + bytes(1 << 20))
 medal = root / "Roaming/Medal/store"
 medal.mkdir(parents=True)
 (medal / "settings.json").write_text(json.dumps({"recorder": {"clipFolder": str(root / "Somewhere/Medal")}}), "utf-8")
@@ -98,6 +103,10 @@ def wait(*states):
 
 
 def shot(view, name):
+    for _ in range(40):  # the interface comes up a moment after the pipe
+        if pipe.ask("ui.frame_stats").get("ok"):
+            break
+        time.sleep(0.25)
     if options.shots:
         file = pathlib.Path(options.shots).resolve() / (name + ".png")
         reply = pipe.ask("ui.capture", {"view": view, "file": file.as_posix()})
@@ -118,29 +127,52 @@ try:
     now = pipe.ask("config.get")["data"]
     assert pathlib.Path(now["clips_dir"]) == clips and not now["mic_enabled"] and not now["desktop_enabled"] and not now["auto_game_capture"]
     check(not (clips / "Rocket League").exists(), "nothing is imported on its own")
-    shot("import", "import-empty")
+    shot("settings:storage", "import-empty")
+    wait("ready")  # the page looks by itself
     pipe.ask("import.scan")
     state = wait("ready")
     print(json.dumps(offered(state)))
     check(offered(state)["nvidia"] == {"Rocket League": (2, 0), "Desktop": (1, 0)}, "NVIDIA videos by game")
-    check(sum(v for v, _ in offered(state)["obs"].values()) == 4, "OBS recordings from its profile's folder")
-    check(offered(state)["medal"] == {"Valorant": (1, 0)}, "Medal clips from the folder in its settings")
+    check(offered(state)["obs"] == {"OBS Studio": (4, 0), "VALORANT": (2, 0)}, "OBS recordings from its profile's folder, by the game in their names")
+    check(offered(state)["steelseries"] == {"Marvel Rivals": (1, 0)}, "an app that was moved to another drive is found there")
+    check(offered(state)["videos"] == {"Hades": (1, 0)}, "the folder of an app nobody knows is offered too")
+    check(offered(state)["medal"] == {"VALORANT": (1, 0)}, "Medal clips from the folder in its settings, under the spelling the game has already")
     pipe.ask("import.choose", {"app": "folder"})
     state = wait("ready")
     check(any("Minecraft" in groups for groups in offered(state).values()), "a chosen folder is its own row")
-    shot("import", "import-ready")
-    keys = [g["key"] for a in state["apps"] for g in a["groups"] if g["videos"]]
-    reply = pipe.ask("import.start", {"groups": keys})
-    check(reply["ok"], "the import starts")
+    shot("settings:storage", "import-ready")
+    pipe.ask("ui.show", {"window": "panel"})
+    time.sleep(1)
+    state = wait("ready")
+
+    check(not pipe.ask("import.start", {"scan": state["scan"] - 1, "groups": ["nvidia/Rocket League"]})["ok"], "a pick from an older search is refused")
+    pipe.ask("import.start", {"scan": state["scan"], "groups": ["nvidia/Rocket League"]})
     state = wait("done")
-    print({k: state[k] for k in ("added", "already", "busy", "failed")})
-    check(state["added"] == 8 and state["failed"] == 1, "eight videos came in, the broken one is counted as failed")
-    shot("import", "import-done")
+    check(state["added"] == 2 and state["games"] == [{"name": "Rocket League", "videos": 2}], "one game comes in alone")
+
+    # What an older BuffrX filed elsewhere, or a person moved and renamed, is not offered again.
+    (clips / "Renamed").mkdir()
+    (clips / "Rocket League" / sources[1].name).rename(clips / "Renamed/My best.mp4")
+    pipe.ask("import.scan")
+    state = wait("ready")
+    check(offered(state)["obs"]["OBS Studio"] == (4, 0) and offered(state)["nvidia"]["Rocket League"] == (0, 2), "a clip that was imported is known in another folder and under another name")
+    keys = [g["key"] for a in state["apps"] for g in a["groups"] if g["videos"]]
+    with open(sources[2], "r+b"):  # still open in another app
+        check(pipe.ask("import.start", {"scan": state["scan"], "groups": keys})["ok"], "the import starts")
+        state = wait("done")
+    print({k: state[k] for k in ("added", "already", "busy", "failed", "left", "problems")})
+    check(state["added"] == 8 and state["failed"] == 2 and state["busy"] == 1 and state["left"] == 3, "the rest came in; two broken ones and an open one did not")
+    check({p["name"]: p["reason"] for p in state["problems"]}.get(cut_off.name) == "It is damaged or was never finished.", "each one that did not says why")
+    shot("current", "import-problems")
+    check(pipe.ask("import.start", {"retry": True})["ok"], "they can be tried again")
+    state = wait("done")
+    check(state["added"] == 1 and state["left"] == 2 and state["games"] == [{"name": "Desktop", "videos": 1}], "the one that was open comes in then")
+    shot("current", "import-done")
     inside = [f for f in clips.rglob("*") if f.is_file()]
     print("\n".join("    " + f.relative_to(clips).as_posix() for f in sorted(inside)))
     check(not [f for f in inside if ".part" in f.name], "no temporary file is left")
     videos = [f for f in inside if f.suffix in (".mp4", ".mkv")]
-    check(len(videos) == 8 and all(abs(f.stat().st_mtime - OLD) < 2 for f in videos), "each keeps the time it was made")
+    check(len(videos) == 11 and all(abs(f.stat().st_mtime - made.get(f.stem, made[sources[1].stem])) < 2 for f in videos), "each keeps the time it was made")
     check(all((f.stat().st_size, f.stat().st_mtime, f.read_bytes()) == b for f, b in before.items()), "every original is untouched")
     goal = clips / "Rocket League" / sources[0].name
     check(goal.exists() and os.path.samefile(goal, sources[0]), "the same drive gets a second name, not a copy")
@@ -156,7 +188,7 @@ try:
     check(json.dumps(listed).count("House.mp4") >= 1, "the library lists them")
     pipe.ask("import.scan")
     state = wait("ready")
-    check(sum(v for g in offered(state).values() for v, _ in g.values()) == 1, "a second search offers only the broken one")
+    check(sum(v for g in offered(state).values() for v, _ in g.values()) == 2, "a second search offers only the broken ones")
     shot("share", "share")
     shot("compact", "compact")
 finally:

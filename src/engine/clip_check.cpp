@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "../shared/files.h"
@@ -363,6 +364,20 @@ bool mp4_header_only(const std::string& path) {
   return moov && at == size;  // read to the very end: a cut or unknown file is not judged
 }
 
+namespace {
+// A finished AVI, by the size its first part was given at the end, with a video stream in its header.
+bool avi_has_video(FILE* file, int64_t size) {
+  std::vector<uint8_t> head(static_cast<size_t>(std::min<int64_t>(size, 64 * 1024)));
+  if (head.size() < 12 || std::fread(head.data(), 1, head.size(), file) != head.size() || std::memcmp(&head[8], "AVI ", 4) != 0) return false;
+  const int64_t part = static_cast<int64_t>(head[4] | head[5] << 8 | head[6] << 16) + (static_cast<int64_t>(head[7]) << 24);
+  if (part <= 4 || part + 8 > size) return false;
+  for (size_t at = 12; at + 12 <= head.size(); ++at) {
+    if (std::memcmp(&head[at], "strh", 4) == 0 && std::memcmp(&head[at + 8], "vids", 4) == 0) return true;
+  }
+  return false;
+}
+}  // namespace
+
 ClipCheck check_clip_file(const std::string& path) {
   ClipCheck result;
   FILE* file = std::fopen(path.c_str(), "rb");
@@ -393,6 +408,13 @@ ClipCheck check_clip_file(const std::string& path) {
     result.reason = matroska.reason;
     result.has_video_track = matroska.has_video_track;
     result.has_keyframe = matroska.has_keyframe;
+    std::fclose(file);
+    return result;
+  }
+
+  if (read == sizeof(magic) && std::memcmp(magic, "RIFF", 4) == 0) {
+    result.has_video_track = avi_has_video(file, size);
+    result.reason = result.has_video_track ? "an AVI file, which BuffrX does not write" : "a damaged AVI file";
     std::fclose(file);
     return result;
   }

@@ -10,6 +10,19 @@
 
 namespace bx {
 
+bool luma_is_black(const uint8_t* plane, int stride, int width, int height, int depth, int shift) {
+  if (!plane || depth < 8) return false;
+  const int limit = 20 << (depth - 8);
+  for (int y = 0; y < height; y += 16) {
+    const uint8_t* row = plane + static_cast<ptrdiff_t>(y) * stride;
+    for (int x = 0; x < width; x += 16) {
+      const int value = depth == 8 ? row[x] : (row[x * 2] | row[x * 2 + 1] << 8) >> shift;
+      if (value > limit) return false;
+    }
+  }
+  return true;
+}
+
 void thumbnail_size(int source_width, int source_height, int target_width, int& out_width, int& out_height) {
   if (source_width <= 0 || source_height <= 0 || target_width <= 0) {
     out_width = 0;

@@ -42,7 +42,7 @@
             </div>
           </div>
           <button id="live" title="Play the newest footage (L)" aria-pressed="false">Show live</button>
-          <div id="clip-guide" hidden title="Drag the ends, play the clip to check it, then save it">
+          <div id="clip-guide" hidden title="Drag the ends or hold 1 or 2 and use the arrows. Press Space to preview.">
             <strong id="clip-length"></strong>
             <span id="clip-range"></span>
             <span id="clip-details" hidden></span>
@@ -62,7 +62,7 @@
             <button data-seconds="30">30s</button>
             <button data-seconds="60">60s</button>
           </div>
-          <button id="clip" class="primary cta" title="Clip the 30 seconds before the playhead (C). I and O set its start and end at the playhead">
+          <button id="clip" class="primary cta" title="Clip the 30 seconds before the playhead (C or controller X)">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="7" r="2.5" /><circle cx="6" cy="17" r="2.5" /><path d="M8 8.5 20 17M8 15.5 20 7" /></svg>
             Clip
           </button>
@@ -72,7 +72,7 @@
             <button id="trimclip" title="Pause and zoom in to adjust clip handles">Adjust clip</button>
             <div id="savegroup">
               <button id="saveclip" class="primary cta" title="Save the clip (Enter)">Save clip</button>
-              <button id="savemenu" class="primary cta" title="More ways to save" aria-label="More ways to save" aria-haspopup="menu" aria-expanded="false">
+              <button id="savemenu" class="primary cta" title="More ways to save (S or press left stick)" aria-label="More ways to save" aria-haspopup="menu" aria-expanded="false">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
               </button>
               <div id="menu" role="menu" hidden>
@@ -101,7 +101,7 @@
           <div id="shade"></div>
           <div id="strip"></div>
           <div id="head"></div>
-          <div id="cut" aria-label="Clip selection" title="Drag the selection or its ends; I and O set the ends."></div>
+          <div id="cut" aria-label="Clip selection" title="Drag the clip or its ends. Hold 1 or 2 and use the arrows, or hold LT or RT and move the stick."></div>
         </div>
         <div id="overview" hidden title="The whole session: drag the window to scroll along it">
           <div id="ovcells"></div>
@@ -128,6 +128,18 @@
         </div>
         <button id="removemark" disabled hidden title="Select a marker to remove it">Remove marker</button>
       </div>
+      <div id="controls-hints" aria-label="Controls">
+        <div class="tl-hints-row"></div>
+        <div class="tl-hints-right">
+          <span class="tl-pad-badge" hidden></span>
+          <button type="button" id="hide-controls" class="tl-help-btn" aria-label="Hide controls" aria-keyshortcuts="H" title="Hide controls (H). Move the pointer or press H to show them again.">
+            <kbd>H</kbd><span class="tl-long">Hide controls</span><span class="tl-short">Hide</span>
+          </button>
+          <button type="button" id="tl-help" class="tl-help-btn" title="Show all Timeline keybinds (?)">
+            <kbd>?</kbd><span>Keybinds</span>
+          </button>
+        </div>
+      </div>
     </div>
     </div>
 
@@ -139,8 +151,10 @@
           <img id="still" alt="" hidden src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
         </div>
       </div>
-      <button id="stage-play" hidden aria-label="Play" title="Play (Space)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg></button>
-      <span id="rewind-age" hidden></span>
+      <div id="stage-controls">
+        <button id="stage-play" hidden aria-label="Play" title="Play (Space)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg></button>
+        <span id="rewind-age" hidden></span>
+      </div>
       <div id="empty" hidden>
         <span id="emptyline">Nothing recorded yet</span>
         <span id="emptysub">The buffer fills while it runs.</span>
@@ -150,6 +164,8 @@
         <button id="retry" hidden>Retry</button>
       </div>
     </div>
+
+    <div id="tl-keybinds" role="dialog" aria-modal="true" aria-label="Timeline keybinds" hidden></div>
 
     <script type="module" src="/src/timeline/main.ts"></script>
   </body>

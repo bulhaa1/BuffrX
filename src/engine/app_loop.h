@@ -27,8 +27,8 @@ double process_cpu_seconds();  // what this process has used, all its threads to
 void restart_after_crash();
 // The program that connects next may bring its own window to the front.
 void let_others_take_focus();
-// BuffrX is writing and the person chose Quit: true when they say it again.
-bool confirm_quit_while_writing();
+// BuffrX is writing and the person chose Quit: `quit` runs when they say it again. On this thread, now or later.
+void ask_before_quit(std::function<void()> quit);
 
 // Calls `woke` on this thread each time the displays come back on without the machine having slept. False when that cannot be known.
 bool watch_display_power(std::function<void()> woke);

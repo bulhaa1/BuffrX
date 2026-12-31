@@ -33,7 +33,7 @@ import {
   loudHighlights,
   loudRise,
   loudScale,
-  markEdge,
+  moveClipEdge,
   moveSelection,
   frozenBarEnd,
   gapLabel,
@@ -47,6 +47,7 @@ import {
   selectionOnSpan,
   snapMs,
   transportState,
+  trimClock,
   trimRange,
   viewFor,
   wheelSeconds,
@@ -64,11 +65,15 @@ import {
 } from '../lib/timeline/model'
 import { nextSession } from '../lib/timeline/session-follow'
 import { clipStart, GAP_MS } from '../lib/timeline/window'
+import { enginePads, PAD, scrubDeltaSeconds, stickAxis, timelineHints, watchGamepads, type EnginePadFrame } from '../lib/gamepad'
+import { isLinux } from '../lib/platform'
+import { createControlsVisibility, createTrimPreview } from './controls'
 import { HELD_END_MS, TimelinePlayer, type FallbackStatus } from './player'
 import { createTimelineSdrProxy } from './proxy'
 import { followLiveView, LiveViewClock } from './live-view'
 import { placeToKeep, placeToRestore, sessionToRestore } from './resume'
 import { mediaUrl } from './url'
+import { localNumber, locale, tr, trMessage, trPage, trf } from '../lib/l10n.ts'
 
 interface TauriInternals {
   invoke(command: string, args?: Record<string, unknown>): Promise<unknown>
@@ -197,15 +202,26 @@ const PLAY = 'M8 5v14l11-7L8 5Z'
 const PAUSE = 'M8 5h3v14H8zM13 5h3v14h-3z'
 const WAITING = 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 5h-2v6l5 3 1-1.7-4-2.3V7Z'
 
+/** The chip's word while the picture catches up; the page tells by it whether the chip is still that one. */
+const BUFFERING = tr('BUFFERING')
+
 /** What each marker kind is called on its pin. */
 const MARKER_NAMES: Record<string, string> = {
-  clip: 'Clip saved',
-  screenshot: 'Screenshot',
-  recording: 'Recording',
-  profile: 'Profile',
-  game: 'Game',
-  marker: 'Marker',
-  gap: 'Gap',
+  clip: tr('Clip saved'),
+  screenshot: tr('Screenshot'),
+  recording: tr('Recording'),
+  profile: tr('Profile'),
+  game: tr('Game'),
+  marker: tr('Marker'),
+  gap: tr('Gap'),
+}
+
+/** Why nothing new is arriving (stateReason); the empty card picks its headline by the same words. */
+const REASON = {
+  off: tr('Timeline is off: turn it on in Settings to keep footage.'),
+  game: tr('Waiting for a game. Earlier footage can still be played.'),
+  stopped: tr('Timeline is stopped, so no new footage is arriving. What was kept still plays here.'),
+  paused: tr('Timeline is paused, so no new footage is arriving. What was kept still plays here.'),
 }
 
 /** The lease a preview holds on the footage it shows, renewed while the window is open. */
@@ -219,11 +235,18 @@ const LIST_INTERVAL_MS = 10000
 const OPEN_BEHIND_MS = 1000
 // The stored theme, read after the page is up and again when the config changes; until it answers
 // (or if it never does) the page wears the main theme. Same ids as themes.css, keyed by data-theme.
+let notices = true, markerNotices = true, saveNotices = true, noticeMs = 5000
 async function applyTheme(): Promise<void> {
-  const config = await engine<{ theme?: string }>('config.get')
+  const config = await engine<{ theme?: string; notifications?: boolean; hideNotificationCards?: boolean; notifyMarker?: boolean; notifySaves?: boolean; notificationSeconds?: number }>('config.get')
+  notices = config?.notifications !== false && !config?.hideNotificationCards
+  markerNotices = config?.notifyMarker !== false
+  saveNotices = notices && config?.notifySaves !== false
+  if (!saveNotices) document.getElementById('card')?.classList.remove('on')
+  noticeMs = (config?.notificationSeconds ?? 5) * 1000
   document.documentElement.dataset.theme = themeId(config?.theme)
 }
 
+trPage(document.body)
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 
 async function main() {
@@ -262,6 +285,8 @@ async function main() {
   const failText = $('failtext')
   const retryButton = $<HTMLButtonElement>('retry')
   const stage = $('stage')
+  const stageControls = $('stage-controls')
+  const stagePlay = $('stage-play')
   const frame = $('frame')
   const range = $('range')
   const strip = $('strip')
@@ -340,6 +365,8 @@ async function main() {
   void refreshBackdrop()
   // The window can be hidden (save and back to game) and shown again by the same page: the arrival plays again then.
   document.addEventListener('visibilitychange', () => {
+    pointerHeld = false
+    controls.activity()
     if (document.hidden) {
       clearInterval(backdropTimer)
       return
@@ -362,8 +389,8 @@ async function main() {
   const showShared = (on: boolean) => {
     shareScreen.setAttribute('aria-pressed', String(on))
     shareScreen.title = on
-      ? 'A screen share can see the Timeline. So can clips of your whole screen. Press to hide it again.'
-      : 'Let Discord and other screen shares see the Timeline'
+      ? tr('A screen share can see the Timeline. So can clips of your whole screen. Press to hide it again.')
+      : tr('Let Discord and other screen shares see the Timeline')
   }
   showShared(false)
   shareScreen.addEventListener('click', async () => {
@@ -373,8 +400,8 @@ async function main() {
     shared = await invoke<boolean>('timeline_share_screen', { on }).catch(() => !on)
     shareScreen.disabled = false
     showShared(shared)
-    if (shared && on) say('Now pick BuffrX Timeline in Discord')
-    else if (on) say('Windows did not allow it', 'problem')
+    if (shared && on) say(tr('Now pick BuffrX Timeline in Discord'))
+    else if (on) say(tr('Windows did not allow it'), 'problem')
   })
 
   // Live: the newest footage, played as the writer flushes it. Any other movement leaves it, so the
@@ -409,7 +436,7 @@ async function main() {
     liveViewClock.reset()
     displayedLiveEdge = undefined
     liveButton.setAttribute('aria-pressed', String(on))
-    liveButton.textContent = on ? 'Live' : 'Show live'
+    liveButton.textContent = on ? tr('Live') : tr('Show live')
     paintTime()
   }
   // `cancelIntent` is false when the page itself moves to another session: the caller's transport
@@ -421,7 +448,7 @@ async function main() {
     if (liveMode) {
       player.stopLive()
       setLive(false)
-      if (chip.textContent === 'BUFFERING') say('')
+      if (chip.textContent === BUFFERING) say('')
       paintAll()
     }
   }
@@ -432,8 +459,9 @@ async function main() {
     failText.textContent = message
     retryButton.hidden = !retryable
     fail.classList.add('on')
+    controls.sync()
     hdrChip.hidden = !session?.hdr
-    if (chip.textContent === 'BUFFERING' || chip.classList.contains('preview')) say('')
+    if (chip.textContent === BUFFERING || chip.classList.contains('preview')) say('')
     else refreshPlaybackStatus()
   }
   const hideFail = () => fail.classList.remove('on')
@@ -447,22 +475,25 @@ async function main() {
     hdrChip.hidden = !session?.hdr
     hideFail()
     stage.classList.add('empty')
+    controls.sync()
     emptyState.hidden = false
     refreshPlaybackStatus()
-    const off = reason.startsWith('Timeline is off')
-    const game = reason.startsWith('Waiting for a game')
-    const stopped = reason.startsWith('Timeline is stopped')
-    const paused = reason.startsWith('Timeline is paused')
+    const off = reason === REASON.off
+    const game = reason === REASON.game
+    const stopped = reason === REASON.stopped
+    const paused = reason === REASON.paused
     $('emptyline').textContent = off
-      ? 'Timeline is off.'
+      ? tr('Timeline is off.')
       : game
-        ? 'Waiting for a game.'
+        ? tr('Waiting for a game.')
         : stopped
-          ? 'Timeline is stopped.'
+          ? tr('Timeline is stopped.')
           : paused
-            ? 'Timeline is paused.'
-            : 'Waiting for the first chunk.'
-    $('emptysub').textContent = reason || 'The buffer fills while it runs.'
+            ? tr('Timeline is paused.')
+            : tr('Waiting for the first chunk.')
+    // The headline already says it: the line under it adds what else is true, without saying it twice.
+    const detail = game ? tr('Earlier footage can still be played.') : reason
+    $('emptysub').textContent = detail || tr('The buffer fills while it runs.')
   }
 
   // The frame the video element blanks over, kept sharp: a seek shows nothing for a frame or two and the
@@ -506,7 +537,7 @@ async function main() {
   // One status line over the picture: buffering, a gap, a save in progress, why a save was refused.
   const chip = document.createElement('span')
   chip.className = 'chip playback'
-  stage.append(chip)
+  stageControls.append(chip)
   let chipTimer = 0
   /** The player's viewing copy: being prepared, or on screen. */
   let previewFallback: FallbackStatus = { active: false, converting: false, progress: 0, sdr: false }
@@ -517,6 +548,7 @@ async function main() {
    * `preview` says a viewing copy is being prepared and stays until it is on screen.
    */
   const say = (text: string, kind: 'state' | 'problem' | 'new-session' | 'ended' | 'preview' | 'saving' = 'state') => {
+    if (!notices && text && kind !== 'saving' && kind !== 'preview' && text !== BUFFERING) return
     window.clearTimeout(chipTimer)
     if (!text) {
       chip.className = 'chip playback'
@@ -528,7 +560,7 @@ async function main() {
     chip.textContent = text
     chip.title = text
     chip.className = `chip on ${kind}`
-    if (text && kind === 'state' && text !== 'BUFFERING') chipTimer = window.setTimeout(() => say(''), 4000)
+    if (kind !== 'saving' && kind !== 'preview' && text !== BUFFERING) chipTimer = window.setTimeout(() => say(''), noticeMs)
   }
   function refreshPlaybackStatus() {
     if (!chip.classList.contains('playback')) return
@@ -537,12 +569,14 @@ async function main() {
       return
     }
     const live = liveMode && writerState === 'writing' && player.isLive() && !video.paused && !livePaused && !playerBuffering
-    const label = live ? 'LIVE' : `REPLAY${video.paused && !tailWait ? ' · PAUSED' : ''} · ${ageAt(wantMs)}`
-    const text = previewFallback.sdr ? `SDR PREVIEW · ${label}` : label
+    const paused = !live && video.paused && !tailWait
+    const label = live ? tr('LIVE') : `${paused ? `${tr('REPLAY')} · ${tr('PAUSED')}` : tr('REPLAY')} · ${ageAt(wantMs)}`
+    const text = previewFallback.sdr ? `${tr('SDR PREVIEW')} · ${label}` : label
     if (chip.textContent !== text) {
       // The age ticks every second and is not a change of state: only the word before it (LIVE, REPLAY, PAUSED) fades.
-      if (chip.textContent?.split(' · ')[0] !== text.split(' · ')[0] || chip.textContent?.includes('PAUSED') !== text.includes('PAUSED')) swapFade(chip)
+      if (chip.textContent?.split(' · ')[0] !== text.split(' · ')[0] || (chip.dataset.paused === 'true') !== paused) swapFade(chip)
       chip.textContent = text
+      chip.dataset.paused = String(paused)
     }
     chip.className = previewFallback.sdr ? 'chip on playback sdr' : 'chip on playback'
   }
@@ -560,10 +594,10 @@ async function main() {
   $('shade').append(barSelection)
   const inEdge = document.createElement('span')
   inEdge.className = 'edge'
-  inEdge.title = inEdge.ariaLabel = 'Clip start'
+  inEdge.title = inEdge.ariaLabel = tr('Clip start')
   const outEdge = document.createElement('span')
   outEdge.className = 'edge'
-  outEdge.title = outEdge.ariaLabel = 'Clip end'
+  outEdge.title = outEdge.ariaLabel = tr('Clip end')
   cut.append(selectionBand, inEdge, outEdge)
 
   // The card that names a saved clip, with what can be done with it next.
@@ -580,7 +614,8 @@ async function main() {
   }
   card.append(
     cardName,
-    cardButton('Share', 'Share this clip (Shift+S)', () => void after('share', true)),
+    cardButton(tr('Copy'), tr('Copy this clip'), () => void after('copy', true)),
+    cardButton(tr('Share'), tr('Share this clip (Shift+S)'), () => void after('share', true)),
   )
   frame.append(card)
 
@@ -589,6 +624,13 @@ async function main() {
   let firstOpen = true
   /** The clip being made; `undefined` is no clip (the Clip button is up, Save is not offered). */
   let selection: Selection | undefined
+  let trim: {
+    edge: 'in' | 'out'
+    source: 'key' | 'pad'
+    before: Selection
+    playhead: number
+    frame: number
+  } | undefined
   let previewingClip = false
   let markersList: TimelineMarker[] = []
   let selectedMarker: TimelineMarker | undefined
@@ -644,7 +686,7 @@ async function main() {
       else refreshPlaybackStatus()
       return
     }
-    if (status.converting) say('PREPARING PREVIEW', 'preview')
+    if (status.converting) say(tr('PREPARING PREVIEW'), 'preview')
     else if (chip.classList.contains('preview')) say('')
     else refreshPlaybackStatus()
   }
@@ -660,7 +702,7 @@ async function main() {
         // buffering or ready clears the word, and the view and the clip stay where they are.
         if (appendProblem) {
           appendProblem = false
-          if (state === 'ready' && chip.textContent !== 'BUFFERING') say('')
+          if (state === 'ready' && chip.textContent !== BUFFERING) say('')
         }
         if (state === 'ready' && liveMode && player.isLive()) {
           stage.classList.remove('empty')
@@ -670,13 +712,14 @@ async function main() {
       else if (state === 'empty') {
         // Nothing to play is a state of the preview, not a failure of it: the empty card already says so.
         stage.classList.add('empty')
+        controls.sync()
         emptyState.hidden = false
         hideFail()
       }
       else if (state === 'append-failed') {
         // The stream is intact and the footage can still be saved: one chunk did not reach the buffer.
         appendProblem = true
-        say(detail ?? 'This Timeline footage could not be added to the preview.', 'problem')
+        say(detail ?? tr('This Timeline footage could not be added to the preview.'), 'problem')
       }
       else if (state === 'codec' && liveMode && session && session.chunks.length > 0 && !liveCodecFallback) {
         // Neither the writer's open chunk nor a copy of it can be shown: step back to the newest finalized chunk.
@@ -686,16 +729,16 @@ async function main() {
       }
       else if (state === 'missing') {
         leaveLive()
-        showFail(detail ?? 'This footage is no longer on disk.', true)
+        showFail(detail ?? tr('This footage is no longer on disk.'), true)
       } else if (detail) {
         leaveLive()
         showFail(detail, true)
       }
       if (state === 'buffering') {
-        if (previewFallback.active && previewFallback.converting) say('PREPARING PREVIEW', 'preview')
-        else say('BUFFERING')
-      } else if (state === 'ready' && chip.textContent === 'BUFFERING') {
-        say(player.loaded()?.startsInGap ? 'GAP · THE PICTURE JUMPS' : '')
+        if (previewFallback.active && previewFallback.converting) say(tr('PREPARING PREVIEW'), 'preview')
+        else say(BUFFERING)
+      } else if (state === 'ready' && chip.textContent === BUFFERING) {
+        say(player.loaded()?.startsInGap ? tr('GAP · THE PICTURE JUMPS') : '')
       } else if (state === 'ready' && chip.classList.contains('preview')) {
         say('')
       }
@@ -802,7 +845,7 @@ async function main() {
     const big = liveMode ? clock(at) : tail ? ago.slice(0, tail.index) : ago
     const half = tail?.[1] ?? ''
     const wall = startedAt
-      ? new Date(startedAt * 1000 + at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+      ? new Date(startedAt * 1000 + at).toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit', second: '2-digit' })
       : ''
     if (stampClock.textContent !== big) stampClock.textContent = big
     if (stampHalf.textContent !== half) stampHalf.textContent = half
@@ -825,7 +868,7 @@ async function main() {
     // The label above it slides from left-aligned to right-aligned with the needle, so it never leaves the window.
     head.style.setProperty('--shift', `${-pct(at)}%`)
     fill.style.width = position(at)
-    const label = liveMode ? 'LIVE' : ageAt(at)
+    const label = trim ? `${trim.edge === 'in' ? tr('Start') : tr('End')} ${trimClock(at)}` : liveMode ? tr('LIVE') : ageAt(at)
     if (head.dataset.label !== label) head.dataset.label = label
     bar.setAttribute('aria-valuemin', '0')
     // The picture can be a moment past the published edge (Live plays the writer's open chunk): the bar's
@@ -843,8 +886,9 @@ async function main() {
     clipBar.hidden = !on
     clipGuide.hidden = !on
     document.body.classList.toggle('clipping', on)
+    controls.sync()
     previewClipButton.setAttribute('aria-pressed', String(on && previewingClip))
-    previewClipButton.textContent = previewingClip ? 'Stop clip' : 'Play clip'
+    previewClipButton.textContent = previewingClip ? tr('Stop clip') : tr('Play clip')
     if (!on) closeMenu()
   }
 
@@ -860,17 +904,17 @@ async function main() {
     outEdge.style.display = sel.outMs >= v.fromMs && sel.outMs <= v.toMs ? 'block' : 'none'
     inEdge.style.left = position(sel.inMs)
     outEdge.style.left = position(sel.outMs)
-    inEdge.title = `Clip begins at ${clock(sel.inMs)} (drag)`
-    outEdge.title = `Clip ends at ${clock(sel.outMs)} (drag)`
+    inEdge.title = trf('Clip starts at {time}. Drag or hold 1 / LT to move.', { time: trimClock(sel.inMs) })
+    outEdge.title = trf('Clip ends at {time}. Drag or hold 2 / RT to move.', { time: trimClock(sel.outMs) })
     const text = clipLabel(sel)
     clipDetails.textContent = `${text} · ${ageAt(sel.inMs)} – ${ageAt(sel.outMs)}`
     // The strip under the controls: the length first, then where the clip sits, in the ruler's own words.
     const nowMs = Date.now()
     const startedAt = knownSessions.find((entry) => entry.id === session?.id)?.startedAt ?? 0
     const end = Math.max(hi(), player.loaded()?.endMs ?? 0)
-    const length = clock(sel.outMs - sel.inMs)
+    const length = trimClock(sel.outMs - sel.inMs)
     if (clipLength.textContent !== length) clipLength.textContent = length
-    selectionBand.dataset.length = length
+    selectionBand.dataset.length = clock(sel.outMs - sel.inMs)
     const range = `${rulerAge(nowMs, startedAt, sel.inMs, end)} \u2192 ${rulerAge(nowMs, startedAt, sel.outMs, end)}`
     if (clipRange.textContent !== range) clipRange.textContent = range
   }
@@ -880,8 +924,9 @@ async function main() {
     const shown = Boolean(session && sel && sel.outMs > sel.inMs)
     selectionBand.style.display = inEdge.style.display = outEdge.style.display = shown ? 'block' : 'none'
     barSelection.style.display = shown ? 'block' : 'none'
-    saveButton.disabled = menuButton.disabled = saving || !shown
+    saveButton.disabled = menuButton.disabled = saving || !shown || Boolean(trim)
     if (shown && sel) placeSelection(sel)
+    paintControlsHints()
   }
 
   // The writer's markers: a pin where it left one (a game change, a saved clip, a screenshot, a mark of
@@ -893,14 +938,14 @@ async function main() {
     for (const marker of markersList) {
       const pin = document.createElement('button')
       const kind = MARKER_NAMES[marker.kind] ? marker.kind : 'marker'
-      const name = `${MARKER_NAMES[kind]}${marker.label ? `: ${marker.label}` : ''} at ${clock(marker.atMs)}`
+      const name = trf('{marker} at {time}', { marker: `${MARKER_NAMES[kind]}${marker.label ? `: ${trMessage(marker.label)}` : ''}`, time: clock(marker.atMs) })
       pin.className = `mk ${kind}`
       const at = marker.atMs
       pin.dataset.atMs = String(at)
       pin.style.display = at >= v.fromMs && at <= v.toMs ? '' : 'none'
       pin.style.left = position(at)
       pin.dataset.label = MARKER_NAMES[kind]
-      pin.title = pin.ariaLabel = `${name}. Right-click to remove, or select and use Remove marker.`
+      pin.title = pin.ariaLabel = trf('{name}. Right-click to remove, or select and use Remove marker.', { name })
       pin.setAttribute('aria-pressed', String(marker === selectedMarker))
       pin.addEventListener('click', (event) => {
         event.stopPropagation()
@@ -952,8 +997,8 @@ async function main() {
       label.style.left = position(at)
       const text = rulerAge(Date.now(), summary?.startedAt ?? 0, at, Math.max(hi(), player.loaded()?.endMs ?? 0))
       if (label.textContent !== text) label.textContent = text
-      label.dataset.now = text === 'NOW' ? 'true' : 'false'
-      label.title = summary?.startedAt ? new Date(summary.startedAt * 1000 + at).toLocaleString() : 'Time before the end of this session'
+      label.dataset.now = text === tr('NOW') ? 'true' : 'false'
+      label.title = summary?.startedAt ? new Date(summary.startedAt * 1000 + at).toLocaleString(locale) : tr('Time before the end of this session')
       // A label at the right edge hangs to the left of its tick, so its tick is on the side the text ends on: the
       // text and the line it names stay one thing, never a line at one end of a box and the box at the other.
       const hangs = pct(at) > 95
@@ -993,11 +1038,11 @@ async function main() {
 
   const paintRetention = () => {
     // A short chip; the sentence it stands for is its tooltip.
-    const text = retentionMinutes > 0 ? `LAST ${retentionMinutes} MIN` : 'TIMELINE OFF'
+    const text = retentionMinutes > 0 ? trf('LAST {n} MIN', { n: retentionMinutes }) : tr('TIMELINE OFF')
     if (spanText.textContent !== text) spanText.textContent = text
     spanText.title = retentionMinutes > 0
-      ? `Temporary Timeline footage is automatically removed after ${retentionMinutes} minutes. Saved clips remain.`
-      : 'Turn Timeline on to keep temporary footage.'
+      ? trf('Temporary Timeline footage is automatically removed after {n} minutes. Saved clips remain.', { n: retentionMinutes })
+      : tr('Turn Timeline on to keep temporary footage.')
   }
 
   const placeOverviewSpan = (element: HTMLElement, from: number, to: number, start: number, end: number) => {
@@ -1050,7 +1095,7 @@ async function main() {
         const tick = document.createElement('span')
         tick.className = 'tick'
         tick.dataset.atMs = String(chunk.startMs)
-        tick.title = 'Settings changed here: a clip cannot cross this line'
+        tick.title = tr('Settings changed here: a clip cannot cross this line')
         tick.style.left = position(chunk.startMs)
         tick.style.display = chunk.startMs >= view().fromMs && chunk.startMs <= view().toMs ? '' : 'none'
         markers.append(tick)
@@ -1074,8 +1119,8 @@ async function main() {
       unavailable.className = 'unavailable'
       unavailable.dataset.fromMs = String(runEnd)
       unavailable.dataset.toMs = String(view().toMs)
-      unavailable.textContent = 'NOT YET AVAILABLE'
-      unavailable.title = 'This part of the view is not available to play yet.'
+      unavailable.textContent = tr('NOT YET AVAILABLE')
+      unavailable.title = tr('This part of the view is not available to play yet.')
       placeSpan(unavailable, runEnd, view().toMs, 0)
       cells.append(unavailable)
     }
@@ -1098,7 +1143,7 @@ async function main() {
       const startMs = ordered[i].endMs
       const endMs = ordered[i + 1].startMs
       if (endMs - startMs <= GAP_MS) continue
-      const title = `Nothing recorded ${clock(startMs)} to ${clock(endMs)}`
+      const title = trf('Nothing recorded {start} to {end}', { start: clock(startMs), end: clock(endMs) })
       const band = document.createElement('span')
       band.className = 'gap'
       band.dataset.fromMs = String(startMs)
@@ -1559,6 +1604,7 @@ async function main() {
       }).then((reply) => {
         if (token !== stillToken) return
         const file = reply.data?.thumbs?.[0]?.file
+        if (trim) head.classList.toggle('missing-frame', !file)
         if (!file) return
         still.src = mediaUrl(file)
         still.hidden = false
@@ -1663,7 +1709,7 @@ async function main() {
     if (!(held && target >= hi()) && !isRecorded(session.chunks, target)) {
       const landing = seekableMoment(session.chunks, target, direction)
       if (landing === null) {
-        say('Nothing recorded here.', 'problem')
+        say(tr('Nothing recorded here.'), 'problem')
         return
       }
       target = landing
@@ -1836,9 +1882,15 @@ async function main() {
   }
   /** The picture under a drag: the decoder's own inside the loaded stretch, the thumbnail still outside it. */
   const dragPicture = (at: number) => {
-    if (!player.seekPreview(at)) showStill(at)
-    else if (!still.hidden || stillTimer) hideOnFrame()
+    const buffered = player.seekPreview(at)
+    if (!buffered) showStill(at)
+    else {
+      head.classList.remove('missing-frame')
+      if (!still.hidden || stillTimer) hideOnFrame()
+    }
+    return buffered
   }
+  const trimPreview = createTrimPreview(dragPicture)
 
   // ---- the clip ----
   /** Both ends of the clip are on the bar, whatever scale or place the bar had: a view that misses one is moved or widened. */
@@ -1855,10 +1907,13 @@ async function main() {
   }
   const openClip = (lengthMs = CLIP_DEFAULT_MS) => {
     if (!session || liveEdge() <= lo()) return
+    card.classList.remove('on')
+    resetSaveButton()
     // Choosing a clip is a review: the edge the clip may reach is the moment it was opened at, and the
     // bar leaves the growing edge before it freezes, so the poll's review path is the one that runs from
     // here. A clip made while Live used to leave the frozen view inert, because Live was still on.
     clipEdge = liveEdge()
+    takeOver()
     leaveLive()
     previewingClip = false
     selection = clipAround(wantMs, clipStart(session.chunks, wantMs, lo(), lengthMs), clipEdge, lengthMs)
@@ -1874,10 +1929,13 @@ async function main() {
       showWholeClip()
     }
     paintSelection()
-    say(`Clip ${clock(selection.outMs - selection.inMs)}: drag its ends, then Save (Enter)`)
+    say(padActive ? tr('Hold LT or RT and move the stick to trim. Press A to preview.')
+      : tr('Hold 1 or 2 and use the arrows to trim. Press Space to preview.'))
     note(`clip opened: in ${Math.round(selection.inMs)}, out ${Math.round(selection.outMs)}`)
   }
   const clearClip = () => {
+    trimPreview.cancel()
+    trim = undefined
     selection = undefined
     previewingClip = false
     // The zoom Clip made for itself goes with it; one the person chose stays.
@@ -1889,32 +1947,60 @@ async function main() {
     else paintAll()
   }
   const cancelClip = () => { clearClip(); say('') }
-  /** I and O: the clip's start or end at the playhead; with no clip yet this starts one. */
-  const setEdge = (which: 'in' | 'out') => {
-    if (!session || liveEdge() <= lo()) return
-    // I and O are a review action too: the edge is marked against the moment it is pressed at, then the
-    // bar leaves the growing edge and holds it, or the clip would move under the owner at the next poll.
-    const edge = liveEdge()
-    // The clip reaches the edge it was cut against, and that edge is kept after leaving Live: the frozen
-    // bar must still show the range the clip can be saved over.
-    clipEdge = edge
+  // A held key or trigger picks up the existing handle. Only release performs a full seek.
+  const moveTrim = (deltaMs: number) => {
+    if (!trim || !selection) return
+    const { edge, frame } = trim
+    const from = edge === 'in' ? selection.inMs : selection.outMs
+    const next = moveClipEdge(selection, edge, from + deltaMs, lo(), liveEdge(), frame)
+    const at = edge === 'in' ? next.inMs : next.outMs
+    if (deltaMs && at === from) return
+    selection = next
+    const shown = view()
+    if (at < shown.fromMs || at > shown.toMs) {
+      // Widen once there is no room left for the handle, keeping both ends in view.
+      stopGlide()
+      if (!clipZoomed) clipPreviousZoom = zoom
+      clipZoomed = true
+      zoom = viewHoldingClip(shown, next, lo(), liveEdge())
+      paintAll()
+    } else {
+      placeSelection(next)
+    }
+    paintHead(at)
+    // End is exclusive. Preview the last included picture, even at the very end of the recording.
+    const picture = edge === 'in' ? at : Math.max(next.inMs, at - frame / 2)
+    trimPreview.request(picture)
+  }
+  const beginTrim = (edge: 'in' | 'out', source: 'key' | 'pad') => {
     const before = currentSelection()
-    const wasLive = liveMode
+    if (!before || trim || saving || pointerHeld || !menu.hidden || !kbModal.hidden) return
+    // Freeze the edge at the moment the grip is taken, as I/O did: new footage must not move it during the hold.
+    clipEdge = liveEdge()
+    trim = { edge, source, before, playhead: wantMs, frame: frameMs }
+    takeOver()
     leaveLive()
-    if (wasLive) video.pause()
-    selection = markEdge(before, which, wantMs, lo(), edge, CLIP_DEFAULT_MS)
     freezeView()
-    showWholeClip()
+    bubbleOff()
+    head.classList.remove('missing-frame')
+    previewingClip = false
+    say('')
     paintSelection()
-    const length = clock(selection.outMs - selection.inMs)
-    say(which === 'in'
-      ? `Clip ${length}: begins at ${clock(selection.inMs)}`
-      : `Clip ${length}: ends at ${clock(selection.outMs)}`)
-    note(`mark ${which}: in ${Math.round(selection.inMs)}, out ${Math.round(selection.outMs)}`)
+    moveTrim(0)
+  }
+  const finishTrim = (undo = false) => {
+    if (!trim || !selection) return
+    const { edge, before, playhead, frame } = trim
+    trimPreview.cancel()
+    trim = undefined
+    if (undo) selection = selectionClamp(before.inMs, before.outMs, lo(), liveEdge())
+    paintSelection()
+    const last = Math.max(selection.inMs, selection.outMs - frame / 2)
+    seekTo(undo ? playhead : edge === 'in' ? selection.inMs : last, false)
   }
   clipButton.addEventListener('click', () => openClip())
   for (const button of $('quick').querySelectorAll('button')) button.addEventListener('click', () => openClip(Number(button.dataset.seconds) * 1000))
-  previewClipButton.addEventListener('click', () => {
+  const playClip = () => {
     const sel = currentSelection()
     if (!session || !sel) return
     if (previewingClip) {
@@ -1922,11 +2008,11 @@ async function main() {
       cancelSeekResume()
       video.pause()
       paintClipMode()
-      say('Clip preview stopped.')
+      say(tr('Clip preview stopped.'))
       return
     }
     if (sel.inMs >= hi()) {
-      say('The selected footage is still being written. Try again when it is available.', 'problem')
+      say(tr('The selected footage is still being written. Try again when it is available.'), 'problem')
       return
     }
     leaveLive()
@@ -1936,8 +2022,9 @@ async function main() {
     // Playing a clip is the clip's own moment, even if it ends at the newest footage: it is not a
     // gesture toward the live edge.
     seekTo(sel.inMs, false)
-    say('Playing the clip on repeat.')
-  })
+    say(tr('Playing the clip on repeat.'))
+  }
+  previewClipButton.addEventListener('click', playClip)
   $('trimclip').addEventListener('click', () => {
     const sel = currentSelection()
     if (!session || !sel || sel.outMs <= sel.inMs) return
@@ -1948,12 +2035,16 @@ async function main() {
     if (!clipZoomed) clipPreviousZoom = zoom
     clipZoomed = true
     glideTo(clampView({ fromMs: sel.inMs - length / 2, toMs: sel.outMs + length / 2 }, lo(), liveEdge()))
-    say('Drag either handle to trim, then save the clip.')
+    say(tr('Drag a handle or hold 1 or 2 and use the arrows to trim.'))
   })
   $('cancelclip').addEventListener('click', cancelClip)
+  let cardTimer = 0
   const showClip = (file: string) => {
+    if (!saveNotices) return
     cardName.textContent = clipName(file)
     card.classList.add('on')
+    window.clearTimeout(cardTimer)
+    cardTimer = window.setTimeout(() => card.classList.remove('on'), noticeMs)
   }
 
   type Then = 'stay' | 'game' | 'edit' | 'share' | 'copy'
@@ -1966,6 +2057,7 @@ async function main() {
     const wasPlaying = Boolean(picture && !picture.paused)
     if (wasPlaying) picture?.pause()
     document.body.classList.add('sharing')
+    controls.sync()
     const host = document.createElement('div')
     host.id = 'timeline-share-host'
     document.body.append(host)
@@ -1974,6 +2066,7 @@ async function main() {
       void disposeShare?.(); disposeShare = undefined
       host.remove()
       document.body.classList.remove('sharing')
+      controls.sync()
       if (wasPlaying && !closing) void picture?.play().catch(() => {})
       previousFocus?.focus()
     }
@@ -1983,26 +2076,28 @@ async function main() {
       disposeShare = mountShare(host, file, dismiss)
     } catch {
       dismiss()
-      say('Could not open Share. Try again.', 'problem')
+      say(tr('Could not open Share. Try again.'), 'problem')
     }
   }
 
   /** Saves the clip (once per range) and gives back its file, or nothing with the reason said. */
   // I6: the Save control reads "Saved" with a small pop for a moment, and the saved range flashes the accent for 400 ms.
   let savedTimer = 0
+  const resetSaveButton = () => {
+    window.clearTimeout(savedTimer)
+    saveButton.textContent = tr('Save clip')
+    delete saveButton.dataset.state
+  }
   const flashSaved = () => {
-    saveButton.textContent = 'Saved'
+    saveButton.textContent = tr('Saved')
     saveButton.dataset.state = 'saved'
     window.clearTimeout(savedTimer)
-    savedTimer = window.setTimeout(() => {
-      saveButton.textContent = 'Save clip'
-      delete saveButton.dataset.state
-    }, 1400)
+    savedTimer = window.setTimeout(resetSaveButton, 1400)
     if (!reducedMotion.matches && selectionBand.style.display !== 'none') {
       selectionBand.animate([{ outline: '2px solid var(--bx-acc)', outlineOffset: '0px' }, { outline: '2px solid transparent', outlineOffset: '0px' }], { duration: 400, easing: 'ease-out' })
     }
   }
-  const sayStillSaving = () => say('STILL SAVING · TRY AGAIN IN A MOMENT', 'problem')
+  const sayStillSaving = () => say(tr('STILL SAVING · TRY AGAIN IN A MOMENT'), 'problem')
   async function saveClip(notify = false): Promise<string | undefined> {
     if (!session) return undefined
     if (saving) {
@@ -2025,14 +2120,14 @@ async function main() {
     saving = true
     paintSelection()
     // Past the published edge the engine first closes the writer's open chunk, which takes a moment.
-    const savingText = `SAVING ${clock(sel.outMs - sel.inMs)}`
-    say(sel.outMs > hi() ? `${savingText} · FINISHING THE NEWEST SECONDS` : savingText, 'saving')
+    const savingText = trf('SAVING {time}', { time: clock(sel.outMs - sel.inMs) })
+    say(sel.outMs > hi() ? `${savingText} · ${tr('FINISHING THE NEWEST SECONDS')}` : savingText, 'saving')
     // A long save counts its seconds, so it is seen to be working. Written past say(): a tick is not a new message to fade in.
     const savingSince = performance.now()
     const savingTick = window.setInterval(() => {
       const seconds = Math.round((performance.now() - savingSince) / 1000)
       if (seconds < 3 || !/\b(saving|playback)\b/.test(chip.className)) return
-      chip.textContent = `${savingText} · ${seconds} S`
+      chip.textContent = `${savingText} · ${trf('{n} S', { n: seconds })}`
       chip.className = 'chip on saving'
     }, 1000)
     note(`save: ${session.id} [${sel.inMs}, ${sel.outMs})`)
@@ -2055,15 +2150,15 @@ async function main() {
       if (disposition !== 'stale') {
         saved = { file: reply.data.file, ...range }
         if (disposition === 'clear') cancelClip()
-        showClip(reply.data.file)
+        if (!notify) showClip(reply.data.file)
         const cutHead = reply.data.cutHeadMs ?? 0
         const gap = reply.data.gapMs ?? 0
         const notes: string[] = []
-        if (cutHead > 0) notes.push(`${clock(cutHead)} OMITTED FROM THE START AFTER A FORMAT CHANGE`)
-        if (gap > 0) notes.push(`${clock(gap)} OF A PAUSE LEFT OUT`)
+        if (cutHead > 0) notes.push(trf('{time} OMITTED FROM THE START AFTER A FORMAT CHANGE', { time: clock(cutHead) }))
+        if (gap > 0) notes.push(trf('{time} OF A PAUSE LEFT OUT', { time: clock(gap) }))
         // The card under it names the clip.
-        if (notes.length) say(`SAVED · ${notes.join(' · ')}`, 'problem')
-        else say('SAVED')
+        if (notes.length) say([tr('SAVED'), ...notes].join(' · '), 'problem')
+        else say('')
         flashSaved()
         if (session) void loadMarkers(session)
       }
@@ -2071,7 +2166,7 @@ async function main() {
       return reply.data.file
     }
     // The engine's own words: a refusal names what it could not copy, and paraphrasing it would hide that.
-    say(`Save failed: ${reply.error ?? 'the engine did not answer'}`, 'problem')
+    say(trf('Save failed: {error}', { error: reply.error ? trMessage(reply.error) : tr('the engine did not answer') }), 'problem')
     note(`save: failed: ${reply.error ?? 'no reply'}`)
     return undefined
   }
@@ -2098,7 +2193,7 @@ async function main() {
     }
     const file = savedCard ? saved?.file : currentSelection() ? await saveClip() : saved?.file
     if (!file) {
-      if (!currentSelection()) say('Make a clip first (C), then save it.', 'problem')
+      if (!currentSelection()) say(tr('Make a clip first (C), then save it.'), 'problem')
       return
     }
     if (then === 'edit') {
@@ -2111,7 +2206,7 @@ async function main() {
       note(`share: ${file}`)
     } else if (then === 'copy') {
       const copied = await attempt('clips.copy', { files: [file] })
-      if (!copied.error) say('Copied: paste it into Discord, a chat or a folder.')
+      if (!copied.error) say(tr('Copied: paste it into Discord, a chat or a folder.'))
     }
   }
   saveButton.addEventListener('click', () => void after('stay'))
@@ -2121,6 +2216,11 @@ async function main() {
     if (menu.hidden) return
     menu.hidden = true
     menuButton.setAttribute('aria-expanded', 'false')
+  }
+  const moveMenu = (step: number) => {
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+    const index = items.findIndex(item => item === document.activeElement)
+    items[(index + items.length + step) % items.length]?.focus()
   }
   menuButton.addEventListener('click', (event) => {
     event.stopPropagation()
@@ -2144,9 +2244,7 @@ async function main() {
     if (reply.error || session?.id !== wanted) return
     markersList = [...markersList, { atMs: at, kind: 'marker', label: '' }]
     paintMarkers()
-    say('MARKED')
-    window.clearTimeout(chipTimer)
-    chipTimer = window.setTimeout(() => say(''), 1200)
+    if (markerNotices) say(tr('MARKER ADDED'))
   }
   $('addmark').addEventListener('click', () => void addMarker())
   const removeMarkerButton = $<HTMLButtonElement>('removemark')
@@ -2155,8 +2253,8 @@ async function main() {
     // Only there while a marker is selected: a greyed button the rest of the time was clutter.
     removeMarkerButton.hidden = !selectedMarker
     removeMarkerButton.title = selectedMarker
-      ? `Remove ${MARKER_NAMES[selectedMarker.kind] ?? 'marker'} at ${clock(selectedMarker.atMs)}`
-      : 'Select a marker above the timeline to remove it'
+      ? trf('Remove {marker} at {time}', { marker: MARKER_NAMES[selectedMarker.kind] ?? MARKER_NAMES.marker, time: clock(selectedMarker.atMs) })
+      : tr('Select a marker above the timeline to remove it')
   }
   let removingMarker = false
   /** The marker removed last, for Ctrl+Z: a right click removes at once. */
@@ -2169,12 +2267,12 @@ async function main() {
     const reply = await attempt('markers.add', { session: last.session, at_ms: atMs, kind, label })
     if (reply.error) {
       removed = last
-      say(`Could not restore marker: ${reply.error}`, 'problem')
+      say(trf('Could not restore marker: {error}', { error: trMessage(reply.error) }), 'problem')
       return
     }
     if (session?.id !== last.session) return
     await loadMarkers(session)
-    say('Marker restored')
+    say(tr('Marker restored'))
   }
   const removeMarker = async (target: TimelineMarker) => {
     if (!session || removingMarker) return
@@ -2186,13 +2284,13 @@ async function main() {
         session: wanted.id, at_ms: target.atMs, kind: target.kind, label: target.label,
       })
       if (reply.error) {
-        say(`Could not remove marker: ${reply.error}`, 'problem')
+        say(trf('Could not remove marker: {error}', { error: trMessage(reply.error) }), 'problem')
         return
       }
       if (selectedMarker === target) selectedMarker = undefined
       removed = { session: wanted.id, marker: target }
       if (session?.id === wanted.id) await loadMarkers(wanted)
-      say('Marker removed · Ctrl+Z puts it back')
+      say(tr('Marker removed · Ctrl+Z puts it back'))
     } finally {
       removingMarker = false
       paintMarkerAction()
@@ -2205,7 +2303,7 @@ async function main() {
   // ---- sound: the preview's own volume, remembered for the next time it opens ----
   const paintSound = () => {
     muteButton.setAttribute('aria-pressed', String(video.muted))
-    muteButton.title = muteButton.ariaLabel = video.muted ? 'Unmute (Shift+M)' : 'Mute (Shift+M)'
+    muteButton.title = muteButton.ariaLabel = video.muted ? tr('Unmute (Shift+M)') : tr('Mute (Shift+M)')
     $('wave').style.display = video.muted || video.volume === 0 ? 'none' : ''
     volumeInput.value = String(video.muted ? 0 : video.volume)
     volumeInput.style.setProperty('--volume-percent', `${Number(volumeInput.value) * 100}%`)
@@ -2243,9 +2341,10 @@ async function main() {
   // One toggle: lit while the library is open, and pressing it again is the way back. The way back is also named in
   // the library's own header (Timeline), so the top bar never carries two buttons that both say "back".
   const setViewClips = (open: boolean) => {
+    controls.sync()
     viewClips.setAttribute('aria-pressed', String(open))
-    viewClips.title = open ? 'Back to the Timeline (Esc)' : 'Open the saved clips and screenshots here'
-    viewClips.textContent = open ? '\u2039 Timeline' : 'View clips'
+    viewClips.title = open ? tr('Back to the Timeline (Esc)') : tr('Open the saved clips and screenshots here')
+    viewClips.textContent = open ? tr('‹ Timeline') : tr('View clips')
   }
   viewClips.addEventListener('click', async () => {
     if (libraryLeaving) return
@@ -2288,7 +2387,7 @@ async function main() {
         document.body.classList.remove('library-mode', 'library-fading')
         libraryOpen = false
         setViewClips(false)
-        if (!session || previous.id !== session.id) say('The earlier Timeline is no longer available.', 'problem')
+        if (!session || previous.id !== session.id) say(tr('The earlier Timeline is no longer available.'), 'problem')
         else if (previous.live && currentSession === previous.id) void goLive()
         else { resumeAfterSeek = previous.playing; seekTo(previous.at, false) }
         window.setTimeout(() => {
@@ -2307,7 +2406,7 @@ async function main() {
       })
     } catch {
       abandon()
-      say('Could not open the library.', 'problem')
+      say(tr('Could not open the library.'), 'problem')
     }
   })
 
@@ -2344,6 +2443,8 @@ async function main() {
   const close = async (reason: string) => {
     if (closing) return
     closing = true
+    trimPreview.cancel()
+    controls.sync()
     generation += 1  // a reply that lands after this may not reinstall a session or take a pin
     if (session) {
       remember(PLACE_KEY, placeToKeep({ session: session.id, at: Math.round(wantMs), view: view(), selection: currentSelection() }, hi(), liveMode || Boolean(saved && !currentSelection()), Date.now()))
@@ -2372,6 +2473,8 @@ async function main() {
     player.close()
     sdrProxy.close()
     cancelSeekResume()
+    disposeGamepads?.()
+    disposeGamepads = undefined
     video.pause()
     video.srcObject = null
     video.removeAttribute('src')
@@ -2400,9 +2503,11 @@ async function main() {
   // ---- the transport ----
   const syncPlay = () => {
     const state = transportState({ paused: video.paused && !tailWait, waiting: playbackWaiting || playerBuffering || Boolean(scrubRaf), seeking: seekInFlight })
-    $('stage-play').hidden = state !== 'paused' || !session || !player.loaded() || fail.classList.contains('on')
+    stagePlay.hidden = state !== 'paused' || !session || !player.loaded() || fail.classList.contains('on')
     stage.classList.toggle('paused', state === 'paused')
     stage.classList.toggle('waiting', state === 'waiting')
+    controls.sync()
+    syncTransportHint()
     const playPath = playButton.querySelector('path')!
     const nextIcon = state === 'playing' ? PAUSE : state === 'paused' ? PLAY : WAITING
     if (playPath.getAttribute('d') !== nextIcon) {
@@ -2413,7 +2518,7 @@ async function main() {
       void icon?.getBoundingClientRect()
       icon?.classList.add('swap')
     }
-    playButton.title = playButton.ariaLabel = state === 'playing' ? 'Pause (Space)' : state === 'paused' ? 'Play (Space)' : 'Waiting for the picture'
+    playButton.title = playButton.ariaLabel = state === 'playing' ? tr('Pause (Space)') : state === 'paused' ? tr('Play (Space)') : tr('Waiting for the picture')
     refreshPlaybackStatus()
   }
   /** The end of an ended stream (the player's `feedTail`): on to the next run of footage, a clip's start again, a wait for the
@@ -2498,7 +2603,7 @@ async function main() {
     void video.play().catch(() => {})
   }
   video.addEventListener('click', toggle)
-  $('stage-play').addEventListener('click', toggle)
+  stagePlay.addEventListener('click', toggle)
   video.addEventListener('waiting', () => {
     if (crossGap(player.positionMs())) return
     // Caught up with a writer that is still going: the next piece is seconds away, so wait for it instead of ending.
@@ -2513,20 +2618,21 @@ async function main() {
     syncPlay()
     if (playbackFrame) cancelAnimationFrame(playbackFrame)
     playbackFrame = 0
-    if (liveMode) say('BUFFERING')
+    if (liveMode) say(BUFFERING)
   })
   video.addEventListener('playing', () => {
     playbackWaiting = tailWait = false
     syncPlay()
     if (!document.hidden && !playbackFrame) playbackFrame = requestAnimationFrame(paintPlaybackFrame)
-    if (chip.textContent === 'BUFFERING') say('')
+    if (chip.textContent === BUFFERING) say('')
   })
   video.addEventListener('pause', () => paintTime())
   playButton.addEventListener('click', toggle)
   // Ten seconds each way, asked for unclamped: `seekTo` clamps the seek and reads the ask for the Live
   // snap, so a frozen bar that ends past the published edge is not read as a jump backwards.
-  $('back10').addEventListener('click', () => seekTo(wantMs - 10000))
-  $('fwd10').addEventListener('click', () => seekTo(wantMs + 10000))
+  // Each names its direction: a stretch with nothing recorded is crossed that way, or a long one sent every press back.
+  $('back10').addEventListener('click', () => seekTo(wantMs - 10000, true, wantMs, -1))
+  $('fwd10').addEventListener('click', () => seekTo(wantMs + 10000, true, wantMs, 1))
   // Live starts the writer's own chunk; each poll then hands the flushed bytes to the player.
   const goLive = async () => {
     // A press while Live is already playing is a no-op; a press while the writer is paused is the
@@ -2542,7 +2648,7 @@ async function main() {
     const latest = await engine<TimelineGet>('timeline.get', {})
     if (closing || intent !== transportIntent) return
     if (!latest) {
-      say('Could not reach Timeline. Try Live again.', 'problem')
+      say(tr('Could not reach Timeline. Try Live again.'), 'problem')
       return
     }
     currentSession = latest.currentSession ?? ''
@@ -2550,7 +2656,7 @@ async function main() {
     if (closing || intent !== transportIntent) return
     if (!currentSession || !session || session.id !== currentSession) {
       pendingLive = true
-      say(stateReason(latest) || 'Waiting for the current recording.', 'problem')
+      say(stateReason(latest) || tr('Waiting for the current recording.'), 'problem')
       // The ordinary poll cadence retries this: asking again at once spun on a writer whose index is
       // not readable yet, one refusal after another. `nextSession` ranks a pending Live first, so the
       // next poll opens the session and calls back here.
@@ -2564,7 +2670,7 @@ async function main() {
     setLive(true)
     liveMissingSince = 0
     void player.startLive()
-    say('BUFFERING')
+    say(BUFFERING)
     requestPoll()
   }
   liveButton.addEventListener('click', () => void goLive())
@@ -2608,6 +2714,7 @@ async function main() {
     if (!playbackWaiting && !playbackFrame) playbackFrame = requestAnimationFrame(paintPlaybackFrame)
   })
   video.addEventListener('pause', () => {
+    controls.activity()
     syncPlay()
     if (playbackFrame) cancelAnimationFrame(playbackFrame)
     playbackFrame = 0
@@ -2618,7 +2725,7 @@ async function main() {
   video.addEventListener('timeupdate', () => {
     // While a seek is in flight the element still reports where the picture was: reading it here put
     // the needle back on the old moment before it landed on the chosen one.
-    if (scrubRaf || seeking || seekInFlight) return
+    if (trim || scrubRaf || seeking || seekInFlight) return
     wantMs = player.positionMs()
     // A playing head that reaches the end of a chunk with a gap after it steps over the pause.
     if (crossGap(wantMs)) return
@@ -2649,8 +2756,8 @@ async function main() {
       if (!sel) return
       const raw = Math.round(momentAt(bar, event))
       const at = event.shiftKey ? raw : snapMs(raw, snapTargets, viewSpan(), cut.clientWidth)
-      const bounded = which === 'in' ? Math.min(at, sel.outMs) : Math.max(at, sel.inMs)
-      selection = selectionClamp(which === 'in' ? bounded : sel.inMs, which === 'out' ? bounded : sel.outMs, lo(), liveEdge())
+      selection = moveClipEdge(sel, which, at, lo(), liveEdge(), frameMs)
+      const bounded = which === 'in' ? selection.inMs : selection.outMs
       paintSelection()
       // The picture follows the handle, so the cut is made on what is seen, not on a number.
       dragPicture(bounded)
@@ -2695,6 +2802,7 @@ async function main() {
   const wheel = (event: WheelEvent) => {
     if (!session || libraryOpen) return
     event.preventDefault()
+    if (trim) return
     if (event.ctrlKey) {
       const anchor = range.contains(event.target as Node) ? momentAt(bar, event) : wantMs
       zoomBy(event.deltaY < 0 ? 1.5 : 1 / 1.5, anchor)
@@ -2726,7 +2834,7 @@ async function main() {
       const file = reply.data?.thumbs?.[0]?.file
       if (wanted.token < bubbleValidAfter || bubble.hidden || session?.id !== wanted.id) return
       if (!file) {
-        if (wanted.token === bubbleToken) { bubbleImg.hidden = true; bubbleTime.textContent = 'PREVIEW UNAVAILABLE' }
+        if (wanted.token === bubbleToken) { bubbleImg.hidden = true; bubbleTime.textContent = tr('PREVIEW UNAVAILABLE') }
         return
       }
       const image = new Image()
@@ -2737,7 +2845,7 @@ async function main() {
         bubbleImg.hidden = false
       }
       image.onerror = () => {
-        if (wanted.token === bubbleToken && !bubble.hidden) { bubbleImg.hidden = true; bubbleTime.textContent = 'PREVIEW UNAVAILABLE' }
+        if (wanted.token === bubbleToken && !bubble.hidden) { bubbleImg.hidden = true; bubbleTime.textContent = tr('PREVIEW UNAVAILABLE') }
       }
       image.src = mediaUrl(file)
     }).finally(() => {
@@ -2767,6 +2875,7 @@ async function main() {
     bubbleRaf = bubbleX === bubbleTo ? 0 : requestAnimationFrame(bubbleStep)
   }
   const bubbleAt = (event: PointerEvent) => {
+    if (trim) return
     if (!session) return
     const at = momentAt(bar, event)
     bubbleTo = event.clientX - range.getBoundingClientRect().left
@@ -2791,7 +2900,7 @@ async function main() {
     if (!recorded) {
       bubbleValidAfter = token + 1
       bubbleImg.hidden = true
-      bubbleTime.textContent = 'NO FOOTAGE'
+      bubbleTime.textContent = tr('NO FOOTAGE')
       bubbleMove()
       return
     }
@@ -2917,7 +3026,7 @@ async function main() {
       if (!trimMoved) { resumeAfterSeek = trimResume; seekTo(momentAt(bar, pointer), false); return }
       const sel = currentSelection()
       if (!sel) return
-      say(`Clip ${clock(sel.outMs - sel.inMs)} ready: Save (Enter)`)
+      say(trf('Clip {time} ready: Save (Enter)', { time: clock(sel.outMs - sel.inMs) }))
       note(`trim dragged: in ${sel.inMs}, out ${sel.outMs}`)
     })
   }
@@ -2929,7 +3038,7 @@ async function main() {
     let lastMedia = -1
     const onFrame = (_now: number, meta: { mediaTime: number }) => {
       const gap = (meta.mediaTime - lastMedia) * 1000
-      if (lastMedia >= 0 && gap > 2 && gap < 80) frameMs = gap
+      if (!video.paused && !video.seeking && !seekInFlight && lastMedia >= 0 && gap > 2 && gap < 80) frameMs = gap
       lastMedia = meta.mediaTime
       video.requestVideoFrameCallback(onFrame)
     }
@@ -2939,7 +3048,7 @@ async function main() {
     if (!session) return
     takeOver()
     // A frame step is a frame step even on the newest one: it never turns into Live.
-    seekTo(wantMs + direction * frameMs, false)
+    seekTo(wantMs + direction * frameMs, false, wantMs, direction)
   }
 
   const SPEEDS = [0.5, 1, 1.5, 2]
@@ -2955,21 +3064,54 @@ async function main() {
     const at = SPEEDS.indexOf(video.playbackRate)
     const next = SPEEDS[Math.min(SPEEDS.length - 1, Math.max(0, (at < 0 ? 1 : at) + direction))]
     setSpeed(next)
-    say(`Speed ${next}\u00d7`)
+    say(trf('Speed {n}×', { n: localNumber(String(next)) }))
   }
   speedButton.addEventListener('click', () => {
     const at = SPEEDS.indexOf(video.playbackRate)
     setSpeed(SPEEDS[(at < 0 ? 1 : at + 1) % SPEEDS.length])
   })
 
+  // Hide the whole overlay, including its hit targets. A parked pointer over Play is idle,
+  // but a held scrub, volume drag or keyboard-focused control stays available.
+  const kbModal = $('tl-keybinds')
+  let pointerHeld = false
+  let keyboardFocus = false
+  const controls = createControlsVisibility(() => {
+    if (closing || document.hidden || !session || stage.classList.contains('empty') || fail.classList.contains('on')
+      || libraryOpen || document.body.classList.contains('sharing') || !kbModal.hidden || !menu.hidden
+      || selection || pointerHeld || seeking || ovDragging || scrubRaf) return 'pinned'
+    if (video.paused || video.ended || playbackWaiting || playerBuffering || seekInFlight
+      || (keyboardFocus && panel.contains(document.activeElement))) return 'manual'
+    return 'auto'
+  }, (hidden) => {
+    panel.inert = stageControls.inert = card.inert = hidden
+    document.body.classList.toggle('controls-hidden', hidden)
+  })
+  $('hide-controls').addEventListener('click', controls.toggle)
+  document.addEventListener('pointermove', controls.activity, { passive: true })
+  document.addEventListener('wheel', controls.activity, { passive: true, capture: true })
+  document.addEventListener('pointerdown', () => {
+    finishTrim()
+    pointerHeld = true
+    controls.activity()
+  }, true)
+  const releasePointer = () => {
+    pointerHeld = false
+    controls.activity()
+  }
+  document.addEventListener('pointerup', releasePointer)
+  document.addEventListener('pointercancel', releasePointer)
+  window.addEventListener('blur', releasePointer)
+
   // ---- the keys: one keyboard reaches everything in the window ----
   // Chromium turns :focus-visible on for the focused element as soon as a key is pressed, so the
   // live value cannot tell a mouse focus from a keyboard one. Read it once, when the focus lands
   // (and once more on the next frame, because Chromium settles the flag after `focusin`).
-  let keyboardFocus = false
   const readKeyboardFocus = (target: EventTarget | null) => {
     keyboardFocus = target instanceof Element && target.matches(':focus-visible')
+    controls.sync()
   }
+  panel.addEventListener('focusout', () => queueMicrotask(controls.sync))
   document.addEventListener('focusin', (event) => {
     readKeyboardFocus(event.target)
     requestAnimationFrame(() => { if (event.target === document.activeElement) readKeyboardFocus(event.target) })
@@ -2978,21 +3120,49 @@ async function main() {
   const arrow = (deltaMs: number, repeat: boolean) => {
     const from = scrubRaf ? scrubTarget : wantMs
     if (repeat) scrubTo(from + deltaMs)
-    else seekTo(from + deltaMs)
+    else seekTo(from + deltaMs, true, from, deltaMs < 0 ? -1 : 1)
   }
+  const playOrPreview = () => {
+    if (selection && !previewingClip) playClip()
+    else toggle()
+  }
+  const trimKeys = new Set<string>()
+  const grabKey = (event: KeyboardEvent) =>
+    event.code === 'Digit1' || event.key === '1' ? 'in' : event.code === 'Digit2' || event.key === '2' ? 'out' : undefined
+  document.addEventListener('keyup', (event) => {
+    trimKeys.delete(event.code)
+    if (trim?.source === 'key' && grabKey(event) === trim.edge) finishTrim()
+  })
+  const endInput = () => {
+    trimKeys.clear()
+    finishTrim()
+  }
+  window.addEventListener('blur', endInput)
+  document.addEventListener('visibilitychange', () => { if (document.hidden) endInput() })
   const onKey = (event: KeyboardEvent) => {
     if (libraryOpen || document.body.classList.contains('sharing')) return
     if (event.altKey || event.metaKey) return
+    if (event.key.toLowerCase() !== 'h') controls.activity()
     const target = event.target as HTMLElement | null
     const tag = target?.tagName ?? ''
     // A picker or a field has its own keys, Esc included: the page must not close under an open picker.
     if (tag === 'SELECT' || tag === 'TEXTAREA') return
+    const key = event.key
+    if (trim) {
+      event.preventDefault()
+      if (key === 'Escape' && !event.repeat) finishTrim(true)
+      else if (key === 'ArrowLeft' || key === 'ArrowRight' || key === ',' || key === '.') {
+        const amount = key === ',' || key === '.' ? trim.frame : event.shiftKey ? 10000 : 1000
+        moveTrim(key === 'ArrowLeft' || key === ',' ? -amount : amount)
+        trimKeys.add(event.code)
+      }
+      return
+    }
+    // Releasing the grip before its arrow must not turn the remaining auto-repeat into a seek.
+    if (event.repeat && trimKeys.has(event.code)) { event.preventDefault(); return }
     // The volume slider keeps the keys that move it and nothing else.
     if (tag === 'INPUT' && ((target as HTMLInputElement).type !== 'range' || /^(Arrow|Home|End|Page)/.test(event.key))) return
-    const key = event.key
-    // Holding a key must not repeat an edit: a held M used to add about thirty markers a second, and
-    // a held H toggled the window height the same way. The arrows keep repeating, because seeking is
-    // what a held arrow is for.
+    // Holding a key must not repeat an edit or toggle. The arrows repeat for continuous seeking.
     if (event.repeat && key !== 'ArrowLeft' && key !== 'ArrowRight') return
     if (event.ctrlKey) {
       if (key.toLowerCase() === 'c' && (selection || saved)) {
@@ -3007,24 +3177,43 @@ async function main() {
     }
     if (key === 'Escape') {
       event.preventDefault()
+      if (kbModal && !kbModal.hidden) return closeKeybinds()
       if (!menu.hidden) return closeMenu()
       if (escapeAction(Boolean(selection)) === 'clear') return cancelClip()
       void close('Escape')
       return
     }
+    if (!menu.hidden) {
+      if (key === 'ArrowUp' || key === 'ArrowDown') {
+        event.preventDefault()
+        moveMenu(key === 'ArrowUp' ? -1 : 1)
+      }
+      return
+    }
+    if (key === '?' || key === 'F1') {
+      event.preventDefault()
+      toggleKeybinds()
+      return
+    }
+    if (kbModal && !kbModal.hidden) return
+    const edge = grabKey(event)
+    if (edge && selection) {
+      event.preventDefault()
+      beginTrim(edge, 'key')
+      return
+    }
     // A keyboard-focused button keeps native activation. After a mouse click, Space still controls playback.
-    if (tag === 'BUTTON' && (key === 'Enter' || (key === ' ' && keyboardFocus))) return
+    if (tag === 'BUTTON' && (key === 'Enter' || key === ' ') && keyboardFocus) return
     const actions: Record<string, () => void> = {
-      ' ': toggle,
+      ' ': playOrPreview,
       ArrowLeft: () => arrow(event.shiftKey ? -10000 : -1000, event.repeat),
       ArrowRight: () => arrow(event.shiftKey ? 10000 : 1000, event.repeat),
       Home: () => seekTo(lo()),
       End: () => seekTo(hi() - OPEN_BEHIND_MS, false),
       Enter: () => (selection ? void after(event.shiftKey ? 'game' : 'stay') : openClip()),
-      c: openClip,
-      i: () => setEdge('in'),
-      o: () => setEdge('out'),
+      c: () => { if (!selection) openClip() },
       e: () => void after('edit'),
+      s: () => { if (selection) menuButton.click() },
       S: () => void after('share'),
       m: () => void addMarker(),
       ',': () => stepFrame(-1),
@@ -3032,6 +3221,7 @@ async function main() {
       '[': () => speedBy(-1),
       ']': () => speedBy(1),
       M: toggleMute,
+      h: controls.toggle,
       l: () => void goLive(),
       '+': () => zoomBy(2),
       '=': () => zoomBy(2),
@@ -3046,6 +3236,394 @@ async function main() {
     action()
   }
   document.addEventListener('keydown', onKey)
+
+  // ---- smooth controller support, contextual footer & matching Keybinds sheet ----
+  const hintsEl = $('controls-hints')
+  const hintsRow = hintsEl.querySelector<HTMLElement>('.tl-hints-row')!
+  const padBadge = hintsEl.querySelector<HTMLElement>('.tl-pad-badge')!
+  let padConnected = false
+  let padActive = false
+  let kbTab: 0 | 1 = 0
+  let padZoomCooldown = 0
+  let disposeGamepads: (() => void) | undefined
+  let linuxPads: ReturnType<typeof enginePads> | undefined
+
+  interface TlKbRow { label: string; caps: string[]; sep?: string }
+  interface TlKbCard { title: string; accent?: boolean; rows: TlKbRow[] }
+  const TL_KB_CARDS: [TlKbCard[], TlKbCard[]][] = [
+    [
+      [
+        {
+          title: tr('Playback & Scrubbing'),
+          accent: true,
+          rows: [
+            { label: tr('Play / pause / preview clip'), caps: ['SPACE'] },
+            { label: tr('Seek 1 second'), caps: ['←', '→'], sep: '/' },
+            { label: tr('Seek 10 seconds'), caps: ['SHIFT', '←'], sep: '+' },
+            { label: tr('Step one frame'), caps: [',', '.'], sep: '/' },
+            { label: tr('Playback speed'), caps: ['[', ']'], sep: '/' },
+            { label: tr('Jump to live'), caps: ['L'] },
+          ],
+        },
+      ],
+      [
+        {
+          title: tr('Clipping & Markers'),
+          accent: true,
+          rows: [
+            { label: tr('Start 30s clip / Save'), caps: ['C', 'ENTER'], sep: '/' },
+            { label: tr('Hold start / end'), caps: ['1', '2'], sep: '/' },
+            { label: tr('Move held edge / frame'), caps: ['← →', ', .'], sep: '/' },
+            { label: tr('Undo while holding'), caps: ['ESC'] },
+            { label: tr('Add marker'), caps: ['M'] },
+            { label: tr('Save options'), caps: ['S'] },
+            { label: tr('Save & open editor'), caps: ['E'] },
+            { label: tr('Save & share'), caps: ['SHIFT', 'S'], sep: '+' },
+            { label: tr('Save & copy'), caps: ['CTRL', 'C'], sep: '+' },
+          ],
+        },
+        {
+          title: tr('View & Audio'),
+          rows: [
+            { label: tr('Hide / show controls'), caps: ['H'] },
+            { label: tr('Zoom in / out'), caps: ['+', '-'], sep: '/' },
+            { label: tr('Reset zoom (5 min)'), caps: ['0'] },
+            { label: tr('Mute audio'), caps: ['SHIFT', 'M'], sep: '+' },
+            { label: tr('Cancel clip / Close'), caps: ['ESC'] },
+          ],
+        },
+      ],
+    ],
+    [
+      [
+        {
+          title: tr('Playback & Scrubbing'),
+          accent: true,
+          rows: [
+            { label: tr('Play / pause / preview clip'), caps: ['A'] },
+            { label: tr('Fast scrub timeline'), caps: ['LS'] },
+            { label: tr('Fine scrub timeline'), caps: ['RS'] },
+            { label: tr('Seek -10s / +10s'), caps: ['LB', 'RB'], sep: '/' },
+            { label: tr('Step one frame'), caps: ['DPAD ◀', '▶'], sep: '/' },
+            { label: tr('Playback speed'), caps: ['DPAD ▲', '▼'], sep: '/' },
+          ],
+        },
+      ],
+      [
+        {
+          title: tr('Clipping & Markers'),
+          accent: true,
+          rows: [
+            { label: tr('Start clip / Save clip'), caps: ['X'] },
+            { label: tr('Add marker / Edit clip'), caps: ['Y'] },
+            { label: tr('Hold start / end'), caps: ['LT', 'RT'], sep: '/' },
+            { label: tr('Move held edge / fine'), caps: ['LS', 'RS'], sep: '/' },
+            { label: tr('Trim frame / second'), caps: ['D-PAD ◀ ▶', 'LB RB'], sep: '/' },
+            { label: tr('Undo while holding'), caps: ['B'] },
+            { label: tr('Clip save options'), caps: ['LS press'] },
+            { label: tr('Go live / Save & game'), caps: ['MENU'] },
+          ],
+        },
+        {
+          title: tr('View & Audio'),
+          rows: [
+            { label: tr('Zoom in / out'), caps: ['RS ▲', '▼'], sep: '/' },
+            { label: tr('Hide / show controls'), caps: ['LS press'] },
+            { label: tr('Show keybinds'), caps: ['RS press'] },
+            { label: tr('Mute audio'), caps: ['VIEW'] },
+            { label: tr('Cancel clip / Close'), caps: ['B'] },
+          ],
+        },
+      ],
+    ],
+  ]
+
+  function renderKeybinds() {
+    if (!kbModal) return
+    kbModal.innerHTML = ''
+    const dialog = document.createElement('div')
+    dialog.className = 'tl-kb-dialog'
+
+    const title = document.createElement('div')
+    title.className = 'tl-kb-title'
+    title.textContent = tr('KEYBINDS')
+    dialog.append(title)
+
+    const head = document.createElement('div')
+    head.className = 'tl-kb-head'
+    const tabs = document.createElement('div')
+    tabs.className = 'tl-kb-tabs'
+    for (const [idx, label] of [[0, tr('KEYBOARD')], [1, tr('CONTROLLER')]] as const) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.textContent = label
+      if (kbTab === idx) btn.className = 'is-active'
+      btn.addEventListener('click', () => {
+        kbTab = idx
+        renderKeybinds()
+        kbModal.querySelectorAll<HTMLButtonElement>('.tl-kb-tabs button')[idx]?.focus()
+      })
+      tabs.append(btn)
+    }
+    const sub = document.createElement('span')
+    sub.className = 'tl-kb-sub'
+    sub.textContent = kbTab === 0
+      ? tr('Scrub, clip, and mark moments from your keyboard.')
+      : tr('Analog stick scrubbing and native controller actions.')
+    head.append(tabs, sub)
+    dialog.append(head)
+
+    const grid = document.createElement('div')
+    grid.className = 'tl-kb-grid'
+    for (const colCards of TL_KB_CARDS[kbTab]) {
+      const col = document.createElement('div')
+      col.className = 'tl-kb-col'
+      for (const cardDef of colCards) {
+        const card = document.createElement('section')
+        card.className = cardDef.accent ? 'tl-kb-card is-accent' : 'tl-kb-card'
+        const ch = document.createElement('div')
+        ch.className = 'tl-kb-card-head'
+        ch.textContent = cardDef.title
+        card.append(ch)
+        for (const r of cardDef.rows) {
+          const row = document.createElement('div')
+          row.className = 'tl-kb-row'
+          const lbl = document.createElement('span')
+          lbl.textContent = r.label
+          const caps = document.createElement('span')
+          caps.className = 'tl-kb-caps'
+          r.caps.forEach((c, i) => {
+            if (i > 0 && r.sep) {
+              const s = document.createElement('span')
+              s.className = 'tl-kb-sep'
+              s.textContent = r.sep
+              caps.append(s)
+            }
+            const k = document.createElement('kbd')
+            k.className = 'tl-kb-cap'
+            k.textContent = c
+            caps.append(k)
+          })
+          row.append(lbl, caps)
+          card.append(row)
+        }
+        col.append(card)
+      }
+      grid.append(col)
+    }
+    dialog.append(grid)
+
+    const foot = document.createElement('div')
+    foot.className = 'tl-kb-foot'
+    const hint = document.createElement('span')
+    hint.textContent = padActive ? tr('LB / RB switch tabs · D-pad scrolls · B closes') : tr('Press ? or F1 anytime in Timeline to toggle this list.')
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.className = 'tl-kb-close'
+    closeBtn.textContent = tr('CLOSE')
+    closeBtn.addEventListener('click', closeKeybinds)
+    foot.append(hint, closeBtn)
+    dialog.append(foot)
+
+    kbModal.append(dialog)
+  }
+
+  let previousFocus: HTMLElement | null = null
+  function openKeybinds() {
+    if (!kbModal) return
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    kbTab = padConnected && padActive ? 1 : 0
+    renderKeybinds()
+    kbModal.hidden = false
+    controls.sync()
+    // The page behind the sheet must not keep focus or answer Enter while its key list is up.
+    panel.inert = stage.inert = stageControls.inert = card.inert = true
+    kbModal.querySelector<HTMLButtonElement>('.tl-kb-close')?.focus()
+  }
+  function closeKeybinds() {
+    if (kbModal) kbModal.hidden = true
+    stage.inert = false
+    panel.inert = stageControls.inert = card.inert = document.body.classList.contains('controls-hidden')
+    previousFocus?.focus()
+    previousFocus = null
+    controls.sync()
+  }
+  function toggleKeybinds() {
+    if (!kbModal) return
+    if (kbModal.hidden) openKeybinds()
+    else closeKeybinds()
+  }
+  kbModal?.addEventListener('click', (event) => {
+    if (event.target === kbModal) closeKeybinds()
+  })
+
+  $('tl-help').addEventListener('click', toggleKeybinds)
+  function hintKey(key: string, usePad: boolean) {
+    const cap = document.createElement('kbd')
+    cap.textContent = key
+    if (usePad && /^[abxy]$/i.test(key)) cap.className = 'tl-face-key'
+    else if (/^[←→,.+−]$/.test(key)) cap.className = 'tl-symbol-key'
+    return cap
+  }
+  let transportHint: HTMLElement | undefined
+  function syncTransportHint() {
+    if (!transportHint) return
+    const playing = (!video.paused || tailWait) && (!selection || previewingClip)
+    const verb = playing ? tr('pause') : selection ? tr('preview') : tr('play')
+    if (transportHint.textContent !== verb) transportHint.textContent = verb
+  }
+  let lastHints = ''
+  function paintControlsHints() {
+    const usePad = trim ? trim.source === 'pad' : padConnected && padActive
+    const mode = `${usePad}:${Boolean(selection)}:${trim?.edge}`
+    if (mode === lastHints) return
+    lastHints = mode
+    const pairs = timelineHints(usePad, Boolean(selection), Boolean(trim))
+    inEdge.dataset.key = usePad ? 'LT' : '1'
+    outEdge.dataset.key = usePad ? 'RT' : '2'
+    inEdge.classList.toggle('held', trim?.edge === 'in')
+    outEdge.classList.toggle('held', trim?.edge === 'out')
+    document.body.classList.toggle('trimming', Boolean(trim))
+    $('hide-controls').querySelector('kbd')!.textContent = usePad ? 'LS press' : 'H'
+    $('tl-help').querySelector('kbd')!.textContent = usePad ? 'RS press' : '?'
+    hintsRow.replaceChildren()
+    transportHint = undefined
+    for (const pair of pairs) {
+      const span = document.createElement('span')
+      span.className = pair.kind ? `tl-hint is-${pair.kind}` : 'tl-hint'
+      if (pair.modifier) span.append(hintKey(pair.modifier, usePad), '+')
+      const keys = Array.isArray(pair.key) ? pair.key : [pair.key]
+      for (const key of keys) span.append(hintKey(key, usePad))
+      const label = document.createElement('span')
+      label.textContent = pair.verb
+      if (pair.kind === 'transport') transportHint = label
+      span.append(label)
+      hintsRow.append(span)
+    }
+    syncTransportHint()
+    padBadge.hidden = !usePad && !trim
+    const grip = trim?.edge === 'in' ? inEdge : outEdge
+    padBadge.textContent = trim ? trf('Release {key} to set', { key: grip.dataset.key ?? '' }) : usePad ? tr('CONTROLLER') : ''
+  }
+  document.addEventListener('keydown', () => {
+    if (padActive) {
+      padActive = false
+      paintControlsHints()
+    }
+  }, true)
+  let waitForNeutral = false
+  linuxPads = isLinux() ? enginePads((on) => void engine('pad.watch', { on })) : undefined
+  disposeGamepads = watchGamepads(
+    (connected) => {
+      if (!connected && trim?.source === 'pad') finishTrim(true)
+      waitForNeutral = false
+      padConnected = connected
+      padActive = connected
+      paintControlsHints()
+    },
+    ({ pressed, released, held, lx, ly, rx, ry, dtSec }) => {
+      if (closing || libraryOpen || document.body.classList.contains('sharing')) return
+      const moving = stickAxis(lx) || stickAxis(ly) || stickAxis(rx) || stickAxis(ry)
+      const cancel = pressed.includes(PAD.B)
+      const trimInput = Boolean(moving || held[PAD.LT] || held[PAD.RT] || held[PAD.DPAD_LEFT] || held[PAD.DPAD_RIGHT])
+      if (trim?.source === 'pad' && (cancel || released.includes(trim.edge === 'in' ? PAD.LT : PAD.RT))) {
+        finishTrim(cancel)
+        // The last bit of a stick gesture or a held D-pad must not become a playhead seek.
+        waitForNeutral = trimInput
+        return
+      }
+      if (waitForNeutral) {
+        if (trimInput) return
+        waitForNeutral = false
+      }
+      if (!pressed.length && !moving) return
+      if (!pressed.includes(PAD.LS)) controls.activity()
+      if (!padActive) {
+        padActive = true
+        paintControlsHints()
+      }
+      if (kbModal && !kbModal.hidden) {
+        for (const btn of pressed) {
+          if (btn === PAD.B || btn === PAD.RS) closeKeybinds()
+          else if (btn === PAD.LB || btn === PAD.RB) { kbTab = kbTab === 0 ? 1 : 0; renderKeybinds() }
+          else if (btn === PAD.DPAD_DOWN || btn === PAD.DPAD_UP) {
+            kbModal.querySelector('.tl-kb-grid')?.scrollBy(0, btn === PAD.DPAD_DOWN ? 64 : -64)
+          }
+        }
+        return
+      }
+      if (!menu.hidden) {
+        if (cancel || pressed.includes(PAD.LS)) closeMenu()
+        else if (pressed.includes(PAD.A)) menu.querySelector<HTMLButtonElement>('button:focus')?.click()
+        else if (pressed.includes(PAD.DPAD_UP)) moveMenu(-1)
+        else if (pressed.includes(PAD.DPAD_DOWN)) moveMenu(1)
+        return
+      }
+      if (!cancel && selection && !trim) {
+        if (pressed.includes(PAD.LT)) beginTrim('in', 'pad')
+        else if (pressed.includes(PAD.RT)) beginTrim('out', 'pad')
+      }
+      if (trim) {
+        if (cancel) return finishTrim(true)
+        const fast = Math.min(30, Math.max(2, viewSpan() / 5000))
+        let delta = scrubDeltaSeconds(lx, rx, dtSec, fast, 1) * 1000
+        for (const btn of pressed) {
+          if (btn === PAD.DPAD_LEFT) delta -= trim.frame
+          if (btn === PAD.DPAD_RIGHT) delta += trim.frame
+          if (btn === PAD.LB) delta -= 1000
+          if (btn === PAD.RB) delta += 1000
+        }
+        if (delta) moveTrim(delta)
+        return
+      }
+      if (pressed.includes(PAD.RS)) return openKeybinds()
+      if (pressed.includes(PAD.LS)) return selection ? menuButton.click() : controls.toggle()
+      // Smooth analog scrubbing scaled to the visible timeline window so zoom feels natural.
+      if (session) {
+        const v = view()
+        const visibleSec = Math.max(5, (v.toMs - v.fromMs) / 1000)
+        const fastSpeed = Math.max(4, Math.min(180, visibleSec * 0.45))
+        const fineSpeed = Math.max(0.6, Math.min(12, visibleSec * 0.06))
+        const deltaSec = scrubDeltaSeconds(lx, rx, dtSec, fastSpeed, fineSpeed)
+        if (Math.abs(deltaSec) > 1e-4) {
+          const from = scrubRaf ? scrubTarget : wantMs
+          scrubTo(from + deltaSec * 1000)
+        }
+        const zy = stickAxis(ry, 0.38)
+        const now = performance.now()
+        if (zy !== 0 && now >= padZoomCooldown) {
+          zoomBy(zy < 0 ? 1.5 : 1 / 1.5)
+          padZoomCooldown = now + 180
+        }
+      }
+      for (const btn of pressed) {
+        if (btn === PAD.B) {
+          if (escapeAction(Boolean(selection)) === 'clear') cancelClip()
+          else void close('GamepadB')
+          return
+        }
+        if (btn === PAD.A) playOrPreview()
+        else if (btn === PAD.X) {
+          if (selection) void after('stay')
+          else openClip()
+        } else if (btn === PAD.Y) {
+          if (selection) void after('edit')
+          else void addMarker()
+        } else if (btn === PAD.LB) arrow(-10000, false)
+        else if (btn === PAD.RB) arrow(10000, false)
+        else if (btn === PAD.DPAD_LEFT) stepFrame(-1)
+        else if (btn === PAD.DPAD_RIGHT) stepFrame(1)
+        else if (btn === PAD.DPAD_UP) speedBy(1)
+        else if (btn === PAD.DPAD_DOWN) speedBy(-1)
+        else if (btn === PAD.MENU) {
+          if (selection) void after('game')
+          else void goLive()
+        } else if (btn === PAD.VIEW) toggleMute()
+      }
+    },
+    linuxPads,
+  )
+  paintControlsHints()
 
   /** The session's markers, on its own clock, from the index the engine keeps. */
   const loadMarkers = async (wanted: TimelineSession) => {
@@ -3072,12 +3650,12 @@ async function main() {
 
   /** Why nothing new is arriving, in the page's words; empty while the writer is doing its job. */
   const stateReason = (reply: TimelineGet): string => {
-    if (!reply.enabled) return 'Timeline is off: turn it on in Settings to keep footage.'
+    if (!reply.enabled) return REASON.off
     const state = (reply.state ?? '').toLowerCase()
-    if (state === 'paused_no_game') return 'Waiting for a game. Earlier footage can still be played.'
-    if (state === 'paused_idle') return 'Idle: no keyboard or mouse for a while. It records again when you are back. Earlier footage can still be played.'
-    if (/stop|error|fail/.test(state)) return 'Timeline is stopped, so no new footage is arriving. What was kept still plays here.'
-    if (/paus/.test(state)) return 'Timeline is paused, so no new footage is arriving. What was kept still plays here.'
+    if (state === 'paused_no_game') return REASON.game
+    if (state === 'paused_idle') return tr('Idle: no keyboard or mouse for a while. It records again when you are back. Earlier footage can still be played.')
+    if (/stop|error|fail/.test(state)) return REASON.stopped
+    if (/paus/.test(state)) return REASON.paused
     return ''
   }
   /** More of this footage is on its way. */
@@ -3088,8 +3666,8 @@ async function main() {
     if (!stillArriving()) endTailWait()
     // A clip on repeat is left alone, as in the `waiting` handler: its stream is about to end, and that takes it back to its start.
     if (playbackWaiting && !liveMode && !previewingClip && !video.paused && !stillArriving() && session && player.positionMs() >= hi() - 300) video.pause()
-    const writer = state === 'writing' ? 'Recording' : state === 'paused_no_game' ? 'Waiting for a game' : state === 'paused_idle' ? 'Idle' : state.startsWith('paused') ? 'Paused' : (state || 'unknown').replace(/_/g, ' ')
-    const text = session && session.id !== currentSession ? `Earlier session · ${writer}` : writer
+    const writer = state === 'writing' ? tr('Recording') : state === 'paused_no_game' ? tr('Waiting for a game') : state === 'paused_idle' ? tr('Idle') : state.startsWith('paused') ? tr('Paused') : state === 'stopped' ? tr('Stopped') : state === 'off' ? tr('Off') : tr('Unknown')
+    const text = session && session.id !== currentSession ? `${tr('Earlier session')} · ${writer}` : writer
     if (stateText.textContent !== text) {
       swapFade(stateText)
       stateText.textContent = text
@@ -3130,7 +3708,7 @@ async function main() {
     if (!reply) {
       if (kind === 'current') {
         // The writer's index is not readable yet: this is waiting, not a reason to show yesterday's session.
-        showWaiting('The first chunk is still being written.')
+        showWaiting(tr('The first chunk is still being written.'))
         return false
       }
       // The command itself was refused: the session was erased or its footage expired. Fall back to
@@ -3138,15 +3716,15 @@ async function main() {
       if (fallback) {
         const pick = pickSession(knownSessions, id)
         if (pick.id && pick.id !== id) {
-          say('That footage is gone. Showing the newest session.', 'problem')
+          say(tr('That footage is gone. Showing the newest session.'), 'problem')
           await open(pick.id, 'explicit', false)
           return false
         }
       }
       session = undefined
       player.clearSession()
-      showFail('That footage is gone.', true)
-      say('That footage was deleted: pick another session.', 'problem')
+      showFail(tr('That footage is gone.'), true)
+      say(tr('That footage was deleted: pick another session.'), 'problem')
       return false
     }
     fillChooser(reply.sessions ?? [])
@@ -3181,6 +3759,8 @@ async function main() {
     displayedLiveEdge = undefined
     player.updateSession(next)
     sessionRevision++
+    trimPreview.cancel()
+    trim = undefined
     selection = undefined
     previewingClip = false
     stopGlide()
@@ -3279,7 +3859,7 @@ async function main() {
       ? reply.sessions.find((entry) => entry.id === endedCheckId)
       : undefined
     if (stoppedSummary?.endedAt) {
-      say('TIMELINE ENDED · BUFFER STOPPED', 'ended')
+      say(tr('TIMELINE ENDED · BUFFER STOPPED'), 'ended')
       endedCheckId = ''
     } else if (endedCheckId && currentSession && currentSession === endedCheckId) {
       endedCheckId = ''
@@ -3308,7 +3888,7 @@ async function main() {
       // A new session under a review is announced, never adopted: the shown session, its pin and its clip stay.
       if (announcedSession !== currentSession) {
         announcedSession = currentSession
-        say('A NEW TIMELINE STARTED · LIVE', 'new-session')
+        say(tr('A NEW TIMELINE STARTED · LIVE'), 'new-session')
       }
     } else if (announcedSession && announcedSession !== currentSession) {
       dropAnnouncement()
@@ -3341,7 +3921,7 @@ async function main() {
         .catch((error) => {
           note(`live: ${String(error)}`)
           leaveLive()
-          showFail('Live playback stopped. Retry, or choose another moment.', true)
+          showFail(tr('Live playback stopped. Retry, or choose another moment.'), true)
         })
       if (liveMode && video.paused) paintHead(player.positionMs())
     } else if (liveMode && !reply.live) {
@@ -3350,7 +3930,7 @@ async function main() {
       const reason = stateReason(reply)
       if (reply.state === 'stopped') {
         leaveLive()
-        say(endedByStop ? 'TIMELINE ENDED · BUFFER STOPPED' : reason, endedByStop ? 'ended' : 'problem')
+        say(endedByStop ? tr('TIMELINE ENDED · BUFFER STOPPED') : reason, endedByStop ? 'ended' : 'problem')
       } else if (reason) {
         // A passing state word, never a problem: the same bar carries on when the writer returns.
         livePaused = true
@@ -3360,8 +3940,8 @@ async function main() {
         liveMissingSince ||= Date.now()
         if (Date.now() - liveMissingSince >= 10000) {
           leaveLive()
-          say('Live footage is not available for this session.', 'problem')
-        } else say('BUFFERING')
+          say(tr('Live footage is not available for this session.'), 'problem')
+        } else say(BUFFERING)
       }
     }
     const movedStart = previous.chunks.length > 0 && next.availableStartMs > previous.availableStartMs
@@ -3453,7 +4033,7 @@ async function main() {
     const reply = await engine<TimelineGet>('timeline.get', {})
     if (closing) return
     if (!reply) {
-      showWaiting('Timeline is not answering yet.')
+      showWaiting(tr('Timeline is not answering yet.'))
       return
     }
     fillChooser(reply.sessions ?? [])
@@ -3484,6 +4064,7 @@ async function main() {
       if (frame.event === 'timeline.changed' && frame.data?.state) paintState(frame.data.state)
       else if (frame.event === 'markers.changed' && session && frame.data?.id === session.id) void loadMarkers(session)
       else if (frame.event === 'config.changed') void applyTheme()
+      else if (frame.event === 'pad.frame') linuxPads?.feed(frame.data as unknown as EnginePadFrame)
       else if (frame.event === 'timeline.close') void close('timeline.close')
     } catch {
       /* not ours */

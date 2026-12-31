@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "../../shared/files.h"
 #include "../../shared/fs.h"
@@ -194,10 +195,20 @@ void game_layer_remove() {
   LayerPaths paths;
   if (!layer_paths(paths)) return;
   bool existed = false;
+  // Only text files carrying BuffrX's own markers: a file with our name that somebody else made stays.
+  const std::pair<std::string, const char*> owned_text[] = {
+      {paths.manifest_path, "VK_LAYER_BUFFRX_game_capture"},
+      {paths.manifest32_path, "VK_LAYER_BUFFRX_game_capture_32"},
+      {paths.script_path, "export BUFFRX_GAME=1"},
+  };
+  for (const auto& [file, marker] : owned_text) {
+    std::string text;
+    struct stat st{};
+    if (::lstat(file.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || !read_file(file, text) || text.find(marker) == std::string::npos) continue;
+    existed = true;
+    if (::unlink(file.c_str()) != 0 && errno != ENOENT) BX_LOG_WARN("game layer file could not be removed: %s", file.c_str());
+  }
   const std::string files[] = {
-      paths.manifest_path,
-      paths.manifest32_path,
-      paths.script_path,
       paths.game_dir + "/libbuffrx_game_vk.so",
       paths.game_dir + "/libbuffrx_game_gl.so",
       paths.game_dir + "/32/libbuffrx_game_vk.so",

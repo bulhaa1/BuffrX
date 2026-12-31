@@ -80,6 +80,9 @@ export interface Config {
   theme: string  // a themes.ts id; anything else paints the main theme
   container: 'mp4' | 'mkv'
   notifications: boolean
+  notificationSeconds?: number
+  hideNotificationCards?: boolean
+  notifySaves?: boolean
   notificationSound: boolean
   launchOnStartup: boolean
   startMinimized: boolean

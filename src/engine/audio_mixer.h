@@ -243,9 +243,9 @@ inline std::vector<MixerDeviceBinding> plan_mixer_devices(
       // Name the source that already records it: a pinned device can be the Windows default under another name.
       const MixerSource& first = sources[holder->second];
       const bool via_default = mixer_trim_lower(first.device_id).empty() || mixer_trim_lower(first.device_id) == "default";
-      binding.warning = "Already recorded by " + (first.name.empty() ? std::string("another source") : first.name) +
-                        (via_default ? std::string(", your ") + kSystemDefaultDevice + " device. Remove this one, or pick another device there."
-                                     : std::string(". Remove one of them."));
+      const std::string name = first.name.empty() ? std::string("another source") : first.name;
+      binding.warning = via_default ? "Already recorded by " + name + ", your " + kSystemDefaultDevice + " device. Remove this one, or pick another device there."
+                                    : "Already recorded by " + name + ". Remove one of them.";
       out.push_back(std::move(binding));
       continue;
     }

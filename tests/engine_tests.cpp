@@ -99,6 +99,7 @@ static std::string source_root() {
 #include "../src/platform/linux/gamescope.h"
 #include "../src/platform/linux/pad_events.h"
 #include "../src/engine/game_only.h"
+#include "../src/engine/launch_quiet.h"
 #include "../src/engine/idle_policy.h"
 #include "../src/engine/link_idle.h"
 #include "../src/engine/link.h"
@@ -140,6 +141,7 @@ static std::string source_root() {
 #include "../src/engine/gpu_policy.h"
 #include "../src/engine/work_queue.h"
 #include "../src/engine/library.h"
+#include "../src/platform/win/pad_hid.h"
 #include "../src/engine/library_layout.h"
 #include "../src/engine/fullscreen_math.h"
 #include "../src/engine/link_math.h"
@@ -182,6 +184,7 @@ static std::string source_root() {
 #include "../src/engine/notice.h"
 #include "../src/engine/ui/ui_audio_math.h"
 #include "../src/engine/ui/ui_format.h"
+#include "../src/engine/ui/ui_script.h"
 #include "../src/engine/ui/ui_about_math.h"
 #include "../src/engine/ui/ui_anim_math.h"
 #include "../src/engine/ui/ui_frame_stats.h"
@@ -840,6 +843,19 @@ void test_config_change_bits() {
   after = before;
   after.notifications = !before.notifications;
   check(bx::config_change_bits(before, after) == 0, "a notification switch rebuilds nothing");
+
+  // #42: rebinding is independent of capture pipeline changes.
+  check(!bx::hotkeys_changed(before, after), "an unrelated setting leaves hotkeys alone");
+  after = before;
+  after.hotkey_save = "Shift+NumMul";
+  check(bx::hotkeys_changed(before, after) && bx::config_change_bits(before, after) == 0,
+        "a new shortcut updates bindings alone");
+  after = before;
+  after.hotkey_quick.clear();
+  check(bx::hotkeys_changed(before, after), "clearing a shortcut updates bindings");
+  after = before;
+  after.hotkey_expand_pad.clear();
+  check(bx::hotkeys_changed(after, before), "resetting a pad shortcut updates bindings");
 }
 
 // A save must never lose the automatic audio preferences, whatever the file's age: the engine writes its
@@ -1680,6 +1696,15 @@ void test_audio_layout() {
     check(fs::info(note, seen) && seen.hidden, "notes an older version left in sight can be hidden");
   }
 #endif
+  check(bx::hidden_list("", {"b.mp4.buffrx-audio.json", "a.mp4.buffrx-audio.json"}) == "a.mp4.buffrx-audio.json\nb.mp4.buffrx-audio.json\n",
+        "a folder's audio notes are listed as hidden, in one order");
+  check(bx::hidden_list("mine\nold.mp4.buffrx-audio.json", {"a.mp4.buffrx-audio.json"}) == "mine\na.mp4.buffrx-audio.json\n",
+        "someone's own hidden names stay, and a note that is gone leaves");
+  check(bx::hidden_list("old.mp4.buffrx-audio.json\n", {}).empty(), "a list of notes that are all gone ends");
+  check(bx::hidden_list("mine\r\nold.mp4.buffrx-audio.json\r\n", {"old.mp4.buffrx-audio.json"}) ==
+            "mine\nold.mp4.buffrx-audio.json\n",
+        "a .hidden list with Windows line endings still replaces its audio note without a duplicate");
+  check(bx::hidden_list("old.mp4.buffrx-audio.json\r\n", {}).empty(), "a note line with a carriage return is gone too");
   check(bx::same_audio_layout(bx::read_audio_layout(mirrored, 3), layout), "the export's round trip is the same layout");
 
   check(bx::audio_mix_plan(layout, flat, error) == bx::AudioMixPlan::keep && error.empty(),
@@ -2295,6 +2320,80 @@ void test_chords() {
   check(bx::ui::chord_preview(false, false, false, false).empty(), "nothing held shows nothing");
 }
 
+void test_live_hotkeys() {
+  bx::HotkeyBinding save;
+  save.registered = true;
+  save.valid = bx::parse_chord("Shift+NumMul", save.modifiers, save.virtual_key, save.problem);
+  check(save.matches(bx::mod::shift, bx::key::multiply), "the new shortcut fires without the registration-only repeat flag");
+  check(!save.matches(bx::mod::alt, '1') && !save.matches(0, bx::key::multiply) && !save.matches(bx::mod::shift, bx::key::subtract),
+        "a queued press for the old key or modifiers cannot fire the same action id");
+  save.registered = false;
+  check(!save.matches(bx::mod::shift, bx::key::multiply), "a suspended or unavailable shortcut cannot fire");
+
+#ifdef _WIN32
+  // The recorder runs on a worker. Hold the window messages back until the next tick, then let
+  // them through after another change. Invalid placeholders keep this test off the global keyboard.
+  bx::PlatformWindow window;
+  bx::HotkeyBinding old, cleared, newer;
+  old.action = cleared.action = newer.action = "save_replay";
+  old.chord = "old";
+  newer.chord = "new";
+  window.apply_hotkeys({old});
+  check(window.create("Hotkey test", {}, {}), "create the hotkey message window");
+  if (!window.handle()) return;
+  window.take_hotkey_update();
+  std::thread recorder([&] {
+    window.suspend_hotkeys(true);
+    window.apply_hotkeys({cleared});
+    window.suspend_hotkeys(false);
+  });
+  recorder.join();
+  check(!window.take_hotkey_update(), "queuing a rebind does not report that Windows applied it");
+  window.retry_pending();
+  check(window.take_hotkey_update() && !window.take_hotkey_update(), "the finished rebind prompts one hotkey refresh");
+  bool inactive = true;
+  auto keys = window.hotkeys(&inactive);
+  check(!inactive && keys.size() == 1 && keys[0].chord.empty(), "the tick applies a clear even if its window message is delayed");
+  window.apply_hotkeys({newer});
+  window.take_hotkey_update();
+  MSG message{};
+  while (PeekMessageW(&message, window.handle(), WM_APP, 0xbfff, PM_REMOVE)) DispatchMessageW(&message);
+  keys = window.hotkeys();
+  check(keys.size() == 1 && keys[0].chord == "new", "a delayed hotkey message cannot put back an older binding");
+  check(!window.take_hotkey_update(), "a stale wakeup does not reread shortcuts");
+  window.suspend_hotkeys(true);
+  window.apply_hotkeys({cleared});
+  check(!window.take_hotkey_update(), "the recorder waits for registration to resume before checking conflicts");
+  window.suspend_hotkeys(false);
+  check(window.take_hotkey_update(), "closing the recorder refreshes bindings after a clear");
+#endif
+
+  bx::Config chosen;
+  chosen.hotkey_save = "Shift+NumMul";
+  chosen.hotkey_quick.clear();
+  chosen.hotkey_screenshot = "NumSub";
+  chosen.hotkey_record = "Alt+F7";
+  chosen.hotkey_view_clip.clear();
+  chosen.hotkey_expand_pad.clear();
+  const std::string path = temp_directory() + fs::kSep + "hotkey-restart.json";
+  std::string error;
+  bx::Config reloaded;
+  check(bx::save_config(path, chosen, error) && bx::load_config(path, reloaded, error) &&
+            reloaded.hotkey_save == "Shift+NumMul" && reloaded.hotkey_screenshot == "NumSub" &&
+            reloaded.hotkey_record == "Alt+F7" && reloaded.hotkey_quick.empty() &&
+            reloaded.hotkey_view_clip.empty() && reloaded.hotkey_expand_pad.empty(),
+        "custom and cleared shortcuts from issue 42 survive a restart together");
+  fs::remove_file(path);
+  // Reset must work even when one action holds another's default and a row-by-row reset would conflict.
+  chosen.hotkey_quick = "Alt+1";
+  chosen.hotkey_save = "Ctrl+Alt+1";
+  chosen.hotkey_save_pad = "Pad:A+B";
+  chosen.buffer_seconds = 120;
+  bx::config_from_json(bx::hotkey_config_json(bx::Config{}), chosen);
+  check(bx::hotkey_config_json(chosen).dump() == bx::hotkey_config_json(bx::Config{}).dump() &&
+            chosen.buffer_seconds == 120, "reset restores all shortcuts together and leaves other settings alone");
+}
+
 void test_gamepad_chords() {
   std::printf("controller hotkeys\n");
   std::string problem;
@@ -2327,6 +2426,21 @@ void test_gamepad_chords() {
   check(bx::parse_pad_chord("Pad:A+B+X+Y+LB", problem) == std::nullopt && !problem.empty(),
         "a fifth button is refused with a reason");
 
+  // What a page that cannot read the pads is told: every pad as one.
+  bx::PadFrame64 merged;
+  bx::PadReading one, two;
+  one.thumb_lx = 32767;
+  one.left_trigger = 255;
+  one.thumb_ry = 400;  // drift: under one step
+  two.thumb_lx = -8000;
+  two.thumb_ly = -32768;
+  bx::pad_frame_add(merged, bx::pad_a, one);
+  bx::pad_frame_add(merged, bx::pad_rb, two);
+  check(merged.pads == 2 && merged.buttons == (bx::pad_a | bx::pad_rb) && merged.lx == 63 && merged.ly == -64 &&
+            merged.lt == 64 && merged.ry == 0,
+        "two pads read as one: all buttons, and the stick pushed furthest");
+  check(merged == merged && !(merged == bx::PadFrame64{}), "a pad frame that did not change is known");
+
   check(bx::pad_chord_held(bx::pad_a | bx::pad_b, bx::pad_a | bx::pad_b | bx::pad_x),
         "a combination is held when every button is held");
   check(!bx::pad_chord_held(bx::pad_a | bx::pad_b, bx::pad_a), "a part of a combination is not it");
@@ -2347,14 +2461,124 @@ void test_gamepad_chords() {
   const std::optional<uint32_t> shot = bx::parse_pad_chord(shipped.hotkey_screenshot_pad, problem);
   const std::optional<uint32_t> record = bx::parse_pad_chord(shipped.hotkey_record_pad, problem);
   const std::optional<uint32_t> panel = bx::parse_pad_chord(shipped.hotkey_toggle_ui_pad, problem);
-  check(save && *save == (bx::pad_lb | bx::pad_rb), "the shipped save chord is both bumpers");
-  check(shot && *shot == (bx::pad_ls | bx::pad_rs), "the shipped screenshot chord is both stick clicks");
+  const std::optional<uint32_t> timeline = bx::parse_pad_chord(shipped.hotkey_view_clip_pad, problem);
+  const std::optional<uint32_t> marker = bx::parse_pad_chord(shipped.hotkey_marker_pad, problem);
+  const std::optional<uint32_t> expand = bx::parse_pad_chord(shipped.hotkey_expand_pad, problem);
+  check(save && *save == (bx::pad_rb | bx::pad_view), "the shipped save chord is RB plus view");
+  check(shot && *shot == (bx::pad_view | bx::pad_rs), "the shipped screenshot chord is view plus right stick");
   check(record && *record == (bx::pad_view | bx::pad_menu), "the shipped record chord is view plus menu");
   check(panel && *panel == (bx::pad_y | bx::pad_view), "the shipped panel chord is Y plus view");
-  check(save && shot && record && panel && !bx::pad_chords_conflict(*save, *shot) && !bx::pad_chords_conflict(*save, *panel) &&
-            !bx::pad_chords_conflict(*shot, *panel) && !bx::pad_chords_conflict(*record, *save) &&
-            !bx::pad_chords_conflict(*record, *shot) && !bx::pad_chords_conflict(*record, *panel),
-        "no shipped controller chord overlaps another");
+  check(timeline && *timeline == (bx::pad_x | bx::pad_view), "the shipped timeline chord is X plus view");
+  check(marker && *marker == (bx::pad_view | bx::pad_ls), "the shipped marker chord is view plus left stick");
+  check(expand && *expand == (bx::pad_lb | bx::pad_view), "the shipped expand notification chord is LB plus view");
+  const uint32_t shipped_masks[] = {*save, *shot, *record, *panel, *timeline, *marker, *expand};
+  bool any_conflict = false;
+  for (size_t i = 0; i < 7; ++i) {
+    for (size_t j = i + 1; j < 7; ++j) {
+      if (bx::pad_chords_conflict(shipped_masks[i], shipped_masks[j])) any_conflict = true;
+    }
+  }
+  check(!any_conflict, "no shipped controller chord overlaps another");
+
+  // Analog stick navigation deadzone, hysteresis and right-stick scroll curve.
+  check(bx::pad_stick_nav_mask(0, 0, 0) == 0 && bx::pad_stick_nav_mask(14000, -14000, 0) == 0,
+        "stick drift inside engage deadzone produces no nav direction");
+  check(bx::pad_stick_nav_mask(20000, 0, 0) == bx::pad_right &&
+            bx::pad_stick_nav_mask(-20000, 0, 0) == bx::pad_left &&
+            bx::pad_stick_nav_mask(0, 20000, 0) == bx::pad_up &&
+            bx::pad_stick_nav_mask(0, -20000, 0) == bx::pad_down,
+        "deflected left stick maps to cardinal nav directions");
+  check(bx::pad_stick_nav_mask(12000, 0, bx::pad_right) == bx::pad_right &&
+            bx::pad_stick_nav_mask(9000, 0, bx::pad_right) == 0,
+        "left stick nav uses hysteresis between engage and release");
+  check(bx::pad_stick_scroll(0) == 0.0f && bx::pad_stick_scroll(8000) == 0.0f &&
+            bx::pad_stick_scroll(32767) > 0.99f && bx::pad_stick_scroll(-32767) < -0.99f,
+        "right stick scroll respects deadzone and direction");
+
+  // Version 17 config migration moves old gameplay-conflicting pad defaults while keeping custom chords.
+  bx::Config v16;
+  v16.config_version = 16;
+  v16.hotkey_save_pad = "Pad:LB+RB";
+  v16.hotkey_screenshot_pad = "Pad:LS+RS";
+  v16.hotkey_view_clip_pad.clear();
+  v16.hotkey_marker_pad.clear();
+  v16.hotkey_expand_pad.clear();
+  bx::migrate_config(v16);
+  check(v16.hotkey_save_pad == "Pad:RB+VIEW" && v16.hotkey_screenshot_pad == "Pad:VIEW+RS" &&
+            v16.hotkey_view_clip_pad == "Pad:X+VIEW" && v16.hotkey_marker_pad == "Pad:VIEW+LS" &&
+            v16.hotkey_expand_pad == "Pad:LB+VIEW",
+        "v17 migration updates old shipped pad defaults and binds new actions");
+  bx::Config custom_v16;
+  custom_v16.config_version = 16;
+  custom_v16.hotkey_save_pad = "Pad:A+B";
+  custom_v16.hotkey_screenshot_pad = "Pad:X+Y";
+  bx::migrate_config(custom_v16);
+  check(custom_v16.hotkey_save_pad == "Pad:A+B" && custom_v16.hotkey_screenshot_pad == "Pad:X+Y",
+        "v17 migration preserves custom controller bindings");
+
+  // A real 0.7.0 file (version 15, no new expand keys) with changed keyboard and controller shortcuts:
+  // every changed value survives exactly, and only the untouched shipped defaults move.
+  auto v070 = bx::config_to_json(bx::Config{});
+  v070.set("config_version", bx::Json(15));
+  for (const char* added : {"hotkey_expand", "hotkey_expand_pad", "notification_seconds", "notify_game", "notify_marker",
+                            "notify_session", "notify_saves", "sound_volume", "game_layer"}) {
+    v070.erase(added);
+  }
+  v070.set("hotkey_save", bx::Json("Alt+C"));
+  v070.set("hotkey_quick", bx::Json("Shift+F9"));
+  v070.set("hotkey_screenshot", bx::Json("NumSub"));
+  v070.set("hotkey_record", bx::Json(""));
+  v070.set("hotkey_toggle_ui", bx::Json("Alt+X"));
+  v070.set("hotkey_view_clip", bx::Json("Ctrl+Alt+4"));
+  v070.set("hotkey_marker", bx::Json("Alt+8"));
+  v070.set("hotkey_save_pad", bx::Json("Pad:LT+RT"));
+  v070.set("hotkey_quick_pad", bx::Json("Pad:A+B"));
+  v070.set("hotkey_screenshot_pad", bx::Json("Pad:LS+RS"));
+  v070.set("hotkey_record_pad", bx::Json("Pad:LB"));
+  v070.set("hotkey_toggle_ui_pad", bx::Json("Pad:Y+VIEW"));
+  v070.set("hotkey_view_clip_pad", bx::Json(""));
+  v070.set("hotkey_marker_pad", bx::Json(""));
+  const std::string old_path = temp_directory() + fs::kSep + "config-0.7.0-changed.json";
+  fs::make_dir(temp_directory());
+  check(bx::write_file_atomic(old_path, v070.dump()), "a 0.7.0 config with changed shortcuts is written");
+  bx::Config migrated;
+  std::string load_error;
+  check(bx::load_config(old_path, migrated, load_error), "a 0.7.0 config with changed shortcuts loads");
+  check(migrated.config_version == bx::Config::kConfigVersion, "the 0.7.0 config is migrated to the current version");
+  check(migrated.hotkey_save == "Alt+C" && migrated.hotkey_quick == "Shift+F9" && migrated.hotkey_screenshot == "NumSub" &&
+            migrated.hotkey_record.empty() && migrated.hotkey_toggle_ui == "Alt+X" &&
+            migrated.hotkey_view_clip == "Ctrl+Alt+4" && migrated.hotkey_marker == "Alt+8",
+        "changed keyboard shortcuts of a 0.7.0 file stay exactly as they were");
+  check(migrated.hotkey_expand == "Alt+6", "the new expand shortcut avoids the Alt+C the person already uses");
+  check(migrated.hotkey_save_pad == "Pad:LT+RT" && migrated.hotkey_quick_pad == "Pad:A+B" &&
+            migrated.hotkey_record_pad == "Pad:LB" && migrated.hotkey_toggle_ui_pad == "Pad:Y+VIEW",
+        "changed controller shortcuts of a 0.7.0 file stay exactly as they were");
+  check(migrated.hotkey_screenshot_pad == "Pad:VIEW+RS", "the untouched shipped screenshot pad moves to the View chord");
+  check(migrated.hotkey_view_clip_pad == "Pad:X+VIEW" && migrated.hotkey_marker_pad == "Pad:VIEW+LS",
+        "new controller defaults are added where they clash with nothing");
+  check(migrated.hotkey_expand_pad.empty(), "a new controller default that would overlap a chosen pad is left unbound");
+  fs::remove_file(old_path);
+
+  // A 0.7.0 file that left every shortcut alone moves the shipped defaults and gains the new ones.
+  auto v070_plain = bx::config_to_json(bx::Config{});
+  v070_plain.set("config_version", bx::Json(15));
+  for (const char* added : {"hotkey_expand", "hotkey_expand_pad"}) v070_plain.erase(added);
+  v070_plain.set("hotkey_save_pad", bx::Json("Pad:LB+RB"));
+  v070_plain.set("hotkey_quick_pad", bx::Json(""));
+  v070_plain.set("hotkey_screenshot_pad", bx::Json("Pad:LS+RS"));
+  v070_plain.set("hotkey_record_pad", bx::Json("Pad:VIEW+MENU"));
+  v070_plain.set("hotkey_toggle_ui_pad", bx::Json("Pad:Y+VIEW"));
+  v070_plain.set("hotkey_view_clip_pad", bx::Json(""));
+  v070_plain.set("hotkey_marker_pad", bx::Json(""));
+  const std::string plain_path = temp_directory() + fs::kSep + "config-0.7.0-plain.json";
+  check(bx::write_file_atomic(plain_path, v070_plain.dump()), "a shipped 0.7.0 config is written");
+  bx::Config plain;
+  check(bx::load_config(plain_path, plain, load_error), "a shipped 0.7.0 config loads");
+  check(plain.hotkey_save_pad == "Pad:RB+VIEW" && plain.hotkey_screenshot_pad == "Pad:VIEW+RS" &&
+            plain.hotkey_view_clip_pad == "Pad:X+VIEW" && plain.hotkey_marker_pad == "Pad:VIEW+LS" &&
+            plain.hotkey_expand_pad == "Pad:LB+VIEW" && plain.hotkey_expand == "Alt+C",
+        "an untouched 0.7.0 file gets the new shipped keyboard and controller defaults");
+  fs::remove_file(plain_path);
 }
 
 // When the person was last at the keyboard or mouse, from the Linux idle notifications (platform/linux/idle_watch.h).
@@ -2383,18 +2607,82 @@ void test_pad_nav() {
   check(bx::ui::pad_nav_for(bx::pad_right) == PadNav::right, "the right button moves right");
   check(bx::ui::pad_nav_for(bx::pad_a) == PadNav::accept, "A accepts, the way Enter does");
   check(bx::ui::pad_nav_for(bx::pad_b) == PadNav::back, "B goes back, the way Escape does");
-  check(bx::ui::pad_nav_for(bx::pad_x) == PadNav::space, "X is space");
-  check(bx::ui::pad_nav_for(bx::pad_lb) == PadNav::previous_pane, "LB walks back a pane");
-  check(bx::ui::pad_nav_for(bx::pad_rb) == PadNav::next_pane, "RB walks on a pane");
-  check(bx::ui::pad_nav_for(bx::pad_view) == PadNav::help, "View opens the keys sheet");
-  check(bx::ui::pad_nav_for(bx::pad_y) == PadNav::none && bx::ui::pad_nav_for(bx::pad_menu) == PadNav::none &&
-            bx::ui::pad_nav_for(bx::pad_lt) == PadNav::none,
-        "buttons with no place in the interface do nothing");
+  check(bx::ui::pad_nav_for(bx::pad_x) == PadNav::space, "X is space / select");
+  check(bx::ui::pad_nav_for(bx::pad_y) == PadNav::action_y, "Y opens context menu or deletes selection");
+  check(bx::ui::pad_nav_for(bx::pad_lb) == PadNav::previous_pane, "LB walks back a pane or section");
+  check(bx::ui::pad_nav_for(bx::pad_rb) == PadNav::next_pane, "RB walks on a pane or section");
+  using bx::ui::TrayZone;
+  using bx::ui::tray_step;
+  check(tray_step(TrayZone::run, false, true) == TrayZone::recent &&
+            tray_step(TrayZone::recent, false, true) == TrayZone::buffer &&
+            tray_step(TrayZone::buffer, false, true) == TrayZone::run,
+        "compact RB visits recent, buffer and run, wrapping at the end");
+  check(tray_step(TrayZone::run, true, true) == TrayZone::buffer &&
+            tray_step(TrayZone::buffer, true, true) == TrayZone::recent &&
+            tray_step(TrayZone::recent, true, true) == TrayZone::run,
+        "compact LB follows the same zones in reverse");
+  check(tray_step(TrayZone::run, true, false) == TrayZone::recent &&
+            tray_step(TrayZone::recent, false, false) == TrayZone::run,
+        "the compact bumpers skip a disabled buffer switch");
+  check(bx::ui::pad_nav_for(bx::pad_lt) == PadNav::prev_trigger, "LT steps profile or seeks back");
+  check(bx::ui::pad_nav_for(bx::pad_rt) == PadNav::next_trigger, "RT steps profile or seeks forward");
+  check(bx::ui::pad_nav_for(bx::pad_menu) == PadNav::menu, "Menu opens Settings or Edit");
+  check(bx::ui::pad_nav_for(bx::pad_view) == PadNav::help, "View opens the keys sheet on solo tap");
+  check(bx::ui::pad_nav_for(bx::pad_ls) == PadNav::none && bx::ui::pad_nav_for(bx::pad_rs) == PadNav::none,
+        "stick clicks have no nav role");
+  {
+    using bx::ui::RecorderPress;
+    const auto run = [](std::vector<std::string> held, bool ready) {
+      RecorderPress press = RecorderPress::none;
+      for (const std::string& chord : held) press = bx::ui::recorder_press(press, chord, ready);
+      return press;
+    };
+    check(run({"Pad:A", ""}, true) == RecorderPress::save_now && run({"Pad:B", ""}, true) == RecorderPress::cancel_now &&
+              run({"Pad:B", ""}, false) == RecorderPress::cancel_now,
+          "a recorded chord is saved with A alone, and B alone cancels");
+    check(run({"Pad:A"}, false) == RecorderPress::chord && run({"Pad:A", ""}, false) == RecorderPress::none,
+          "A with nothing recorded is recorded");
+    check(run({"Pad:B", "Pad:B+VIEW"}, true) == RecorderPress::chord && run({"Pad:A", "Pad:A+X", ""}, true) == RecorderPress::none,
+          "A or B held with another button is a chord, not a save or a cancel");
+  }
+  check(bx::ui::pad_view_tap_opens_help(true, false) && !bx::ui::pad_view_tap_opens_help(true, true) &&
+            !bx::ui::pad_view_tap_opens_help(false, false),
+        "View opens Help only on a solo tap, never after a View+button chord");
 
-  check(!bx::ui::pad_nav_repeat_due(1119, 1000, 1000), "a held direction waits before it repeats");
-  check(bx::ui::pad_nav_repeat_due(1120, 1000, 1000), "the first repeat comes after 120 ms");
-  check(!bx::ui::pad_nav_repeat_due(1159, 1000, 1120), "then it holds off for 40 ms");
-  check(bx::ui::pad_nav_repeat_due(1160, 1000, 1120), "then it repeats");
+  check(!bx::ui::pad_nav_repeat_due(1259, 1000, 1000), "a held direction waits 260 ms before it repeats");
+  check(bx::ui::pad_nav_repeat_due(1260, 1000, 1000), "the first repeat comes after 260 ms");
+  check(!bx::ui::pad_nav_repeat_due(1339, 1000, 1260), "then it holds off for 80 ms");
+  check(bx::ui::pad_nav_repeat_due(1340, 1000, 1260), "then it repeats");
+
+  check(bx::ui::pad_diagram_slot(0) == 0, "empty chord maps to no controller diagram slot");
+  check(bx::ui::pad_diagram_slot(bx::pad_view | bx::pad_rb) == bx::pad_rb,
+        "View+RB displays on RB so View stays the modifier");
+  check(bx::ui::pad_diagram_slot(bx::pad_view | bx::pad_y) == bx::pad_y,
+        "View+Y displays on Y");
+  check(bx::ui::pad_diagram_slot(bx::pad_view | bx::pad_rs) == bx::pad_rs,
+        "View+RS displays on RS");
+  check(bx::ui::pad_diagram_slot(bx::pad_view) == bx::pad_view,
+        "solo View maps to View");
+  constexpr uint32_t kDpad = bx::pad_up | bx::pad_down | bx::pad_left | bx::pad_right;
+  check(bx::ui::pad_diagram_slot(bx::pad_view | bx::pad_left) == kDpad,
+        "D-pad chords map to the D-pad slot on the diagram");
+}
+
+void test_import_words() {
+  std::printf("what an import says\n");
+  const auto said = [](const char* text) {
+    bx::Json job;
+    std::string error;
+    bx::Json::parse(text, job, error);
+    return job;
+  };
+  check(bx::ui::import_result_detail(said(R"({"total":5,"done":5,"games":[{"name":"Hades","videos":3},{"name":"Desktop","videos":2}]})")) == "Hades 3, Desktop 2",
+        "a finished import names the games the clips went to");
+  check(bx::ui::import_result_detail(said(R"({"total":9,"done":9,"games":[{"name":"A","videos":1},{"name":"B","videos":1},{"name":"C","videos":1},{"name":"D","videos":1},{"name":"E","videos":1}]})")) ==
+            "A 1, B 1, C 1, D 1 and 1 more", "a long list of games is cut");
+  check(bx::ui::import_result_detail(said(R"({"total":5,"done":2,"games":[]})")) == "Stopped. The rest is still there to import.", "a stopped import says so");
+  check(std::fabs(bx::ui::import_progress(said(R"({"total":3,"done":1,"total_bytes":400,"done_bytes":100})")) - 0.25f) < 0.001f &&
+            bx::ui::import_progress(said("{}")) == 0.0f, "its bar goes by size");
 }
 
 void test_gamepad_fire() {
@@ -2425,6 +2713,54 @@ void test_gamepad_fire() {
   check(pads.update(0, bx::pad_a, combos, false, 1000).size() == 1, "the first pad fires");
   check(pads.update(1, bx::pad_a, combos, false, 1100).empty(),
         "the second pad holding the same buttons does not fire again");
+
+  bx::PadRouter met;
+  met.meet(5, bx::pad_a, combos);
+  check(met.update(5, bx::pad_a | bx::pad_x, combos, false, 1000).empty(), "a button held as a pad is met is not a press");
+  met.update(5, 0, combos, false, 1050);
+  check(met.update(5, bx::pad_a, combos, false, 1100).size() == 1, "the same button pressed after that is one");
+}
+
+void test_pads_without_xinput() {
+  std::printf("controllers read from their reports\n");
+  using bx::PadModel;
+  check(bx::pad_model("\\\\?\\HID#VID_054C&PID_0CE6&MI_03#8&1#{4d1e55b2}") == PadModel::dualsense &&
+            bx::pad_model("\\\\?\\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#8&1#{4d1e55b2}") == PadModel::dualsense &&
+            bx::pad_model("\\\\?\\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002057e_pid&2009#8") == PadModel::switch_pro &&
+            bx::pad_model("\\\\?\\hid#vid_054c&pid_09cc#8") == PadModel::dualshock4,
+        "a pad is known by its path, on a cable and over Bluetooth");
+  check(bx::pad_model("\\\\?\\hid#vid_045e&pid_028e&ig_00#8") == PadModel::none && bx::pad_model("\\\\?\\hid#vid_054c&pid_0268#8") == PadModel::none &&
+            bx::pad_model("") == PadModel::none, "XInput's own pads and every other device are left alone");
+
+  const auto press = [](PadModel model, bool cable, std::vector<uint8_t> report, size_t length, bx::PadReading& out) {
+    report.resize(length);
+    return bx::pad_report(model, cable, report.data(), report.size(), out);
+  };
+  const auto mask = [](const bx::PadReading& r) { return bx::pad_mask_from_xinput(r.buttons, r.left_trigger, r.right_trigger, 0); };
+  bx::PadReading pad;
+  // DualSense on a cable: sticks, triggers, a counter, then the buttons.
+  check(press(PadModel::dualsense, true, {0x01, 0x80, 0x80, 0x80, 0x80, 0xff, 0x00, 0x07, 0x28, 0x11, 0x00}, 64, pad) &&
+            mask(pad) == (bx::pad_a | bx::pad_lb | bx::pad_view | bx::pad_lt), "DualSense by cable: cross, L1, create and L2");
+  const uint32_t packet = pad.packet;
+  check(press(PadModel::dualsense, true, {0x01, 0x80, 0x80, 0x80, 0x80, 0xff, 0x00, 0x08, 0x28, 0x11, 0x00}, 64, pad) && pad.packet == packet,
+        "its counter alone is no change");
+  // Over Bluetooth it starts with the short report and turns to the long one when a game asks.
+  check(press(PadModel::dualsense, false, {0x01, 0x80, 0x80, 0x80, 0x80, 0x42, 0x20, 0x00, 0x00, 0xff}, 78, pad) &&
+            mask(pad) == (bx::pad_b | bx::pad_right | bx::pad_menu | bx::pad_rt), "DualSense by Bluetooth, short report: circle, right, options and R2");
+  check(press(PadModel::dualsense, false, {0x31, 0x10, 0x80, 0x00, 0x80, 0xff, 0x00, 0x00, 0x01, 0x98, 0x82, 0x00}, 78, pad) &&
+            mask(pad) == (bx::pad_x | bx::pad_y | bx::pad_rb | bx::pad_rs) && pad.thumb_ly == 32767 && pad.thumb_ry == -32768,
+        "DualSense by Bluetooth, long report: square, triangle, R1, R3 and both sticks");
+  check(press(PadModel::dualshock4, true, {0x01, 0x80, 0x80, 0x80, 0x80, 0x07, 0x40, 0x00, 0x00, 0x00}, 64, pad) &&
+            mask(pad) == (bx::pad_up | bx::pad_left | bx::pad_ls), "DualShock 4 by cable: up and left together, and L3");
+  check(press(PadModel::dualshock4, false, {0x11, 0xc0, 0x00, 0x80, 0x80, 0x80, 0x80, 0x18, 0x00, 0x00, 0xff, 0x00}, 547, pad) &&
+            mask(pad) == (bx::pad_x | bx::pad_lt), "DualShock 4 by Bluetooth, long report: square and L2");
+  check(press(PadModel::switch_pro, false, {0x3f, 0x82, 0x01, 0x04, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80}, 49, pad) &&
+            mask(pad) == (bx::pad_a | bx::pad_rt | bx::pad_view | bx::pad_down), "Switch Pro, short report: A, ZR, minus and down");
+  check(press(PadModel::switch_pro, false, {0x30, 0x01, 0x80, 0x08, 0x02, 0x42, 0x00, 0x08, 0x80, 0x00, 0x08, 0x80}, 49, pad) &&
+            mask(pad) == (bx::pad_a | bx::pad_menu | bx::pad_lb | bx::pad_up) && pad.thumb_lx == 0 && pad.thumb_ry == 0,
+        "Switch Pro, long report: A, plus, L and up, with the sticks at rest");
+  check(!press(PadModel::dualsense, true, {0x01, 0x80, 0x80}, 3, pad) && !press(PadModel::dualsense, true, {0x05}, 64, pad) &&
+            !press(PadModel::none, true, {0x01}, 64, pad), "a cut or foreign report changes nothing");
 }
 
 void test_gamepad_triggers() {
@@ -2733,6 +3069,13 @@ void test_library_guards() {
     if (item.file == shared_shots + fs::kSep + "Renamed Friend.png") cased_listed = true;
   }
   check(cased_listed, "the change of case reaches the disk");
+  // A dot in the name is part of the name; only a real extension is taken off.
+  std::string dotted;
+  check(bx::library_rename(cased_shot, "Round 1.5", dotted) && dotted == shared_shots + fs::kSep + "Round 1.5.png",
+        "a dot inside the new name is kept");
+  check(bx::library_rename(dotted, "v0.8.PNG", dotted) && dotted == shared_shots + fs::kSep + "v0.8.png",
+        "the file's own extension in the new name is not doubled");
+  check(bx::library_rename(dotted, "Renamed Friend", dotted) && dotted == cased_shot, "and the name goes back");
   check(bx::library_owns_path(game_dir + fs::kSep + "Replay 2026-10-19 00-00-01.mp4"), "a game folder is inside the library");
 }
 
@@ -3287,6 +3630,21 @@ void test_clip_check() {
 
   const bx::ClipCheck mp4_audio = bx::check_clip_file(file_bytes(mp4(false, true)));
   check(!mp4_audio.ok, "an MP4 with only an audio track is not a clip");
+
+  // An imported AVI has a picture and a length in the library only when this says it holds a video.
+  const auto avi = [](const char* stream, int cut) {
+    std::string text = "RIFF....AVI LIST....hdrlavih....0000LIST....strlstrh....";
+    text += stream;
+    text += "H264LIST....movi";
+    const uint32_t size = static_cast<uint32_t>(text.size() - 8);
+    for (int i = 0; i < 4; ++i) text[4 + static_cast<size_t>(i)] = static_cast<char>(size >> (8 * i));
+    return std::vector<uint8_t>(text.begin(), text.end() - cut);
+  };
+  const bx::ClipCheck avi_good = bx::check_clip_file(file_bytes(avi("vids", 0)));
+  check(avi_good.has_video_track && !avi_good.ok, "a whole AVI can be shown, and is never taken for a file BuffrX wrote");
+  check(!bx::check_clip_file(file_bytes(avi("auds", 0))).has_video_track, "an AVI with only sound has no video");
+  check(!bx::check_clip_file(file_bytes(avi("vids", 6))).has_video_track, "an AVI that ends early is not opened");
+  check(!bx::check_clip_file(file_bytes({'R', 'I', 'F', 'F', 0, 0})).has_video_track, "nor one with no header");
 }
 
 // A clip over 2 GiB must be sized and walked with 64-bit offsets: `long` is 32 bits on Windows, and a size that came back -1 made the
@@ -3417,6 +3775,16 @@ void test_motion_blur() {
 
 void test_media_math() {
   std::printf("media arithmetic\n");
+
+  std::vector<uint8_t> luma(64 * 64, 16);
+  check(bx::luma_is_black(luma.data(), 64, 64, 64, 8, 0), "video black is black");
+  luma[32 * 64 + 48] = 60;
+  check(!bx::luma_is_black(luma.data(), 64, 64, 64, 8, 0), "one lit part is a picture");
+  std::vector<uint8_t> deep(64 * 2 * 64, 0);
+  for (size_t i = 0; i < deep.size(); i += 2) deep[i] = 64;  // 10-bit video black, low bits first
+  check(bx::luma_is_black(deep.data(), 128, 64, 64, 10, 0), "10-bit black is black");
+  deep[1] = 1;
+  check(!bx::luma_is_black(deep.data(), 128, 64, 64, 10, 0) && !bx::luma_is_black(nullptr, 0, 64, 64, 8, 0), "10-bit grey and no plane are not");
 
   int width = 0;
   int height = 0;
@@ -4439,6 +4807,9 @@ void test_links() {
   check(bx::received_file_name("run.exe").empty() && bx::received_file_name("clip.mp4.exe").empty() &&
             bx::received_file_name("noext").empty(),
         "only BuffrX's own file types are accepted");
+  check(bx::received_file_name("a.mov") == "a.mov" && bx::received_file_name("a.WEBM") == "a.WEBM" && bx::received_file_name("a.avi") == "a.avi" &&
+            bx::receive_name_is_safe("a.mov") && bx::receive_name_is_safe("a.webm") && bx::receive_name_is_safe("a.avi"),
+        "an imported video can be received: everything the library lists");
   check(bx::received_file_name(".mp4") == "Shared clip.mp4", "a nameless file gets a name");
   const std::string long_name = bx::received_file_name(std::string(300, 'x') + ".mp4");
   check(long_name.size() == 104 && long_name.substr(100) == ".mp4", "a long name is cut to 100 bytes plus the extension");
@@ -5036,6 +5407,33 @@ void test_pipe_server() {
   server.stop();
   draining.join();
   check(server.client_count() == 0, "stopping the server retires every client");
+
+#ifdef _WIN32
+  {
+    // A client that connects and leaves before the slot calls ConnectNamedPipe must not retire the slot.
+    const std::string early_name = "\\\\.\\pipe\\buffrx-tests-early-" + std::to_string(process_id());
+    bx::PipeListener listener;
+    bx::PipeLine line;
+    const bool ready = listener.open(early_name) && line.create(listener);
+    check(ready, "a standalone pipe slot starts");
+    if (ready) {
+      bx::PipeHandle early = bx::pipe_connect(listener.address(), 2000);
+      check(early != bx::no_pipe(), "a client connects before the slot waits");
+      if (early != bx::no_pipe()) bx::pipe_close(early);
+      std::atomic<bx::PipeHandle> held{bx::no_pipe()};
+      std::thread next_client([&] {
+        sleep_ms(200);
+        held = bx::pipe_connect(listener.address(), 2000);
+      });
+      const bool connected = line.wait_for_client(true);
+      next_client.join();
+      const bx::PipeHandle next = held.exchange(bx::no_pipe());
+      check(connected && next != bx::no_pipe(), "a client that leaves before the wait does not retire the slot");
+      if (next != bx::no_pipe()) bx::pipe_close(next);
+      line.close();
+    }
+  }
+#endif
 }
 
 // A client that sends commands faster than the workers answer them must not be able to grow the
@@ -5394,6 +5792,17 @@ void test_gamescope_session() {
   check(!bx::in_gamescope_session("SteamOS", nullptr, "wayland-0"), "a Wayland display alone is not Game Mode");
 }
 
+static void test_linux_own_scope() {
+  std::printf("linux own scope\n");
+  const std::string us = "app.buffrx.BuffrX", app = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/";
+  check(bx::needs_own_scope(app + "app-org.gnome.Terminal.slice/vte-spawn-1234.scope\n", us), "a start from a terminal gets its own scope");
+  check(bx::needs_own_scope("0::/user.slice/user-1000.slice/session-442.scope\n", us), "a start from a session shell gets its own scope");
+  check(!bx::needs_own_scope(app + "app-gnome-app.buffrx.BuffrX-4242.scope\n", us), "a start from the menu has the right name already");
+  check(!bx::needs_own_scope(app + "app-app.buffrx.BuffrX@autostart.service\n", us), "a start at sign-in has the right name already");
+  check(!bx::needs_own_scope(app + "buffrx-gamemode.service\n", us), "a service is never left");
+  check(!bx::needs_own_scope("", us) && !bx::needs_own_scope("0::/\n", us), "a system without systemd is left alone");
+}
+
 static void test_linux_displays_math() {
   std::printf("linux displays math\n");
   check(bx::displays_use_wayland("wayland", nullptr, nullptr), "initialized wayland graphics kind picks Wayland");
@@ -5403,15 +5812,14 @@ static void test_linux_displays_math() {
   check(!bx::displays_use_wayland("", "", ""), "pre-init X11 with empty Wayland env stays on X11");
 
   uint32_t mw = 0, mh = 0;
-  int lw = 0, lh = 0;
-  bx::wayland_oriented_size(1920, 1080, 0, 1, mw, mh, lw, lh);
-  check(mw == 1920 && mh == 1080 && lw == 1920 && lh == 1080, "normal transform keeps landscape dimensions");
-  bx::wayland_oriented_size(1280, 720, 1, 1, mw, mh, lw, lh);
-  check(mw == 720 && mh == 1280 && lw == 720 && lh == 1280, "90-degree transform swaps width and height");
-  bx::wayland_oriented_size(2560, 1440, 3, 2, mw, mh, lw, lh);
-  check(mw == 1440 && mh == 2560 && lw == 720 && lh == 1280, "270-degree transform swaps and divides by scale");
-  bx::wayland_oriented_size(1920, 1080, 2, 0, mw, mh, lw, lh);
-  check(mw == 1920 && mh == 1080 && lw == 1920 && lh == 1080, "180-degree transform keeps dimensions and guards zero scale");
+  bx::wayland_oriented_size(1920, 1200, 0, mw, mh);
+  check(mw == 1920 && mh == 1200, "an upright screen keeps its size");
+  bx::wayland_oriented_size(1280, 720, 1, mw, mh);
+  check(mw == 720 && mh == 1280, "90-degree transform swaps width and height");
+  bx::wayland_oriented_size(2560, 1440, 3, mw, mh);
+  check(mw == 1440 && mh == 2560, "270-degree transform swaps width and height");
+  bx::wayland_oriented_size(1920, 1080, 2, mw, mh);
+  check(mw == 1920 && mh == 1080, "180-degree transform keeps the size");
 
   check(bx::format_capture_stem("Replay", "%CCYY-%MM-%DD %hh-%mm-%ss", 2026, 12, 27, 9, 5, 3) ==
             "Replay 2026-12-27 09-05-03",
@@ -6165,6 +6573,37 @@ void test_link_helper_failures() {
             "hashed event persists the file's SHA-256 into links.json across restarts");
     }
   }
+  {
+    // Two clicks on the same link while the helper starts must share one receive.
+    const std::string open_root = root + fs::kSep + "open-at-once";
+    fs::make_dir(open_root);
+    bx::LinkTicket ticket;
+    ticket.endpoint[0] = 11;
+    ticket.share[0] = 12;
+    ticket.expires = static_cast<uint32_t>(std::time(nullptr)) + 3600;
+    const std::string url = bx::link_url("", ticket);
+    const std::string ready_at = std::to_string(static_cast<int64_t>(std::time(nullptr)) + 2);
+    const std::string ignored_id(32, 'a');
+    set_env("BUFFRX_LINK_TEST_HELPER", "expiry");
+    set_env("BUFFRX_LINK_TEST_EXPIRED_ID", ignored_id.c_str());
+    set_env("BUFFRX_LINK_TEST_EXPIRY", ready_at.c_str());
+    bx::LinkService service(open_root, executable);
+    bx::Json replies[2];
+    std::string errors[2];
+    bool opened[2] = {false, false};
+    std::thread first([&] { opened[0] = service.open(url, paths.clips_dir, paths.screenshots_dir, replies[0], errors[0]); });
+    std::thread second([&] { opened[1] = service.open(url, paths.clips_dir, paths.screenshots_dir, replies[1], errors[1]); });
+    first.join();
+    second.join();
+    check(opened[0] && opened[1], "two clicks on the same link open while the helper is starting");
+    const std::string first_id = replies[0]["id"].as_string();
+    check(!first_id.empty() && first_id == replies[1]["id"].as_string(),
+          "two clicks on the same link share one receive");
+    check(service.list()["receives"].items().size() == 1, "and only one download is listed");
+    set_env("BUFFRX_LINK_TEST_EXPIRED_ID", nullptr);
+    set_env("BUFFRX_LINK_TEST_EXPIRY", nullptr);
+    set_env("BUFFRX_LINK_TEST_HELPER", "healthy");
+  }
   set_env("BUFFRX_LINK_TEST_HELPER", nullptr);
 
   // A resolved short link is written the moment the service answers. A restart before the next change used
@@ -6331,6 +6770,8 @@ void test_command_policy() {
   check(bx::command_needs_engine_lock("recording.start"), "starting a recording holds the engine lock");
   check(bx::command_needs_engine_lock("not.a.command"), "an unknown command is locked by default");
   check(!bx::command_needs_engine_lock("clips.list"), "listing the library does not stall the tick");
+  check(!bx::command_needs_engine_lock("clips.trash") && !bx::command_needs_engine_lock("screenshots.trash"),
+        "moving many files to the Recycle Bin does not hold up a save");
   check(!bx::command_needs_engine_lock("audio.sessions"), "reading Windows audio sessions cannot block capture or a hotkey save");
   check(!bx::command_needs_engine_lock("clips.export_range"), "a range export does not stall the tick");
   check(bx::command_needs_engine_lock("game.hook_off"), "a command that writes config holds the engine lock");
@@ -8017,9 +8458,14 @@ void test_buffer_stop_route() {
         "buffer.stop goes through the helper that ends the session");
   check(route.find("host_.stop_buffer()") == std::string::npos,
         "buffer.stop does not take the internal path that keeps the session");
-  const size_t toggle = source.find("if (host_.buffer_wanted() || game_wait_) {");
+  const size_t toggle = source.find("if (host_.buffer_wanted() || game_wait_ || launch_quiet_.active()) {");
   check(toggle != std::string::npos && source.find("stop_buffer_with_timeline(host_);", toggle) != std::string::npos,
         "the buffer toggle (hotkey, tray, panel) is the same manual stop");
+  const size_t capture_try = source.find("const bool capture_it = buffrx::decision_captures(decision);");
+  check(capture_try != std::string::npos &&
+            source.find("game_capture_.capturing = was_capturing;", capture_try) != std::string::npos &&
+            source.find("game_capture_.active_exe = active_before;", capture_try) != std::string::npos,
+        "a game capture or return refused by a recording or save is asked for again, never remembered as done");
 }
 
 // Only a lock and an unlock are a lock state. Every other WTS notification used to be read as an unlock, which
@@ -8211,13 +8657,14 @@ void test_window_thread_routes() {
   const size_t quit = main_source.find("case PlatformWindow::kMenuQuit:");
   const size_t quit_end = quit == std::string::npos ? std::string::npos : main_source.find("case PlatformWindow::kMenuQuitNow:", quit);
   const std::string quit_route = quit == std::string::npos ? std::string() : main_source.substr(quit, quit_end - quit);
-  const size_t asked = quit_route.find("confirm_quit_while_writing()");
-  const size_t queued = quit_route.find("queue_action(\"quit_now\")");
-  check(asked != std::string::npos && queued != std::string::npos && asked < queued,
+  const size_t quit_now = main_source.find("auto quit_now = [&] {");
+  const std::string quit_now_body = quit_now == std::string::npos ? std::string() : main_source.substr(quit_now, main_source.find("\n  };", quit_now) - quit_now);
+  check(quit_route.find("quit_needs_confirm(") != std::string::npos && quit_route.find("ask_before_quit(quit_now)") != std::string::npos &&
+            quit_now_body.find("queue_action(\"quit_now\")") != std::string::npos,
         "Quit asks on the window thread, then queues the stop");
   check(quit_route.find("host.stop_recording") == std::string::npos && quit_route.find("host.stop_timeline") == std::string::npos,
         "Quit does not stop an output on the window thread");
-  check(quit_route.find("app.quit") != std::string::npos, "Quit still tells the interface and the editor");
+  check(quit_now_body.find("app.quit") != std::string::npos, "Quit still tells the interface and the editor");
   const size_t quit_action = main_source.find("action == \"quit_now\"");
   const size_t quit_action_end =
       quit_action == std::string::npos ? std::string::npos : main_source.find("} else if (action ==", quit_action);
@@ -8430,9 +8877,16 @@ void test_ui_preview_fullscreen_wiring() {
             fn(host, "void UiHost::destroy_window").find("panel_.preview_fullscreen = false;") != std::string::npos,
         "opening the editor, hiding or destroying the panel leaves preview full screen");
   check(clip.find("\"preview_fullscreen_toggle\"") != std::string::npos && clip_header.find("void on_fullscreen(") != std::string::npos &&
-            page.find("shell('preview_fullscreen_toggle')") != std::string::npos && page.find("onFullscreen={toggleFullscreen}") != std::string::npos &&
+            page.find("shell('preview_fullscreen_toggle')") != std::string::npos &&
+            page.find("onFullscreen={canFullscreen ? toggleFullscreen : undefined}") != std::string::npos &&
             page.find("shell('panel_close')") != std::string::npos,
         "the embedded clip page routes F, double click and Esc to the panel");
+  check(clip.find("launch.set(\"canFullscreen\", Json(static_cast<bool>(owner->fullscreen_)))") != std::string::npos &&
+            host.find("web_clip_.on_fullscreen(") != std::string::npos &&
+            host.find("notice_clip_.on_fullscreen(") == std::string::npos &&
+            page.find("setCanFullscreen(launch.canFullscreen !== false)") != std::string::npos &&
+            page.find("if (canFullscreen && (event.key === 'f'") != std::string::npos,
+        "only a host with a fullscreen handler gets the preview shortcut and button");
   check(preview.find("current.kind === 'screenshot' && (") != std::string::npos && preview.find("icon={fullscreen ? 'compact' : 'expand'}") != std::string::npos,
         "a screenshot preview has its own full screen control");
 #else
@@ -11247,7 +11701,7 @@ void test_upper_codepoint() {
   check(bx::ui::upper_codepoint('A') == 'A' && bx::ui::upper_codepoint('7') == '7' && bx::ui::upper_codepoint('+') == '+',
         "capitals, digits and punctuation are left alone");
   check(bx::ui::upper_codepoint(0xE9) == 0xC9 && bx::ui::upper_codepoint(0xFF) == 0x178, "Latin-1 accents have capitals");
-  check(bx::ui::upper_codepoint(0xF7) == 0xF7 && bx::ui::upper_codepoint(0xDF) == 0xDF, "the division sign and the sharp s stay");
+  check(bx::ui::upper_codepoint(0xF7) == 0xF7 && bx::ui::upper_codepoint(0xDF) == 0x1E9E, "the division sign stays and the sharp s has its capital");
   check(bx::ui::upper_codepoint(0x3B1) == 0x391 && bx::ui::upper_codepoint(0x3C2) == 0x3A3, "Greek, the final sigma included");
   check(bx::ui::upper_codepoint(0x430) == 0x410 && bx::ui::upper_codepoint(0x451) == 0x401, "Cyrillic, the yo included");
   check(bx::ui::upper_codepoint(0x3042) == 0x3042, "scripts without case are untouched");
@@ -12547,7 +13001,9 @@ void test_encoder_ladder() {
 void test_game_hook_settings() {
   using buffrx::CaptureSetting;
   std::printf("game hook settings\n");
-  const std::vector<CaptureSetting> settings = buffrx::game_capture_settings("Counter-Strike 2:SDL_app:cs2.exe", true);
+  using bx::HdrAutoScreen;
+  const std::vector<CaptureSetting> settings =
+      buffrx::game_capture_settings("Counter-Strike 2:SDL_app:cs2.exe", true, HdrAutoScreen::sdr);
   const auto find = [&](const char* key) -> const CaptureSetting* {
     for (const CaptureSetting& item : settings) {
       if (std::string(item.key) == key) return &item;
@@ -12562,11 +13018,24 @@ void test_game_hook_settings() {
     check(find(off) && find(off)->kind == CaptureSetting::Kind::flag && !find(off)->flag, label.c_str());
   }
   check(find("rgb10a2_space") && find("rgb10a2_space")->text == "srgb", "the colour space is OBS's sRGB");
+  // The game hook sees the game's pixels before libobs converts them to the recording range.
+  for (const std::string& target : {std::string("Game:Class:game.exe"), std::string()}) {
+    const auto space = [&](HdrAutoScreen screen) {
+      std::string value;
+      for (const auto& item : buffrx::game_capture_settings(target, false, screen)) {
+        if (std::string(item.key) == "rgb10a2_space" && item.kind == CaptureSetting::Kind::text) value = item.text;
+      }
+      return value;
+    };
+    check(space(HdrAutoScreen::hdr) == "2100pq", "10-bit game capture on Windows HDR uses OBS's PQ decoder");
+    check(space(HdrAutoScreen::sdr) == "srgb", "10-bit game capture on an SDR display stays sRGB");
+    check(space(HdrAutoScreen::unknown) == "srgb", "a new hook with no display reading keeps OBS's default");
+  }
   check(find("priority") && find("priority")->number == 2, "a game is matched by its executable");
   check(find("capture_mode") && find("capture_mode")->text == "window" && find("window") && find("window")->text == "Counter-Strike 2:SDL_app:cs2.exe",
         "a chosen game is the one window asked for");
   check(find("capture_cursor") && find("capture_cursor")->flag, "the cursor follows the person's setting");
-  const std::vector<CaptureSetting> any = buffrx::game_capture_settings("", false);
+  const std::vector<CaptureSetting> any = buffrx::game_capture_settings("", false, HdrAutoScreen::unknown);
   bool any_mode = false, any_window = false, any_compat = false;
   for (const CaptureSetting& item : any) {
     any_mode = any_mode || (std::string(item.key) == "capture_mode" && item.text == "any_fullscreen");
@@ -13864,6 +14333,44 @@ void test_buffer_watch() {
 // Game detection: the denylist must be a denylist (an unknown fullscreen app is a game), and the
 // capture switch must need two consecutive polls so a brief alt-tab does not swap sources.
 // "Games only": the buffer is wanted but runs only while a game is on screen.
+void test_launch_quiet() {
+  using namespace buffrx;
+  check(!kLaunchQuietBuild, "a normal build has no launch pause");
+  LaunchQuiet quiet;
+  check(quiet.step(1000, true) == LaunchQuietStep::none, "nothing armed, nothing to do");
+  check(!quiet.arm(0, "game", 1000), "a game with no process is not paused for");
+  check(quiet.arm(7, "game", 1000) && quiet.active() && !quiet.has_begun(), "a new game process arms the pause");
+  check(!quiet.arm(8, "other", 1000) && quiet.pid() == 7, "a second game does not restart a running pause");
+  check(quiet.step(1000, true) == LaunchQuietStep::begin, "the first step stops the buffer");
+  check(quiet.step(1250, true) == LaunchQuietStep::none, "and it is asked for once");
+  check(quiet.step(1000 + kLaunchQuietAskAgainMs, true) == LaunchQuietStep::begin, "a step the queue dropped is asked for again");
+  quiet.retry();
+  check(quiet.step(11250, true) == LaunchQuietStep::begin, "a save still being written puts the step off by one tick");
+  quiet.begun();
+  check(quiet.step(1000 + kLaunchQuietMs - 1, true) == LaunchQuietStep::none, "the pause holds while the game loads");
+  check(quiet.step(1000 + kLaunchQuietMs, true) == LaunchQuietStep::end, "and ends after its time");
+  quiet.cancel();
+  check(!quiet.arm(7, "game", 90000), "the same process is never paused for twice (an alt-tab, a hand-over)");
+  check(quiet.arm(9, "game", 0xFFFFFF00u), "a relaunch is a new process");
+  quiet.begun();
+  check(quiet.step(0x100u, true) == LaunchQuietStep::none, "the tick clock may wrap during a pause");
+  check(quiet.step(0x100u, false) == LaunchQuietStep::end, "a game that is gone ends the pause at once");
+  quiet.cancel();
+  quiet.know(11);
+  check(!quiet.arm(11, "game", 0x200u) && !quiet.active(), "a game that ran before the buffer did is not paused for");
+  check(tester_ladder_rung("AMD Radeon RX 7800 XT 32.0", 0) == 1, "a Radeon starts on the system-memory encoder");
+  // The encoder list of the tester's own debug bundle (RX 7800 XT, AV1, encoder amf).
+  const std::vector<std::string> radeon = {"ffmpeg_svt_av1", "ffmpeg_aom_av1", "h264_texture_amf", "h264_fallback_amf", "h265_texture_amf",
+                                           "h265_fallback_amf", "av1_texture_amf", "av1_fallback_amf", "obs_x264"};
+  const std::vector<std::string> first = ladder_order_ids(bx::encoder_candidates(radeon, "av1", "amf", "amd"), ladder_layer(1, "", "av1", "amf").system_first);
+  check(!first.empty() && first.front() == "av1_fallback_amf", "which is AV1 through system memory on the tester's card");
+  const LadderLayer processor = ladder_layer(3, "", "av1", "amf");
+  const std::vector<std::string> last = bx::encoder_candidates(radeon, processor.codec, processor.encoder, "amd");
+  check(!last.empty() && last.front() == "obs_x264", "and x264 after a reset");
+  check(tester_ladder_rung("AMD Radeon RX 7800 XT 32.0", 3) == 3, "and keeps the processor once a reset chose it");
+  check(tester_ladder_rung("NVIDIA GeForce RTX 5080 32.0", 0) == 0, "another card keeps its own encoder");
+}
+
 void test_game_only() {
   using namespace buffrx;
   GameOnlyView view;
@@ -14320,6 +14827,24 @@ void test_game_detection() {
   check(bx::game_process_excluded("steam.exe"), "a launcher is excluded");
   check(bx::game_process_excluded("msiafterburner.exe"), "a performance overlay is excluded");
   check(bx::game_process_excluded("buffrx-engine.exe"), "this product is never a game");
+  check(bx::game_process_excluded("T3 Code (Beta).exe"), "T3 Code beta is excluded");
+  check(bx::game_process_excluded("t3-code.exe"), "T3 Code stable is excluded");
+  check(bx::game_process_excluded("Antigravity.exe"), "Antigravity IDE is excluded");
+  check(bx::game_process_excluded("zen.exe"), "Zen Browser is excluded");
+  check(bx::game_process_excluded("wallpaper64.exe"), "Wallpaper Engine is excluded");
+  check(bx::game_process_excluded("Figma.exe"), "Figma is excluded");
+  check(bx::game_process_excluded("Resolve.exe"), "DaVinci Resolve is excluded");
+  check(bx::game_process_excluded("Obsidian.exe"), "Obsidian is excluded");
+  check(bx::game_process_excluded("Medal.exe"), "Medal is excluded");
+  check(bx::game_process_excluded("XboxPcApp.exe"), "Xbox PC App is excluded");
+  check(bx::game_process_excluded("RiotClientUx.exe"), "Riot Client UX is excluded");
+  check(bx::game_process_excluded("NVIDIA Overlay.exe"), "NVIDIA Overlay is excluded");
+  check(bx::game_process_excluded("LosslessScaling.exe"), "Lossless Scaling is excluded");
+  {
+    const auto& builtins = bx::builtin_exclusions();
+    std::set<std::string> unique_builtins(builtins.begin(), builtins.end());
+    check(unique_builtins.size() == builtins.size(), "built-in exclusions contain no duplicates");
+  }
   check(bx::game_process_excluded(""), "an empty name is never a game");
   check(!bx::game_process_excluded("eldenring.exe"), "an unknown executable is a game candidate");
   check(!bx::game_process_excluded("cs2"), "a bare game name is a candidate");
@@ -14707,6 +15232,7 @@ void test_crash_report() {
 #include "mixer_ui_tests.h"
 #include "mixer_protocol_tests.h"
 #include "isolated_layout_tests.h"
+#include "l10n_tests.h"
 #include "linux_ux_test_cases.h"
 #include "linux_wave2a_test_cases.h"
 #include "linux_wave2b_test_cases.h"
@@ -15717,7 +16243,7 @@ void test_crash_ring() {
   check(worded.find("[warn] [save] the clip failed") != std::string::npos && worded[4] == '-', "and is worded like a log line when it is read");
 
   fs::make_dir(temp_directory());
-  const std::string path = temp_directory() + "\last-run.ring";
+  const std::string path = temp_directory() + fs::kSep + "last-run.ring";
   fs::remove_file(path);
   check(bx::CrashRing::load(path).empty(), "no file reads as nothing");
   {
@@ -15870,7 +16396,7 @@ void test_ui_format() {
         "encoder codec and empty");
   check(encoder_fallback_note("nvenc", "ffmpeg_vaapi_tex") == "NVIDIA NVENC could not start here. Using VA-API \xC2\xB7 H.264.",
         "a replaced encoder is named in words, not by its libobs id");
-  check(format_count(1, "file") == "1 file" && format_count(0, "session") == "0 sessions", "one file, not one files");
+  check(bx::trn("{n} file", "{n} files", 1) == "1 file" && bx::trn("{n} session", "{n} sessions", 0) == "0 sessions", "one file, not one files");
 
   Json status = Json::object();
   check(status_line(status, false).tone == Tone::busy, "not connected is busy");
@@ -15902,6 +16428,20 @@ void test_ui_format() {
         "reserved names and long names are refused");
 
   check(keycaps("Ctrl+Alt+1") == std::vector<std::string>({"Ctrl", "Alt", "1"}) && keycaps("").empty(), "keycaps");
+  {
+    bx::HeldKeys held;
+    int presses = 0;
+    for (uint64_t at : {1000, 1500, 1530, 1561, 1555, 1900, 2600}) presses += held.repeated("save_replay", at, 800) ? 0 : 1;
+    check(presses == 1, "a key held down is one press, however the desktop's repeats arrive");
+    check(!held.repeated("toggle_record", 2600, 800), "another key is its own press");
+    check(!held.repeated("save_replay", 3500, 800), "and the same key later is a new one");
+    held.released("save_replay");
+    check(!held.repeated("save_replay", 3600, 800), "a key let go of can be pressed again at once");
+  }
+  check(keycaps("Pad:RB+VIEW") == std::vector<std::string>({"VIEW", "RB"}), "a controller chord shows the button to hold first");
+  check(bx::display_shortcut("Pad:LB+VIEW") == "VIEW+LB" && bx::display_shortcut("Pad:VIEW+RS") == "VIEW+RS" &&
+            bx::display_shortcut("Alt+C") == "Alt+C",
+        "and so does a notification");
   check(default_hotkey("save_replay", false) == "Alt+1" && default_hotkey("toggle_ui", true) == "Pad:Y+VIEW",
         "the default table answers both inputs");
   check(default_hotkey("quick_clip", true).empty() && default_hotkey("nowhere", false).empty(),
@@ -15914,9 +16454,11 @@ void test_ui_format() {
             shipped.hotkey_view_clip == default_hotkey("view_clip", false) &&
             shipped.hotkey_marker == default_hotkey("add_marker", false),
         "a fresh config ships the keyboard bindings Settings' Default writes");
-  check(shipped.hotkey_save_pad == "Pad:LB+RB" && shipped.hotkey_screenshot_pad == "Pad:LS+RS" &&
-            shipped.hotkey_record_pad == "Pad:VIEW+MENU" && shipped.hotkey_toggle_ui_pad == "Pad:Y+VIEW",
-        "a fresh config ships the pad bindings the guide names");
+  check(shipped.hotkey_save_pad == "Pad:RB+VIEW" && shipped.hotkey_screenshot_pad == "Pad:VIEW+RS" &&
+            shipped.hotkey_record_pad == "Pad:VIEW+MENU" && shipped.hotkey_toggle_ui_pad == "Pad:Y+VIEW" &&
+            shipped.hotkey_view_clip_pad == "Pad:X+VIEW" && shipped.hotkey_marker_pad == "Pad:VIEW+LS" &&
+            shipped.hotkey_expand_pad == "Pad:LB+VIEW",
+        "a fresh config ships the non-gaming pad bindings the guide names");
   bx::Config tracks;
   check(bx::audio_track_count(tracks) == 1, "one track by default");
   tracks.separate_tracks = true;
@@ -17054,7 +17596,7 @@ void test_recovery_policy() {
   check(buffrx::recovery_notice_text(facts) == "1 file looks damaged. BuffrX closed unexpectedly.",
         "damage is named even with nothing to count as safe");
   facts.clips_ok = 2;
-  check(buffrx::recovery_notice_text(facts).rfind("Your 2 clips are safe, but 1 file looks damaged.", 0) == 0,
+  check(buffrx::recovery_notice_text(facts).rfind("Your 2 clips are safe. 1 file looks damaged.", 0) == 0,
         "a file that will not read is named in the same breath");
   buffrx::RecoveryFacts nothing;
   check(!buffrx::recovery_notice_wanted(nothing), "a clean start says nothing at all");
@@ -18065,8 +18607,8 @@ void test_update_package() {
             update_checks_enabled(UpdatePackage::archive) && update_checks_enabled(UpdatePackage::deb) &&
             update_checks_enabled(UpdatePackage::rpm) && update_checks_enabled(UpdatePackage::arch),
         "flatpak checks nothing; the other packages check for a newer release");
-  check(update_package_notice(UpdatePackage::arch).find("system update") != std::string::npos,
-        "Arch Linux says the update comes with the system update");
+  for (const UpdatePackage package : {UpdatePackage::deb, UpdatePackage::rpm, UpdatePackage::arch})
+    check(update_package_notice(package).find("release page") != std::string::npos, "a system package names where its next version is");
   check(update_package_notice(UpdatePackage::archive).empty() && update_package_notice(UpdatePackage::flatpak).find("software store") !=
             std::string::npos,
         "the other notices stay quiet or name the software store");
@@ -18180,8 +18722,20 @@ void test_saved_replay_verdict() {
     const size_t queued = ending == std::string::npos ? std::string::npos : source.find("queue_action(\"quit_now\")", ending);
     check(drain != std::string::npos && drain < queued, "sign-out writes pending saves before it answers");
     check(source.find("drain_saves(bx::kQuitDrainMs)") != std::string::npos, "Quit uses the long wait");
+    const std::string host = read_engine_source("/src/engine/obs_host.cpp");
+    const size_t waiting = host.find("save_wait_past_deadline(");
+    check(waiting != std::string::npos && host.find("begin_save_now();", waiting) != std::string::npos,
+          "a save whose deadline passes while it waits for a picture is started on the ring");
+    const size_t stop = host.find("void ObsHost::stop_buffer()");
+    const size_t save_first = stop == std::string::npos ? std::string::npos : host.find("begin_save_now();", stop);
+    const size_t stop_call = stop == std::string::npos ? std::string::npos : host.find("stop_replay(false);", stop);
+    check(save_first != std::string::npos && stop_call != std::string::npos && save_first < stop_call,
+          "stopping the buffer starts a waiting accepted save before the ring goes away");
   }
 #endif
+  check(bx::save_wait_past_deadline(true, 60001, 60000) && !bx::save_wait_past_deadline(false, 60001, 60000) &&
+            !bx::save_wait_past_deadline(true, 60000, 60000),
+        "only a save still waiting for a picture starts on the ring once its deadline passes");
   using bx::SavedReplayOutcome;
 
   // An output without the verdict procedure (OBS's own replay buffer) keeps the route it had.
@@ -19092,8 +19646,11 @@ int main(int argc, char** argv) {
   test_audio_layout();
   test_config_timeline();
   test_chords();
+  test_live_hotkeys();
   test_gamepad_chords();
+  test_import_words();
   test_gamepad_fire();
+  test_pads_without_xinput();
   test_gamepad_triggers();
   test_screenshot_game_title();
   test_pad_nav();
@@ -19145,7 +19702,7 @@ test_themes();
 test_motion();
   test_capacity_memory();
 test_lower_ascii();
-test_upper_codepoint();
+test_upper_codepoint(); test_l10n();
 test_card_title();
   test_links();
   g_failures += test_link_short_secret();
@@ -19188,6 +19745,7 @@ test_card_title();
   test_command_policy();
   test_capture_patch_policy();
   test_idle_policy();
+  test_launch_quiet();
   test_game_only();
   test_game_only_resume();
   test_webview_present();
@@ -19358,6 +19916,7 @@ test_card_title();
   test_wide_text();
 #endif
   test_gpu_plan();
+  test_linux_own_scope();
   test_linux_displays_math();
   test_linux_platform_hardening();
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

@@ -24,7 +24,7 @@ export function pathKey(path: string, linux = isLinux(), ascii = false): string 
   return ascii ? key.replace(/[A-Z]/g, (letter) => letter.toLowerCase()) : key.toLowerCase()
 }
 
-/** What the desktop calls the folder its deleted files go to. */
-export function trashName(): string {
-  return isLinux() ? 'Trash' : 'Recycle Bin'
+/** A sentence about deleted files, in the words of the desktop: the folder is the Trash on Linux and the Recycle Bin on Windows. */
+export function trashText(trash: string, recycleBin: string): string {
+  return isLinux() ? trash : recycleBin
 }

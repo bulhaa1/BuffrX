@@ -44,6 +44,12 @@ cp -r "$runtime/lib/game" "$stage/lib/"  # what a game started with buffrx-game 
 cp -r "$runtime/lib/gstreamer-1.0" "$stage/lib/"  # H.264 and HEVC for the page on systems without them (src-tauri main.rs)
 cp -r "$runtime/share/obs/." "$stage/share/obs/"
 cp -r "$runtime/data" "$stage/"
+# The languages (locales/README.md): the words, the flags and the letters JetBrains Mono does not have.
+mkdir -p "$stage/data/buffrx/locales"
+for file in "$root"/locales/*.json; do
+  case "${file##*/}" in source.json | notes.json | xx.json) ;; *) cp "$file" "$stage/data/buffrx/locales/" ;; esac
+done
+cp -r "$root"/locales/flags "$root"/locales/fonts "$stage/data/buffrx/locales/"
 
 strip --strip-unneeded "$stage"/bin/* "$stage"/lib/*.so* "$stage"/lib/obs-modules/core/*.so "$stage"/lib/gstreamer-1.0/*.so
 find "$stage/lib/game" -name '*.so' -exec strip --strip-unneeded {} +
@@ -53,6 +59,7 @@ patchelf --set-rpath '$ORIGIN/../..' "$stage"/lib/obs-modules/core/*.so
 patchelf --set-rpath '$ORIGIN/..' "$stage"/lib/gstreamer-1.0/*.so
 
 cp "$root/src/platform/linux/package/"*.desktop "$stage/"
+python3 "$root/tools/l10n.py" desktop "$stage/app.buffrx.BuffrX.desktop"
 cp "$root/src/platform/linux/package/app.buffrx.BuffrX.metainfo.xml" "$stage/"
 cp "$root/src-tauri/icons/icon.png" "$stage/app.buffrx.BuffrX.png"
 ln -s bin/buffrx-engine "$stage/buffrx"
@@ -114,6 +121,12 @@ mkdir -p "$pkgroot/usr/share/doc/buffrx" "$pkgroot/DEBIAN"
 cp -a "$pkgroot/usr/lib/buffrx/licenses/." "$pkgroot/usr/share/doc/buffrx/"
 cp "$pkgroot/usr/lib/buffrx/licenses/BuffrX-GPL-2.0.txt" "$pkgroot/usr/share/doc/buffrx/copyright"
 deb_size=$(du -sk "$pkgroot/usr" | cut -f1)
+deb_depends='libc6 (>= 2.39), libcurl4t64 | libcurl4, libgnutls30t64 | libgnutls30, libglib2.0-0t64 | libglib2.0-0,
+ libpulse0, libpipewire-0.3-0t64 | libpipewire-0.3-0, libva2, libva-drm2, libx11-6, libx11-xcb1, libxrandr2, libxcb-composite0,
+ libxcb-dri3-0, libxcb-randr0, libxcb-res0, libxcb-shm0, libxcb-xfixes0, libxcb-xinerama0, libxcb-xinput0,
+ libwayland-client0, libwayland-egl1, libdrm2, libegl1, libgl1, libopengl0, libgl1-mesa-dri, libpci3,
+ libjansson4, libxkbcommon0, libwebkit2gtk-4.1-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good,
+ gstreamer1.0-plugins-bad, gstreamer1.0-libav, xdg-utils'
 cat > "$pkgroot/DEBIAN/control" <<EOF
 Package: buffrx
 Version: $deb_version
@@ -122,12 +135,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: BuffrX <noreply@buffrx.app>
 Installed-Size: $deb_size
-Depends: libc6 (>= 2.39), libcurl4t64 | libcurl4, libgnutls30t64 | libgnutls30, libglib2.0-0t64 | libglib2.0-0,
- libpulse0, libpipewire-0.3-0, libva2, libva-drm2, libx11-6, libx11-xcb1, libxrandr2, libxcb-composite0,
- libxcb-dri3-0, libxcb-randr0, libxcb-res0, libxcb-shm0, libxcb-xfixes0, libxcb-xinerama0, libxcb-xinput0,
- libwayland-client0, libwayland-egl1, libdrm2, libegl1, libgl1, libopengl0, libgl1-mesa-dri, libpci3,
- libjansson4, libxkbcommon0, libwebkit2gtk-4.1-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good,
- gstreamer1.0-plugins-bad, gstreamer1.0-libav, xdg-utils
+Depends: $deb_depends
 Recommends: pipewire, xdg-desktop-portal, mesa-va-drivers, intel-media-va-driver-non-free | intel-media-va-driver
 Homepage: https://buffrx.app
 Description: game clip recorder
@@ -256,7 +264,19 @@ pkgbase = buffrx-bin
 pkgname = buffrx-bin
 EOF
 
+# The one command the README gives: the AppImage, and the libraries the packages above ask for.
+deb_libraries=$(printf '%s' "$deb_depends" | tr '\n' ' ' | sed -E 's/ *\([^)]*\)//g; s/ *\| */|/g; s/,/ /g; s/ +/ /g; s/libc6 //; s/^ //; s/ $//')
+rpm_names() { sed -n "s/^$1: //p" "$root/src/platform/linux/package/buffrx.spec.in" | tr -d '\r' | sed -E 's/^\(([^ ]+) or ([^ ]+)\)$/\1|\2/' | tr '\n' ' '; }
+rpm_libraries=$(rpm_names Requires)
+rpm_extras=$(rpm_names Recommends)
+arch_libraries=$(sed -n 's/^\tdepends = //p' "$out/.SRCINFO" | tr '\n' ' ')
+sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$(sha256sum "$out/$name.AppImage" | cut -d' ' -f1)/" -e "s#@DEB_LIBRARIES@#$deb_libraries fuse3#" \
+  -e "s#@RPM_LIBRARIES@#${rpm_libraries}fuse3#" -e "s#@RPM_EXTRAS@#${rpm_extras% }#" -e "s#@ARCH_LIBRARIES@#${arch_libraries}fuse3#" -e 's/\r$//' \
+  "$root/src/platform/linux/package/install.sh.in" > "$out/install.sh"
+bash -n "$out/install.sh"
+! grep -q '@[A-Z_0-9]*@' "$out/install.sh" || { echo "install.sh has a blank that was not filled in" >&2; exit 1; }
+
 rm -rf "$work" "$stage"
-files=("$name.tar.zst" "$name.AppImage" "buffrx_${deb_version}_amd64.deb" "buffrx-${rpm_version}-1.x86_64.rpm"
+files=("install.sh" "$name.tar.zst" "$name.AppImage" "buffrx_${deb_version}_amd64.deb" "buffrx-${rpm_version}-1.x86_64.rpm"
        "buffrx-bin-${arch_version}-1-x86_64.pkg.tar.zst" "PKGBUILD" ".SRCINFO")
 (cd "$out" && sha256sum "${files[@]}" > SHA256SUMS && ls -l && cat SHA256SUMS)

@@ -28,6 +28,7 @@ import {
   type Key,
 } from 'react-aria-components'
 import { Icon, type IconName } from './icons'
+import { tr } from '../lib/l10n.ts'
 
 export function Button({ children, variant = 'default', className, onPress, isDisabled, icon, title, type }: {
   children?: ReactNode
@@ -333,7 +334,7 @@ export function Spinner({ size = 14 }: { size?: number }) {
   const cell = Math.max(2, Math.round(size / 4))
   const at = [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [0, 1]]
   return (
-    <span className="relative inline-block" style={{ width: cell * 3 + 2, height: cell * 3 + 2 }} role="status" aria-label="Working">
+    <span className="relative inline-block" style={{ width: cell * 3 + 2, height: cell * 3 + 2 }} role="status" aria-label={tr('Working')}>
       {at.map(([x, y], i) => (
         <span
           key={i}
@@ -382,7 +383,8 @@ export function Tabs<T extends string>({ value, onChange, label, tabs, className
   value: T
   onChange: (value: T) => void
   label: string
-  tabs: { id: T; label: string; icon?: IconName; content: ReactNode }[]
+  /** `fill` gives the panel a bounded height so its content can pin a footer and scroll its body. */
+  tabs: { id: T; label: string; icon?: IconName; content: ReactNode; fill?: boolean }[]
   className?: string
 }) {
   return (
@@ -402,8 +404,8 @@ export function Tabs<T extends string>({ value, onChange, label, tabs, className
       {/* React Aria waits for animations on the panel before unmounting it. Animate its child instead,
           and suppress the global scrollbar transition so a rapid selection never waits for the old panel. */}
       {tabs.map((tab) => (
-        <TabPanel key={tab.id} id={tab.id} className="min-h-0 flex-1 overflow-y-auto outline-none transition-none">
-          <div className="bx-tab-enter">{tab.content}</div>
+        <TabPanel key={tab.id} id={tab.id} className="flex min-h-0 flex-1 flex-col overflow-y-auto outline-none transition-none">
+          <div className={clsx('bx-tab-enter', tab.fill ? 'flex min-h-0 flex-1 flex-col' : 'shrink-0')}>{tab.content}</div>
         </TabPanel>
       ))}
     </AriaTabs>

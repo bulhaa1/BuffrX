@@ -12,6 +12,7 @@ import { codecString, fragmentsBeforeEdge, headerBytes, initBytes, segments, vid
 import { fetchChunkBytes, fetchFinalizedChunkBytes } from '../lib/timeline/chunk-fetch.ts'
 import type { TimelineChunk, TimelineSession } from '../lib/timeline/model.ts'
 import { evictBeforeMs, GAP_MS, holeJump, seekInside, windowForSeek, type LoadedWindow } from '../lib/timeline/window.ts'
+import { isLinux } from '../lib/platform.ts'
 import { preferPlaybackCopy } from './capabilities.ts'
 
 export type PlayerState = 'buffering' | 'ready' | 'codec' | 'error' | 'missing' | 'empty' | 'append-failed'
@@ -58,6 +59,7 @@ const AHEAD_CHUNKS = 4
 const AUDIO_CODEC = 'mp4a.40.2'
 
 import { mediaUrl } from './url.ts'
+import { tr, trf } from '../lib/l10n.ts'
 
 /**
  * The end of the last complete fragment in a file the writer is still growing; 0 until one lands.
@@ -98,6 +100,10 @@ const LIVE_START_BUFFER_SECONDS = 1.5
 /** How far behind the newest fragment Live opens and jumps to. A fragment is a keyframe interval, two seconds: opening nearer
  *  than that ran the buffer dry before the next one landed, every time. */
 const LIVE_EDGE_SECONDS = 3
+/** WebKitGTK can lose a seek that lands while footage is still being appended: `seeked` never comes and the picture stays black.
+ *  The same seek asked for again always came back, so one still open after this long, with its footage buffered, is repeated,
+ *  each time after twice the wait so a slow decoder gets to finish. */
+const SEEK_STALL_MS = 500
 
 /**
  * Live's playback rate for how far the picture is behind the newest fragment, measured right after an
@@ -157,6 +163,8 @@ export class TimelinePlayer {
   private refusedCodec = ''
   private extending = false
   private seekVersion = 0
+  private seekTimer?: ReturnType<typeof setTimeout>
+  private seekRepeats = 0
   /** When the player last rebuilt itself out of a dead media buffer or element. Once a minute: footage the browser cannot take
    *  would otherwise rebuild for ever. */
   private recoveredAt = Number.NEGATIVE_INFINITY
@@ -174,6 +182,7 @@ export class TimelinePlayer {
     this.video = video
     this.options = options
     video.addEventListener('loadeddata', this.onFirstFrame)
+    if (isLinux()) video.addEventListener('seeking', this.onSeeking)
     video.addEventListener('seeked', this.onSeeked)
     video.addEventListener('timeupdate', this.onTime)
     video.addEventListener('waiting', this.leaveHeld)
@@ -488,7 +497,7 @@ export class TimelinePlayer {
           copy = await this.options.liveCopy!(file)
         } catch (error) {
           if (!this.closed && this.liveRequested && version === this.liveVersion) {
-            this.fail(generation, 'codec', `This footage cannot play live in the preview (${String(error)}). The footage can still be saved.`)
+            this.fail(generation, 'codec', trf('This footage cannot play live in the preview ({n}). The footage can still be saved.', { n: String(error) }))
           }
           return
         }
@@ -533,7 +542,7 @@ export class TimelinePlayer {
         const mime = `video/mp4; codecs="${codec}, ${AUDIO_CODEC}"`
         if (!MediaSource.isTypeSupported(mime)) {
           if (this.beginLiveCopies(codec)) return await this.updateLive(file, startMs, 0, version)
-          this.fail(generation, 'codec', `This Timeline footage is encoded in a way the preview cannot decode (${mime}).`)
+          this.fail(generation, 'codec', trf('This Timeline footage is encoded in a way the preview cannot decode ({mime}).', { mime }))
           return
         }
         const media = new MediaSource()
@@ -644,6 +653,7 @@ export class TimelinePlayer {
     this.generation += 1
     this.controller.abort()
     this.video.removeEventListener('loadeddata', this.onFirstFrame)
+    this.video.removeEventListener('seeking', this.onSeeking)
     this.video.removeEventListener('seeked', this.onSeeked)
     this.video.removeEventListener('timeupdate', this.onTime)
     this.video.removeEventListener('waiting', this.leaveHeld)
@@ -706,7 +716,7 @@ export class TimelinePlayer {
     try {
       codec = codecString(initBytes(firstFile))
     } catch (error) {
-      this.fail(generation, 'error', `This Timeline footage could not be read by the preview (${String(error)}). The footage can still be saved.`)
+      this.fail(generation, 'error', trf('This Timeline footage could not be read by the preview ({n}). The footage can still be saved.', { n: String(error) }))
       return
     }
     // The parser names the picture; Timeline chunks always carry one AAC track beside it.
@@ -720,8 +730,8 @@ export class TimelinePlayer {
         generation,
         'codec',
         usingFallback
-          ? `The preview copy still cannot play in this preview (${mime}). The footage can still be saved.`
-          : `This codec cannot play in the preview (${mime}). The footage can still be saved.`,
+          ? trf('The preview copy still cannot play in this preview ({mime}). The footage can still be saved.', { mime })
+          : trf('This codec cannot play in the preview ({mime}). The footage can still be saved.', { mime }),
       )
       return
     }
@@ -764,8 +774,8 @@ export class TimelinePlayer {
         generation,
         'error',
         usingFallback
-          ? `The preview copy still cannot play in this preview (${String(error)}). The footage can still be saved.`
-          : `This codec cannot play in the preview (${String(error)}). The footage can still be saved.`,
+          ? trf('The preview copy still cannot play in this preview ({n}). The footage can still be saved.', { n: String(error) })
+          : trf('This codec cannot play in the preview ({n}). The footage can still be saved.', { n: String(error) }),
       )
       return
     }
@@ -797,7 +807,7 @@ export class TimelinePlayer {
         const changed = next < this.aheadChunks
         this.aheadChunks = next
         if (!changed || this.quotaRetries >= 2) {
-          this.fail(generation, 'error', 'This Timeline footage is too large for the preview. The footage can still be saved.')
+          this.fail(generation, 'error', tr('This Timeline footage is too large for the preview. The footage can still be saved.'))
           return
         }
         this.quotaRetries += 1
@@ -809,7 +819,7 @@ export class TimelinePlayer {
         this.failFallback(generation, error)
         return
       }
-      this.fail(generation, 'error', `This Timeline footage could not be read by the preview (${String(error)}). The footage can still be saved.`)
+      this.fail(generation, 'error', trf('This Timeline footage could not be read by the preview ({n}). The footage can still be saved.', { n: String(error) }))
       return
     }
     this.quotaRetries = 0
@@ -847,7 +857,7 @@ export class TimelinePlayer {
     this.fail(
       generation,
       'error',
-      `The preview copy could not be made (${String(error)}). The original footage can still be saved.`,
+      trf('The preview copy could not be made ({n}). The original footage can still be saved.', { n: String(error) }),
     )
   }
 
@@ -871,7 +881,7 @@ export class TimelinePlayer {
   /** A decoder holds its last frames back until it has what follows, or is told nothing does: a picture asked for near the end
    *  of what is appended stayed blank. Footage of the same run is appended; the end of a run ends the stream, which lets them
    *  out. A later append opens it again. */
-  private feedTail(at: number): void {
+  private feedTail(at: number, extend = true): void {
     const stretch = this.loadedWindow
     const session = this.session
     if (!stretch || !session || this.closed || this.liveFile || this.bufferedEnd() - at > TAIL_SECONDS) return
@@ -879,7 +889,7 @@ export class TimelinePlayer {
       (chunk) => chunk.published && chunk.endMs > stretch.endMs && chunk.startMs <= stretch.endMs + GAP_MS,
     )
     if (follows) {
-      void this.append(session.chunks)
+      if (extend) void this.append(session.chunks)
       return
     }
     const generation = this.generation
@@ -999,7 +1009,7 @@ export class TimelinePlayer {
           })
           return false
         }
-        this.fail(generation, 'codec', `The footage changes to a codec the preview cannot switch to here (${mime}). The footage can still be saved.`)
+        this.fail(generation, 'codec', trf('The footage changes to a codec the preview cannot switch to here ({mime}). The footage can still be saved.', { mime }))
         return false
       }
       this.log(`codec changes to ${codec}`)
@@ -1101,6 +1111,9 @@ export class TimelinePlayer {
       this.extending = true
       void this.append(this.session.chunks).finally(() => { this.extending = false })
     }
+    // Playing into the end of a run ends the stream too: without it the picture stalls just short of the end, and `ended`
+    // (a clip's loop, the next run) never comes.
+    if (!this.appendFailed && this.mediaSource?.readyState === 'open') this.feedTail(this.video.currentTime, false)
     if (now - this.lastEvictCheck < 1000) return
     this.lastEvictCheck = now
     const before = evictBeforeMs(now, KEEP_BEHIND_MS)
@@ -1173,7 +1186,7 @@ export class TimelinePlayer {
   private onElementError = () => {
     if (!this.objectUrl || this.video.currentSrc !== this.objectUrl) return
     if (!this.recover('the preview element stopped on an error'))
-      this.fail(this.generation, 'error', 'The preview stopped on an error. Retry, or save the footage: it can still be saved.')
+      this.fail(this.generation, 'error', tr('The preview stopped on an error. Retry, or save the footage: it can still be saved.'))
   }
 
   private onFirstFrame = () => {
@@ -1211,10 +1224,10 @@ export class TimelinePlayer {
         this.fail(
           this.generation,
           'error',
-          'The preview copy played no picture in this preview. The original footage can still be saved.',
+          tr('The preview copy played no picture in this preview. The original footage can still be saved.'),
         )
       } else {
-        this.fail(this.generation, 'codec', 'This codec cannot play in the preview. The footage can still be saved.')
+        this.fail(this.generation, 'codec', tr('This codec cannot play in the preview. The footage can still be saved.'))
       }
       return
     }
@@ -1224,7 +1237,26 @@ export class TimelinePlayer {
     this.options.onState?.('ready')
   }
 
+  private onSeeking = () => {
+    clearTimeout(this.seekTimer)
+    this.seekTimer = setTimeout(() => {
+      const { video } = this
+      if (this.closed || !this.sourceBuffer || !video.seeking) return
+      const ranges = video.buffered
+      for (let i = 0; i < ranges.length; i++) {
+        if (video.currentTime < ranges.start(i) || video.currentTime >= ranges.end(i)) continue
+        this.log(`seek stalled at ${video.currentTime.toFixed(2)} s; asking again`)
+        this.seekRepeats += 1
+        video.currentTime = video.currentTime
+        return
+      }
+      this.onSeeking()
+    }, SEEK_STALL_MS * 2 ** Math.min(this.seekRepeats, 4))
+  }
+
   private onSeeked = () => {
+    clearTimeout(this.seekTimer)
+    this.seekRepeats = 0
     // `loadeddata` comes once. When it came before Live had enough to start, the jump to the edge had already dropped
     // the element below "has a picture", so the first frame is only seen here and the page waited for it for good.
     this.onFirstFrame()
@@ -1237,6 +1269,8 @@ export class TimelinePlayer {
   }
 
   private release(): void {
+    clearTimeout(this.seekTimer)
+    this.seekRepeats = 0
     this.firstFrame = undefined
     this.controller.abort()
     this.sourceBuffer = undefined
@@ -1289,10 +1323,10 @@ export class TimelinePlayer {
     // and it is not the same message as a stream the preview cannot read.
     const text = String(error)
     if (/\b(404|410)\b/.test(text)) {
-      this.fail(generation, 'missing', 'This part has been deleted. Pick another moment on the bar, or retry.')
+      this.fail(generation, 'missing', tr('This part has been deleted. Pick another moment on the bar, or retry.'))
       return
     }
-    this.fail(generation, 'error', `This Timeline footage could not be read by the preview (${text}). The footage can still be saved.`)
+    this.fail(generation, 'error', trf('This Timeline footage could not be read by the preview ({text}). The footage can still be saved.', { text }))
   }
 
   private fail(generation: number, state: PlayerState, message: string): void {

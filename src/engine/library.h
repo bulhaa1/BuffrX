@@ -134,6 +134,9 @@ bool library_can_remove(const std::string& file);
 // Moves a file to the Recycle Bin. Refuses what library_can_remove refuses, and never falls back to a
 // permanent delete when the bin is unavailable.
 bool library_trash(const std::string& file);
+// Moves multiple library files to the Recycle Bin in one shell operation. Appends every successfully
+// trashed path to `trashed` and returns the count. Refuses any path library_can_remove refuses.
+size_t library_trash_many(const std::vector<std::string>& files, std::vector<std::string>& trashed);
 // Drops the cached thumbnail and preview frames of a path, for a file replaced under the same name.
 void library_forget_cached_images(const std::string& file);
 bool library_rename(const std::string& file, const std::string& new_name, std::string& result_path);
@@ -172,6 +175,9 @@ std::string program_folder_name(const std::string& exe);
 
 // Reserves a unique target path for a new clip or screenshot, never overwriting an existing file.
 std::string reserve_output_path(const std::string& directory, const std::string& stem, const std::string& extension);
+
+// A folder's `.hidden` list with the audio notes in it now: other lines stay, and notes that are gone leave.
+std::string hidden_list(const std::string& text, std::vector<std::string> notes);
 
 // True when the path lives inside one of the configured media directories.
 bool library_owns_path(const std::string& file);

@@ -186,6 +186,7 @@ void PlatformWindow::apply_hotkeys(const std::vector<HotkeyBinding>& bindings) {
       g_keys = open_global_keys(std::string(graphics_display_kind()) == "wayland" && !gamescope_session(), on_action_, [this](std::vector<HotkeyBinding> settled) {
         std::lock_guard<std::mutex> lock(bindings_mutex_);
         bindings_ = std::move(settled);
+        hotkey_update_ = true;
       });
       BX_LOG_NOTE("global hotkeys come from: %s", g_keys->name());
     }
@@ -285,8 +286,10 @@ void PlatformWindow::suspend_hotkeys(bool suspended) {
     else g_keys->take(hotkeys());
   });
 }
-std::vector<HotkeyBinding> PlatformWindow::hotkeys() const {
+
+std::vector<HotkeyBinding> PlatformWindow::hotkeys(bool* inactive) const {
   std::lock_guard<std::mutex> lock(bindings_mutex_);
+  if (inactive) *inactive = suspended_;
   return bindings_;
 }
 

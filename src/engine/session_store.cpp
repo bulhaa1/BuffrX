@@ -1197,10 +1197,9 @@ bool recording_space_ok(const std::string& clips_dir, int64_t free_bytes, int mi
   if (min_free_gb <= 0 || free_bytes < 0) return true;
   const int64_t floor = static_cast<int64_t>(min_free_gb) * 1024 * 1024 * 1024;
   if (free_bytes >= floor) return true;
-  char text[256];
-  std::snprintf(text, sizeof(text), "only %.1f GB free where recordings go (%s); recording needs at least %d GB",
-                static_cast<double>(free_bytes) / (1024.0 * 1024 * 1024), clips_dir.c_str(), min_free_gb);
-  reason = text;
+  char gb[32];
+  std::snprintf(gb, sizeof(gb), "%.1f", static_cast<double>(free_bytes) / (1024.0 * 1024 * 1024));
+  reason = "only " + std::string(gb) + " GB free where recordings go (" + clips_dir + "); recording needs at least " + std::to_string(min_free_gb) + " GB";
   return false;
 }
 

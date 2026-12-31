@@ -80,9 +80,15 @@ void drop_thumbnail(std::string& thumbnail) {
 
 bool is_video(const std::string& name) {
   const size_t dot = name.find_last_of('.');
-  std::string extension = dot == std::string::npos ? std::string() : name.substr(dot);
+  return dot != std::string::npos && link_video(name.substr(dot));
+}
+
+bool arrived_whole(const std::string& name, const std::string& part) {
+  const ClipCheck check = check_clip_file(part);
+  if (check.ok) return true;
+  std::string extension = name.substr(name.find_last_of('.'));
   for (char& c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return extension == ".mp4" || extension == ".mkv";
+  return extension == ".avi" && check.has_video_track;  // never `ok`: BuffrX does not write one
 }
 
 bool is_image(const std::string& name) {
@@ -212,8 +218,8 @@ bool receive_name_is_safe(const std::string& name) {
   }
   std::string extension = name.substr(dot);
   for (char& c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  // The same set received_file_name allows: the containers BuffrX writes, and its screenshots.
-  return extension == ".mp4" || extension == ".mkv" || extension == ".png" || extension == ".jpg" || extension == ".jpeg";
+  // The same set received_file_name allows: the library's videos and screenshots.
+  return link_video(extension) || extension == ".png" || extension == ".jpg" || extension == ".jpeg";
 }
 
 bool link_serve_live(int64_t expires, int64_t now) { return expires > now; }
@@ -1066,7 +1072,7 @@ void LinkService::finish_receive(const std::string& id, const std::string& via) 
     failure = "incomplete";
   } else if (!receive_name_is_safe(name)) {
     failure = "not_a_clip";
-  } else if (is_video(name) && !check_clip_file(part).ok) {
+  } else if (is_video(name) && !arrived_whole(name, part)) {
     failure = "not_a_clip";
   } else if (is_image(name)) {
     // A picture must begin as the picture its name says it is: nothing else is filed under that name.
@@ -1493,6 +1499,25 @@ bool LinkService::open_link(const std::string& url, const std::string& clips_dir
   std::string id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    // The helper wait released the lock: another click or retry of this same link may have made the receive.
+    int active = 0;
+    for (const auto& [known, receive] : receives_) {
+      if (receive.peer == peer && receive.share == share && (receive.state == "connecting" ||
+          receive.state == "receiving" || receive.state == "asking" || receive.state == "retrying")) {
+        reply = Json::object();
+        reply.set("id", Json(receive.id));
+        reply.set("existing", Json(true));
+        return true;
+      }
+      if (receive.state == "connecting" || receive.state == "receiving" || receive.state == "asking" ||
+          receive.state == "retrying") {
+        ++active;
+      }
+    }
+    if (active >= kMaxReceives) {
+      error = "three clips are already arriving - wait for one to finish";
+      return false;
+    }
     // A download of this link that gave up goes on from what it has.
     for (auto& [known, receive] : receives_) {
       if (receive.state != "failed" || receive.peer != peer || receive.share != share || receive.part.empty()) continue;
@@ -1506,32 +1531,25 @@ bool LinkService::open_link(const std::string& url, const std::string& clips_dir
       id = known;
       break;
     }
-  }
-  if (!id.empty()) {
-    reply = Json::object();
-    reply.set("id", Json(id));
-    publish();
-    return true;
-  }
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    id = "r" + std::to_string(uptime_ms()) + "-" + std::to_string(++next_id_);
-    const std::string incoming = receive_incoming_dir(clips_dir, data_root_);
-    Receive receive;
-    receive.id = id;
-    receive.state = "connecting";
-    receive.part = incoming + fs::kSep + id + ".part";
-    receive.clips_dir = clips_dir;
-    receive.screenshots_dir = screenshots_dir;
-    receive.url = url;
-    receive.peer = peer;
-    receive.relay = ticket.relay;
-    receive.share = share;
-    receive.token = hex_encode(ticket.token, 16);
-    receive.expires = ticket.expires;
-    receives_[id] = receive;
-    send_fetch_locked(receives_[id]);
-    save_locked();
+    if (id.empty()) {
+      id = "r" + std::to_string(uptime_ms()) + "-" + std::to_string(++next_id_);
+      const std::string incoming = receive_incoming_dir(clips_dir, data_root_);
+      Receive receive;
+      receive.id = id;
+      receive.state = "connecting";
+      receive.part = incoming + fs::kSep + id + ".part";
+      receive.clips_dir = clips_dir;
+      receive.screenshots_dir = screenshots_dir;
+      receive.url = url;
+      receive.peer = peer;
+      receive.relay = ticket.relay;
+      receive.share = share;
+      receive.token = hex_encode(ticket.token, 16);
+      receive.expires = ticket.expires;
+      receives_[id] = receive;
+      send_fetch_locked(receives_[id]);
+      save_locked();
+    }
   }
   reply = Json::object();
   reply.set("id", Json(id));

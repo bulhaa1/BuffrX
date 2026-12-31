@@ -52,7 +52,7 @@ struct Entry : Info {
   std::string name;
 };
 bool info(const std::string& path, Info& out);
-// Windows' hidden attribute, for a file that only BuffrX reads. Nothing on Linux: only a new name could hide it there.
+// Windows' hidden attribute, for a file that only BuffrX reads. Nothing on Linux: the library lists such files in the folder's `.hidden`.
 void hide_file(const std::string& path);
 // The folder's entries without "." and "..", in the system's order. False when the folder cannot be read;
 // `out` then holds what was read before the failure.
@@ -123,6 +123,8 @@ bool probe_write(const std::string& path);
 // Moves a file to the person's Recycle Bin or Trash. False, with the reason in the log, when that is not possible; the file is
 // then still where it was, never deleted.
 bool trash_file(const std::string& path);
+// The same for several files, in one operation where the system has one. The caller looks at what is still there.
+void trash_files(const std::vector<std::string>& paths);
 // A path's length the way the system's own limit counts it: UTF-16 units on Windows, bytes on Linux.
 size_t path_length(const std::string& path);
 

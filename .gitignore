@@ -52,6 +52,9 @@ site-original/
 site-v2/
 site-main-main.js.bak
 
+# The made-up language that shows what is not translated (tools/l10n.py pseudo).
+locales/xx.json
+
 # Private side: never published. Agent instructions, internal notes, audits, handoffs, QA reports.
 AGENTS.md
 CLAUDE.md

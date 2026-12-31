@@ -7,6 +7,7 @@
 // Two proofs can be outstanding at once, so each carries the attempt and the link it was sent for.
 
 import { pathKey } from './platform.ts'
+import { tr } from './l10n.ts'
 
 /**
  * How long a closing window waits for its releases. A pin still on its way keeps the release queued behind
@@ -133,7 +134,7 @@ async function verifyLease(book: LeaseBook, id: string, ports: LeasePorts, proof
     const source = await ports.source(id)
     const present = new Set(source.chunks.map((chunk) => pathKey(chunk.file)))
     if (source.session !== id || files.some((file) => !present.has(file)))
-      throw new Error('Timeline footage is no longer available')
+      throw new Error(tr('Timeline footage is no longer available'))
     if (live() && !book.offline) book.failures.delete(id)
   } catch (error) {
     if (live()) book.failures.add(id)

@@ -8,12 +8,13 @@
 
 namespace bx {
 
-inline constexpr size_t kPads = 4;
+inline constexpr size_t kPads = 8;  // XInput has four; the rest are for pads it does not know
 
 struct PadReading {
   uint32_t packet = 0;  // another number each time something changed
   uint16_t buttons = 0;
   uint8_t left_trigger = 0, right_trigger = 0;
+  int16_t thumb_lx = 0, thumb_ly = 0, thumb_rx = 0, thumb_ry = 0;  // up and right are positive
 };
 
 // Used by one thread.

@@ -17,16 +17,12 @@ inline bool displays_use_wayland(const char* graphics_kind, const char* wayland_
   return gamescope_wayland && *gamescope_wayland;
 }
 
-// Physical and logical size of a wl_output after applying its wl_output_transform and integer scale.
-// Odd wl_output_transform values (90, 270, flipped-90, flipped-270) swap width and height.
-inline void wayland_oriented_size(uint32_t raw_width, uint32_t raw_height, int32_t transform, int scale,
-                                  uint32_t& mode_width, uint32_t& mode_height, int& logical_width, int& logical_height) {
+// The picture's size of a wl_output after its wl_output_transform: odd values (90, 270, flipped-90, flipped-270) swap width and
+// height. Its scale is left out: wl_output rounds it up (2 for 125%), so a size on the desktop made from it is wrong.
+inline void wayland_oriented_size(uint32_t raw_width, uint32_t raw_height, int32_t transform, uint32_t& mode_width, uint32_t& mode_height) {
   const bool quarter_turn = (transform & 1) != 0;
   mode_width = quarter_turn ? raw_height : raw_width;
   mode_height = quarter_turn ? raw_width : raw_height;
-  const int safe_scale = std::max(1, scale);
-  logical_width = static_cast<int>(mode_width) / safe_scale;
-  logical_height = static_cast<int>(mode_height) / safe_scale;
 }
 
 }  // namespace bx

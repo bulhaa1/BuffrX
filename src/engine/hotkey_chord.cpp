@@ -171,7 +171,8 @@ std::string format_chord(uint32_t modifiers, uint32_t virtual_key) {
 
 namespace {
 constexpr const char* kSwitches[][2] = {{"save_replay", "--save"}, {"quick_clip", "--quick"}, {"screenshot", "--screenshot"}, {"toggle_record", "--record"},
-                                        {"toggle_ui", "--panel"}, {"view_clip", "--timeline"}, {"add_marker", "--marker"}, {"quit", "--quit"}};
+                                        {"toggle_ui", "--panel"}, {"view_clip", "--timeline"}, {"add_marker", "--marker"},
+                                        {"expand_notification", "--notification"}, {"quit", "--quit"}};
 }  // namespace
 
 std::string action_switch(const std::string& action) {
@@ -186,6 +187,20 @@ std::string switch_action(const std::string& argument) {
     if (argument == text) return name;
   }
   return std::string();
+}
+
+std::string switch_help() {
+  std::string out = "Start BuffrX with no arguments, or press one of its keys from a script or a desktop shortcut while it runs:\n";
+  for (const auto& [name, argument] : kSwitches) {
+    std::string words = name;
+    std::replace(words.begin(), words.end(), '_', ' ');
+    if (words == "toggle ui") words = "open or close the panel";
+    if (words == "view clip") words = "open the Timeline";
+    std::string line = std::string("  ") + argument;
+    line.resize(20, ' ');
+    out += line + words + "\n";
+  }
+  return out + "  --version         show the version\n";
 }
 
 }  // namespace bx

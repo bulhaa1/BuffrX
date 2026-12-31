@@ -9,6 +9,7 @@
 #include <ctime>
 
 #include "imgui_internal.h"
+#include "ui_pad_nav.h"
 #include "ui_parts.h"
 #include "ui_window_math.h"
 
@@ -61,11 +62,16 @@ bool has_shared(const UiStore& store, int tab) {
   return false;
 }
 
-// The keyboard's place: 0 the run list, 1 the saves. Tab moves between them; the focused one wears the accent border.
-int zone = 0;
-// The saves' row the keys are on, and whether it just moved (the list then scrolls to it).
+// Keep the last row when the bumpers take focus to another pane.
+TrayZone zone = TrayZone::run;
 int saves_cursor = 0;
-bool cursor_moved = false;
+
+// Move focus into the child first. Otherwise a later child submitting the old navigation
+// ID cancels SetKeyboardFocusHere, e.g. when going back from Recent to Run.
+void focus_tray_item(int offset = 0) {
+  ImGui::SetWindowFocus();
+  ImGui::SetKeyboardFocusHere(offset);
+}
 
 // A save plays in the viewer of BuffrX itself (never the machine's default player): in the main panel's preview, the same
 // place a screenshot opens.
@@ -82,34 +88,36 @@ void open_save(ViewEnv& env, const UiMedia& item) {
 }
 
 // One save: its picture (a click plays it), what it is and when, and the things to do with it. `w` is the row's width.
-void recent_row(ViewEnv& env, const UiMedia& item, int index, float w, float row_h, int64_t now) {
+void recent_row(ViewEnv& env, const UiMedia& item, int index, float w, float row_h, int64_t now, bool jumping) {
   UiStore& store = env.store;
   const Palette& p = pal();
   ImGui::PushID(item.file.c_str());
   const ImVec2 min = ImGui::GetCursorScreenPos();
   ImDrawList* draw = ImGui::GetWindowDrawList();
-  const bool current = zone == 1 && index == saves_cursor;
+  const bool current = zone == TrayZone::recent && index == saves_cursor;
   // The hover lights the whole row, so the words and the gap beside the picture read as part of the same click target.
   const bool hovered = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(min, ImVec2(min.x + w, min.y + row_h));
   if (current || hovered) {
     draw->AddRectFilled(ImVec2(min.x - px(4), min.y - px(3)), ImVec2(min.x + w + px(2), min.y + row_h + px(3)), p.raised);
-    if (cursor_moved) {
-      ImGui::SetScrollHereY(0.5f);
-      cursor_moved = false;
-    }
   }
   // The picture gives way before the words do when the window is narrow.
   const ImVec2 thumb_size(std::round(std::clamp(w * 0.3f, px(50), px(63))), row_h);
   // The whole row plays it, not the square alone. The buttons on the right are submitted over this one and take the click
   // where they sit.
+  if (jumping && current) focus_tray_item();
   ImGui::SetNextItemAllowOverlap();
-  if (ImGui::InvisibleButton("play", ImVec2(w, row_h))) {
-    zone = 1;
+  if (ImGui::InvisibleButton("play", ImVec2(w, row_h), ImGuiButtonFlags_EnableNav)) {
+    zone = TrayZone::recent;
     saves_cursor = index;
     open_save(env, item);
   }
+  const bool row_focused = !jumping && ImGui::IsItemFocused();
+  if (row_focused) {
+    saves_cursor = index;
+  }
+  draw_focus_ring(draw, min, ImVec2(min.x + w, min.y + row_h), row_focused);
   if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-  tooltip("Play");
+  tooltip(tr("Play"));
   thumbnail(env, item, min, thumb_size, 0);
   const bool lit = hovered || current || item.file == store.newest;
   const float lit_t = anim_to(ImGui::GetID("lit"), lit ? 1.0f : 0.0f, kRateState);
@@ -130,13 +138,13 @@ void recent_row(ViewEnv& env, const UiMedia& item, int index, float w, float row
   text_ellipsis(fonts().tiny, p.muted, text_width(fonts().tiny, meta) <= text_w ? meta : when, text_w);
   ImGui::EndGroup();
   ImGui::SetCursorScreenPos(ImVec2(min.x + w - buttons, min.y + (row_h - px(24)) / 2));
-  if (icon_button("##edit", "scissors", "Edit (E)", false, 24, 12)) open_editor(env, {item.file});
+  if (icon_button("##edit", "scissors", tr("Edit (E)"), false, 24, 12)) open_editor(env, {item.file});
   ImGui::SameLine(0, 0);
   // The sheet needs room for its picture and buttons, so it opens in the panel; only one window exists at a time, and the
   // panel draws it.
-  if (icon_button("##share", "share", "Share (S)", false, 24, 12)) open_share(env, item);
+  if (icon_button("##share", "share", tr("Share (S)"), false, 24, 12)) open_share(env, item);
   ImGui::SameLine(0, 0);
-  if (icon_button("##reveal", "folder", "Show in folder", false, 24, 12))
+  if (icon_button("##reveal", "folder", tr("Show in folder"), false, 24, 12))
     run_media_action(env, "reveal", item,
                      item.clip ? (item.recording ? store.recordings : store.clips) : store.screenshots);
   // The row is one item to the list's clipper, whatever was placed inside it.
@@ -151,11 +159,11 @@ struct TrayHint {
   const char* key;
   const char* word;
 };
-const TrayHint kRunHints[] = {{"tab", "next"}, {"\xE2\x86\x91\xE2\x86\x93", "move"}, {"enter", "select"},
-                              {"b", "buffer"}, {"m", "mic"}};
-const TrayHint kBufferHints[] = {{"tab", "next"}, {"enter", "select"}, {"b", "buffer"}};
-const TrayHint kSaveHints[] = {{"tab", "next"}, {"\xE2\x86\x91\xE2\x86\x93", "move"}, {"\xE2\x86\x90\xE2\x86\x92", "tabs"},
-                               {"enter", "select"}, {"e", "edit"}, {"s", "share"}};
+const TrayHint kRunHints[] = {{"tab", N_("next")}, {"\xE2\x86\x91\xE2\x86\x93", N_("move")}, {"enter", N_("select")},
+                              {"b", N_("buffer")}, {"m", N_("mic")}};
+const TrayHint kBufferHints[] = {{"tab", N_("next")}, {"enter", N_("select")}, {"b", N_("buffer")}};
+const TrayHint kSaveHints[] = {{"tab", N_("next")}, {"\xE2\x86\x91\xE2\x86\x93", N_("move")}, {"\xE2\x86\x90\xE2\x86\x92", N_("tabs")},
+                               {"enter", N_("select")}, {"e", N_("edit")}, {"s", N_("share")}};
 constexpr int kRunHintCount = static_cast<int>(sizeof(kRunHints) / sizeof(TrayHint));
 constexpr int kBufferHintCount = static_cast<int>(sizeof(kBufferHints) / sizeof(TrayHint));
 constexpr int kSaveHintCount = static_cast<int>(sizeof(kSaveHints) / sizeof(TrayHint));
@@ -163,7 +171,7 @@ constexpr int kSaveHintCount = static_cast<int>(sizeof(kSaveHints) / sizeof(Tray
 float hint_key_width(const TrayHint& hint) {
   return text_width(fonts().strong, hint.key) * fonts().small->LegacySize / fonts().strong->LegacySize;
 }
-float hint_width(const TrayHint& hint) { return hint_key_width(hint) + px(5) + text_width(fonts().small, hint.word); }
+float hint_width(const TrayHint& hint) { return hint_key_width(hint) + px(5) + text_width(fonts().small, tr(hint.word)); }
 // The gap between hints at this width: the widest list always stays on one line, so a narrow window closes the gaps (to a floor)
 // instead of wrapping or dropping a hint.
 float hint_gap(const TrayHint* hints, int count, float available) {
@@ -193,6 +201,30 @@ void draw_tray(ViewEnv& env) {
 
   const std::string state = !store.connected ? "disconnected" : status["buffer_state"].as_string("off");
   const bool on = state == "on";
+  const bool buffer_busy = !store.connected || state == "stopping";
+  const PadFrame& pad = env.panel.pad;
+  const auto keys_free = [&] {
+    return !env.panel.buffer_stop_open && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+           !ImGui::GetIO().WantTextInput;
+  };
+  // ImGui resolves a focus request on its next pass. Ignore the old item's focus until then,
+  // and submit the destination before drawing it so A and the highlight always use the same row.
+  const bool change_zone = pad.lb != pad.rb && keys_free();
+  const bool change_tab = pad.lt != pad.rt && keys_free();
+  const bool jumping = change_zone || change_tab || (ImGui::IsWindowAppearing() && keys_free());
+  if (change_tab) {
+    saves_tab = (saves_tab + (pad.rt ? 1 : 2)) % 3;
+    saves_cursor = 0;
+    zone = TrayZone::recent;
+  } else if (change_zone) {
+    zone = tray_step(zone, pad.lb, !buffer_busy);
+  } else if (jumping && zone == TrayZone::buffer && buffer_busy) {
+    zone = TrayZone::run;
+  }
+  if (change_zone || change_tab) ImGui::SetNavCursorVisible(true);
+  const auto follow_focus = [&](TrayZone pane) {
+    if (!jumping && ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows)) zone = pane;
+  };
   // Games only: the buffer is wanted and waits for a game. It is not "off" - the switch is on and says what it waits for.
   const buffrx::GameOnlyShow games = game_only_state(status, store.config);
   const bool waiting = games == buffrx::GameOnlyShow::waiting;
@@ -220,7 +252,7 @@ void draw_tray(ViewEnv& env) {
   const std::string update_text = update_state_text(env);
   const bool update_offered = !update_text.empty();
   if (update_offered) {
-    draw->AddText(fonts().label, fonts().label->LegacySize,
+    put_text(draw, fonts().label, fonts().label->LegacySize,
                   ImVec2(side + px(32), frame + (header - fonts().label->LegacySize) / 2), p.accent,
                   update_text.c_str());
   }
@@ -228,23 +260,23 @@ void draw_tray(ViewEnv& env) {
   const float buttons_w = px(can_pin ? 112 : 84);
   ImGui::SetCursorScreenPos(ImVec2(display.x - side - buttons_w, frame + (header - px(28)) / 2));
   if (can_pin) {
-    if (icon_button("##pin", "pin", env.shell.pinned() ? "Unpin" : "Keep on top",
+    if (icon_button("##pin", "pin", env.shell.pinned() ? tr("Unpin") : tr("Keep on top"),
                     env.shell.pinned(), 28, 14)) {
       env.shell.set_pinned(!env.shell.pinned());
     }
     env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
     ImGui::SameLine(0, 0);
   }
-  if (icon_button("##open", "expand", "Expand BuffrX", false, 28, 14)) {
+  if (icon_button("##open", "expand", tr("Expand BuffrX"), false, 28, 14)) {
     env.shell.show("main");
     env.shell.close_window();
   }
   env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
   ImGui::SameLine(0, 0);
-  if (icon_button("##minimise", "minus", per_system("Minimize to the tray", "Hide BuffrX"), false, 28, 14)) env.shell.close_window();
+  if (icon_button("##minimise", "minus", per_system(tr("Minimize to the tray"), tr("Hide BuffrX")), false, 28, 14)) env.shell.close_window();
   env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
   ImGui::SameLine(0, 0);
-  if (icon_button("##close", "close", "Close (Esc)", false, 28, 14, true)) env.shell.close_window();
+  if (icon_button("##close", "close", tr("Close (Esc)"), false, 28, 14, true)) env.shell.close_window();
   env.shell.no_drag(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 
   // The hint bar is one row at every width: the gaps close before anything wraps or drops.
@@ -256,42 +288,43 @@ void draw_tray(ViewEnv& env) {
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(8), pane_gap));
   // A scrollbar for a work area shorter than the panes need: 470 design units are 1128 pixels at 200%, more than a laptop's
   // work area has. Without it the last panes were simply clipped. The wheel does not move it (the saves' list is what scrolls).
-  ImGui::BeginChild("##trayscroll", ImVec2(inner_w, display.y - frame * 2 - header - px(2) - hints_h - gap), ImGuiChildFlags_None,
+  ImGui::BeginChild("##trayscroll", ImVec2(inner_w, display.y - frame * 2 - header - px(2) - hints_h - gap), ImGuiChildFlags_NavFlattened,
                     ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::Dummy(ImVec2(0, px(2)));
 
   // The buffer: the seconds, the switch, the ring filling in cells.
   {
     const std::string codec = lower_ascii(codec_name(store.config["codec"].as_string("h264")));
-    std::string aside = on ? codec + " \xC2\xB7 " + std::to_string(status["capture"]["fps"].as_int()) + " fps" : std::string();
+    std::string aside = on ? codec + " \xC2\xB7 " + trf("{n} fps", {{"n", std::to_string(status["capture"]["fps"].as_int())}}) : std::string();
     // The mode is named wherever the buffer is, so a buffer that waits for a game never reads as a switch that does nothing.
-    if (games != buffrx::GameOnlyShow::off) aside = aside.empty() ? "games only" : "games only \xC2\xB7 " + aside;
+    if (games != buffrx::GameOnlyShow::off) aside = aside.empty() ? tr("games only") : trf("games only \xC2\xB7 {aside}", {{"aside", aside}});
     // The capture method belongs next to the buffer: a game that fell back to a window reads "window", never "hook".
     const std::string method = status["stats"]["capture_method"].as_string();
     if (on && capture_delivers(method)) aside = aside.empty() ? method : aside + " \xC2\xB7 " + method;
-    begin_pane("##buffer", "buffer", ImVec2(-1, 0), zone == 2, aside);
+    begin_pane("##buffer", tr("buffer"), ImVec2(-1, 0), zone == TrayZone::buffer, aside);
+    follow_focus(TrayZone::buffer);
     const float w = ImGui::GetContentRegionAvail().x;
     const double filled = status["stats"]["ring"]["filled"].as_double();
     const double seconds = store.config["buffer_seconds"].as_double(status["stats"]["ring"]["seconds"].as_double(60));
     const ImVec2 at = ImGui::GetCursorScreenPos();
     ImDrawList* pane = ImGui::GetWindowDrawList();
-    const std::string big = on ? format_span(filled) : state == "starting" ? "..." : waiting ? "waiting" : "off";
+    const std::string big = on ? format_span(filled) : state == "starting" ? "..." : waiting ? tr("waiting") : tr("off");
     // The switch as two cells, on and off, the live one filled; the seconds end where it begins.
     const float cell_h = px(22);
-    const float on_w = text_width(fonts().label, "on") + px(16), off_w = text_width(fonts().label, "off") + px(16);
+    const float on_w = text_width(fonts().label, tr("on")) + px(16), off_w = text_width(fonts().label, tr("off")) + px(16);
     const ImVec2 min(at.x + w - on_w - off_w, at.y + (fonts().big->LegacySize - cell_h) / 2);
     const bool show_mic = on || recording;
     pane->PushClipRect(at, ImVec2(min.x - px(show_mic ? 42 : 6), at.y + fonts().big->LegacySize + px(6)), true);
-    pane->AddText(fonts().big, fonts().big->LegacySize, at, on ? p.ink : p.muted, big.c_str());
+    put_text(pane, fonts().big, fonts().big->LegacySize, at, on ? p.ink : p.muted, big.c_str());
     const std::string of = on ? "/ " + format_span(seconds) : "";
-    pane->AddText(fonts().body, fonts().body->LegacySize,
+    put_text(pane, fonts().body, fonts().body->LegacySize,
                   ImVec2(at.x + text_width(fonts().big, big) + px(8), at.y + fonts().big->LegacySize - fonts().body->LegacySize - px(4)),
                   p.muted, of.c_str());
     pane->PopClipRect();
     if (show_mic) {
       ImGui::SetCursorScreenPos(ImVec2(min.x - px(36), min.y + (cell_h - px(28)) / 2));
       if (icon_button("##mic", mic_silent ? "micOff" : "mic",
-                      !mic_enabled ? "Turn the microphone on (M)" : mic_muted ? "Unmute the microphone (M)" : "Mute the microphone (M)",
+                      !mic_enabled ? tr("Turn the microphone on (M)") : mic_muted ? tr("Unmute the microphone (M)") : tr("Mute the microphone (M)"),
                       !mic_silent, 28, 15)) {
         toggle_mic();
       }
@@ -300,23 +333,25 @@ void draw_tray(ViewEnv& env) {
       ImGui::SetCursorScreenPos(min);
       // A buffer still waiting for its first frame can be stopped: the switch used to go dead for exactly the state a person
       // wants out of.
-      const bool busy = !store.connected || state == "stopping";
-      ImGui::BeginDisabled(busy);
-      const bool pressed = ImGui::InvisibleButton("##switch", ImVec2(on_w + off_w, cell_h));
+      if (jumping && zone == TrayZone::buffer) focus_tray_item();
+      ImGui::BeginDisabled(buffer_busy);
+      const bool pressed = ImGui::InvisibleButton("##switch", ImVec2(on_w + off_w, cell_h), ImGuiButtonFlags_EnableNav);
       const bool hovered = ImGui::IsItemHovered();
+      const bool sw_focused = !jumping && ImGui::IsItemFocused() && !buffer_busy;
       ImGui::EndDisabled();
+      draw_focus_ring(pane, min, ImVec2(min.x + on_w + off_w, min.y + cell_h), sw_focused);
       const bool lit = on || state == "starting" || waiting;
-      tooltip(waiting ? "Waiting for a game. Press to stop."
-              : state == "starting" ? "Starting. Press to stop."
-              : on ? "Stop the buffer" : "Start the buffer");
+      tooltip(waiting ? tr("Waiting for a game. Press to stop.")
+              : state == "starting" ? tr("Starting. Press to stop.")
+              : on ? tr("Stop the buffer") : tr("Start the buffer"));
       pane->AddRectFilled(min, ImVec2(min.x + on_w, min.y + cell_h), lit ? p.accent : 0);
       pane->AddRectFilled(ImVec2(min.x + on_w, min.y), ImVec2(min.x + on_w + off_w, min.y + cell_h), lit ? 0 : p.raised);
       pane->AddRect(min, ImVec2(min.x + on_w + off_w, min.y + cell_h), hovered ? p.muted : p.line);
-      pane->AddText(fonts().label, fonts().label->LegacySize, ImVec2(min.x + px(8), min.y + (cell_h - fonts().label->LegacySize) / 2),
-                    lit ? p.on_accent : p.muted, "on");
-      pane->AddText(fonts().label, fonts().label->LegacySize,
-                    ImVec2(min.x + on_w + px(8), min.y + (cell_h - fonts().label->LegacySize) / 2), lit ? p.muted : p.ink, "off");
-      if (pressed && !busy) toggle_buffer(env);
+      put_text(pane, fonts().label, fonts().label->LegacySize, ImVec2(min.x + px(8), min.y + (cell_h - fonts().label->LegacySize) / 2),
+                    lit ? p.on_accent : p.muted, tr("on"));
+      put_text(pane, fonts().label, fonts().label->LegacySize,
+                    ImVec2(min.x + on_w + px(8), min.y + (cell_h - fonts().label->LegacySize) / 2), lit ? p.muted : p.ink, tr("off"));
+      if (pressed && !buffer_busy) toggle_buffer(env);
     }
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + fonts().big->LegacySize + px(8)));
     cells(unpx(w), on && seconds > 0 ? static_cast<float>(filled / seconds) : 0.0f, 40, 9);
@@ -328,13 +363,13 @@ void draw_tray(ViewEnv& env) {
   const double running = recording ? status["recording_seconds"].as_double() : 0.0;
   const int item_count = 5;
   const RunItem items[item_count] = {
-      {"save", "save", "Save clip", "", "", "save_replay", false},
-      {"quick", "history", "Quick clip", "", "", "quick_clip", false},
-      {"shot", "camera", "Screenshot", "", "", "screenshot", false},
+      {"save", "save", tr("Save clip"), "", "", "save_replay", false},
+      {"quick", "history", tr("Quick clip"), "", "", "quick_clip", false},
+      {"shot", "camera", tr("Screenshot"), "", "", "screenshot", false},
       {"record", record_icon(recording), record_label(recording),
        recording ? format_duration(running) : "", record_hint(recording),
        "toggle_record", recording},
-      {"timeline", "film", "Timeline", "", "", "view_clip", false}};
+      {"timeline", "film", tr("Timeline"), "", "", "view_clip", false}};
   ImGuiStorage* storage = ImGui::GetStateStorage();
   const ImGuiID selected_id = ImGui::GetID("##selected");
   int selected = storage->GetInt(selected_id, 0);
@@ -346,23 +381,26 @@ void draw_tray(ViewEnv& env) {
     else timeline_action(env);
   };
   {
-    begin_pane("##run", "run", ImVec2(-1, 0), zone == 0);
+    begin_pane("##run", tr("run"), ImVec2(-1, 0), zone == TrayZone::run);
+    follow_focus(TrayZone::run);
     const float w = ImGui::GetContentRegionAvail().x;
     for (int i = 0; i < item_count; ++i) {
       const RunItem& item = items[i];
       ImGui::PushID(item.id);
       const ImVec2 min = ImGui::GetCursorScreenPos();
       const float h = tight ? px(27) : px(32);
-      const bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h));
+      if (jumping && zone == TrayZone::run && selected == i) focus_tray_item();
+      const bool pressed = ImGui::InvisibleButton("row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
+      if (!jumping && ImGui::IsItemFocused()) selected = i;
       const float press = press_t();
-      if (ImGui::IsItemHovered() && ImGui::GetIO().MouseDelta.x * ImGui::GetIO().MouseDelta.x + ImGui::GetIO().MouseDelta.y * ImGui::GetIO().MouseDelta.y > 0) {
+      if (!jumping && ImGui::IsItemHovered() && ImGui::GetIO().MouseDelta.x * ImGui::GetIO().MouseDelta.x + ImGui::GetIO().MouseDelta.y * ImGui::GetIO().MouseDelta.y > 0) {
         selected = i;
       }
       if (!item.tip.empty()) tooltip(item.tip);
       ImGui::PopID();
       ImDrawList* pane = ImGui::GetWindowDrawList();
       // The accent row is where Enter lands, so it shows only while the run list has the keyboard; otherwise a hovered row is raised.
-      const bool sel = zone == 0 && selected == i;
+      const bool sel = zone == TrayZone::run && selected == i;
       // The accent follows the keyboard from row to row and a hovered row warms up, instead of both switching on in one frame.
       ImGui::PushID(item.id);
       const float sel_t = tween_to(ImGui::GetID("sel"), sel ? 1.0f : 0.0f, 0.070f);
@@ -385,7 +423,8 @@ void draw_tray(ViewEnv& env) {
         draw_icon(pane, item.icon, icon, glyph, fg, 1.7f, item.icon == "stop" || item.icon == "play");
       }
       const float tx = min.x + px(32);
-      const std::string chord = store.chord(item.action);
+      const std::string pad_chord = env.panel.pad_active ? store.chord(item.action, true) : std::string();
+      const std::string chord = pad_chord.empty() ? store.chord(item.action) : pad_chord;
       // The key caps are the point of the row and are never dropped; the detail (a running recording's time) shows only when the
       // title, the detail and the caps all fit. Nothing is cut in half.
       const float cw = chord.empty() ? 0.0f : chord_width(chord) + px(12);
@@ -395,9 +434,9 @@ void draw_tray(ViewEnv& env) {
       const bool caps = cw > 0 && title_w + cw <= room;
       const bool detail = detail_w > 0 && title_w + detail_w + (caps ? cw : 0.0f) <= room;
       pane->PushClipRect(ImVec2(tx, min.y), ImVec2(min.x + w - (caps ? cw : px(6)), min.y + h), true);
-      pane->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(tx, min.y + (h - fonts().strong->LegacySize) / 2), fg, item.title.c_str());
+      put_text(pane, fonts().strong, fonts().strong->LegacySize, ImVec2(tx, min.y + (h - fonts().strong->LegacySize) / 2), fg, item.title.c_str());
       if (detail) {
-        pane->AddText(fonts().small, fonts().small->LegacySize,
+        put_text(pane, fonts().small, fonts().small->LegacySize,
                       ImVec2(tx + title_w + px(8), min.y + (h - fonts().small->LegacySize) / 2),
                       sel ? with_alpha(p.on_accent, 0.72f) : p.muted, ("\xC2\xB7 " + item.detail).c_str());
       }
@@ -408,7 +447,7 @@ void draw_tray(ViewEnv& env) {
       }
       ImGui::SetCursorScreenPos(ImVec2(min.x, min.y + h + px(1)));
       if (pressed) {
-        zone = 0;
+        zone = TrayZone::run;
         selected = i;
         run(i);
       }
@@ -421,25 +460,29 @@ void draw_tray(ViewEnv& env) {
   const std::vector<const UiMedia*>* recent_ptr = nullptr;
   {
     const float remaining = std::max(px(96), ImGui::GetContentRegionAvail().y - px(1));
-    begin_pane("##recent", "recent", ImVec2(-1, remaining), zone == 1);
+    begin_pane("##recent", tr("recent"), ImVec2(-1, remaining), zone == TrayZone::recent);
+    follow_focus(TrayZone::recent);
+    const bool focus_recent = jumping && zone == TrayZone::recent;
     // Clips, recordings and screenshots apart, each with its count, in the smallest cells the panel has; shorter words
     // only when the window is too narrow for them.
     {
-      const std::string clips = "Clips " + std::to_string(saves_of(store, 0).size());
-      std::string recordings = "Recordings " + std::to_string(saves_of(store, 1).size());
-      std::string shots = "Screenshots " + std::to_string(saves_of(store, 2).size());
+      const std::string clips = trf("Clips {n}", {{"n", std::to_string(saves_of(store, 0).size())}});
+      std::string recordings = trf("Recordings {n}", {{"n", std::to_string(saves_of(store, 1).size())}});
+      std::string shots = trf("Screenshots {n}", {{"n", std::to_string(saves_of(store, 2).size())}});
       const float avail = ImGui::GetContentRegionAvail().x;
       const auto fit = [&] {
         return text_width(fonts().small, clips) + text_width(fonts().small, recordings) + text_width(fonts().small, shots) +
                    px(48) <=
                avail;
       };
-      if (!fit()) shots = "Shots " + std::to_string(saves_of(store, 2).size());
-      if (!fit()) recordings = "Recs " + std::to_string(saves_of(store, 1).size());
+      if (!fit()) shots = trf("Shots {n}", {{"n", std::to_string(saves_of(store, 2).size())}});
+      if (!fit()) recordings = trf("Recs {n}", {{"n", std::to_string(saves_of(store, 1).size())}});
       int chosen = saves_tab;
+      // The active tab is a real navigation target even when its list has no rows.
+      if (focus_recent && saves_of(store, saves_tab).empty()) focus_tray_item(saves_tab);
       if (segmented("##savestab", {clips, recordings, shots}, chosen, 0.0f, 24, fonts().small, 8) && chosen != saves_tab) {
         saves_tab = chosen;
-        zone = 1;
+        zone = TrayZone::recent;
         saves_cursor = 0;
         list_scroll = -1000.0f;  // each tab opens at its newest
       }
@@ -455,12 +498,12 @@ void draw_tray(ViewEnv& env) {
       const int tab_vertex = tab_draw->VtxBuffer.Size;
       const std::string message =
           has_shared(store, saves_tab)
-              ? (saves_tab == 0   ? "Received clips are under Shared in the panel."
-                 : saves_tab == 1 ? "Received recordings are under Shared in the panel."
-                                  : "Received screenshots are under Shared in the panel.")
-              : (saves_tab == 0   ? "No clips yet. Save clip keeps the last moments."
-                 : saves_tab == 1 ? "No recordings yet. Record saves one."
-                                  : "No screenshots yet. Screenshot takes one.");
+              ? (saves_tab == 0   ? tr("Received clips are under Shared in the panel.")
+                 : saves_tab == 1 ? tr("Received recordings are under Shared in the panel.")
+                                  : tr("Received screenshots are under Shared in the panel."))
+              : (saves_tab == 0   ? tr("No clips yet. Save clip keeps the last moments.")
+                 : saves_tab == 1 ? tr("No recordings yet. Record saves one.")
+                                  : tr("No screenshots yet. Screenshot takes one."));
       text_wrapped(fonts().small, p.muted, message, area.x);
       fade_since(tab_draw, tab_vertex, tab_t);
       shift_since(tab_draw, tab_vertex, px(6) * (1.0f - tab_t) * tab_direction, 0.0f);
@@ -468,9 +511,12 @@ void draw_tray(ViewEnv& env) {
       const float row_h = px(41);
       const int64_t now = static_cast<int64_t>(std::time(nullptr));
       ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-      ImGui::BeginChild("##recentlist", ImVec2(0, area.y), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
+      ImGui::BeginChild("##recentlist", ImVec2(0, area.y), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoScrollWithMouse);
       ImGui::PopStyleVar();
       smooth_scroll(px(72), true, 32.0f);
+      if (env.panel.pad.scroll_y != 0.0f && ImGui::GetScrollMaxY() > 0.0f) {
+        scroll_to_glide(ImGui::GetScrollY() - env.panel.pad.scroll_y * px(100));
+      }
       ImDrawList* tab_draw = ImGui::GetWindowDrawList();
       const int tab_vertex = tab_draw->VtxBuffer.Size;
       ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(8), px(4)));
@@ -484,10 +530,10 @@ void draw_tray(ViewEnv& env) {
       clipper.Begin(static_cast<int>(recent.size()), row_h + ImGui::GetStyle().ItemSpacing.y);
       // The row the keys are on is always drawn, so the list can scroll to it from anywhere.
       saves_cursor = std::clamp(saves_cursor, 0, static_cast<int>(recent.size()) - 1);
-      if (cursor_moved) clipper.IncludeItemByIndex(saves_cursor);
+      if (focus_recent) clipper.IncludeItemByIndex(saves_cursor);
       while (clipper.Step()) {
         for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-          recent_row(env, *recent[static_cast<size_t>(i)], i, w, row_h, now);
+          recent_row(env, *recent[static_cast<size_t>(i)], i, w, row_h, now, jumping);
         }
       }
       ImGui::PopStyleVar();
@@ -500,67 +546,46 @@ void draw_tray(ViewEnv& env) {
   ImGui::EndChild();
   ImGui::PopStyleVar();
 
-  // The keys, read only while nothing else wants them (a popup, a text field). Tab (Shift+Tab goes back) moves between the run list, the
-  // saves and the buffer's switch (the focused one has the accent border); each has its own keys, and Enter does the obvious thing in
-  // it. B and M flip the buffer and the mic from anywhere. The hint bar says which keys the focused part answers to.
+  // Evaluate shortcuts against the same tab and cursor that were drawn above.
   const auto& recent = *recent_ptr;
   const int saves_count = static_cast<int>(recent.size());
-  if (!env.panel.buffer_stop_open && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) && !ImGui::GetIO().WantTextInput) {
+  if (keys_free()) {
     const auto pressed = [](ImGuiKey key) { return ImGui::IsKeyPressed(key); };
-    if (pressed(ImGuiKey_Tab)) {
-      zone = (zone + (ImGui::GetIO().KeyShift ? 2 : 1)) % 3;  // run, saves, buffer
-      if (zone == 1) cursor_moved = true;  // arriving brings the list to its row
+    // E and S (keyboard) or X and Y (controller) act on the selected save, or the newest from the run list.
+    const bool in_recent = zone == TrayZone::recent;
+    const UiMedia* target = saves_count == 0 ? nullptr : recent[static_cast<size_t>(in_recent ? saves_cursor : 0)];
+    if (target && (pressed(ImGuiKey_E) || (in_recent && pad.x))) open_editor(env, {target->file});
+    if (target && (pressed(ImGuiKey_S) || (in_recent && pad.y))) open_share(env, *target);
+    if (pad.menu) {
+      env.shell.show("main");
+      env.shell.close_window();
     }
-    if (zone == 0) {
-      if (pressed(ImGuiKey_DownArrow)) selected = (selected + 1) % item_count;
-      if (pressed(ImGuiKey_UpArrow)) selected = (selected + item_count - 1) % item_count;
-      if (pressed(ImGuiKey_Home)) selected = 0;
-      if (pressed(ImGuiKey_End)) selected = item_count - 1;
-      if (pressed(ImGuiKey_Enter) || pressed(ImGuiKey_KeypadEnter) || pressed(ImGuiKey_Space)) run(selected);
-    } else if (zone == 2) {
-      // The buffer's switch: Enter, Space or either arrow flips it (B does from anywhere).
-      if (pressed(ImGuiKey_Enter) || pressed(ImGuiKey_KeypadEnter) || pressed(ImGuiKey_Space) || pressed(ImGuiKey_LeftArrow) ||
-          pressed(ImGuiKey_RightArrow)) {
-        toggle_buffer(env);
-      }
-    } else {
-      const auto move = [&](int to) {
-        if (saves_count == 0) return;
-        saves_cursor = std::clamp(to, 0, saves_count - 1);
-        cursor_moved = true;
-      };
-      if (pressed(ImGuiKey_DownArrow)) move(saves_cursor + 1);
-      if (pressed(ImGuiKey_UpArrow)) move(saves_cursor - 1);
-      if (pressed(ImGuiKey_PageDown)) move(saves_cursor + 4);
-      if (pressed(ImGuiKey_PageUp)) move(saves_cursor - 4);
-      if (pressed(ImGuiKey_Home)) move(0);
-      if (pressed(ImGuiKey_End)) move(saves_count - 1);
-      // Left and Right change tab through clips, recordings and screenshots, wrapping round.
-      if (pressed(ImGuiKey_LeftArrow) || pressed(ImGuiKey_RightArrow)) {
-        saves_tab = (saves_tab + (pressed(ImGuiKey_RightArrow) ? 1 : 2)) % 3;
-        anim_touch();  // The keyboard changes tabs after the list was drawn.
-        saves_cursor = 0;
-        list_scroll = -1000.0f;
-      }
-    }
-    // E and S act on the row the keys are on in the saves, and on the newest from the run list.
-    const UiMedia* target = saves_count == 0 ? nullptr : recent[static_cast<size_t>(zone == 1 ? saves_cursor : 0)];
-    if (zone == 1 && target && (pressed(ImGuiKey_Enter) || pressed(ImGuiKey_KeypadEnter) || pressed(ImGuiKey_Space))) open_save(env, *target);
-    if (target && pressed(ImGuiKey_E)) open_editor(env, {target->file});
-    if (target && pressed(ImGuiKey_S)) open_share(env, *target);
     if (pressed(ImGuiKey_B)) toggle_buffer(env);
     if (pressed(ImGuiKey_M) && (on || recording)) toggle_mic();
-    if (pressed(ImGuiKey_Escape)) env.shell.close_window();
+    if (pressed(ImGuiKey_Escape) || (pad.b && !ImGui::IsAnyItemActive())) env.shell.close_window();
   }
   storage->SetInt(selected_id, selected);
 
-  // The hint bar: which keys do what.
+  // The hint bar: which keys or controller buttons do what.
+  static const TrayHint kPadRunHints[] = {{"ls/dpad", N_("move")}, {"a", N_("run")}, {"lb/rb", N_("zone")}, {"menu", N_("expand")}, {"b", N_("close")}};
+  static const TrayHint kPadBufferHints[] = {{"a", N_("toggle")}, {"lb/rb", N_("zone")}, {"menu", N_("expand")}, {"b", N_("close")}};
+  static const TrayHint kPadSaveHints[] = {{"a", N_("play")}, {"lb/rb", N_("zone")}, {"lt/rt", N_("tabs")}, {"x", N_("edit")}, {"y", N_("share")}};
+  static const TrayHint kPadEmptyHints[] = {{"lb/rb", N_("zone")}, {"lt/rt", N_("tabs")}, {"menu", N_("expand")}, {"b", N_("close")}};
   const float top = display.y - frame - hints_h;
   draw->AddRectFilled(ImVec2(frame, top), ImVec2(display.x - frame, display.y - frame), p.surface);
   draw->AddLine(ImVec2(frame, top), ImVec2(display.x - frame, top), p.line);
   // The keys of the focused part, most useful first, on one line at every width.
-  const TrayHint* hints = zone == 0 ? kRunHints : zone == 2 ? kBufferHints : kSaveHints;
-  int hint_count = zone == 0 ? kRunHintCount : zone == 2 ? kBufferHintCount : kSaveHintCount;
+  const bool pad_connected = store.hotkeys["controllers"].as_int(0) > 0;
+  const bool pad_hints = env.panel.pad_active || (pad_connected && !env.panel.kb_active);
+  const bool run_zone = zone == TrayZone::run, buffer_zone = zone == TrayZone::buffer;
+  const TrayHint* hints = pad_hints ? (run_zone ? kPadRunHints : buffer_zone ? kPadBufferHints : kPadSaveHints)
+                                    : (run_zone ? kRunHints : buffer_zone ? kBufferHints : kSaveHints);
+  int hint_count = pad_hints ? (run_zone ? 5 : buffer_zone ? 4 : 5)
+                             : (run_zone ? kRunHintCount : buffer_zone ? kBufferHintCount : kSaveHintCount);
+  if (pad_hints && zone == TrayZone::recent && recent.empty()) {
+    hints = kPadEmptyHints;
+    hint_count = static_cast<int>(std::size(kPadEmptyHints));
+  }
   // The update badge takes room from a narrow bar: the last hint goes rather than running under it.
   const auto hints_need = [&] {
     float need = px(2) * static_cast<float>(hint_count - 1);
@@ -573,10 +598,10 @@ void draw_tray(ViewEnv& env) {
   float x = hints_x;
   for (int h = 0; h < hint_count; ++h) {
     const TrayHint& hint = hints[h];
-    draw->AddText(fonts().strong, fonts().small->LegacySize, ImVec2(x, ty), p.accent, hint.key);
+    put_text(draw, fonts().strong, fonts().small->LegacySize, ImVec2(x, ty), p.accent, hint.key);
     x += hint_key_width(hint) + px(5);
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(x, ty), p.muted, hint.word);
-    x += text_width(fonts().small, hint.word) + hint_step;
+    put_text(draw, fonts().small, fonts().small->LegacySize, ImVec2(x, ty), p.muted, tr(hint.word));
+    x += text_width(fonts().small, tr(hint.word)) + hint_step;
   }
   // The update badge lives in the bottom-right corner of the quick panel, so it stays put at every size and
   // never competes with the window buttons.

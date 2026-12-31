@@ -48,6 +48,7 @@ ImportPlaces import_places() {
     places.videos = root + "\\Videos";
     places.nvidia = root + "\\NVIDIA";
     places.system_drive = root;
+    places.drives = {root + "\\Drive"};
     roaming = root + "\\Roaming";
   } else {
     places.videos = known_folder(FOLDERID_Videos);
@@ -56,6 +57,12 @@ ImportPlaces import_places() {
     places.amd = registry_folder(L"Software\\AMD\\DVR", L"CaptureFileOutput");
     places.system_drive = environment("SystemDrive");
     roaming = known_folder(FOLDERID_RoamingAppData);
+    // Disks inside this PC only: a network drive that is off would hold the search up for half a minute.
+    const DWORD letters = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+      const std::string drive = std::string(1, static_cast<char>('A' + i)) + ":";
+      if ((letters & (1u << i)) && GetDriveTypeA((drive + "\\").c_str()) == DRIVE_FIXED) places.drives.push_back(drive);
+    }
   }
   places.medal_config = roaming + "\\Medal";
   places.obs_configs = {roaming + "\\obs-studio"};

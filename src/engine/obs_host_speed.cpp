@@ -12,6 +12,7 @@
 #include "child_process.h"
 #include "config.h"
 #include "gpu.h"
+#include "platform.h"
 
 namespace bx {
 
@@ -153,6 +154,9 @@ void run_startup_speed_check(const std::string& data_root, const Config& config)
   const std::string marker_path = data_root + fs::kSep + "speed_check.json";
   const std::string marker_key = speed_check_key(config, gpu_identity);
   if (speed_check_done(marker_path, marker_key)) return;
+#ifndef _WIN32
+  passing_notice("Checking what this PC can record. BuffrX opens in a few seconds.");
+#endif
   // At the usual priority: it measures what this PC can encode.
   const ChildResult child = run_child({fs::executable_path(), "--speed-check"}, kSpeedCheckParentTimeoutMs, false);
   if (!child.started) {

@@ -61,7 +61,9 @@ public:
   void set_pinned(bool pinned) override;
   bool clip_owns_arrows() const override { return true; }
   ClipPicture clip_picture(const std::string& file, const PixelRect& place, bool covered) override;
+  void clip_picture_control(const std::string& command) override;
   void clip_picture_close() override;
+  void bind_notifications(Toast& toast);
 
 private:
   void show_panel() override { show_window(false); }

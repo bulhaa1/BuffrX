@@ -16,6 +16,12 @@ constexpr uint32_t kQuitDrainMs = 60000;
 constexpr uint32_t kSessionEndDrainMs = 4000;
 constexpr uint32_t kSalvageDrainMs = 5000;
 
+// A save waiting for the capture's next picture would wait for good once the capture stops (a closed game,
+// a mode switch): past the timeout it is started on the footage the ring already holds.
+inline bool save_wait_past_deadline(bool waiting_for_picture, uint32_t waited_ms, uint32_t timeout_ms) {
+  return waiting_for_picture && waited_ms > timeout_ms;
+}
+
 // One save's verdict, as the output hands it over. `known` is false for an output that offers no `save_result`
 // procedure at all (OBS's own replay buffer): it keeps the host on the older route, the path its `get_last_replay`
 // procedure reports.

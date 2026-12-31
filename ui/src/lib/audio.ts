@@ -12,6 +12,7 @@
 // every source of the mix is exactly one of those tracks the mix can be rebuilt from the edited levels;
 // the preview then monitors the sources alone (never the mix as well, which would double every sound),
 // and the export rebuilds track 1 so an ordinary player hears the edit.
+import { tr, trf } from './l10n.ts'
 
 export type AudioRole = 'mix' | 'desktop' | 'microphone' | 'application' | 'isolated' | 'combined' | 'empty' | 'track' | ''
 
@@ -217,22 +218,22 @@ export function extraTracks(mode: MonitorMode, tracks: number): number[] {
  *  The mix is the output a person hears, so it is called Combined rather than after the writer's own
  *  "Mix" label; a file with no sidecar keeps its fallback Track names. */
 export function trackName(track: AudioTrack | undefined, index: number): string {
-  if (!track) return `Track ${index + 1}`
-  if (track.role === 'mix') return 'Combined'
-  if (track.sources.length === 1 && track.sources[0] === BACKUP_SOURCE) return 'Backup copy'
+  if (!track) return trf('Track {index}', { index: index + 1 })
+  if (track.role === 'mix') return tr('Combined')
+  if (track.sources.length === 1 && track.sources[0] === BACKUP_SOURCE) return tr('Backup copy')
   const title = (track.title ?? '').replace(/^BuffrX\s+/i, '').trim()
   // A combined track whose only title is the writer's ordinal placeholder is the combined output, not
   // a source called "Track 3"; a real title on it still wins.
-  if (track.role === 'combined' && (!title || /^Track \d+$/i.test(title))) return 'Combined'
+  if (track.role === 'combined' && (!title || /^Track \d+$/i.test(title))) return tr('Combined')
   // The Desktop group is called Sound wherever a person reads it; older clips carry the old title.
-  if (title) return track.role === 'desktop' && /^desktop$/i.test(title) ? 'Sound' : title
+  if (title) return track.role === 'desktop' && /^desktop$/i.test(title) ? tr('Sound') : title
   switch (track.role) {
-    case 'desktop': return 'Sound'
-    case 'microphone': return 'Microphone'
-    case 'application': return 'Application'
-    case 'combined': return 'Combined'
-    case 'empty': return 'Empty'
-    default: return `Track ${index + 1}`
+    case 'desktop': return tr('Sound')
+    case 'microphone': return tr('Microphone')
+    case 'application': return tr('Application')
+    case 'combined': return tr('Combined')
+    case 'empty': return tr('Empty')
+    default: return trf('Track {index}', { index: index + 1 })
   }
 }
 
@@ -251,7 +252,7 @@ export function trackIsLocked(layout: AudioLayout): boolean {
 /** Why an aggregate mix cannot be levelled, shown where the lock is, or '' when it is not locked. */
 export function mixLockReason(layout: AudioLayout): string {
   return trackIsLocked(layout)
-    ? "Levels are locked for this file: its mix holds sound no single track carries. Record it with separate tracks to mix it here. Playing and saving still work."
+    ? tr('Levels are locked for this file: its mix holds sound no single track carries. Record it with separate tracks to mix it here. Playing and saving still work.')
     : ''
 }
 

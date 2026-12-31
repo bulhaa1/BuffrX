@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,7 @@ struct ImportPlaces {
   std::vector<std::string> obs_configs;  // folders laid out like "obs-studio"
   std::string streamlabs_config;
   std::string system_drive;              // "C:"
+  std::vector<std::string> drives;       // every disk inside this PC, for an app that was moved to another one
 };
 ImportPlaces import_places();
 
@@ -56,9 +58,14 @@ std::string ini_value(const std::string& text, const std::string& section, const
 
 enum class ImportKind { none, video, convert };
 ImportKind import_kind(const std::string& name);
-// The game a file belongs to: the nearest folder above it, below `root`, that is not one of the apps' own shelves
-// ("Clips", "Exported Clips"). `app` when there is none.
-std::string import_group(const std::string& root, const std::string& directory, const std::string& app);
+// The game in a file's or folder's own name, when an app put it before the date and time: "VALORANT 2025-03-10 03-49-05". Empty
+// for a name that is only a date, and for a word every recorder uses ("Replay", "Screen Recording").
+std::string import_title(const std::string& stem);
+// The game a file belongs to: the nearest folder above it, below `root`, that names one and is not one of the apps' own shelves
+// ("Clips", "Exported Clips"); else the game in its own name; else `app`.
+std::string import_group(const std::string& root, const std::string& directory, const std::string& name, const std::string& app);
+// What two spellings of one game share: "Marvel-Rivals" and "Marvel Rivals\xE2\x84\xA2".
+std::string import_game_key(const std::string& name);
 // The file's name in the library: never one the library hides (".part") or files as a manual recording ("Recording ...").
 std::string import_file_name(const std::string& name, const std::string& app);
 
@@ -73,8 +80,22 @@ struct ImportFile {
 std::vector<ImportFile> import_scan(const std::string& root, const std::string& app, bool flat, const std::vector<std::string>& skip,
                                     const std::atomic<bool>& cancel);
 
-// Where the file goes in `directory`, or "" when it is there already (the same name with the same size or time).
-std::string import_target(const std::string& directory, const std::string& name, int64_t size, int64_t modified_ms);
+// The videos the library has, to know one again under any name and in any folder: an import keeps the original's size and time, and
+// a converted one its name and time.
+class ImportLibrary {
+public:
+  void add(const ImportFile& file);
+  bool has(const ImportFile& file, const std::string& name) const;  // `name`: what import_file_name calls it
+
+private:
+  std::set<std::pair<int64_t, int64_t>> sizes_;       // size, seconds
+  std::set<std::pair<std::string, int64_t>> names_;   // name without extension, seconds
+};
+
+// Where the file goes in `directory`, or "" when it is there already: the same name with the same size, or for a
+// converted file (new extension and size) the same name and time.
+std::string import_target(const std::string& directory, const std::string& name, int64_t size, int64_t modified_ms,
+                          bool converted = false);
 
 class ImportService : public std::enable_shared_from_this<ImportService> {
 public:
@@ -93,8 +114,9 @@ public:
   bool scan(std::string& error);
   // The person chose a folder: for `app` (remembered), or a row of its own when `app` is "folder". Scans again.
   bool choose(const std::string& app, const std::string& folder, std::string& error);
-  // Imports the groups named by their keys from the last scan.
-  bool start(const std::vector<std::string>& keys, std::string& error);
+  // {scan, groups: [keys]}: `scan` is the search they were picked from, one that is over names other videos. {retry: true}: what the
+  // last import left behind.
+  bool start(const Json& wanted, std::string& error);
   void cancel();
   Json state();
   void shutdown();
@@ -104,18 +126,21 @@ private:
     std::string key, name;
     std::vector<ImportFile> files;  // new ones only
     int already = 0;
+    int64_t space = 0;  // what they take on the clips drive: nothing for a link
   };
   struct Found {
-    std::string id, name;
+    std::string id, name, shelf;  // `shelf`: the library folder for videos that name no game
+    std::vector<std::string> also;  // other apps that save to the same folder
     std::vector<std::string> folders;
-    bool chosen = false, needs_space = false;
+    bool chosen = false;
     std::vector<Group> groups;
   };
   enum class Done { linked, copied, converted, already, busy, failed, full, cancelled };
 
+  using Work = std::vector<std::pair<std::string, ImportFile>>;  // each with its app's shelf
   void run_scan();
-  void run_import(std::vector<std::pair<std::string, ImportFile>> files);  // each with its app's name
-  Done bring(const ImportFile& file, const std::string& app, const Settings& where);
+  void run_import(Work files);
+  Done bring(const ImportFile& file, const std::string& app, const Settings& where, std::string& why);
   bool copy(const std::string& from, const std::string& to);
   bool convert(const std::string& from, const std::string& to);
   void launch(std::function<void()> work);
@@ -132,10 +157,16 @@ private:
 
   std::string phase_ = "idle";  // idle, scanning, ready, importing, done
   std::string error_;
+  int64_t scan_ = 0;
   std::vector<Found> found_;
   std::vector<std::string> extra_folders_;
   int total_ = 0, position_ = 0;
+  int64_t total_bytes_ = 0, done_bytes_ = 0, current_bytes_ = 0;
+  int64_t room_ = -1;  // what the clips drive takes before it is full; -1 when that is not known
   std::map<Done, int> counts_;
+  std::map<std::string, int> games_;                          // what came in, by game
+  std::vector<std::pair<std::string, std::string>> problems_;  // a video and why it did not come in
+  Work left_;                                                 // what "Try again" does
   double file_progress_ = 0.0;
   std::string current_;
 };

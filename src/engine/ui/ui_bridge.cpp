@@ -61,6 +61,18 @@ void UiBridge::call(const std::string& command, Json args, Reply reply, bool qui
   wake_.notify_all();
 }
 
+void UiBridge::load_poster(std::function<void()> decode, std::function<void()> ready) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (stopping_ || !handler_) return;
+  Reply reply = [ready = std::move(ready)](bool ok, const Json&, const std::string&) {
+    if (ok) ready();
+  };
+  Job job{{}, {}, std::move(reply), true, std::move(decode)};
+  media_.jobs.push_back(std::move(job));
+  ++outstanding_;
+  wake_.notify_all();
+}
+
 void UiBridge::push_event(const std::string& frame) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -86,7 +98,10 @@ void UiBridge::run(Worker& worker) {
     // report it, and an exception on a thread ends the process.
     std::string response;
     try {
-      response = handler_(job.payload);
+      if (job.decode) {
+        job.decode();
+        done.ok = true;
+      } else response = handler_(job.payload);
     } catch (const std::exception& failure) {
       done.ok = false;
       done.error = failure.what();
@@ -105,7 +120,7 @@ void UiBridge::run(Worker& worker) {
       done.data = parsed["data"];
       done.error = parsed["error"].as_string();
     } else if (response.empty()) {
-      // The handler threw; the reason is already in done.error.
+      // A local decode has no JSON response. If a handler threw, done.error has the reason.
     } else {
       done.error = "the engine answered something unreadable";
     }

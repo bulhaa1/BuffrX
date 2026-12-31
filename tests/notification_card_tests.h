@@ -4,14 +4,91 @@
 
 #include "../src/engine/config.h"
 #include "../src/engine/notice.h"
+#include "../src/engine/toast.h"
+#include "../src/engine/notice_policy.h"
 
 void test_notification_cards() {
   using bx::ToastCardDecision;
   using bx::ToastChime;
   using bx::ToastKind;
 
+  bx::Toast::Poster still;
+  check(!still.valid(), "empty preview falls back to Play");
+  still.width = 2;
+  still.height = 3;
+  still.pixels.resize(24);
+  check(still.valid(), "portrait previews accept one BGRA pixel per sample");
+  still.pixels.pop_back();
+  check(!still.valid(), "a truncated preview cannot reach Direct2D");
+  still.width = 625;
+  still.height = 1;
+  still.pixels.resize(625 * 4);
+  check(!still.valid(), "previews stay within the notification decode budget");
+
   // The sound-only opt-in is a new default-false setting, never inferred for an old profile.
   bx::Config fresh;
+  check(fresh.hotkey_expand == "Alt+C" && fresh.hotkey_toggle_ui == "Alt+X",
+        "expand is independent of the panel shortcut");
+  bx::Config prior = fresh;
+  prior.config_version = 15;
+  prior.hotkey_expand = "Alt+6";
+  bx::migrate_config(prior);
+  check(prior.hotkey_expand == "Alt+C", "old expand default moves next to the panel key");
+  prior.hotkey_expand = "Alt+6";
+  bx::migrate_config(prior);
+  check(prior.hotkey_expand == "Alt+6", "a later explicit Alt+6 binding survives reload");
+  prior.config_version = 15;
+  prior.hotkey_marker = "alt + c";
+  bx::migrate_config(prior);
+  check(prior.hotkey_expand == "Alt+6" && prior.hotkey_marker == "alt + c",
+        "an existing binding takes priority over the new expand default");
+  for (const std::string custom : {"Ctrl+K", ""}) {
+    prior.config_version = 15;
+    prior.hotkey_expand = custom;
+    bx::migrate_config(prior);
+    check(prior.hotkey_expand == custom, "keep custom and unbound expand shortcuts");
+  }
+  bx::Config prefs = fresh;
+  prefs.notification_seconds = 12;
+  prefs.notify_game = prefs.notify_marker = prefs.notify_session = prefs.notify_saves = false;
+  prefs.hotkey_expand = "Ctrl+K";
+  bx::Config loaded;
+  bx::config_from_json(bx::config_to_json(prefs), loaded);
+  check(!loaded.notify_game && !loaded.notify_marker && !loaded.notify_session && !loaded.notify_saves &&
+            loaded.notification_seconds == 12 && loaded.hotkey_expand == "Ctrl+K" &&
+            bx::config_change_bits(fresh, loaded) == 0, "notification preferences persist without restarting capture");
+  check(bx::notice_seconds(-1) == 1 && bx::notice_seconds(200) == 30, "notification duration is bounded");
+#ifdef _WIN32
+  check(bx::Toast::test_controls(), "native cards expose only the controls valid for their current state");
+#endif
+  bx::NoticeData card;
+  check(!card.expandable(), "plain cards expire without clickable controls");
+  check(!bx::notice_matches_capture("window", false, "Game:Class:game.exe", "", "other.exe") &&
+            bx::notice_matches_capture("window", false, "Game:Class:game.exe", "", "GAME.exe") &&
+            !bx::notice_matches_capture("game", false, "", "Game:Class:game.exe", "other.exe") &&
+            bx::notice_matches_capture("game", false, "", "", "other.exe") &&
+            bx::notice_matches_capture("window", true, "Game:Class:game.exe", "", "other.exe") &&
+            bx::notice_matches_capture("display", false, "", "", "other.exe"),
+        "an unrelated foreground window cannot take a fixed recording's session");
+  card.marker = "marker";
+  check(!card.expandable(), "an incomplete marker cannot be removed");
+  card.session = "session";
+  check(card.expandable() && !card.recap(), "only an identified marker can be undone");
+  check(bx::marker_elapsed_ms(745000, 17000) == 728000 && bx::marker_elapsed_ms(600, UINT32_MAX-399) == 1000,
+        "marker card shows session time across tick wrap, not Windows uptime");
+  check(bx::recap_time(20000) == "under 1 min" && bx::recap_time(60000 * 42) == "42 min" && bx::recap_time(60000 * 60) == "1 h" &&
+            bx::recap_time(60000 * 125) == "2 h 5 min",
+        "a recap never says 0 min");
+  bx::NoticeData recap;
+  recap.game = "Example";
+  check(!recap.recap(), "nothing saved means no recap");
+  recap.add("a.mp4", bx::SaveKind::clip);
+  recap.add("a.mp4", bx::SaveKind::clip);
+  recap.add("b.png", bx::SaveKind::shot);
+  recap.add("c.mp4", bx::SaveKind::recording);
+  check(recap.recap() && !recap.expandable() && recap.files.size() == 3 && recap.count(bx::SaveKind::shot) == 1 &&
+            recap.count(bx::SaveKind::clip) == 1 && recap.count(bx::SaveKind::recording) == 1,
+        "a game exit starts expanded, cannot collapse and counts only distinct saved files");
   check(!fresh.hide_notification_cards, "hiding desktop notification cards is off by default");
   check(fresh.notifications && fresh.notification_sound && fresh.notify_sound_while_recording && fresh.notify_over_fullscreen,
         "the existing notification defaults are unchanged");

@@ -1,4 +1,5 @@
 #include "../../shared/fs.h"
+#include "../../shared/l10n.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -204,6 +205,27 @@ bool probe_write(const std::string& path) {
 
 size_t path_length(const std::string& path) { return utf8_to_wide(path).size(); }
 
+void trash_files(const std::vector<std::string>& paths) {
+  const HRESULT initialised = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  IFileOperation* operation = nullptr;
+  HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&operation));
+  // FOFX_RECYCLEONDELETE makes a volume without a Recycle Bin fail instead of deleting for good.
+  if (SUCCEEDED(hr)) hr = operation->SetOperationFlags(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
+  if (SUCCEEDED(hr)) {
+    int queued = 0;
+    for (const std::string& path : paths) {
+      IShellItem* item = nullptr;
+      if (FAILED(SHCreateItemFromParsingName(utf8_to_wide(native_path(path)).c_str(), nullptr, IID_PPV_ARGS(&item)))) continue;
+      if (SUCCEEDED(operation->DeleteItem(item, nullptr))) ++queued;
+      item->Release();
+    }
+    if (queued > 0) hr = operation->PerformOperations();
+  }
+  if (FAILED(hr)) BX_LOG_WARN("could not move %zu files to the Recycle Bin (0x%08lx)", paths.size(), static_cast<unsigned long>(hr));
+  if (operation) operation->Release();
+  if (initialised == S_OK || initialised == S_FALSE) CoUninitialize();
+}
+
 bool trash_file(const std::string& path) {
   // The shell item this goes through refuses a path that mixes the engine's two separators.
   const std::string native = native_path(path);
@@ -288,8 +310,7 @@ std::string executable_path() {
 std::string launch_path() { return executable_path(); }
 
 std::string executable_dir() {
-  char buffer[MAX_PATH] = {0};
-  const std::string path(buffer, GetModuleFileNameA(nullptr, buffer, MAX_PATH));
+  const std::string path = executable_path();
   const size_t slash = path.find_last_of("\\/");
   return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
 }
@@ -401,6 +422,21 @@ uint64_t awake_ms() {
   ULONGLONG now = 0;
   QueryUnbiasedInterruptTime(&now);
   return now / 10000;  // 100 ns units
+}
+
+std::vector<std::string> l10n::system_languages() {
+  std::vector<std::string> out;
+  ULONG count = 0, size = 0;
+  if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, nullptr, &size) || size < 2) return out;
+  std::vector<wchar_t> names(size);
+  if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, names.data(), &size)) return out;
+  for (const wchar_t* at = names.data(); *at;) {
+    std::string tag;
+    for (; *at; ++at) tag += static_cast<char>(*at);  // a language tag is ASCII
+    ++at;
+    out.push_back(tag);
+  }
+  return out;
 }
 
 }  // namespace bx

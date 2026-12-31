@@ -8,6 +8,7 @@
 #include "file_final.h"
 
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <algorithm>
@@ -41,6 +42,9 @@ struct DurationEntry {
 // each; the panel draws from what is already known and the next listing carries on from there, so
 // nothing waits 5 s for a card. A file whose entry is cached is not counted: it costs no open.
 constexpr int kProbeBudget = 6;
+// Small files on a quick disk take a few ms each: past the six, a listing goes on until this is spent, so a library that
+// just took in a thousand imported clips has its lengths in two minutes and not in six.
+constexpr auto kProbeTime = std::chrono::milliseconds(150);
 
 std::mutex g_duration_mutex;
 std::map<std::string, DurationEntry> g_durations;
@@ -118,6 +122,7 @@ void load_cache_locked() {
     cached.modified = value["mtime"].as_int(0);
     cached.seconds = value["duration"].as_double(0.0);
     cached.decodable = value["clip"].as_bool(false);
+    if (!cached.decodable) continue;  // looked at once more in each run: a newer BuffrX may read what an older one did not (AVI)
     cached.hdr = value["hdr"].as_bool(false);
     g_durations[cache_key(entry.first)] = cached;
   }
@@ -162,6 +167,7 @@ void library_annotate(std::vector<MediaItem>& items, int thumbnail_limit) {
   LibraryPaths paths;
   library_paths(paths);
   const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  const auto started = std::chrono::steady_clock::now();
   int made = 0;
   int probed = 0;
   bool dirty = false;
@@ -199,7 +205,7 @@ void library_annotate(std::vector<MediaItem>& items, int thumbnail_limit) {
       // Probing opens the file through FFmpeg, and a cold library holds a listing for seconds. A listing
       // takes a few files and the next one continues: a card without a length yet still draws, and the
       // panel asks for its thumbnail by path when it scrolls in.
-      if (probed >= kProbeBudget) continue;
+      if (probed >= kProbeBudget && std::chrono::steady_clock::now() - started > kProbeTime) continue;
       ++probed;
       // The engine's own container check, before any decoder sees the file. A file that is not a whole
       // container - a recording that was killed, a stray .mp4 - is not handed to FFmpeg at all: the

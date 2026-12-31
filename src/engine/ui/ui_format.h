@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../../shared/json.h"
+#include "../../shared/l10n.h"
 #include "../game_only.h"
 #include "../hotkey_defaults.h"
 
@@ -31,9 +32,6 @@ std::string short_title(const std::string& stem);
 std::string short_path(const std::string& path, size_t max_bytes = 46);  // "C:\Users…\Clips"
 std::string file_name(const std::string& path);
 std::string lower_ascii(const std::string& value);  // A-Z only: pane titles, key legends
-// The capital a letter is drawn as: the interface is set in capitals, so the atlas points each lower-case glyph at
-// its capital. Latin, Latin-1, Greek and Cyrillic; anything else (and a letter with no capital) maps to itself.
-unsigned upper_codepoint(unsigned c);
 // A clip's name as its card shows it: "Replay 2026-10-20 10-00-00" is "2026-10-20 10-00-00" (the card's first line already says
 // what it is), so the date, the part that tells two clips apart, is what fits.
 std::string card_title(const std::string& name);
@@ -41,7 +39,6 @@ std::string file_stem(const std::string& path);
 std::string quality_label(const std::string& level);  // high → High; a version 3 tier reads as its level
 // "NVIDIA NVENC could not start here. Using VA-API · H.264.": the chosen encoder (a settings word), then the one in use.
 std::string encoder_fallback_note(const std::string& chosen, const std::string& encoder_id);
-std::string format_count(int64_t count, const std::string& one);  // "1 file", "2 files"
 std::string encoder_name(const std::string& encoder_id);  // "NVIDIA NVENC · H.264"
 
 // How the encoder page words a rate. Below 1000 kbps is said in kbps, because "0.8 Mbps" reads like a
@@ -64,10 +61,10 @@ std::string share_quality(bool copy, double kept);
 // which passes through), and "expires in 52 min" / "expires in 3 h" / "expired".
 std::string link_failure(const std::string& reason);
 std::string link_expiry(int64_t seconds_left);
-// The import sheet. An app's line ("123 videos, 4.2 GB"), and what an import did ("12 videos imported" / "3 were in use").
-std::string import_app_line(bool found, int videos, double bytes, int already);
+// What an import did ("12 videos imported" / "3 were in use").
 std::string import_result_title(int added);
 std::string import_result_detail(const Json& result);
+float import_progress(const Json& job);  // 0..1, by size
 // " · 3.4 MB/s · 12 s left", or nothing while the speed is not known yet.
 std::string link_speed(double bytes_per_second, double left);
 // One line for a clip on its way: arriving, reconnecting, or waiting for a friend's PC that is off.
@@ -92,7 +89,11 @@ buffrx::GameOnlyShow game_only_state(const Json& status, const Json& config);
 // Why a new clip or screenshot name is refused, or "" when it is fine (Windows' rules).
 std::string rename_problem(const std::string& name);
 
-std::vector<std::string> keycaps(const std::string& chord);  // "Ctrl+Alt+1" → Ctrl, Alt, 1
+std::vector<std::string> keycaps(const std::string& chord);  // "Ctrl+Alt+1" → Ctrl, Alt, 1; "Pad:RB+VIEW" → VIEW, RB
+// Splits a stored controller chord ("Pad:RB+VIEW") into button tokens with VIEW always first.
+std::vector<std::string> split_pad_combo(const std::string& chord);
+// Formats a controller chord cleanly as "VIEW + RB" (never raw "Pad:RB+VIEW").
+std::string format_pad_combo(const std::string& chord);
 
 // A key pressed in the hotkey recorder. `waiting` while only modifiers are down; otherwise the chord
 // in the engine's format and, when it would fire while typing or takes more than three parts, the

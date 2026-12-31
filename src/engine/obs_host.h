@@ -32,6 +32,7 @@
 #include "driver_fault.h"
 #include "encoder_failover.h"
 #include "encoder_ladder.h"
+#include "launch_quiet.h"
 #include "hook_memory.h"
 #include "hook_crash.h"
 #include "hook_files.h"
@@ -235,6 +236,7 @@ public:
 
   PathCallback on_clip_saved;  // called with the finished clip; last_clip_seconds() says how much was asked for
   PathCallback on_screenshot_saved;
+  PathCallback on_recording_saved;
   ErrorCallback on_error;
   // Something worth a calm notification that is not an error: the buffer recovered on its own.
   std::function<void(const std::string& title, const std::string& detail)> on_notice;
@@ -526,6 +528,14 @@ public:
   bool device_reset_recovery_due();
   bool capture_device_needs_restart();
   void defer_capture_device_restart() { device_reset_recovery_.handled_report_ms = 0; }
+  // The graphics device is lost or being checked: no new capture source is made on it.
+  bool capture_device_blocked() const { return capture_device_recovering(); }
+  // Recovery gave up on this device: the sources go, or the game hook keeps attaching to the game for frames nobody can open.
+  // The launch pause (launch_quiet.h): the buffer, the capture, the sound and then the encoder are let go now, without the idle grace.
+  void quiet_for_launch();
+  // Asks the device itself, and starts the normal recovery when it is gone. The removal reason, or 0.
+  uint32_t check_device_after_launch();
+  bool renders_on_amd() const { return render_vendor() == "amd"; }
   // An encoder failure or frozen counter asks the action worker to inspect the D3D11 device once:
   // a driver can remove it without leaving a device-loss line in libobs's log.
   bool take_device_probe_due();
@@ -617,7 +627,7 @@ public:
   // a marker written to disk behind its back would be lost at the next chunk. False with
   // "no session open" when nothing is recording into a session.
   bool add_marker(const std::string& kind, const std::string& label, std::string& session_id,
-                  SessionMarker& marker, std::string& error);
+                  SessionMarker& marker, std::string& error, uint32_t* session_start = nullptr);
   // The same, at `at_tick` (the index's tick clock) and only when `session_id` is the open session: the
   // Timeline marks the moment under its playhead or a saved range, not the moment the button was pressed.
   // False with "not the open session" otherwise, so the caller writes a closed session's index itself.
@@ -775,7 +785,7 @@ private:
   bool hdr_output_preflight(const Config& config, std::string& error) const;
   // Auto dynamic range: reads Windows HDR state of the captured monitor at most every 2 s while mode is
   // auto; hdr_lane_active says this build uses the verified HDR video/encoder lane.
-  void refresh_hdr_auto_screen(const Config& config, uint32_t now_ms);
+  void refresh_hdr_auto_screen(const Config& config, uint32_t now_ms, bool game_hook = false);
   std::string capture_monitor_device_for(const Config& config) const;
   bool hdr_lane_active(const Config& config) const;
   void sync_hdr_layer_state();
@@ -1316,6 +1326,8 @@ private:
   // Auto's reading of the captured monitor's HDR state and when it last changed. Read only while mode is
   // auto (tick and build), never on the window thread's other work.
   bx::HdrAutoScreen hdr_auto_screen_ = bx::HdrAutoScreen::unknown;
+  // Last RGB10A2 interpretation committed to the live hook, independent of the output encoder.
+  bx::HdrAutoScreen hook_screen_ = bx::HdrAutoScreen::unknown;
   uint64_t hdr_auto_screen_since_ms_ = 0;
   uint64_t hdr_auto_screen_read_ms_ = 0;
   bool hdr_auto_screen_read_ = false;
@@ -1521,9 +1533,11 @@ private:
   buffrx::DeviceResetRecovery device_reset_recovery_;
   bool capture_device_invalid_ = false;
   bool save_waits_for_picture() const;
+  void begin_save_now();
   void finish_saves_without_device();
   std::atomic<bool> device_probe_pending_{false};
   std::atomic<bool> device_probe_queued_{false};
+  bool lost_in_launch_pause_ = false;
   long capture_device_removed_reason();  // gpu_device_removed_reason
   void note_output_stop_code(long long code);
   uint32_t last_fault_ms() const;
@@ -1641,13 +1655,15 @@ private:
     std::string salvage_reason;       // "the capture froze", for the log and the record
     int salvage_ring_seconds = 0;     // what the ring held when the fault was seen
     SpareDecision spare;              // the spare decision for the span this save covers
+    uint32_t late_ms = 0;             // these three are what the ring was asked with, for begin_save_now
+    std::string spare_spans, audio_map;
   };
   // The library folder the current capture files into (see library.h for the layout).
   std::string capture_folder() const;
   // The game on screen (or seen within the buffer's span) while the picture is a display capture: it names the folder of what is
   // saved, so every game does not land in one "Desktop" folder. Set by the tick under the engine lock; empty means Desktop.
   std::string folder_subject_;
-  bool follow_display_ = false;  // the follow layer (set_capture_follow)
+  bool follow_display_ = buffrx::kLaunchQuietBuild;  // the follow layer (set_capture_follow); always on in the tester build of launch_quiet.h
   std::vector<SaveRequest> save_queue_;
   uint32_t last_save_tick_ = 0;
   // The save OBS is writing now. One at a time, so the file OBS reports belongs to this request.

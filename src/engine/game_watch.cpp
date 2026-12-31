@@ -24,53 +24,73 @@ std::string normalize_exe(const std::string& value) {
 // Call of Duty names a new executable every year, so the family is known by its ending.
 bool cod_name(const std::string& name) { return name.size() > 4 && name.compare(name.size() - 4, 4, "-cod") == 0; }
 
-// Rewind's denylist, carried over: a denylist not an allowlist, so an unknown fullscreen app is still a
-// candidate. Load-bearing entries are the overlays (RTSS/Afterburner draw on top of a game and would
-// win detection outright) and the launchers (Steam sits fullscreen while a game runs).
+// Rewind's denylist, expanded with modern GPU-accelerated, Electron, WebView2, overlay, creative,
+// and launcher apps that commonly present fullscreen/borderless DirectX/Vulkan surfaces and get
+// misdetected as games. A denylist rather than an allowlist so an unknown fullscreen game is still
+// captured automatically. Load-bearing entries are overlays (RTSS/Afterburner/NVIDIA Overlay draw on
+// top of a game and would win detection outright) and launchers (Steam/Xbox/Riot sit fullscreen).
 const char* const kExcluded[] = {
     // Browsers and web apps
-    "chrome", "firefox", "msedge", "brave", "opera", "vivaldi", "arc", "chromium", "opera_gx", "waterfox",
-    "librewolf", "thorium",
-    // Editors and IDEs
-    "code", "devenv", "idea64", "rider64", "webstorm64", "pycharm64", "clion64", "sublime_text", "notepad++",
-    "atom", "cursor", "zed", "positrond", "vscodium",
-    // AI assistants and agents
-    "claude", "codex", "opencode", "openchamber", "windsurf", "kiro", "trae", "chatgpt", "mscopilot",
-    "copilotapp", "perplexity", "lmstudio", "ollama", "t3 code", "t3 code (alpha)", "t3 code (beta)", "t3 code (nightly)",
+    "chrome", "firefox", "msedge", "msedgewebview2", "brave", "opera", "vivaldi", "arc", "chromium", "opera_gx",
+    "waterfox", "librewolf", "thorium", "zen", "floorp", "comet", "dia",
+    // Editors, IDEs, and developer tools
+    "code", "code - insiders", "devenv", "idea64", "rider64", "webstorm64", "pycharm64", "clion64", "goland64",
+    "phpstorm64", "datagrip64", "studio64", "fleet", "sublime_text", "notepad++", "atom", "cursor", "zed",
+    "positrond", "vscodium", "neovide", "antigravity", "postman", "insomnia", "docker desktop", "githubdesktop",
+    "unity hub",
+    // AI assistants and coding agents
+    "t3 code", "t3 code (alpha)", "t3 code (beta)", "t3 code (nightly)", "t3-code", "t3code", "t3-resource-monitor", "claude", "codex", "opencode",
+    "openchamber", "windsurf", "kiro", "trae", "chatgpt", "mscopilot", "copilotapp", "perplexity", "lmstudio",
+    "ollama", "jan", "anythingllm",
     // Terminals and shells
-    "windowsterminal", "powershell", "pwsh", "cmd", "conhost",
-    // Communication
-    "discord", "goofcord", "spotify", "slack", "teams", "zoom", "telegram", "signal", "whatsapp", "skype",
-    // Media players
-    "vlc", "mpc-hc", "mpc-hc64", "mpv", "wmplayer", "potplayer", "potplayermini64", "foobar2000",
-    // Performance overlays: they draw on top of the game and are often the frontmost window
-    "rtss", "msiafterburner",
-    // Capture tools and this product line
-    "electron", "rewind", "buffrx", "buffrx-engine", "buffrx-ui", "buffrx-launcher",
-    "buffrx-editor", "obs64", "obs32", "streamlabs",
-    // Shell and system
+    "windowsterminal", "powershell", "pwsh", "cmd", "conhost", "alacritty", "wezterm-gui", "warp", "hyper",
+    "mintty", "tabby", "rio", "ghostty",
+    // Communication and music
+    "discord", "discordptb", "discordcanary", "vesktop", "armcord", "legcord", "goofcord", "guilded", "element",
+    "ts3client_win64", "teamspeak", "spotify", "applemusic", "tidal", "cider", "youtube music", "slack", "teams",
+    "ms-teams", "zoom", "telegram", "signal", "whatsapp", "skype",
+    // Creative, 3D, video, audio, and workspace apps (GPU-accelerated / Electron)
+    "figma", "obsidian", "notion", "canva", "blender", "krita", "photoshop", "premiere", "adobe premiere pro",
+    "afterfx", "resolve", "capcut", "clipstudiopaint", "clipstudio", "gimp-2.10", "gimp-3.0", "inkscape",
+    "aseprite", "fl64", "audacity", "handbrake",
+    // Media players and streaming clients
+    "vlc", "mpc-hc", "mpc-hc64", "mpv", "wmplayer", "video.ui", "potplayer", "potplayermini64", "foobar2000",
+    "stremio", "stremio-runtime", "plex", "jellyfin-media-player", "kodi",
+    // Performance overlays, live wallpapers, and hardware hubs
+    "rtss", "msiafterburner", "wallpaper64", "wallpaper32", "lively", "losslessscaling", "nvidia overlay",
+    "nvidia_app", "nvidia share", "radeonsoftware", "steelseriesgg", "steelseriesggclient", "overwolf",
+    "overwolfbrowser", "lghub", "razerappengine", "razer synapse 3", "icue", "nzxt cam", "armourycrate",
+    "hwinfo64", "gpu-z", "cpuz",
+    // Capture tools, remote desktop, and this product line
+    "electron", "rewind", "buffrx", "buffrx-engine", "buffrx-ui", "buffrx-launcher", "buffrx-editor", "obs64",
+    "obs32", "streamlabs", "medal", "medalencoder", "outplayed", "sharex", "parsec", "parsecd", "moonlight",
+    "sunshine", "anydesk", "teamviewer", "rustdesk",
+    // Shell and system utilities
     "explorer", "dwm", "shellexperiencehost", "searchhost", "systemsettings", "applicationframehost",
-    "textinputhost", "lockapp", "startmenuexperiencehost", "searchui", "cortana", "taskmgr", "snippingtool", "greenshot",
-    "widgets", "lightshot",
+    "textinputhost", "lockapp", "startmenuexperiencehost", "searchui", "cortana", "taskmgr", "snippingtool",
+    "screenclippinghost", "greenshot", "widgets", "lightshot", "powertoys", "powertoys.powerlauncher",
+    "everything", "translucenttb",
     // Office and documents
     "powerpnt", "excel", "winword", "acrobat", "acrord32", "mstsc", "onenote", "outlook", "notepad",
-    // Game launchers, which sit fullscreen while a game runs
+    // Game launchers and mod managers, which sit fullscreen while a game runs
     "steam", "steamwebhelper", "epicgameslauncher", "battle.net", "galaxyclient", "riotclientservices",
-    "eadesktop", "origin", "gogalaxy", "ubisoftconnect", "bethesda.net_launcher",
+    "riotclientux", "eadesktop", "origin", "gogalaxy", "ubisoftconnect", "bethesda.net_launcher", "xboxpcapp",
+    "xboxpcappce", "xboxapp", "minecraftlauncher", "playnite.desktopapp", "playnite.fullscreenapp", "curseforge",
+    "modrinth app", "prismlauncher", "heroic", "itch", "wemod",
 #ifndef _WIN32
     // The same kinds of program under the names they run by on Linux. Only here: "dolphin" is a file manager on KDE and an
     // emulator on Windows. gamescope is left out on purpose, the game is inside its window.
-    "firefox-bin", "firefox-esr", "zen", "zen-bin", "epiphany", "brave-browser", "google-chrome", "chromium-browser", "helium",
+    "firefox-bin", "firefox-esr", "zen-bin", "epiphany", "brave-browser", "google-chrome", "chromium-browser", "helium",
     "code-oss", "codium", "gnome-text-editor", "gnome-builder", "kate", "kwrite", "gedit",
-    "alacritty", "kitty", "ghostty", "foot", "footclient", "wezterm-gui", "konsole", "ptyxis", "kgx", "gnome-terminal-server",
+    "kitty", "foot", "footclient", "konsole", "ptyxis", "kgx", "gnome-terminal-server",
     "xterm", "tilix", "terminator", "xfce4-terminal",
-    "vesktop", "telegram-desktop", "signal-desktop", "element-desktop", "thunderbird", "webkitwebprocess",
-    "totem", "showtime", "celluloid", "haruna", "smplayer", "dragon", "kodi", "loupe", "eog", "gwenview", "evince", "papers",
-    "okular", "soffice.bin", "gimp", "inkscape", "krita", "blender", "kdenlive", "resolve", "obs", "gpu-screen-recorder-gtk",
+    "telegram-desktop", "signal-desktop", "element-desktop", "thunderbird", "webkitwebprocess",
+    "totem", "showtime", "celluloid", "haruna", "smplayer", "dragon", "loupe", "eog", "gwenview", "evince", "papers",
+    "okular", "soffice.bin", "gimp", "kdenlive", "obs", "gpu-screen-recorder-gtk",
     "gnome-shell", "plasmashell", "kwin_wayland", "kwin_x11", "gnome-control-center", "gnome-software", "plasma-discover",
     "nautilus", "dolphin", "thunar", "nemo", "pcmanfm", "pcmanfm-qt", "waybar", "walker", "hyprlock", "swaylock", "xwayland",
     "virt-manager", "remote-viewer", "gnome-boxes", "remmina",
-    "lutris", "heroic", "bottles", "prismlauncher",
+    "lutris", "bottles",
 #endif
 };
 

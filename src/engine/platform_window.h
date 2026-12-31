@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,9 +66,11 @@ public:
   // While the interface records a new chord, every hotkey is let go, so pressing the old chord to
   // rebind it does not also save a clip. Resuming registers them all again.
   void suspend_hotkeys(bool suspended);
-  // A deliberate pause is not a failure: the interface hides "not registered" while it records.
-  bool hotkeys_suspended() const { return suspended_; }
-  std::vector<HotkeyBinding> hotkeys() const;
+  // Read the keys and their registration state together. While recording or waiting for the
+  // window thread, an unregistered chord is not a refusal by the system.
+  std::vector<HotkeyBinding> hotkeys(bool* inactive = nullptr) const;
+  // The panel can read back actual registration results once, including a later retry.
+  bool take_hotkey_update() { return hotkey_update_.exchange(false); }
 
   void add_tray_icon(const std::string& tooltip);
   void update_tray_tooltip(const std::string& tooltip);
@@ -110,6 +113,10 @@ private:
 #ifdef _WIN32
   static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
   LRESULT handle_message(UINT message, WPARAM wparam, LPARAM lparam);
+  void request_hotkey_update_locked();
+  void apply_pending_hotkeys_locked();
+  void register_hotkeys_locked(bool retry);
+  std::optional<std::vector<HotkeyBinding>> pending_hotkeys_;
 
   // The themed tray menu: owner-drawn, so its colours are the theme's. The entries live here while the menu is up.
   struct MenuEntry {
@@ -142,6 +149,7 @@ private:
   PowerHandler power_handler_;
   ModalHeartbeat modal_heartbeat_;
   std::vector<HotkeyBinding> bindings_;
+  std::atomic<bool> hotkey_update_{false};
   bool tray_added_ = false;
   int tray_level_ = 0;
   std::atomic<bool> suspended_{false};

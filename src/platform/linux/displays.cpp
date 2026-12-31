@@ -32,7 +32,6 @@ bool on_wayland() {
 // ---------------------------------------------------------------- Wayland
 struct Output {
   Screen screen;
-  int scale = 1;
   int32_t transform = WL_OUTPUT_TRANSFORM_NORMAL;
 };
 
@@ -51,7 +50,7 @@ void output_mode(void* data, wl_output*, uint32_t flags, int32_t width, int32_t 
   screen.hz = static_cast<int>(std::lround(refresh / 1000.0));
 }
 void output_done(void*, wl_output*) {}
-void output_scale(void* data, wl_output*, int32_t factor) { static_cast<Output*>(data)->scale = std::max(1, factor); }
+void output_scale(void*, wl_output*, int32_t) {}
 void output_name(void* data, wl_output*, const char* name) { static_cast<Output*>(data)->screen.device = name; }
 void output_description(void*, wl_output*, const char*) {}
 constexpr wl_output_listener kOutput = {output_geometry, output_mode, output_done, output_scale, output_name, output_description};
@@ -85,8 +84,9 @@ std::vector<Screen> wayland_screens() {
   std::vector<Screen> list;
   for (const auto& output : outputs.list) {
     Screen screen = output->screen;
-    wayland_oriented_size(output->screen.mode_width, output->screen.mode_height, output->transform, output->scale,
-                          screen.mode_width, screen.mode_height, screen.width, screen.height);
+    wayland_oriented_size(output->screen.mode_width, output->screen.mode_height, output->transform, screen.mode_width, screen.mode_height);
+    screen.width = static_cast<int>(screen.mode_width);
+    screen.height = static_cast<int>(screen.mode_height);
     list.push_back(screen);
   }
   for (wl_output* output : outputs.bound) wl_output_destroy(output);

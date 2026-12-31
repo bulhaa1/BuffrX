@@ -19,28 +19,30 @@ import {
 } from '../lib/image_ops'
 import type { Crop } from '../lib/sequence'
 import { saveScreenshot } from '../lib/shot_save'
-import { attempt, toast } from '../lib/store'
+import { attempt, saveToast, toast } from '../lib/store'
 import { ASPECTS, CropOverlay, blobBase64, centredCrop, keepKeys, releaseTab, useFitted } from './editor-parts'
 import { Section, Shape, Tiles } from './inspector-tabs'
+import { ImageShortcutsDialog } from './ShortcutsDialog'
+import { tr, trf } from '../lib/l10n.ts'
 
 type Tool = 'select' | 'arrow' | 'box' | 'circle' | 'pen' | 'marker' | 'text' | 'step' | 'hide'
 
 const TOOLS: { id: Tool; label: string; icon: IconName; key: string; hint: string }[] = [
-  { id: 'select', label: 'Select', icon: 'cursor', key: 'v', hint: 'Click a mark to move, resize, recolor or delete it.' },
-  { id: 'arrow', label: 'Arrow', icon: 'arrow', key: 'a', hint: 'Drag on the picture.' },
-  { id: 'box', label: 'Box', icon: 'square', key: 'r', hint: 'Drag on the picture.' },
-  { id: 'circle', label: 'Circle', icon: 'circle', key: 'o', hint: 'Drag on the picture.' },
-  { id: 'pen', label: 'Pen', icon: 'edit', key: 'p', hint: 'Drag on the picture.' },
-  { id: 'marker', label: 'Marker', icon: 'marker', key: 'h', hint: 'Drag over what to highlight.' },
-  { id: 'text', label: 'Text', icon: 'text', key: 't', hint: 'Click the picture, type, press Enter.' },
-  { id: 'step', label: 'Steps', icon: 'step', key: 'n', hint: 'Each click places the next number.' },
-  { id: 'hide', label: 'Hide', icon: 'blur', key: 'b', hint: 'Drag over what to hide.' },
+  { id: 'select', label: tr('Select'), icon: 'cursor', key: 'v', hint: tr('Click a mark to move, resize, recolor or delete it.') },
+  { id: 'arrow', label: tr('Arrow'), icon: 'arrow', key: 'a', hint: tr('Drag on the picture.') },
+  { id: 'box', label: tr('Box'), icon: 'square', key: 'r', hint: tr('Drag on the picture.') },
+  { id: 'circle', label: tr('Circle'), icon: 'circle', key: 'o', hint: tr('Drag on the picture.') },
+  { id: 'pen', label: tr('Pen'), icon: 'edit', key: 'p', hint: tr('Drag on the picture.') },
+  { id: 'marker', label: tr('Marker'), icon: 'marker', key: 'h', hint: tr('Drag over what to highlight.') },
+  { id: 'text', label: tr('Text'), icon: 'text', key: 't', hint: tr('Click the picture, type, press Enter.') },
+  { id: 'step', label: tr('Steps'), icon: 'step', key: 'n', hint: tr('Each click places the next number.') },
+  { id: 'hide', label: tr('Hide'), icon: 'blur', key: 'b', hint: tr('Drag over what to hide.') },
 ]
 
 const EFFECTS: { value: Effect; label: string }[] = [
-  { value: 'mosaic', label: 'Pixelate' },
-  { value: 'blur', label: 'Blur' },
-  { value: 'solid', label: 'Solid' },
+  { value: 'mosaic', label: tr('Pixelate') },
+  { value: 'blur', label: tr('Blur') },
+  { value: 'solid', label: tr('Solid') },
 ]
 
 /** Marking colours are part of the picture, not of the interface, so they are fixed whatever the theme. */
@@ -68,16 +70,16 @@ const EMPTY: Doc = { turns: [], marks: [], adjust: FLAT, aspect: 'off', crop: { 
 const ratioOf = (aspect: string) => ASPECTS.find((a) => a.value === aspect)?.ratio ?? null
 
 const ADJUST = [
-  { key: 'brightness', label: 'Brightness', track: 'linear-gradient(90deg, #111, #eee)' },
-  { key: 'contrast', label: 'Contrast', track: undefined },
-  { key: 'saturation', label: 'Saturation', track: 'linear-gradient(90deg, #777, #ff4d5e)' },
+  { key: 'brightness', label: tr('Brightness'), track: 'linear-gradient(90deg, #111, #eee)' },
+  { key: 'contrast', label: tr('Contrast'), track: undefined },
+  { key: 'saturation', label: tr('Saturation'), track: 'linear-gradient(90deg, #777, #ff4d5e)' },
 ] as const
 
 const TURNS = [
-  { turn: 'ccw', icon: 'rotateCcw', label: 'Left', title: 'Turn left' },
-  { turn: 'cw', icon: 'rotateCw', label: 'Right', title: 'Turn right' },
-  { turn: 'h', icon: 'flipH', label: 'Mirror', title: 'Flip left to right' },
-  { turn: 'v', icon: 'flipV', label: 'Flip', title: 'Flip top to bottom' },
+  { turn: 'ccw', icon: 'rotateCcw', label: tr('Left'), title: tr('Turn left') },
+  { turn: 'cw', icon: 'rotateCw', label: tr('Right'), title: tr('Turn right') },
+  { turn: 'h', icon: 'flipH', label: tr('Mirror'), title: tr('Flip left to right') },
+  { turn: 'v', icon: 'flipV', label: tr('Flip'), title: tr('Flip top to bottom') },
 ] as const
 
 /** What a drag on the picture is doing. */
@@ -118,6 +120,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
   const [color, setColor] = useState(COLORS[0])
   const [sizes, setSizes] = useState<Sizes>(START_SIZES)
   const [area, setArea] = useState<'brush' | 'box'>('box')
+  const [help, setHelp] = useState(false)
   const [effect, setEffect] = useState<Effect>('mosaic')
   const [typing, setTyping] = useState<{ at: Point; value: string } | null>(null)
   // As in the clip editor: a shape other than Off shows its frame and the save uses it; Off undoes it.
@@ -392,7 +395,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
   // The panel draws the sheet; the editor leaves only after the engine accepted the file, so a refused share
   // does not take the person away from the picture.
   const shareFile = useCallback((file: string) => {
-    void attempt('The share sheet did not open',
+    void attempt(tr('The share sheet did not open'),
                  () => shareThenLeave(() => engine.share(file), () => onShared?.()))
   }, [onShared])
 
@@ -419,7 +422,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
       })
       setSaved(target)
       setSavedSignature(at)
-      toast('success', replace ? 'Original replaced' : 'Saved', fileName(target))
+      saveToast(replace ? tr('Original replaced') : tr('Saved'), fileName(target))
       void engine.notifyLibrary().catch(() => undefined)
       if (replace) {
         // The file now holds the edit: keeping the marks would draw them on it a second time.
@@ -435,10 +438,10 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
         next.src = `data:image/${jpeg ? 'jpeg' : 'png'};base64,${data}`
       } else if (share) {
         if (canShareSaved(at, current, true)) shareFile(target)
-        else toast('info', 'Image saved', 'Your edit changed while saving. Save it again to share the latest version.')
+        else toast('info', tr('Image saved'), tr('Your edit changed while saving. Save it again to share the latest version.'))
       }
     } catch (error) {
-      toast('error', 'The image was not saved', error instanceof Error ? error.message : String(error))
+      toast('error', tr('The image was not saved'), error instanceof Error ? error.message : String(error))
     } finally {
       saving.current = false
       setBusy(false)
@@ -451,17 +454,17 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
     try {
       const canvas = render()
       try {
-        const blob = new Promise<Blob>((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('the image could not be encoded'))), 'image/png'))
+        const blob = new Promise<Blob>((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error(tr('the image could not be encoded')))), 'image/png'))
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
       } catch {
         const url = canvas.toDataURL('image/png')
         const comma = url.indexOf(',')
-        if (comma < 0) throw new Error('the image could not be encoded')
+        if (comma < 0) throw new Error(tr('the image could not be encoded'))
         await shell('copy_image', { bytesBase64: url.slice(comma + 1) })
       }
-      toast('success', 'Picture copied')
+      toast('success', tr('Picture copied'))
     } catch (error) {
-      toast('error', 'The picture was not copied', error instanceof Error ? error.message : String(error))
+      toast('error', tr('The picture was not copied'), error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -510,6 +513,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
       else if (event.key === '-' || event.key === '_') zoomRef.current(0.8)
       else if (event.key === '0') zoomRef.current('fit')
       else if (event.key === '1') zoomRef.current('actual')
+      else if (event.key === '?' || event.key === 'F1') setHelp((open) => !open)
       else if (event.key === 'Delete' || event.key === 'Backspace') actions.current.remove()
       else if (event.key === 'Escape') setSelected(null)
       else {
@@ -577,16 +581,16 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
 
   const cropTab = (
     <div className="editor-sections">
-      <Section title="Crop" aside={<span className="num text-[12px] text-muted">{cropping ? `${crop.width}×${crop.height}` : `${natural.width}×${natural.height}`}</span>}>
+      <Section title={tr('Crop')} aside={<span className="num text-[12px] text-muted">{cropping ? `${crop.width}×${crop.height}` : `${natural.width}×${natural.height}`}</span>}>
         <Tiles
-          label="Crop shape"
+          label={tr('Crop shape')}
           value={aspect}
           onChange={shape}
           options={ASPECTS.map((a) => ({ value: a.value, label: a.label, art: <Shape ratio={a.ratio ?? (natural.width / natural.height || 16 / 9)} dashed={a.ratio === null} /> }))}
         />
-        {cropOn && <div className="mt-2 text-[12px] text-muted">Drag the frame on the picture.</div>}
+        {cropOn && <div className="mt-2 text-[12px] text-muted">{tr('Drag the frame on the picture.')}</div>}
       </Section>
-      <Section title="Turn">
+      <Section title={tr('Turn')}>
         <div className="grid grid-cols-4 gap-1.5">
           {TURNS.map((entry) => (
             <button type="button" key={entry.turn} title={entry.title} aria-label={entry.title} disabled={!picture} className="editor-tile" onClick={() => transform(entry.turn)}>
@@ -601,7 +605,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
 
   const colorTab = (
     <div className="editor-sections">
-      <Section title="Color" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!graded} onPress={() => commit({ ...doc, adjust: FLAT })}>Reset</Button>}>
+      <Section title={tr('Color')} aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!graded} onPress={() => commit({ ...doc, adjust: FLAT })}>{tr('Reset')}</Button>}>
         <div className="flex flex-col gap-2.5">
           {ADJUST.map(({ key, label, track }) => {
             const off = adjust[key] - 100
@@ -628,7 +632,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
 
   return (
     <div inert={replacing} onMouseDown={keepKeys} onClickCapture={releaseTab} className="editor-workspace shot-shell h-full min-h-0">
-      <div className="pane flex min-h-0 flex-col items-stretch gap-0.5 overflow-y-auto px-1 pb-1 pt-3" role="toolbar" aria-label="Drawing tools" aria-orientation="vertical">
+      <div className="pane flex min-h-0 flex-col items-stretch gap-0.5 overflow-y-auto px-1 pb-1 pt-3" role="toolbar" aria-label={tr('Drawing tools')} aria-orientation="vertical">
         {TOOLS.map((entry) => (
           <button
             type="button"
@@ -645,12 +649,12 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
       </div>
 
       <div data-drop className={clsx('pane flex min-h-0 min-w-0 flex-col pt-3', hover && 'is-focused')}>
-        <h3 className="pane-title">screenshot</h3>
+        <h3 className="pane-title">{tr('screenshot')}</h3>
         <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line px-3 py-1">
           {showEffect && (
             <>
-              <Segmented label="Hide with" size="sm" className="editor-words" value={currentEffect} onChange={pickEffect} options={EFFECTS} />
-              {!hidden && <Segmented label="Area" size="sm" className="editor-words" value={area} onChange={setArea} options={[{ value: 'box', label: 'Box' }, { value: 'brush', label: 'Brush' }]} />}
+              <Segmented label={tr('Hide with')} size="sm" className="editor-words" value={currentEffect} onChange={pickEffect} options={EFFECTS} />
+              {!hidden && <Segmented label={tr('Area')} size="sm" className="editor-words" value={area} onChange={setArea} options={[{ value: 'box', label: tr('Box') }, { value: 'brush', label: tr('Brush') }]} />}
             </>
           )}
           {showColor && (
@@ -659,7 +663,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
                 <button
                   type="button"
                   key={value}
-                  aria-label={`Color ${value}`}
+                  aria-label={trf('Color {value}', { value })}
                   aria-pressed={currentColor === value}
                   onClick={() => pickColor(value)}
                   className={clsx('h-5 w-5 border', currentColor === value && 'outline outline-2 outline-offset-2 outline-accent')}
@@ -669,15 +673,15 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
             </div>
           )}
           {sizeKey && (
-            <Slider label={sizeKey === 'strength' ? 'Strength' : 'Size'} value={sizeOf()} min={sizeRange[0]} max={sizeRange[1]} step={1} onChange={(v) => setSize(v, false)} onCommit={(v) => setSize(v, true)} format={String} className="w-[180px]" />
+            <Slider label={sizeKey === 'strength' ? tr('Strength') : tr('Size')} value={sizeOf()} min={sizeRange[0]} max={sizeRange[1]} step={1} onChange={(v) => setSize(v, false)} onCommit={(v) => setSize(v, true)} format={String} className="w-[180px]" />
           )}
           {!hidden && !chosen && tool === 'hide' && area === 'brush' && (
-            <Slider label="Brush size" value={sizes.brush} min={8} max={160} step={1} onChange={(v) => setSizes((s) => ({ ...s, brush: v }))} onCommit={(v) => setSizes((s) => ({ ...s, brush: v }))} format={String} className="w-[180px]" />
+            <Slider label={tr('Brush size')} value={sizes.brush} min={8} max={160} step={1} onChange={(v) => setSizes((s) => ({ ...s, brush: v }))} onCommit={(v) => setSizes((s) => ({ ...s, brush: v }))} format={String} className="w-[180px]" />
           )}
           {chosen?.kind === 'text' && selected !== null && (
             <input
               className="field min-w-[160px]"
-              aria-label="Text of the selected mark"
+              aria-label={tr('Text of the selected mark')}
               value={chosen.text}
               onChange={(event) => preview(withMark(selected, { ...chosen, text: event.target.value }))}
               onBlur={() => before.current && commit(doc)}
@@ -685,19 +689,19 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
             />
           )}
           {chosen ? (
-            <button type="button" className="editor-tool" title="Delete this mark (Delete)" onClick={remove}><Icon name="trash" size={15} />Delete</button>
+            <button type="button" className="editor-tool" title={tr('Delete this mark (Delete)')} onClick={remove}><Icon name="trash" size={15} />{tr('Delete')}</button>
           ) : (
             !showColor && !showEffect && <span className="text-[12px] text-muted">{TOOLS.find((entry) => entry.id === tool)?.hint}</span>
           )}
           <div className="flex-1" />
           <div className="flex items-center gap-0.5">
-            <IconButton icon="zoomOut" label="Zoom out (-)" isDisabled={!picture || view.zoom <= MIN_ZOOM} onPress={() => zoomBy(0.8)} />
-            <button type="button" title="Fit the picture (0)" onClick={() => zoomBy('fit')} className="num h-7 min-w-[52px] px-1 text-[13px] font-bold text-ink hover:bg-raised">{percent}%</button>
-            <IconButton icon="zoomIn" label="Zoom in (+)" isDisabled={!picture || view.zoom >= MAX_ZOOM} onPress={() => zoomBy(1.25)} />
-            <button type="button" title="Actual size, one picture pixel to a screen pixel (1)" onClick={() => zoomBy('actual')} className="num h-7 px-1.5 text-[13px] text-muted hover:bg-raised hover:text-ink">1:1</button>
+            <IconButton icon="zoomOut" label={tr('Zoom out (-)')} isDisabled={!picture || view.zoom <= MIN_ZOOM} onPress={() => zoomBy(0.8)} />
+            <button type="button" title={tr('Fit the picture (0)')} onClick={() => zoomBy('fit')} className="num h-7 min-w-[52px] px-1 text-[13px] font-bold text-ink hover:bg-raised">{percent}%</button>
+            <IconButton icon="zoomIn" label={tr('Zoom in (+)')} isDisabled={!picture || view.zoom >= MAX_ZOOM} onPress={() => zoomBy(1.25)} />
+            <button type="button" title={tr('Actual size, one picture pixel to a screen pixel (1)')} onClick={() => zoomBy('actual')} className="num h-7 px-1.5 text-[13px] text-muted hover:bg-raised hover:text-ink">1:1</button>
           </div>
-          <button type="button" className="editor-tool" title="Close the screenshot and return to the clips" onClick={onBack}>
-            <Icon name="chevronLeft" size={15} />{clips > 0 ? `Back to clips (${clips})` : 'Back'}
+          <button type="button" className="editor-tool" title={tr('Close the screenshot and return to the clips')} onClick={onBack}>
+            <Icon name="chevronLeft" size={15} />{clips > 0 ? trf('Back to clips ({clips})', { clips }) : tr('Back')}
           </button>
         </div>
         <div
@@ -723,7 +727,7 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
           }}
         >
           {failed ? (
-            <div className="grid h-full w-full place-items-center text-muted">This image could not be shown.</div>
+            <div className="grid h-full w-full place-items-center text-muted">{tr('This image could not be shown.')}</div>
           ) : (
             <div
               className="absolute left-1/2 top-1/2"
@@ -756,8 +760,8 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
                 <input
                   ref={typingInput}
                   value={typing.value}
-                  aria-label="Text to place"
-                  placeholder="Type, then Enter"
+                  aria-label={tr('Text to place')}
+                  placeholder={tr('Type, then Enter')}
                   onChange={(event) => setTyping({ ...typing, value: event.target.value })}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter') finishText(true)
@@ -776,25 +780,25 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
       </div>
 
       <aside className="pane editor-inspector flex min-h-0 shrink-0 flex-col">
-        <h3 className="pane-title">picture</h3>
+        <h3 className="pane-title">{tr('picture')}</h3>
         <Tabs
-          label="Picture tools"
+          label={tr('Picture tools')}
           value={tab}
           onChange={setTab}
           className="mt-1"
           tabs={[
-            { id: 'crop', label: 'Crop', icon: 'crop', content: cropTab },
-            { id: 'color', label: 'Color', icon: 'palette', content: colorTab },
+            { id: 'crop', label: tr('Crop'), icon: 'crop', content: cropTab },
+            { id: 'color', label: tr('Color'), icon: 'palette', content: colorTab },
           ]}
         />
         <div className="editor-actions flex shrink-0 flex-col gap-2 border-t border-line p-4">
-          <button type="button" className="editor-save justify-center" title="Save a copy (Ctrl+S)" disabled={!changed || busy || !clipsDir} onClick={() => void save(false)}><Icon name="save" size={15} />{busy ? 'Saving…' : 'Save a copy'}</button>
-          <button type="button" className="editor-tool is-outline justify-center" title="Save a copy and share it (Ctrl+Shift+S)" disabled={!changed || busy || !clipsDir} onClick={() => void save(false, true)}><Icon name="share" size={15} />Save &amp; share</button>
+          <button type="button" className="editor-save justify-center" title={tr('Save a copy (Ctrl+S)')} disabled={!changed || busy || !clipsDir} onClick={() => void save(false)}><Icon name="save" size={15} />{busy ? tr('Saving…') : tr('Save a copy')}</button>
+          <button type="button" className="editor-tool is-outline justify-center" title={tr('Save a copy and share it (Ctrl+Shift+S)')} disabled={!changed || busy || !clipsDir} onClick={() => void save(false, true)}><Icon name="share" size={15} />{tr('Save & share')}</button>
           {saved && savedSignature === signature && saved !== path && (
-            <Button icon="share" onPress={() => shareFile(saved)}>Share saved image</Button>
+            <Button icon="share" onPress={() => shareFile(saved)}>{tr('Share saved image')}</Button>
           )}
-          <Button variant="ghost" isDisabled={!changed || busy} onPress={() => setConfirmReplace(true)}>Replace original…</Button>
-          {!clipsDir && <div className="text-[13px] text-warn">The clips folder is unavailable. Check the engine connection.</div>}
+          <Button variant="ghost" isDisabled={!changed || busy} onPress={() => setConfirmReplace(true)}>{tr('Replace original…')}</Button>
+          {!clipsDir && <div className="text-[13px] text-warn">{tr('The clips folder is unavailable. Check the engine connection.')}</div>}
         </div>
       </aside>
 
@@ -805,10 +809,11 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
           </span>
           <div className="flex-1" />
           <div className="editor-group">
-            <IconButton icon="undo" label="Undo (Ctrl+Z)" isDisabled={!history.past.length || replacing} onPress={undo} />
-            <IconButton icon="undo" label="Redo (Ctrl+Y / Ctrl+Shift+Z)" className="-scale-x-100" isDisabled={!history.future.length || replacing} onPress={redo} />
+            <IconButton icon="undo" label={tr('Undo (Ctrl+Z)')} isDisabled={!history.past.length || replacing} onPress={undo} />
+            <IconButton icon="undo" label={tr('Redo (Ctrl+Y / Ctrl+Shift+Z)')} className="-scale-x-100" isDisabled={!history.future.length || replacing} onPress={redo} />
+            <IconButton icon="keyboard" label={tr('Keyboard shortcuts (?)')} onPress={() => setHelp(true)} />
           </div>
-          <button type="button" className="editor-tool" title="Copy the picture (Ctrl+C)" disabled={!picture} onClick={() => void copy()}><Icon name="copy" size={15} />Copy</button>
+          <button type="button" className="editor-tool" title={tr('Copy the picture (Ctrl+C)')} disabled={!picture} onClick={() => void copy()}><Icon name="copy" size={15} />{tr('Copy')}</button>
         </>,
         header,
       )}
@@ -816,16 +821,17 @@ export function ImageEditor({ path, clipsDir, libraryRoots, header, hover, clips
       <DialogBox
         isOpen={confirmReplace}
         onClose={() => setConfirmReplace(false)}
-        title="Replace the original?"
+        title={tr('Replace the original?')}
         actions={
           <>
-            <Button variant="ghost" onPress={() => setConfirmReplace(false)}>Cancel</Button>
-            <Button variant="danger" onPress={() => { setConfirmReplace(false); void save(true) }}>Replace</Button>
+            <Button variant="ghost" onPress={() => setConfirmReplace(false)}>{tr('Cancel')}</Button>
+            <Button variant="danger" onPress={() => { setConfirmReplace(false); void save(true) }}>{tr('Replace')}</Button>
           </>
         }
       >
-        The screenshot is overwritten with this edit. This cannot be undone.
+        {tr('The screenshot is overwritten with this edit. This cannot be undone.')}
       </DialogBox>
+      <ImageShortcutsDialog isOpen={help} onClose={() => setHelp(false)} />
     </div>
   )
 }

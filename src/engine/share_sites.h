@@ -4,6 +4,8 @@
 
 #include <string>
 
+#include "../shared/system_words.h"
+
 namespace bx {
 
 struct ShareSite {
@@ -17,12 +19,12 @@ struct ShareSite {
 
 // Facebook and Instagram have no upload address that is known to stay, so theirs is the home page.
 inline constexpr ShareSite kShareSites[] = {
-    {"youtube", "YouTube", "https://www.youtube.com/upload", true, false, "Drag the selected file into the page"},
-    {"tiktok", "TikTok", "https://www.tiktok.com/upload", false, false, "Drag the selected file into the page"},
-    {"instagram", "Instagram", "https://www.instagram.com/", false, true, "Press Create, then drag the selected file in"},
-    {"x", "X", "https://x.com/compose/post", false, true, "Drag the selected file into the post"},
-    {"facebook", "Facebook", "https://www.facebook.com/", false, true, "Press Photo/video, then drag the selected file in"},
-    {"reddit", "Reddit", "https://www.reddit.com/submit?type=IMAGE", false, true, "Drag the selected file into the post"},
+    {"youtube", "YouTube", "https://www.youtube.com/upload", true, false, N_("Drag the selected file into the page")},
+    {"tiktok", "TikTok", "https://www.tiktok.com/upload", false, false, N_("Drag the selected file into the page")},
+    {"instagram", "Instagram", "https://www.instagram.com/", false, true, N_("Press Create, then drag the selected file in")},
+    {"x", "X", "https://x.com/compose/post", false, true, N_("Drag the selected file into the post")},
+    {"facebook", "Facebook", "https://www.facebook.com/", false, true, N_("Press Photo/video, then drag the selected file in")},
+    {"reddit", "Reddit", "https://www.reddit.com/submit?type=IMAGE", false, true, N_("Drag the selected file into the post")},
 };
 
 inline const ShareSite* share_site(const std::string& id) {

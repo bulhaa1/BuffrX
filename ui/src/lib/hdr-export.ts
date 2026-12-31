@@ -1,4 +1,5 @@
 // Which dynamic range an export offers. Pure, so the rules are tested on their own.
+import { tr } from './l10n.ts'
 
 export type HdrExportChoice = 'keep' | 'sdr'
 
@@ -15,13 +16,13 @@ export const isHdrClassification = (classification: string) =>
 export function hdrExportPlan(clips: { classification: string; graded: boolean }[]): HdrExportPlan {
   if (!clips.some((clip) => isHdrClassification(clip.classification))) return { show: false, keepAllowed: false, note: '' }
   if (clips.some((clip) => !isHdrClassification(clip.classification))) {
-    return { show: true, keepAllowed: false, note: 'Exports in SDR: HDR and SDR clips are joined in SDR.' }
+    return { show: true, keepAllowed: false, note: tr('Exports in SDR: HDR and SDR clips are joined in SDR.') }
   }
   if (clips.some((clip) => clip.classification === 'pq') && clips.some((clip) => clip.classification === 'hlg')) {
-    return { show: true, keepAllowed: false, note: 'Exports in SDR: PQ and HLG clips are joined in SDR.' }
+    return { show: true, keepAllowed: false, note: tr('Exports in SDR: PQ and HLG clips are joined in SDR.') }
   }
   if (clips.some((clip) => clip.graded)) {
-    return { show: true, keepAllowed: false, note: 'Exports in SDR: colour grading works in SDR.' }
+    return { show: true, keepAllowed: false, note: tr('Exports in SDR: colour grading works in SDR.') }
   }
   return { show: true, keepAllowed: true, note: '' }
 }

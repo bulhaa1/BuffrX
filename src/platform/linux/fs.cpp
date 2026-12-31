@@ -1,4 +1,5 @@
 #include "../../shared/fs.h"
+#include "../../shared/l10n.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -443,6 +444,10 @@ bool trash_file(const std::string& path) {
   return false;
 }
 
+void trash_files(const std::vector<std::string>& paths) {
+  for (const std::string& path : paths) trash_file(path);
+}
+
 // A read lease is refused while anyone holds the file open for writing: the one question Linux answers directly.
 bool writer_closed(const std::string& path) {
   const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -563,5 +568,28 @@ void write_env(const char* name, const char* value) {
 }
 
 uint64_t awake_ms() { return clock_ms(CLOCK_MONOTONIC); }
+
+std::vector<std::string> l10n::system_languages() {
+  // gettext's order: LANGUAGE is a list, and it counts only when the locale is not the C one.
+  std::vector<std::string> out;
+  std::string locale;
+  for (const char* name : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
+    const char* value = std::getenv(name);
+    if (!value || !*value) continue;
+    locale = value;
+    break;
+  }
+  if (locale.empty() || locale == "C" || locale == "POSIX" || locale.rfind("C.", 0) == 0) return out;
+  std::string one;
+  const char* list = std::getenv("LANGUAGE");
+  for (const char* c = list ? list : "";; ++c) {
+    if (*c && *c != ':') { one += *c; continue; }
+    if (!one.empty()) out.push_back(one);
+    one.clear();
+    if (!*c) break;
+  }
+  out.push_back(locale);
+  return out;
+}
 
 }  // namespace bx

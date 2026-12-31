@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <cstdlib>
 #include <cstring>
@@ -360,7 +362,40 @@ bool library_owns_path(const std::string& file) {
          path_inside_root(file, paths.recordings_dir) || path_inside_root(file, session_store_root());
 }
 
+std::string hidden_list(const std::string& text, std::vector<std::string> notes) {
+  std::string out;
+  for (size_t at = 0; at < text.size();) {
+    const size_t end = std::min(text.find('\n', at), text.size());
+    std::string line = text.substr(at, end - at);
+    if (!line.empty() && line.back() == '\r') line.pop_back();  // a list edited with Windows line endings
+    if (!line.empty() && !has_extension(line, {kAudioLayoutSuffix})) out += line + "\n";
+    at = end + 1;
+  }
+  std::sort(notes.begin(), notes.end());
+  for (const std::string& note : notes) out += note + "\n";
+  return out;
+}
+
 namespace {
+
+#ifndef _WIN32
+// Linux has no hidden attribute, but Dolphin, GNOME Files and Nemo leave out what a folder's `.hidden` names.
+void hide_notes(const std::string& directory, std::vector<std::string> notes, bool listed) {
+  // A session's folder is removed with the session, and must be empty then.
+  if ((notes.empty() && !listed) || path_inside_root(directory, session_store_root())) return;
+  const std::string file = directory + fs::kSep + ".hidden";
+  std::string now;
+  if (listed) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return;  // someone's list that cannot be read is not written over
+    now.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  const std::string wanted = hidden_list(now, std::move(notes));
+  if (wanted == now) return;
+  if (wanted.empty()) fs::remove_file(file);
+  else write_file_atomic(file, wanted);
+}
+#endif
 
 std::vector<MediaItem> list_directory(const std::string& directory, const std::vector<std::string>& extensions,
                                       const std::string& folder = std::string()) {
@@ -368,6 +403,15 @@ std::vector<MediaItem> list_directory(const std::string& directory, const std::v
   if (directory.empty()) return items;
   std::vector<fs::Entry> entries;
   fs::list(directory, entries);
+#ifndef _WIN32
+  std::vector<std::string> notes;
+  bool listed = false;
+  for (const fs::Entry& entry : entries) {
+    if (entry.name == ".hidden") listed = true;
+    else if (has_extension(entry.name, {kAudioLayoutSuffix})) notes.push_back(entry.name);
+  }
+  hide_notes(directory, std::move(notes), listed);
+#endif
   for (const fs::Entry& entry : entries) {
     if (entry.dir) continue;
     const std::string& name = entry.name;
@@ -604,6 +648,41 @@ bool library_trash(const std::string& file) {
   return true;
 }
 
+size_t library_trash_many(const std::vector<std::string>& files, std::vector<std::string>& trashed) {
+  std::vector<std::string> valid;
+  valid.reserve(files.size());
+  for (const std::string& file : files) {
+    if (library_can_remove(file)) valid.push_back(file);
+  }
+  if (valid.empty()) return 0;
+  if (valid.size() == 1) {
+    if (library_trash(valid.front())) {
+      trashed.push_back(valid.front());
+      return 1;
+    }
+    return 0;
+  }
+
+  std::vector<std::string> moving = valid;
+  for (const std::string& file : valid) {
+    if (audio_sidecar_is_ours(file)) moving.push_back(file + kAudioLayoutSuffix);
+  }
+  fs::trash_files(moving);
+
+  size_t count = 0;
+  for (const std::string& file : valid) {
+    if (!fs::exists(file)) {
+      delete_cached_images(file);
+      trashed.push_back(file);
+      ++count;
+    }
+  }
+  if (count < valid.size()) {
+    BX_LOG_WARN("batch recycle moved %zu of %zu files", count, valid.size());
+  }
+  return count;
+}
+
 void library_forget_cached_images(const std::string& file) {
   delete_cached_images(file);
 }
@@ -627,15 +706,17 @@ bool library_rename(const std::string& file, const std::string& new_name, std::s
     if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') continue;
     cleaned.push_back(c);
   }
-  // The caller may pass a name with an extension; keep the original extension regardless.
-  size_t last_dot = cleaned.find_last_of('.');
-  if (last_dot != std::string::npos) cleaned = cleaned.substr(0, last_dot);
-  // A name that is only an extension (".mp4") leaves no base name, and the file would be called ".mp4".
-  if (cleaned.empty()) return false;
   size_t slash = file.find_last_of("\\/");
   const std::string directory = slash == std::string::npos ? std::string() : file.substr(0, slash);
   size_t dot = file.find_last_of('.');
   const std::string extension = dot == std::string::npos ? std::string() : file.substr(dot);
+  // The caller may pass a name with an extension; keep the original extension regardless. Only a real one is taken off:
+  // the ".5" of "Round 1.5" is part of the name.
+  std::vector<std::string> known = video_extensions();
+  if (!extension.empty()) known.push_back(lower(extension));
+  if (has_extension(cleaned, known)) cleaned.erase(cleaned.find_last_of('.'));
+  // A name that is only an extension (".mp4") leaves no base name, and the file would be called ".mp4".
+  if (cleaned.empty()) return false;
   const std::string target = directory + fs::kSep + cleaned + extension;
   // A name the file already has is not a collision: the Rename sheet reopens with the stem in its field, so its second
   // press sends that same name and must answer the file. A change of case alone is a real rename, which MoveFileA

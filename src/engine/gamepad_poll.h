@@ -23,18 +23,30 @@ struct PadBinding {
 class PadPoller {
  public:
   using ActionSink = std::function<void(const std::string& action)>;
+  // The buttons held while recording, or empty once all are let go.
   using CaptureSink = std::function<void(const std::string& chord)>;
-  // Button edges for the interface's own navigation: the buttons that went down and the ones that came up.
+  // Button edges for the interface's own navigation: the buttons that went down, or kPadChordUsed, and the ones that came up.
   using NavSink = std::function<void(uint32_t pressed, uint32_t released)>;
+  // Continuous 2D scroll/scrub from the right stick while navigating (positive y = up, positive x = right).
+  using ScrollSink = std::function<void(float delta_x, float delta_y)>;
+  // The whole pad, each time it changes, for a page that asked (watch).
+  using FrameSink = std::function<void(const PadFrame64& frame)>;
 
   ~PadPoller();
 
   void set_action_sink(ActionSink sink);
   void set_capture_sink(CaptureSink sink);
   void set_nav_sink(NavSink sink);
+  void set_scroll_sink(ScrollSink sink);
+  void set_frame_sink(FrameSink sink);
   // The interface is on screen and one of its windows has the focus: the pads move it, whether or not a
   // hotkey is bound.
   void set_navigating(bool navigating);
+  // An expanded notification card is taking controller input over the game.
+  void set_notice_navigating(bool navigating);
+  // A page wants the pad for the next `ms` milliseconds; it asks again while it does, so one that died is not
+  // read for. 0 ends it.
+  void watch(uint32_t ms);
   // Every configured pad binding, unbound ones left out. The thread starts on the first one and is
   // joined when the last one goes: an engine with no controller hotkey costs nothing.
   void set_bindings(std::vector<PadBinding> bindings);
@@ -60,11 +72,19 @@ class PadPoller {
   ActionSink action_sink_;
   CaptureSink capture_sink_;
   NavSink nav_sink_;
+  ScrollSink scroll_sink_;
+  FrameSink frame_sink_;
   bool capturing_ = false;
   bool paused_ = false;
   bool navigating_ = false;
-  // The buttons each pad held at its last read, so navigation sees edges and not a held state.
-  uint32_t nav_last_[4] = {};
+  bool notice_navigating_ = false;
+  uint64_t watch_until_ms_ = 0;
+  bool watch_new_ = false;  // a page that has just come hears how the pad is now
+  // The buttons (plus left-stick directions) each pad held at its last read, so navigation sees edges.
+  uint32_t nav_last_[kPads] = {};
+  uint32_t nav_stick_last_[kPads] = {};
+  float scroll_last_x_[kPads] = {};
+  float scroll_last_y_[kPads] = {};
 
   std::mutex lifecycle_mutex_;
   std::thread thread_;

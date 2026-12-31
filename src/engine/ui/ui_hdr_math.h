@@ -4,6 +4,7 @@
 
 #include <string>
 
+#include "../../shared/l10n.h"
 #include "../../shared/system_words.h"
 
 namespace bx::ui {
@@ -18,20 +19,20 @@ inline HdrRowLine hdr_row_line(const std::string& requested, bool status_present
                                const std::string& reason, const std::string& codec) {
   if (!status_present) return {"", false};
   if (effective == "hdr") {
-    return {std::string("Recording in HDR (") + (codec == "av1" ? "AV1" : "HEVC") + " 10-bit).", false};
+    return {trf("Recording in HDR ({codec} 10-bit).", {{"codec", codec == "av1" ? "AV1" : "HEVC"}}), false};
   }
   if (requested == "sdr") return {"", false};
   if (requested == "auto") {
     if (reason.empty()) {
-      return {std::string("Auto: recording in SDR. HDR starts when the captured screen has ") +
-                  per_system("Windows HDR", "HDR") + " on.",
+      return {tr(per_system(N_("Auto: recording in SDR. HDR starts when the captured screen has Windows HDR on."),
+                            N_("Auto: recording in SDR. HDR starts when the captured screen has HDR on."))),
               false};
     }
-    return {reason, false};
+    return {tr_message(reason), false};
   }
   if (requested == "hdr") {
-    if (!reason.empty()) return {reason, true};
-    return {"HDR is starting.", false};
+    if (!reason.empty()) return {tr_message(reason), true};
+    return {tr("HDR is starting."), false};
   }
   return {"", false};
 }

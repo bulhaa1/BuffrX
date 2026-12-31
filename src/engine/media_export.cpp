@@ -370,7 +370,8 @@ bool blur_frame(MotionBlur& blur, const AVFrame* from, AVFrame* to, double shutt
 
 bool open_video_encoder(int width, int height, AVRational time_base, AVRational frame_rate, int kbps, bool held,
                         const std::vector<std::string>& candidates, bool global_header, bool fragmented, HdrExportPath path,
-                        ColorTransfer transfer, CodecContext& encoder, std::string& name, std::string& error) {
+                        ColorTransfer transfer, const AVCodecParameters* source, CodecContext& encoder, std::string& name,
+                        std::string& error) {
   for (const std::string& candidate : candidates) {
     // Direct3D 12 writers have no extradata at open; a fragmented movie index written before frames would stay empty.
     if (fragmented && candidate.size() > 8 && candidate.compare(candidate.size() - 8, 8, "_d3d12va") == 0) continue;
@@ -415,6 +416,12 @@ bool open_video_encoder(int width, int height, AVRational time_base, AVRational 
       c->color_primaries = AVCOL_PRI_BT709;
       c->color_trc = AVCOL_TRC_BT709;
       c->colorspace = AVCOL_SPC_BT709;
+    } else if (source) {
+      // An SDR re-encode used to leave every tag unspecified, so players had to guess the matrix.
+      c->color_primaries = source->color_primaries;
+      c->color_trc = source->color_trc;
+      c->colorspace = source->color_space;
+      if (source->color_range == AVCOL_RANGE_JPEG) c->color_range = AVCOL_RANGE_JPEG;
     }
     if (global_header) c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     AVDictionary* options = nullptr;
@@ -1484,8 +1491,8 @@ bool export_once(const ExportJob& job, const std::function<void(double)>& progre
     // on that clock), and the source's own otherwise. A mismatch makes ticks mean different seconds.
     const AVRational out_tb{video_timing.time_base.num, video_timing.time_base.den};
     bool opened = open_video_encoder(out_w, out_h, out_tb, frame_rate, kbps, held, candidates, global_header,
-                                     job.fragmented_preview, decision.path, source_color.transfer, video_encoder,
-                                     encoder_name, error);
+                                     job.fragmented_preview, decision.path, source_color.transfer, video_in->codecpar,
+                                     video_encoder, encoder_name, error);
     if (!opened && decision.path == HdrExportPath::keep_hdr) {
       BX_LOG_NOTE("export: keeping HDR needs a 10-bit encoder that did not open; converting to SDR instead");
       decision.path = HdrExportPath::tonemap_sdr;
@@ -1495,8 +1502,8 @@ bool export_once(const ExportJob& job, const std::function<void(double)>& progre
       candidates = job.video_encoder.empty() ? video_encoder_candidates(source_codec, held)
                                               : std::vector<std::string>{job.video_encoder};
       opened = open_video_encoder(out_w, out_h, out_tb, frame_rate, kbps, held, candidates, global_header,
-                                  job.fragmented_preview, decision.path, source_color.transfer, video_encoder,
-                                  encoder_name, error);
+                                  job.fragmented_preview, decision.path, source_color.transfer, video_in->codecpar,
+                                  video_encoder, encoder_name, error);
     }
     if (!opened) return false;
     if (decision.path == HdrExportPath::keep_hdr && encoder_name == "libsvtav1" && hdr_target_codec != "av1") {
@@ -1598,6 +1605,11 @@ bool export_once(const ExportJob& job, const std::function<void(double)>& progre
       video_out->codecpar->color_trc = AVCOL_TRC_BT709;
       video_out->codecpar->color_space = AVCOL_SPC_BT709;
       video_out->codecpar->color_range = AVCOL_RANGE_MPEG;
+    } else {
+      video_out->codecpar->color_primaries = video_in->codecpar->color_primaries;
+      video_out->codecpar->color_trc = video_in->codecpar->color_trc;
+      video_out->codecpar->color_space = video_in->codecpar->color_space;
+      video_out->codecpar->color_range = video_encoder.context->color_range;
     }
     video_out->time_base = out_tb;
     video_out->avg_frame_rate = frame_rate;

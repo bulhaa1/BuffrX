@@ -16,6 +16,7 @@
 
 #include "../../shared/files.h"
 #include "../../shared/json.h"
+#include "../../shared/l10n.h"
 #include "../../shared/log.h"
 #include "../platform.h"
 
@@ -576,6 +577,7 @@ void WebClip::Session::on_controller(HRESULT result, ICoreWebView2Controller* ma
     if (Session* s = live(host, gen)) s->on_process_failed(args);
   }));
   if (SUCCEEDED(web->add_ProcessFailed(crashed.get(), &process_token))) process_on = true;
+  if (const std::string words = l10n::page_script(); !words.empty()) web->AddScriptToExecuteOnDocumentCreated(utf8_to_wide(words).c_str(), nullptr);
   web->Navigate(kPageUrl);
   apply();
 }
@@ -607,6 +609,7 @@ void WebClip::Session::on_message(ICoreWebView2WebMessageReceivedEventArgs* args
     told_fullscreen = false;  // a page that has just started is not full screen until told
     Json launch = Json::object();
     launch.set("view", Json("panel"));
+    launch.set("canFullscreen", Json(static_cast<bool>(owner->fullscreen_)));
     launch.set("theme", Json(theme));
     Json files = Json::array();
     files.push(Json(file));
@@ -918,6 +921,16 @@ ClipPicture WebClip::show(HWND parent, const std::string& file, const RECT& rect
   s.apply();
   if (s.failed) return ClipPicture::failed;
   return s.ready ? ClipPicture::playing : ClipPicture::loading;
+}
+
+bool WebClip::failed() const { return session_ && session_->failed; }
+
+void WebClip::send_control(const std::string& command) {
+  if (!session_ || !session_->web || session_->dead || !session_->page_ran) return;
+  Json event = Json::object();
+  event.set("shell", Json("clip-control"));
+  event.set("data", Json(command));
+  session_->post(event.dump());
 }
 
 void WebClip::release() {

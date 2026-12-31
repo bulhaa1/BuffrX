@@ -11,6 +11,7 @@ import { COLOR_KEYS, EFFECT_KEYS, hasColor, LIGHT_KEYS, type Look } from '../lib
 import { keptLength } from '../lib/segments'
 import { sizeText, type MakeFor } from '../lib/export_size'
 import { ASPECTS, QUALITY, SPEEDS } from './editor-parts'
+import { localNumber, tr, trf, trn } from '../lib/l10n.ts'
 
 /** A change to the picture: colour and effects (on one clip or all), or the crop every clip shares. */
 export interface LookPatch {
@@ -22,7 +23,7 @@ export interface LookPatch {
 
 /** Shown in every tab while there is no clip to change. */
 export function NothingToEdit() {
-  return <p className="p-4 text-[13px] leading-relaxed text-faint">Add a clip to edit it.</p>
+  return <p className="p-4 text-[13px] leading-relaxed text-faint">{tr('Add a clip to edit it.')}</p>
 }
 
 export function Section({ title, aside, children }: { title: string; aside?: React.ReactNode; children: React.ReactNode }) {
@@ -74,17 +75,17 @@ export function EditTab({ clip, look, update }: {
   const retimed = clip.speed !== 1
   return (
     <div className="editor-sections">
-      <Section title="Crop · all clips" aside={<span className="num text-[12px] text-muted">{cropping ? `${clip.crop.width}×${clip.crop.height}` : `${clip.width}×${clip.height}`}</span>}>
+      <Section title={tr('Crop · all clips')} aside={<span className="num text-[12px] text-muted">{cropping ? `${clip.crop.width}×${clip.crop.height}` : `${clip.width}×${clip.height}`}</span>}>
         <Tiles
-          label="Crop shape"
+          label={tr('Crop shape')}
           value={clip.aspect}
           onChange={(value) => look({ aspect: value, ratio: ASPECTS.find((a) => a.value === value)?.ratio ?? null })}
           options={ASPECTS.map((a) => ({ value: a.value, label: a.label, art: <Shape ratio={a.ratio ?? (clip.width / clip.height || 16 / 9)} dashed={a.ratio === null} /> }))}
         />
-        {cropOn && <div className="mt-2 text-[12px] text-muted">Drag the frame on the picture.</div>}
+        {cropOn && <div className="mt-2 text-[12px] text-muted">{tr('Drag the frame on the picture.')}</div>}
       </Section>
-      <Section title="Speed" aside={<span className="num text-[12px] text-muted">{duration(keptLength(clip.parts))}{retimed && <b className="text-accent"> → {duration(clipOutputLength(clip))}</b>}</span>}>
-        <Segmented label="Speed" className="editor-chips" value={String(clip.speed)} onChange={(value) => update({ speed: Number(value) })} options={SPEEDS.map((value) => ({ value: String(value), label: `${value}×` }))} />
+      <Section title={tr('Speed')} aside={<span className="num text-[12px] text-muted">{duration(keptLength(clip.parts))}{retimed && <b className="text-accent"> → {duration(clipOutputLength(clip))}</b>}</span>}>
+        <Segmented label={tr('Speed')} className="editor-chips" value={String(clip.speed)} onChange={(value) => update({ speed: Number(value) })} options={SPEEDS.map((value) => ({ value: String(value), label: `${localNumber(String(value))}×` }))} />
       </Section>
     </div>
   )
@@ -96,7 +97,7 @@ export type Scope = 'one' | 'all'
 function ScopeChoice({ scope, onScope }: { scope: Scope; onScope: (scope: Scope) => void }) {
   return (
     <div className="inspector-section !pb-0">
-      <Segmented label="Apply to" className="editor-chips" value={scope} onChange={onScope} options={[{ value: 'all', label: 'All clips' }, { value: 'one', label: 'This clip' }]} />
+      <Segmented label={tr('Apply to')} className="editor-chips" value={scope} onChange={onScope} options={[{ value: 'all', label: tr('All clips') }, { value: 'one', label: tr('This clip') }]} />
     </div>
   )
 }
@@ -143,7 +144,7 @@ interface LookTab {
   onScope: (scope: Scope) => void
 }
 
-const HDR_NOTE = <p className="mt-3 text-[12px] leading-relaxed text-muted">An HDR clip with a look saves in SDR.</p>
+const HDR_NOTE = <p className="mt-3 text-[12px] leading-relaxed text-muted">{tr('An HDR clip with a look saves in SDR.')}</p>
 const isHdr = (clip: SequenceClip) => ['hdr', 'pq', 'hlg'].includes(clipVideoColor(clip).classification)
 
 export function ColorTab({ clip, look, scope, onScope }: LookTab) {
@@ -151,10 +152,10 @@ export function ColorTab({ clip, look, scope, onScope }: LookTab) {
   return (
     <div className="editor-sections">
       <ScopeChoice scope={scope} onScope={onScope} />
-      <Section title="Light">
+      <Section title={tr('Light')}>
         <LookSliders keys={LIGHT_KEYS} clip={clip} min={-100} look={look} />
       </Section>
-      <Section title="Color" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!hasColor(clip.look)} onPress={() => look({ look: Object.fromEntries(reset) })}>Reset</Button>}>
+      <Section title={tr('Color')} aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!hasColor(clip.look)} onPress={() => look({ look: Object.fromEntries(reset) })}>{tr('Reset')}</Button>}>
         <LookSliders keys={COLOR_KEYS} clip={clip} min={-100} look={look} />
         {isHdr(clip) && HDR_NOTE}
       </Section>
@@ -167,7 +168,7 @@ export function EffectsTab({ clip, look, scope, onScope }: LookTab) {
   return (
     <div className="editor-sections">
       <ScopeChoice scope={scope} onScope={onScope} />
-      <Section title="Effects" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!set} onPress={() => look({ look: Object.fromEntries(EFFECT_KEYS.map(([key]) => [key, 0])) })}>Reset</Button>}>
+      <Section title={tr('Effects')} aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!set} onPress={() => look({ look: Object.fromEntries(EFFECT_KEYS.map(([key]) => [key, 0])) })}>{tr('Reset')}</Button>}>
         <LookSliders keys={EFFECT_KEYS} clip={clip} min={0} look={look} />
       </Section>
     </div>
@@ -220,29 +221,29 @@ export interface ExportPanel {
 
 export function ExportTab(p: ExportPanel) {
   return (
-    <div className="editor-sections flex min-h-full flex-col">
-      <div inert={p.replacing} className="flex-1">
-        <Section title="Make it for">
+    <div className="editor-sections flex min-h-0 flex-1 flex-col">
+      <div inert={p.replacing} className="min-h-0 flex-1 overflow-y-auto">
+        <Section title={tr('Make it for')}>
           <Tiles
-            label="Make it for"
+            label={tr('Make it for')}
             value={p.makeFor}
             onChange={p.onMakeFor}
-            options={([['original', 'Original', 'film', 'As edited'], ['discord', 'Discord', 'share', 'Under 10 MB'], ['shorts', 'Shorts', 'crop', '9:16 tall']] as [MakeFor, string, IconName, string][])
+            options={([['original', tr('Original'), 'film', tr('As edited')], ['discord', 'Discord', 'share', tr('Under 20 MB')], ['shorts', 'Shorts', 'crop', tr('9:16 tall')]] as [MakeFor, string, IconName, string][])
               .map(([value, label, icon, hint]) => ({ value, label, hint, art: <Icon name={icon} size={20} /> }))}
           />
         </Section>
         {p.makeFor !== 'discord' && (
-          <Section title="Quality">
-            <Select label="Quality" value={p.quality} onChange={p.onQuality} options={QUALITY.map((q) => ({ value: q.value, label: q.label, hint: q.hint }))} className="w-full" />
+          <Section title={tr('Quality')}>
+            <Select label={tr('Quality')} value={p.quality} onChange={p.onQuality} options={QUALITY.map((q) => ({ value: q.value, label: q.label, hint: q.hint }))} className="w-full" />
           </Section>
         )}
-        {p.makeFor === 'original' && <Section title="Size">
+        {p.makeFor === 'original' && <Section title={tr('Size')}>
           <Select
-            label="Output size"
+            label={tr('Output size')}
             value={p.resolution}
             onChange={(value) => p.onResolution(String(value))}
             options={[
-              { value: 'original', label: `Original (${p.frameWidth}×${p.frameHeight})` },
+              { value: 'original', label: trf('Original ({frameWidth}×{frameHeight})', { frameWidth: p.frameWidth, frameHeight: p.frameHeight }) },
               ...[1440, 1080, 720].filter((h) => h < p.frameHeight).map((h) => ({ value: String(h), label: `${h}p` })),
             ]}
             className="w-full"
@@ -250,32 +251,32 @@ export function ExportTab(p: ExportPanel) {
           {p.clips > 1 && (
             <p
               className="mt-2 text-[12px] leading-snug text-muted"
-              title="Every clip is re-encoded to the first one's shape, with its own crop, colour, speed and levels."
+              title={tr('Every clip is re-encoded to the first one\'s shape, with its own crop, colour, speed and levels.')}
             >
-              {p.clips} clips, joined in order.
+              {trn('{n} clip, joined in order.', '{n} clips, joined in order.', p.clips)}
             </p>
           )}
         </Section>}
         {p.hdr.show && (
-          <Section title="HDR">
+          <Section title={tr('HDR')}>
             <Select
-              label="HDR"
+              label={tr('HDR')}
               value={p.hdr.keepAllowed ? p.hdrChoice : 'sdr'}
               onChange={(value) => p.onHdrChoice(value as HdrExportChoice)}
               isDisabled={!p.hdr.keepAllowed}
               options={[
-                { value: 'keep', label: 'Keep HDR', hint: '10-bit HDR, best on HDR screens and YouTube' },
-                { value: 'sdr', label: 'SDR', hint: 'Plays the same everywhere' },
+                { value: 'keep', label: tr('Keep HDR'), hint: tr('10-bit HDR, best on HDR screens and YouTube') },
+                { value: 'sdr', label: tr('SDR'), hint: tr('Plays the same everywhere') },
               ]}
               className="w-full"
             />
             {p.hdr.note && <p className="mt-2 text-[12px] leading-snug text-muted">{p.hdr.note}</p>}
           </Section>
         )}
-        <Section title="File name">
+        <Section title={tr('File name')}>
           <input
             id="export-name"
-            aria-label="File name of the saved copy"
+            aria-label={tr('File name of the saved copy')}
             className="field w-full"
             value={p.name}
             onChange={(event) => p.onName(event.target.value)}
@@ -286,18 +287,33 @@ export function ExportTab(p: ExportPanel) {
           />
           {p.nameError
             ? <p id="export-name-error" className="mt-2 text-[13px] leading-snug text-warn">{p.nameError}</p>
-            : <p id="export-name-hint" className="mt-2 text-[12px] leading-snug text-faint" title=".mp4 is added when it is left off.">Saved beside the original as .mp4</p>}
+            : <p id="export-name-hint" className="mt-2 text-[12px] leading-snug text-faint" title={tr('.mp4 is added when it is left off.')}>{tr('Saved beside the original as .mp4')}</p>}
         </Section>
         {p.warning && <p className="px-3 py-3 text-[13px] leading-snug text-warn">{p.warning}</p>}
       </div>
-      <div className="editor-actions sticky bottom-0 z-10 flex shrink-0 flex-col gap-2 border-t border-line p-4">
+      <div className="editor-actions flex shrink-0 flex-col gap-1.5 border-t border-line px-4 py-2.5">
+        {p.done && (
+          <div className="flex flex-wrap items-center gap-x-2 border border-line bg-canvas px-3 py-2 text-[13px]">
+            <div className="flex min-w-[180px] flex-1 items-center gap-2">
+              {/* G11: completion pops a check from 0.6 to 1 (bx-check-pop). */}
+              <span className="bx-check-pop inline-flex items-center gap-1 bg-accent px-1.5 text-[13px] font-bold leading-[18px] text-on-accent"><Icon name="check" size={12} />{tr('saved')}</span>
+              <span className="truncate font-bold text-ink" title={p.done}>{fileName(p.done)}</span>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {p.doneShareable && <Button icon="share" variant="ghost" isDisabled={!p.shareable} onPress={p.onShare}>{tr('Share')}</Button>}
+              <Button icon="folder" variant="ghost" onPress={p.onShow}>{tr('Show')}</Button>
+              <Button icon="copy" variant="ghost" onPress={p.onCopy}>{tr('Copy')}</Button>
+            </div>
+            {p.doneStale && <div className="w-full text-muted">{tr('Your edit has changed since this save.')}</div>}
+          </div>
+        )}
         {p.progress.length > 0 ? (
           <div className="border-2 border-accent bg-canvas p-3">
             {p.progress.map((entry) => (
               <div key={entry.id} className="mb-2 last:mb-0">
                 <div className="flex items-center justify-between text-[14px] font-bold text-accent">
-                  <span>Saving… {Math.round(entry.value * 100)}%</span>
-                  <button type="button" onClick={() => p.onCancel(entry.id)} className="text-[13px] text-muted hover:text-ink">Cancel</button>
+                  <span>{trf('Saving… {percent}%', { percent: Math.round(entry.value * 100) })}</span>
+                  <button type="button" onClick={() => p.onCancel(entry.id)} className="text-[13px] text-muted hover:text-ink">{tr('Cancel')}</button>
                 </div>
                 <div className="cells mt-2 h-[8px] overflow-hidden">
                   {/* G11: the bar moves by scaleX, eased on the base token (a transform, not a width). */}
@@ -308,26 +324,13 @@ export function ExportTab(p: ExportPanel) {
           </div>
         ) : (
           <>
-            <button type="button" className="editor-save justify-center" disabled={!p.exportable || p.busy || !!p.nameError} title="Save a copy (Ctrl+S)" onClick={() => p.onSave(false)}><Icon name="save" size={15} />Save a copy{p.estimate > 0 && <span className="num opacity-70" title="About this large. Easy footage comes out smaller.">≈ {sizeText(p.estimate)}</span>}</button>
-            <button type="button" className="editor-tool is-outline justify-center" disabled={!p.exportable || p.busy || !!p.nameError} onClick={() => p.onSave(true)}><Icon name="share" size={15} />Save &amp; share</button>
-            {p.canReplace && <Button variant="ghost" isDisabled={!p.exportable || p.busy} onPress={p.onReplace}>Replace original…</Button>}
-            {!p.clipsDir && <div className="text-[13px] text-warn">The clips folder is unavailable. Check the engine connection.</div>}
+            <div className="flex flex-wrap gap-2">
+            <button type="button" className="editor-save flex-1 justify-center whitespace-nowrap" disabled={!p.exportable || p.busy || !!p.nameError} title={tr('Save a copy (Ctrl+S)')} onClick={() => p.onSave(false)}><Icon name="save" size={15} />{tr('Save a copy')}{p.estimate > 0 && <span className="num opacity-70" title={tr('About this large. Easy footage comes out smaller.')}>≈ {sizeText(p.estimate)}</span>}</button>
+            <button type="button" className="editor-tool is-outline flex-1 justify-center whitespace-nowrap" disabled={!p.exportable || p.busy || !!p.nameError} onClick={() => p.onSave(true)}><Icon name="share" size={15} />{tr('Save & share')}</button>
+            </div>
+            {p.canReplace && <Button variant="ghost" isDisabled={!p.exportable || p.busy} onPress={p.onReplace}>{tr('Replace original…')}</Button>}
+            {!p.clipsDir && <div className="text-[13px] text-warn">{tr('The clips folder is unavailable. Check the engine connection.')}</div>}
           </>
-        )}
-        {p.done && (
-          <div className="border border-line bg-canvas p-3 text-[13px]">
-            <div className="flex items-center gap-2">
-              {/* G11: completion pops a check from 0.6 to 1 (bx-check-pop). */}
-              <span className="bx-check-pop inline-flex items-center gap-1 bg-accent px-1.5 text-[13px] font-bold leading-[18px] text-on-accent"><Icon name="check" size={12} />saved</span>
-              <span className="truncate font-bold text-ink" title={p.done}>{fileName(p.done)}</span>
-            </div>
-            {p.doneStale && <div className="mt-2 text-muted">Your edit has changed since this save.</div>}
-            <div className="mt-2 flex flex-wrap gap-1">
-              {p.doneShareable && <Button icon="share" variant="ghost" isDisabled={!p.shareable} onPress={p.onShare}>Share</Button>}
-              <Button icon="folder" variant="ghost" onPress={p.onShow}>Show</Button>
-              <Button icon="copy" variant="ghost" onPress={p.onCopy}>Copy</Button>
-            </div>
-          </div>
         )}
       </div>
     </div>

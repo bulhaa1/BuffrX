@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "../../shared/l10n.h"
 #include "../audio_router.h"
 #include "../audio_routing.h"
 #include "../../shared/json.h"
@@ -96,14 +97,14 @@ inline StripState audio_strip_state(bool enabled, bool muted, bool recorded, con
 
 inline const char* audio_strip_label(StripState state) {
   switch (state) {
-    case StripState::off: return "Off";
-    case StripState::muted: return "Muted";
-    case StripState::saved: return "Saved";
-    case StripState::failed: return "Failed";
-    case StripState::recording: return "Recording";
-    case StripState::ready: return "Ready";
-    case StripState::shared: return "Shared";
-    case StripState::waiting: return "Waiting";
+    case StripState::off: return tr("Off");
+    case StripState::muted: return tr("Muted");
+    case StripState::saved: return tr("Saved");
+    case StripState::failed: return tr("Failed");
+    case StripState::recording: return tr_as("Recording", N_("Recording now"));
+    case StripState::ready: return tr("Ready");
+    case StripState::shared: return tr("Shared");
+    case StripState::waiting: return tr("Waiting");
   }
   return "";
 }
@@ -297,7 +298,7 @@ inline GroupAppRow audio_group_row(const Json& app, int track, bool lane_game, c
   if (row.name.empty() && row.key == kWindowsSoundsKey) row.name = kWindowsSoundsLabel;
   row.exe = app["exe"].as_string();
   row.state = app["state"].as_string();
-  row.note = app["note"].as_string();
+  row.note = tr_message(app["note"].as_string());
   row.track = track;
   row.game = app["game"].as_bool(lane_game);
   row.capturable = app["capturable"].as_bool(true);
@@ -349,7 +350,7 @@ inline std::vector<GroupAppRow> audio_group_rows(const Json& auto_status, const 
         GroupAppRow row = audio_group_row(app, 3, false, prefs);
         if (row.capturable && (row.game ? game_track_taken : app_track_taken)) {
           row.capturable = false;
-          row.note = row.game ? "A device is using the Game track." : "A device is using the separate-app track.";
+          row.note = row.game ? tr("A device is using the Game track.") : tr("A device is using the separate-app track.");
         }
         desktop.push_back(std::move(row));
       }
@@ -456,17 +457,17 @@ inline std::vector<GroupAppRow> audio_group_rows(const Json& auto_status, const 
 }
 
 inline std::string audio_group_place_word(const GroupAppRow& row) {
-  if (row.track == 4) return "Game track";
-  if (row.track == 5) return "Own track";
-  if (row.track == 3) return "Sound";
+  if (row.track == 4) return tr("Game track");
+  if (row.track == 5) return tr("Own track");
+  if (row.track == 3) return tr("Sound");
   return std::string();
 }
 
 inline std::string audio_spare_word(const Json& spare) {
   const std::string state = spare["state"].as_string();
-  if (state == "ready") return "Ready";
-  if (state == "waiting") return "Starting";
-  if (state == "failed") return "Unavailable";
+  if (state == "ready") return tr("Ready");
+  if (state == "waiting") return tr("Starting");
+  if (state == "failed") return tr("Unavailable");
   return std::string();
 }
 
@@ -519,17 +520,17 @@ inline std::string audio_uncaptured_name(const Json& entry) {
   const std::string name = entry["name"].as_string();
   if (!name.empty()) return name;
   const std::string exe = entry["exe"].as_string();
-  return exe.empty() ? std::string("An app") : exe;
+  return exe.empty() ? std::string(tr("An app")) : exe;
 }
 // The engine's own sentence without its "Not captured: " lead, because the row already says that.
 inline std::string audio_uncaptured_reason(const Json& entry) {
   std::string error = entry["error"].as_string();
   const std::string lead = "Not captured: ";
   if (error.rfind(lead, 0) == 0) error = error.substr(lead.size());
-  if (!error.empty()) return error;
-  if (entry["state"].as_string() == "unsupported") return "Process audio is not supported on this PC";
-  if (entry["state"].as_string() == "blocked") return "Its process tree holds a program that is not captured";
-  return "Audio capture failed";
+  if (!error.empty()) return tr_message(error);
+  if (entry["state"].as_string() == "unsupported") return tr("Process audio is not supported on this PC");
+  if (entry["state"].as_string() == "blocked") return tr("Its process tree holds a program that is not captured");
+  return tr("Audio capture failed");
 }
 // At most `limit` of them, in the engine's order and without one name twice.
 inline std::vector<AutoWarning> audio_uncaptured_warnings(const Json& audio_status, size_t limit) {
@@ -574,7 +575,7 @@ inline std::string audio_lane_key(const Json& lane) {
 inline std::string audio_lane_title(const Json& lane) {
   const std::string name = lane["name"].as_string();
   if (!name.empty()) return name;
-  return audio_lane_other(lane) ? std::string("Other audio") : audio_exe_key(lane["exe"].as_string());
+  return audio_lane_other(lane) ? std::string(tr("Other audio")) : audio_exe_key(lane["exe"].as_string());
 }
 
 // The rows' order: the engine's, frozen while a hand is in the mixer so a stream that appears cannot move
@@ -607,9 +608,12 @@ struct AudioOutputList {
   int selected = 0;
 };
 
-inline constexpr const char* kAudioOutputChoose = "Choose output device";
-inline constexpr const char* kAudioOutputDisconnected = "Selected device (not connected)";
-inline constexpr const char* kAudioOutputUnnamed = "Output device";
+inline constexpr const char* kAudioRouteLimitText =
+    kMaxAudioTracks == 6 ? N_("Four app and game sources can be active. Disable or remove one first.")
+                         : N_("Fourteen app and game sources can be active. Disable or remove one first.");
+inline constexpr const char* kAudioOutputChoose = N_("Choose output device");
+inline constexpr const char* kAudioOutputDisconnected = N_("Selected device (not connected)");
+inline constexpr const char* kAudioOutputUnnamed = N_("Output device");
 
 inline AudioOutputList audio_output_choices(const Json& devices, const std::string& current_device,
                                             bool choose_placeholder = false) {
@@ -619,8 +623,8 @@ inline AudioOutputList audio_output_choices(const Json& devices, const std::stri
     out.labels.push_back(std::move(label));
     out.unavailable.push_back(unavailable);
   };
-  if (choose_placeholder) add(std::string(), kAudioOutputChoose, false);
-  add("default", kSystemDefaultDevice, false);
+  if (choose_placeholder) add(std::string(), tr(kAudioOutputChoose), false);
+  add("default", tr(kSystemDefaultDevice), false);
 
   // Gather named outputs first so duplicate labels can be suffixed by their stable list order.
   std::vector<std::string> named_ids;
@@ -633,7 +637,7 @@ inline AudioOutputList audio_output_choices(const Json& devices, const std::stri
     if (device["default"].as_bool(false) || lower_id == "default") continue;
     if (std::find(named_ids.begin(), named_ids.end(), id) != named_ids.end()) continue;
     const std::string raw_name = device["name"].as_string();
-    const std::string base = raw_name.empty() || raw_name == id ? std::string(kAudioOutputUnnamed) : raw_name;
+    const std::string base = raw_name.empty() || raw_name == id ? std::string(tr(kAudioOutputUnnamed)) : raw_name;
     named_ids.push_back(id);
     named_labels.push_back(base);
     ++label_total[base];
@@ -650,7 +654,7 @@ inline AudioOutputList audio_output_choices(const Json& devices, const std::stri
   const auto first_choice = out.ids.begin() + (choose_placeholder ? 1 : 0);
   const auto found = std::find(first_choice, out.ids.end(), saved);
   if (found == out.ids.end()) {
-    add(saved, kAudioOutputDisconnected, true);
+    add(saved, tr(kAudioOutputDisconnected), true);
     if (!choose_placeholder) out.selected = static_cast<int>(out.ids.size() - 1);
   } else if (!choose_placeholder) {
     out.selected = static_cast<int>(found - out.ids.begin());
@@ -661,10 +665,10 @@ inline AudioOutputList audio_output_choices(const Json& devices, const std::stri
 // A recording, a pending recording start or a rebuild blocks both a mode change and an output switch;
 // being disconnected cannot write either.
 inline std::string audio_output_choice_block_reason(const Json& status, bool connected) {
-  if (status["recording"].as_bool()) return "Stop the recording first: changing audio mode rebuilds the encoder.";
-  if (status["recording_pending"].as_bool(false)) return "Wait for the recording to start before changing audio mode.";
-  if (status["rebuilding"].as_bool(false)) return "Wait for the encoder to finish rebuilding.";
-  if (!connected) return "Connect to the engine to change audio mode.";
+  if (status["recording"].as_bool()) return tr("Stop the recording first: changing audio mode rebuilds the encoder.");
+  if (status["recording_pending"].as_bool(false)) return tr("Wait for the recording to start before changing audio mode.");
+  if (status["rebuilding"].as_bool(false)) return tr("Wait for the encoder to finish rebuilding.");
+  if (!connected) return tr("Connect to the engine to change audio mode.");
   return std::string();
 }
 
@@ -698,20 +702,20 @@ inline Json audio_mode_choice_patch(int selected_mode) {
 // What the mode row says underneath its choice. Desktop mode only claims one track when the retained
 // settings really build one; a retained multi-track layout keeps a truthful sentence.
 inline std::string audio_mode_description(const Json& config, bool auto_mode, bool apps_mode) {
-  if (auto_mode) return "Apps are discovered automatically; up to three have their own track and the rest share Other audio.";
-  if (apps_mode) return std::string("Choose up to ") + (kMaxAudioTracks == 6 ? "four" : "fourteen") + " apps to record on separate tracks.";
+  if (auto_mode) return tr("Apps are discovered automatically; up to three have their own track and the rest share Other audio.");
+  if (apps_mode) return tr(kMaxAudioTracks == 6 ? N_("Choose up to four apps to record on separate tracks.") : N_("Choose up to fourteen apps to record on separate tracks."));
   const int tracks = std::clamp(static_cast<int>(config["audio_tracks"].as_int(1)), 1, kMaxAudioTracks);
   const bool separate = config["separate_tracks"].as_bool(false);
-  if (tracks <= 1 && !separate) return "Desktop sound and the enabled microphone are recorded together on one track.";
-  return "Desktop sound and the enabled microphone are recorded using your saved track layout.";
+  if (tracks <= 1 && !separate) return tr("Desktop sound and the enabled microphone are recorded together on one track.");
+  return tr("Desktop sound and the enabled microphone are recorded using your saved track layout.");
 }
 
 // The visible desktop switch's state explanation, empty while desktop sound is on and unmuted.
 inline std::string audio_desktop_state_note(bool enabled, bool muted) {
   if (!enabled && muted)
-    return "Desktop sound is off and muted: turn on Record desktop sound and unmute it to record the selected output.";
-  if (!enabled) return "Desktop sound is off: turn on Record desktop sound to record the selected output.";
-  if (muted) return "Desktop sound is muted: unmute it to record the selected output.";
+    return tr("Desktop sound is off and muted: turn on Record desktop sound and unmute it to record the selected output.");
+  if (!enabled) return tr("Desktop sound is off: turn on Record desktop sound to record the selected output.");
+  if (muted) return tr("Desktop sound is muted: unmute it to record the selected output.");
   return std::string();
 }
 
@@ -766,10 +770,10 @@ inline AutoAudioState audio_auto_state(const Json& audio_status, bool capturing)
 // The calm line for that state; empty while there are rows to show.
 inline const char* audio_auto_line(AutoAudioState state) {
   switch (state) {
-    case AutoAudioState::idle: return "Start the buffer or recording to detect app audio.";
-    case AutoAudioState::waiting: return "Nothing playing";
-    case AutoAudioState::unsupported: return "App audio cannot be captured on this PC. Desktop sound can be recorded instead.";
-    case AutoAudioState::error: return "App audio could not start.";
+    case AutoAudioState::idle: return tr("Start the buffer or recording to detect app audio.");
+    case AutoAudioState::waiting: return tr("Nothing playing");
+    case AutoAudioState::unsupported: return tr("App audio cannot be captured on this PC. Desktop sound can be recorded instead.");
+    case AutoAudioState::error: return tr("App audio could not start.");
     case AutoAudioState::active: return "";
   }
   return "";
@@ -840,27 +844,29 @@ inline int audio_source_track(const Json& source) {
              : kAudioSourceTrackAutomatic;
 }
 
-inline std::string audio_source_default_name(const std::string& kind, const std::string& exe) {
-  if (kind == "desktop") return "Sound";
-  if (kind == "output") return "Output device";
-  if (kind == "input") return "Microphone";
-  if (kind == "game") return "Current game";
-  if (kind == "auto") return "Automatic applications";
+// The name as it is saved, in English in every language (the file and the protocol keep it).
+inline std::string audio_source_default_english(const std::string& kind, const std::string& exe) {
+  if (kind == "desktop") return N_("Sound");
+  if (kind == "output") return N_("Output device");
+  if (kind == "input") return N_("Microphone");
+  if (kind == "game") return N_("Current game");
+  if (kind == "auto") return N_("Automatic applications");
   if (kind == "app") {
     std::string name = audio_router_detail::file_name_of(exe);
     const std::string lower = audio_router_detail::ascii_lower(name);
     if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) name.resize(name.size() - 4);
-    return name.empty() ? std::string("Application") : name;
+    return name.empty() ? N_("Application") : name;
   }
-  return "Audio source";
+  return N_("Audio source");
 }
 
 inline std::string audio_source_display_name(const Json& source) {
-  const std::string name = source["name"].as_string();
+  const std::string name = source["name"].as_string(), kind = audio_source_kind(source);
+  const std::string plain = audio_source_default_english(kind, source["exe"].as_string());
   // The Desktop group is shown as Sound. The saved name stays "Desktop" (the file and the protocol keep it); a name
   // the person typed themselves is theirs and is never replaced.
-  if (!name.empty() && !(name == "Desktop" && audio_source_kind(source) == "desktop")) return name;
-  return audio_source_default_name(audio_source_kind(source), source["exe"].as_string());
+  if (!name.empty() && name != plain && !(name == "Desktop" && kind == "desktop")) return name;
+  return kind == "app" && !source["exe"].as_string().empty() ? plain : tr(plain);
 }
 
 // The panel shows one microphone and one Sound fader; the rest of that kind (a second mic, a second headset) are the
@@ -888,7 +894,7 @@ inline std::string audio_many_note(const Json& sources) {
     if ((kind == "input" || kind == "output" || kind == "desktop") && audio_source_enabled(source)) ++on;
   }
   if (on < kAudioSoftLimit) return std::string();
-  return std::to_string(on) + " devices are on at once. Turn off the ones you do not need.";
+  return trn("{n} device is on at once. Turn off the ones you do not need.", "{n} devices are on at once. Turn off the ones you do not need.", static_cast<int64_t>(on));
 }
 
 inline std::string audio_extra_badge(const std::vector<AudioExtraSource>& extras) {
@@ -901,17 +907,17 @@ inline std::string audio_extra_badge(const std::vector<AudioExtraSource>& extras
 // Settings has the room to say what the group is: everything the computer plays, apps mixed in.
 inline std::string audio_source_settings_name(const Json& source) {
   const std::string name = audio_source_display_name(source);
-  return audio_source_kind(source) == "desktop" && name == "Sound" ? std::string("Desktop sounds") : name;
+  return audio_source_kind(source) == "desktop" && name == "Sound" ? std::string(tr("Desktop sounds")) : name;
 }
 
 inline std::string audio_source_kind_label(const std::string& kind) {
-  if (kind == "desktop") return "Sound";
-  if (kind == "output") return "Output device";
-  if (kind == "input") return "Input device";
-  if (kind == "app") return "Application";
-  if (kind == "game") return "Current game";
-  if (kind == "auto") return "Automatic applications";
-  return "Audio source";
+  if (kind == "desktop") return tr("Sound");
+  if (kind == "output") return tr("Output device");
+  if (kind == "input") return tr("Input device");
+  if (kind == "app") return tr("Application");
+  if (kind == "game") return tr("Current game");
+  if (kind == "auto") return tr("Automatic applications");
+  return tr("Audio source");
 }
 
 inline std::vector<std::string> audio_source_menu_kinds() {
@@ -1017,19 +1023,19 @@ inline std::string audio_source_device_duplicate_reason(const Json& sources, con
                                                         const std::string& device_id,
                                                         const std::string& ignore_id = std::string()) {
   if (!audio_source_has_endpoint(sources, kind, device_id, ignore_id)) return std::string();
-  return kind == "output" ? "Each output device can be selected once." : "Each input device can be selected once.";
+  return kind == "output" ? tr("Each output device can be selected once.") : tr("Each input device can be selected once.");
 }
 
 inline std::string audio_source_program_duplicate_reason(const Json& sources, const std::string& exe,
                                                          const std::string& ignore_id = std::string()) {
   if (!audio_source_has_program(sources, exe, ignore_id)) return std::string();
-  return "Each program can be routed once.";
+  return tr("Each program can be routed once.");
 }
 
 inline std::string audio_source_legacy_blocked_reason(const Json& source) {
   const std::string target = audio_target_inactive_reason(source["exe"].as_string());
-  const std::string lead = target.empty() ? "Blocked legacy route." : "Blocked legacy route: " + target;
-  return lead + " It stays off and cannot be enabled; remove it or choose another application.";
+  const std::string lead = target.empty() ? tr("Blocked legacy route.") : trf("Blocked legacy route: {target}", {{"target", target}});
+  return lead + " " + tr("It stays off and cannot be enabled; remove it or choose another application.");
 }
 
 inline size_t audio_source_manual_active(const Json& sources) {
@@ -1042,15 +1048,15 @@ inline size_t audio_source_manual_active(const Json& sources) {
 }
 
 inline std::string audio_source_add_block_reason(const Json& sources, const std::string& kind) {
-  if (!audio_source_kind_valid(kind)) return "Choose a source type.";
+  if (!audio_source_kind_valid(kind)) return tr("Choose a source type.");
   if (audio_source_is_device(kind) && audio_source_device_count(sources) >= kAudioSourceDeviceMax)
-    return "Twelve output and input devices can be selected at most. Remove one first.";
+    return tr("Twelve output and input devices can be selected at most. Remove one first.");
   if ((kind == "app" || kind == "game") && audio_source_manual_active(sources) >= kAudioSourceManualAppMax)
-    return std::string(kAudioRouteLimitWord) + " app and game sources can be active. Disable or remove one first.";
+    return tr(kAudioRouteLimitText);
   if (kind == "game" && audio_sources_has_kind(sources, "game"))
-    return "Only one Current game source can be selected.";
+    return tr("Only one Current game source can be selected.");
   if (kind == "auto" && audio_sources_has_kind(sources, "auto"))
-    return "Only one Automatic applications source can be added.";
+    return tr("Only one Automatic applications source can be added.");
   return std::string();
 }
 
@@ -1060,10 +1066,10 @@ inline std::string audio_source_add_block_reason(const Json& sources, const std:
   if (!base.empty()) return base;
   if (audio_source_is_device(kind)) return audio_source_device_duplicate_reason(sources, kind, identity);
   if (kind == "app") {
-    if (identity.empty()) return "Each application source needs an executable.";
+    if (identity.empty()) return tr("Each application source needs an executable.");
     if (!audio_target_allowed(identity)) {
       const std::string reason = audio_target_inactive_reason(identity);
-      return reason.empty() ? "This process cannot be captured safely." : reason;
+      return reason.empty() ? tr("This process cannot be captured safely.") : reason;
     }
     return audio_source_program_duplicate_reason(sources, identity);
   }
@@ -1085,49 +1091,49 @@ inline std::string audio_source_enable_block_reason(const Json& sources, const s
   if (audio_source_legacy_blocked(source)) return audio_source_legacy_blocked_reason(source);
   const std::string kind = audio_source_kind(source);
   if (kind == "desktop") return std::string();  // the one Desktop group cannot be removed and can always be turned on
-  if (!audio_source_kind_valid(kind)) return "This source type is not supported.";
+  if (!audio_source_kind_valid(kind)) return tr("This source type is not supported.");
   if (audio_source_is_device(kind)) {
     if (audio_source_device_count(sources) > kAudioSourceDeviceMax)
-      return "Twelve output and input devices can be selected at most. Remove one first.";
+      return tr("Twelve output and input devices can be selected at most. Remove one first.");
     const std::string duplicate = audio_source_device_duplicate_reason(sources, kind, audio_source_device_id(source), id);
     if (!duplicate.empty()) return duplicate;
   } else if (kind == "app") {
     const std::string exe = source["exe"].as_string();
-    if (exe.empty()) return "Choose an application for this source first.";
+    if (exe.empty()) return tr("Choose an application for this source first.");
     if (!audio_target_allowed(exe)) {
       const std::string reason = audio_target_inactive_reason(exe);
-      return reason.empty() ? "This process cannot be captured safely." : reason;
+      return reason.empty() ? tr("This process cannot be captured safely.") : reason;
     }
     const std::string duplicate = audio_source_program_duplicate_reason(sources, exe, id);
     if (!duplicate.empty()) return duplicate;
   } else if (kind == "game") {
     for (const Json& other : sources.items()) {
       if (audio_source_id(other) != id && audio_source_kind(other) == "game")
-        return "Only one Current game source can be selected.";
+        return tr("Only one Current game source can be selected.");
     }
     const std::string exe = source["exe"].as_string();
     if (!exe.empty() && !audio_target_allowed(exe)) {
       const std::string reason = audio_target_inactive_reason(exe);
-      return reason.empty() ? "This process cannot be captured safely." : reason;
+      return reason.empty() ? tr("This process cannot be captured safely.") : reason;
     }
   } else if (kind == "auto") {
     for (const Json& other : sources.items()) {
       if (audio_source_id(other) != id && audio_source_kind(other) == "auto")
-        return "Only one Automatic applications source can be selected.";
+        return tr("Only one Automatic applications source can be selected.");
     }
   }
   if ((kind == "app" || kind == "game") && audio_source_manual_active(sources) >= kAudioSourceManualAppMax)
-    return std::string(kAudioRouteLimitWord) + " app and game sources can be active. Disable or remove one first.";
+    return tr(kAudioRouteLimitText);
   return std::string();
 }
 
 // A source's shape or capture device is structural, like the old app slots and output picker; live gain,
 // mute, threshold and naming stay available while a recording runs.
 inline std::string audio_sources_change_block_reason(const Json& status, bool connected) {
-  if (status["recording"].as_bool()) return "Stop the recording first: changing audio sources rebuilds the encoder.";
-  if (status["recording_pending"].as_bool(false)) return "Wait for the recording to start before changing audio sources.";
-  if (status["rebuilding"].as_bool(false)) return "Wait for the encoder to finish rebuilding.";
-  if (!connected) return "Connect to the engine to change audio sources.";
+  if (status["recording"].as_bool()) return tr("Stop the recording first: changing audio sources rebuilds the encoder.");
+  if (status["recording_pending"].as_bool(false)) return tr("Wait for the recording to start before changing audio sources.");
+  if (status["rebuilding"].as_bool(false)) return tr("Wait for the encoder to finish rebuilding.");
+  if (!connected) return tr("Connect to the engine to change audio sources.");
   return std::string();
 }
 
@@ -1140,7 +1146,7 @@ inline Json audio_source_entry_with_defaults(const char* kind, const std::string
   entry.set("device_id", Json(device_id));
   entry.set("exe", Json(exe));
   entry.set("window", Json(window));
-  const std::string label = name.empty() ? audio_source_default_name(kind, exe) : name;
+  const std::string label = name.empty() ? audio_source_default_english(kind, exe) : name;
   entry.set("name", Json(label));
   entry.set("enabled", Json(true));
   entry.set("muted", Json(false));
@@ -1218,8 +1224,8 @@ inline Json audio_sources_patch(const Json& list) {
 // The input picker mirrors audio_output_choices: exact endpoint IDs, stable duplicate-name ordinals,
 // readable raw/unnamed labels, Windows default first, and a disconnected saved endpoint shown but unavailable
 // as a new target. Process-target rules are never applied to endpoint names.
-inline constexpr const char* kAudioInputChoose = "Choose input device";
-inline constexpr const char* kAudioInputUnnamed = "Input device";
+inline constexpr const char* kAudioInputChoose = N_("Choose input device");
+inline constexpr const char* kAudioInputUnnamed = N_("Input device");
 
 inline AudioOutputList audio_input_choices(const Json& devices, const std::string& current_device,
                                            bool choose_placeholder = false) {
@@ -1229,8 +1235,8 @@ inline AudioOutputList audio_input_choices(const Json& devices, const std::strin
     out.labels.push_back(std::move(label));
     out.unavailable.push_back(unavailable);
   };
-  if (choose_placeholder) add(std::string(), kAudioInputChoose, false);
-  add("default", kSystemDefaultDevice, false);
+  if (choose_placeholder) add(std::string(), tr(kAudioInputChoose), false);
+  add("default", tr(kSystemDefaultDevice), false);
   std::vector<std::string> named_ids;
   std::vector<std::string> named_labels;
   std::map<std::string, int> label_total;
@@ -1241,7 +1247,7 @@ inline AudioOutputList audio_input_choices(const Json& devices, const std::strin
     if (device["default"].as_bool(false) || lower_id == "default") continue;
     if (std::find(named_ids.begin(), named_ids.end(), id) != named_ids.end()) continue;
     const std::string raw_name = device["name"].as_string();
-    const std::string base = raw_name.empty() || raw_name == id ? std::string(kAudioInputUnnamed) : raw_name;
+    const std::string base = raw_name.empty() || raw_name == id ? std::string(tr(kAudioInputUnnamed)) : raw_name;
     named_ids.push_back(id);
     named_labels.push_back(base);
     ++label_total[base];
@@ -1257,7 +1263,7 @@ inline AudioOutputList audio_input_choices(const Json& devices, const std::strin
   const auto first_choice = out.ids.begin() + (choose_placeholder ? 1 : 0);
   const auto found = std::find(first_choice, out.ids.end(), saved);
   if (found == out.ids.end()) {
-    add(saved, kAudioOutputDisconnected, true);
+    add(saved, tr(kAudioOutputDisconnected), true);
     if (!choose_placeholder) out.selected = static_cast<int>(out.ids.size() - 1);
   } else if (!choose_placeholder) {
     out.selected = static_cast<int>(found - out.ids.begin());
@@ -1279,25 +1285,25 @@ inline std::string audio_device_short(const std::string& name) {
 
 // The badge hover: the others that are recording, by short name.
 inline std::string audio_extra_hint(const std::vector<AudioExtraSource>& extras, const std::string& note = std::string()) {
-  std::string out = "Also recording";
+  std::string out = tr("Also recording");
   size_t on = 0;
   for (const AudioExtraSource& extra : extras) {
     if (!extra.enabled) continue;
     out += "\n" + audio_device_short(extra.name);
     ++on;
   }
-  if (on == 0) out += "\nNothing else";
+  if (on == 0) out += std::string("\n") + tr("Nothing else");
   if (!note.empty()) out += "\n" + note;
-  return out + "\nPress to manage";
+  return out + "\n" + tr("Press to manage");
 }
 
 // What a strip says about the device it records. The chip is short ("Default" or the device's own name, "Not
 // connected" for an unplugged one); the hover line names it too ("Default: <the device it is now>").
 inline std::string audio_device_chip_label(const Json& devices, bool is_input, const std::string& id) {
-  if (id.empty() || id == "default") return "Default";
+  if (id.empty() || id == "default") return tr("Default");
   const AudioOutputList list = is_input ? audio_input_choices(devices, id) : audio_output_choices(devices, id);
   if (list.selected < 0 || static_cast<size_t>(list.selected) >= list.ids.size() || list.unavailable[list.selected])
-    return "Not connected";
+    return tr("Not connected");
   return audio_device_short(list.labels[list.selected]);
 }
 
@@ -1307,9 +1313,9 @@ inline std::string audio_device_line(const Json& devices, bool is_input, const s
     for (const Json& device : devices[is_input ? "inputs" : "outputs"].items()) {
       const std::string name = device["name"].as_string();
       if (!now.empty() && audio_router_detail::ascii_lower(device["id"].as_string()) == now && !name.empty())
-        return "Default: " + audio_device_short(name);
+        return trf("Default: {name}", {{"name", audio_device_short(name)}});
     }
-    return kSystemDefaultDevice;
+    return tr(kSystemDefaultDevice);
   }
   return audio_device_chip_label(devices, is_input, id);
 }
@@ -1343,12 +1349,12 @@ inline SourceState audio_source_state_kind(const std::string& state) {
 
 inline const char* audio_source_state_label(SourceState state) {
   switch (state) {
-    case SourceState::off: return "Off";
-    case SourceState::muted: return "Muted";
-    case SourceState::waiting: return "Waiting";
-    case SourceState::failed: return "Failed";
-    case SourceState::recording: return "Recording";
-    case SourceState::ready: return "Ready";
+    case SourceState::off: return tr("Off");
+    case SourceState::muted: return tr("Muted");
+    case SourceState::waiting: return tr("Waiting");
+    case SourceState::failed: return tr("Failed");
+    case SourceState::recording: return tr_as("Recording", N_("Recording now"));
+    case SourceState::ready: return tr("Ready");
   }
   return "";
 }
@@ -1410,8 +1416,8 @@ inline float audio_source_level_from_db(double level_db) {
 }
 
 inline std::string audio_source_track_status(int track) {
-  return track >= kAudioSourceTrackMin && track <= kAudioSourceTrackMax ? "Track " + std::to_string(track)
-                                                                         : "Shared track";
+  return track >= kAudioSourceTrackMin && track <= kAudioSourceTrackMax ? trf("Track {n}", {{"n", std::to_string(track)}})
+                                                                         : tr("Shared track");
 }
 
 // A microphone's boost: the steps the dropdown offers, in dB (0 is off). A stored value between steps (a hand-edited
@@ -1427,8 +1433,8 @@ inline std::vector<int> audio_gain_steps(int current) {
 }
 // Words, not decibels: a person picks "more" or "less", the engine gets the dB.
 inline std::string audio_gain_text(int gain_db) {
-  static const char* const words[] = {"Off", "Slight", "Low", "Medium", "High", "Higher", "Max"};
-  return gain_db >= 0 && gain_db <= 18 && gain_db % 3 == 0 ? words[gain_db / 3] : "Custom";
+  static const char* const words[] = {N_("Off"), N_("Slight"), N_("Low"), N_("Medium"), N_("High"), N_("Higher"), N_("Max")};
+  return gain_db >= 0 && gain_db <= 18 && gain_db % 3 == 0 ? tr(words[gain_db / 3]) : tr("Custom");
 }
 
 // The background-noise cut as the person sees it: eight steps, no decibels. A stored value between the steps (a
@@ -1440,23 +1446,23 @@ inline std::vector<int> audio_noise_steps(int current) {
   return steps;
 }
 inline std::string audio_noise_text(int threshold_db) {
-  static const std::pair<int, const char*> words[] = {{-54, "Very low"}, {-48, "Low"},       {-43, "Low-mid"},
-                                                      {-38, "Medium"},   {-33, "Mid-high"}, {-28, "High"},
-                                                      {-22, "Very high"}};
-  if (threshold_db <= kAudioSourceThresholdOff) return "Off";
+  static const std::pair<int, const char*> words[] = {{-54, N_("Very low")}, {-48, N_("Low")},       {-43, N_("Low-mid")},
+                                                      {-38, N_("Medium")},   {-33, N_("Mid-high")}, {-28, N_("High")},
+                                                      {-22, N_("Very high")}};
+  if (threshold_db <= kAudioSourceThresholdOff) return tr("Off");
   for (const auto& word : words)
-    if (word.first == threshold_db) return word.second;
-  return "Custom";
+    if (word.first == threshold_db) return tr(word.second);
+  return tr("Custom");
 }
 
 inline std::string audio_source_threshold_text(int threshold_db) {
   const int value = std::clamp(threshold_db, kAudioSourceThresholdMin, kAudioSourceThresholdMax);
-  return value <= kAudioSourceThresholdOff ? "Off" : std::to_string(value) + " dB";
+  return value <= kAudioSourceThresholdOff ? tr("Off") : trf("{n} dB", {{"n", std::to_string(value)}});
 }
 
 inline std::vector<std::string> audio_source_routing_choices() {
-  std::vector<std::string> out{"Automatic", "Mix only"};
-  for (int track = kAudioSourceTrackMin; track <= kAudioSourceTrackMax; ++track) out.push_back("Track " + std::to_string(track));
+  std::vector<std::string> out{tr("Automatic"), tr("Mix only")};
+  for (int track = kAudioSourceTrackMin; track <= kAudioSourceTrackMax; ++track) out.push_back(trf("Track {n}", {{"n", std::to_string(track)}}));
   return out;
 }
 
@@ -1486,8 +1492,8 @@ inline std::string audio_source_mix_only_block_reason(const Json& sources, const
   const std::string kind = audio_source_kind(source);
   if (kind != "app" && kind != "game") return std::string();
   if (!audio_sources_has_enabled_output(sources)) return std::string();
-  return "Mix only is unavailable while an output device is enabled: this route would be inactive. "
-         "Choose Automatic or an isolated track, or turn off the output device.";
+  return tr("Mix only is unavailable while an output device is enabled: this route would be inactive. "
+         "Choose Automatic or an isolated track, or turn off the output device.");
 }
 
 inline std::vector<bool> audio_source_routing_unavailable(const Json& sources, const Json& source) {
@@ -1509,85 +1515,76 @@ inline std::string audio_source_routing_line(const Json& source, const AudioSour
   const int actual = state.track;
   const bool actual_isolated = actual >= kAudioSourceTrackMin && actual <= kAudioSourceTrackMax;
   const bool program = kind == "app" || kind == "game";
-  const std::string app_word = kind == "game" ? "this game" : "this app";
+  const std::string app_word = kind == "game" ? tr("this game") : tr("this app");
 
   if (kind == "auto") {
     std::string out =
-        "Automatic applications: 4 dynamic lanes (tracks 3-6) are managed automatically, so this source has "
-        "no fixed track assignment.";
-    if (!audio_source_enabled(source)) return out + " This source is off.";
+        tr("Automatic applications: 4 dynamic lanes (tracks 3-6) are managed automatically, so this source has "
+        "no fixed track assignment.");
+    if (!audio_source_enabled(source)) return out + " " + tr("This source is off.");
     if (output_enabled) {
-      out += " While an output device is enabled, its lanes are kept out of the combined track. The output may "
-             "still play those apps; program mute or exclusion cannot remove them from the endpoint.";
+      out += std::string(" ") +
+             tr("While an output device is enabled, its lanes are kept out of the combined track. The output may "
+                "still play those apps; program mute or exclusion cannot remove them from the endpoint.");
     }
     return out;
   }
   if (audio_source_legacy_blocked(source)) {
-    return "Blocked legacy route: it cannot be enabled; remove it or choose another application.";
+    return tr("Blocked legacy route: it cannot be enabled; remove it or choose another application.");
   }
   if (!audio_source_enabled(source)) {
     if (wanted == kAudioSourceTrackMixOnly) {
       if (program && output_enabled) {
-        return "Mix only: inactive while an output device is enabled. Choose Automatic or an isolated track, or "
-               "turn off the output. The output may still play " + app_word + ".";
+        return trf("Mix only: inactive while an output device is enabled. Choose Automatic or an isolated track, or turn off the output. The output may still play {app}.", {{"app", app_word}});
       }
-      return "Mix only: recorded only in the main mix (track 1) when this source is on.";
+      return tr("Mix only: recorded only in the main mix (track 1) when this source is on.");
     }
     if (wanted == kAudioSourceTrackAutomatic) {
-      return "Automatic: chooses the track; currently " + audio_source_track_status(actual) + ".";
+      return trf("Automatic: chooses the track; currently {track}.", {{"track", audio_source_track_status(actual)}});
     }
     if (actual_isolated && actual != wanted) {
-      return "Track " + std::to_string(wanted) + " requested; currently Track " + std::to_string(actual) + ".";
+      return trf("Track {n} requested; currently Track {now}.", {{"n", std::to_string(wanted)}, {"now", std::to_string(actual)}});
     }
-    return "Track " + std::to_string(wanted) + ": chosen for this source's own track when it is turned on.";
+    return trf("Track {n}: chosen for this source's own track when it is turned on.", {{"n", std::to_string(wanted)}});
   }
   if (wanted == kAudioSourceTrackMixOnly) {
     if (program && output_enabled) {
-      return "Mix only: inactive while an output device is enabled. Choose Automatic or an isolated track, or "
-             "turn off the output. The output may still play " + app_word +
-             "; program mute or exclusion cannot remove it from the endpoint.";
+      return trf("Mix only: inactive while an output device is enabled. Choose Automatic or an isolated track, or turn off the output. The output may still play {app}; program mute or exclusion cannot remove it from the endpoint.", {{"app", app_word}});
     }
-    return "Mix only: recorded only in the main mix (track 1), with no separate track.";
+    return tr("Mix only: recorded only in the main mix (track 1), with no separate track.");
   }
   if (wanted == kAudioSourceTrackAutomatic) {
-    std::string out = "Automatic: chooses the track; currently " + audio_source_track_status(actual) + ".";
+    std::string out = trf("Automatic: chooses the track; currently {track}.", {{"track", audio_source_track_status(actual)}});
     if (program && output_enabled) {
       if (actual_isolated) {
-        out += " Recorded on Track " + std::to_string(actual) +
-               "; this route is kept out of the combined track while an output device is enabled. The output may "
-               "still play " + app_word + "; program mute or exclusion cannot remove it from the endpoint.";
+        out += " " + trf("Recorded on Track {n}; this route is kept out of the combined track while an output device is enabled. The output may still play {app}; program mute or exclusion cannot remove it from the endpoint.", {{"n", std::to_string(actual)}, {"app", app_word}});
       } else {
-        out += " This route is inactive or not isolated while an output device is enabled. The output may still play " +
-               app_word + "; program mute or exclusion cannot remove it from the endpoint.";
+        out += " " + trf("This route is inactive or not isolated while an output device is enabled. The output may still play {app}; program mute or exclusion cannot remove it from the endpoint.", {{"app", app_word}});
       }
     } else if (program && actual_isolated) {
-      out += " Recorded on Track " + std::to_string(actual) + " and in the main mix.";
+      out += " " + trf("Recorded on Track {n} and in the main mix.", {{"n", std::to_string(actual)}});
     }
     return out;
   }
   if (wanted >= kAudioSourceTrackMin && wanted <= kAudioSourceTrackMax) {
     if (actual_isolated) {
-      std::string out = actual == wanted ? "Track " + std::to_string(wanted) + ": "
-                                         : "Track " + std::to_string(wanted) + " requested; currently Track " +
-                                               std::to_string(actual) + ". ";
+      std::string out = actual == wanted ? trf("Track {n}:", {{"n", std::to_string(wanted)}})
+                                         : trf("Track {n} requested; currently Track {now}.", {{"n", std::to_string(wanted)}, {"now", std::to_string(actual)}});
+      out += " ";
       if (program && output_enabled) {
-        const std::string track_name = "Track " + std::to_string(actual);
-        out += "Recorded on " + track_name +
-               " only; this route is kept out of the combined track while an output device is enabled. The output "
-               "may still play " + app_word + "; program mute or exclusion cannot remove it from the endpoint.";
+        const std::string track_name = trf("Track {n}", {{"n", std::to_string(actual)}});
+        out += trf("Recorded on {track} only; this route is kept out of the combined track while an output device is enabled. The output may still play {app}; program mute or exclusion cannot remove it from the endpoint.", {{"track", track_name}, {"app", app_word}});
       } else {
-        out += "Recorded on its own track and in the main mix.";
+        out += tr("Recorded on its own track and in the main mix.");
       }
       return out;
     }
     if (program && output_enabled) {
-      return "Track " + std::to_string(wanted) + " requested; currently " + audio_source_track_status(actual) +
-             ". This route is inactive or not isolated while an output device is enabled; choose a free isolated "
-             "track or turn off the output. The output may still play " + app_word + ".";
+      return trf("Track {n} requested; currently {track}. This route is inactive or not isolated while an output device is enabled; choose a free isolated track or turn off the output. The output may still play {app}.", {{"n", std::to_string(wanted)}, {"track", audio_source_track_status(actual)}, {"app", app_word}});
     }
-    return "Track " + std::to_string(wanted) + " requested; currently " + audio_source_track_status(actual) + ".";
+    return trf("Track {n} requested; currently {track}.", {{"n", std::to_string(wanted)}, {"track", audio_source_track_status(actual)}});
   }
-  return "Mix only: recorded only in the main mix (track 1), with no separate track.";
+  return tr("Mix only: recorded only in the main mix (track 1), with no separate track.");
 }
 
 inline std::string audio_source_routing_line(const Json& source, const AudioSourceState& state,
@@ -1601,8 +1598,7 @@ inline std::string audio_source_routing_line(const Json& source, const AudioSour
 
 // The one sentence above the routing choices.
 inline std::string audio_tracks_note() {
-  return "Track 1 is the full mix. Tracks 2-" + std::to_string(kMaxAudioTracks) +
-         " keep a source on its own, so the editor can change it separately.";
+  return trf("Track 1 is the full mix. Tracks 2-{n} keep a source on its own, so the editor can change it separately.", {{"n", std::to_string(kMaxAudioTracks)}});
 }
 
 // ---- the diagram of how the six tracks are shared out (panel pane and Settings, ui_audio_diagram.cpp)
@@ -1680,24 +1676,24 @@ inline AudioDiagram audio_diagram_model(const Json& audio_status, const Json& pr
     const AudioDiagramGroup* g = out.group(track);
     return g ? g->members.size() : size_t(0);
   };
-  const char* const titles[6] = {"Mix", "Mic", "Sound", "Game", "Own track", "Backup"};
+  const char* const titles[6] = {tr("Mix"), tr("Mic"), tr("Sound"), tr("Game"), tr("Own track"), tr("Backup")};
   for (int i = 0; i < kMaxAudioTracks; ++i) {
     out.tracks[i].n = i + 1;
-    out.tracks[i].title = i < 6 ? titles[i] : "Extra";
+    out.tracks[i].title = i < 6 ? titles[i] : tr("Extra");
   }
-  out.tracks[0].tag = "Everything";
-  out.tracks[1].tag = "Your voice";
-  out.tracks[2].tag = "Desktop + apps";
+  out.tracks[0].tag = tr("Everything");
+  out.tracks[1].tag = tr("Your voice");
+  out.tracks[2].tag = tr("Desktop + apps");
   out.tracks[2].tone = 2;
   for (int track = 4; track <= 6; ++track) {
     AudioDiagramTrack& t = out.tracks[track - 1];
     if (track == 6 && count(6) == 0) {
-      t.tag = "Safety copy";
+      t.tag = tr("Safety copy");
     } else if (count(track) > 0) {
-      t.tag = track == 4 ? "In use" : "Taken";
+      t.tag = track == 4 ? tr("In use") : tr("Taken");
       t.tone = track == 4 ? 0 : 1;
     } else {
-      t.tag = "Free";
+      t.tag = tr("Free");
       t.tone = 2;
     }
   }
@@ -1740,34 +1736,34 @@ struct AudioWhy {
 };
 inline AudioWhy audio_why() {
   AudioWhy out;
-  out.heading = "Why only six tracks?";
+  out.heading = tr("Why only six tracks?");
   out.reason = {
-      "This limit comes from the recording engine. BuffrX is built on the same engine as OBS Studio, and it can record at most six audio tracks. OBS has the same six.",
-      "BuffrX gives each track a job. Track 1 is the full mix, so a clip sounds right in any player. Tracks 2 to 5 keep your mic, apps and game apart, so you can turn each one up, down or off in the editor. Track 6 is a spare copy, used if an app's sound is missed.",
+      tr("This limit comes from the recording engine. BuffrX is built on the same engine as OBS Studio, and it can record at most six audio tracks. OBS has the same six."),
+      tr("BuffrX gives each track a job. Track 1 is the full mix, so a clip sounds right in any player. Tracks 2 to 5 keep your mic, apps and game apart, so you can turn each one up, down or off in the editor. Track 6 is a spare copy, used if an app's sound is missed."),
   };
-  out.callout = "That is why only the game and one app you pick get a track of their own. All your other apps share the Sound track.";
+  out.callout = tr("That is why only the game and one app you pick get a track of their own. All your other apps share the Sound track.");
   out.rows = {
-      {"Mix", "Everything. This is what plays."},
-      {"Mic", "Your microphone."},
-      {"Sound", "Desktop and other apps."},
-      {"Game", "The game you are playing."},
-      {"Own track", "One app you pick."},
-      {"Backup", "Spare, if app sound is missed."},
+      {tr("Mix"), tr("Everything. This is what plays.")},
+      {tr("Mic"), tr("Your microphone.")},
+      {tr("Sound"), tr("Desktop and other apps.")},
+      {tr("Game"), tr("The game you are playing.")},
+      {tr("Own track"), tr("One app you pick.")},
+      {tr("Backup"), tr("Spare, if app sound is missed.")},
   };
 #ifndef _WIN32
-  out.heading = "How tracks work";
+  out.heading = tr("How tracks work");
   out.reason = {
-      "Every clip records a Final Mix so it plays normally in any player, while keeping your mic, game, shared sound and separate apps apart for the editor.",
-      "A hidden Backup copy sits beside the mix and steps in automatically if an app's audio is ever missed.",
+      tr("Every clip records a Final Mix so it plays normally in any player, while keeping your mic, game, shared sound and separate apps apart for the editor."),
+      tr("A hidden Backup copy sits beside the mix and steps in automatically if an app's audio is ever missed."),
   };
-  out.callout = "Your game and up to eleven apps you pick each get a track of their own. Everything else shares the Sound track.";
+  out.callout = tr("Your game and up to eleven apps you pick each get a track of their own. Everything else shares the Sound track.");
   out.rows = {
-      {"Final Mix", "Everything combined. Plays everywhere."},
-      {"Mic", "Your microphone, always separate."},
-      {"Sound", "Desktop and all other apps together."},
-      {"Game", "The game you are playing, auto isolated."},
-      {"Separate apps", "Up to eleven apps or devices kept apart."},
-      {"Backup", "Hidden safety copy of the mix."},
+      {tr("Final Mix"), tr("Everything combined. Plays everywhere.")},
+      {tr("Mic"), tr("Your microphone, always separate.")},
+      {tr("Sound"), tr("Desktop and all other apps together.")},
+      {tr("Game"), tr("The game you are playing, auto isolated.")},
+      {tr("Separate apps"), tr("Up to eleven apps or devices kept apart.")},
+      {tr("Backup"), tr("Hidden safety copy of the mix.")},
   };
 #endif
   return out;

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 
 namespace bx {
@@ -63,6 +64,23 @@ inline constexpr uint32_t win = 0x0008;
 inline constexpr uint32_t no_repeat = 0x4000;
 }  // namespace mod
 
+// A desktop that runs a command for a key, or tells a portal, does it again and again while the key is held. Those are one press:
+// each comes sooner after the last than the keyboard's repeat delay. Pure.
+class HeldKeys {
+ public:
+  // Whether this is the same key still down. `at` is when it was pressed, and two may arrive in the wrong order.
+  bool repeated(const std::string& action, uint64_t at, uint64_t delay_ms) {
+    const auto [last, first] = last_.try_emplace(action, at);
+    const bool again = !first && (at > last->second ? at - last->second : last->second - at) < delay_ms;
+    if (at > last->second) last->second = at;
+    return again;
+  }
+  void released(const std::string& action) { last_.erase(action); }
+
+ private:
+  std::map<std::string, uint64_t> last_;
+};
+
 struct HotkeyBinding {
   std::string action;
   std::string chord;
@@ -71,6 +89,11 @@ struct HotkeyBinding {
   bool registered = false;
   bool valid = false;
   std::string problem;
+
+  // WM_HOTKEY identifies an action by slot. A press queued before a rebind still has the same slot.
+  bool matches(uint32_t mods, uint32_t key) const {
+    return registered && virtual_key == key && (modifiers & ~mod::no_repeat) == (mods & ~mod::no_repeat);
+  }
 };
 
 // Parses a chord like "Alt+C", "Ctrl+Shift+F10" or "F8" into modifiers and a virtual key.
@@ -86,5 +109,6 @@ std::string format_chord(uint32_t modifiers, uint32_t virtual_key);
 // The command line that presses an action's key: "buffrx --save". Both are empty for what is not one. Quit has a line and no key.
 std::string action_switch(const std::string& action);
 std::string switch_action(const std::string& argument);
+std::string switch_help();  // what "buffrx --help" prints
 
 }  // namespace bx

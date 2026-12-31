@@ -234,7 +234,7 @@ void test_mixer_ui() {
     manual.push(entry);
   }
   const auto capped = [](const std::string& reason) {
-    return reason.find(std::string(bx::kAudioRouteLimitWord) + " app and game sources can be active") != std::string::npos;
+    return reason.find(std::string(BX_ROUTE_LIMIT) + " app and game sources can be active") != std::string::npos;
   };
   check(audio_source_manual_active(manual) == manual_cap && capped(audio_source_add_block_reason(manual, "app")) &&
             capped(audio_source_add_block_reason(manual, "game")) &&

@@ -5,6 +5,7 @@
 import { useSyncExternalStore } from 'react'
 import { engine, onEvent, type Config, type Hello, type Status } from './api'
 import { themeId, type ThemeId } from './themes'
+import { trMessage } from './l10n.ts'
 
 export interface Toast {
   id: number
@@ -51,10 +52,15 @@ export function useApp<T>(select: (s: AppState) => T): T {
 // ---------------------------------------------------------------- toasts
 
 let toastId = 0
+export function saveToast(title: string, detail: string) {
+  if (state.config?.notifySaves !== false) toast('success', title, detail)
+}
 export function toast(kind: Toast['kind'], title: string, detail?: string, action?: Toast['action']) {
+  const prefs = state.config
+  if (prefs?.notifications === false || prefs?.hideNotificationCards) return
   const id = ++toastId
-  set({ toasts: [...state.toasts.slice(-3), { id, kind, title, detail, action }] })
-  setTimeout(() => dismiss(id), kind === 'error' ? 7000 : 4000)
+  set({ toasts: [{ id, kind, title: trMessage(title), detail: detail && trMessage(detail), action }] })
+  setTimeout(() => dismiss(id), (prefs?.notificationSeconds ?? 5) * 1000)
 }
 export function dismiss(id: number) {
   const found = state.toasts.find((t) => t.id === id)
@@ -65,7 +71,7 @@ export function dismiss(id: number) {
 }
 
 export function errorText(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
+  return trMessage(error instanceof Error ? error.message : String(error))
 }
 
 /** Runs an engine action; a failure becomes an error toast instead of an unhandled rejection. */
@@ -82,7 +88,7 @@ export async function attempt<T>(title: string, work: () => Promise<T>): Promise
 
 export async function refreshConfig() {
   const config = await engine.config()
-  set({ config })
+  set({ config, ...(config.notifications === false || config.hideNotificationCards ? { toasts: [] } : {}) })
   applyTheme()
   return config
 }

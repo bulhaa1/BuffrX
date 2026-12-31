@@ -1580,6 +1580,17 @@ test('a seek near the end of a run ends the stream; one with footage behind it a
     await player.load({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 9500, chunks: [chunk('a', 0, 500), chunk('b', 9000, 9500)] }, 499)
     await settle()
     assert.equal(media.ended, 1, 'opening on the end of a run ends it')
+    // Reached by playing, with no seek near the end: a clip on repeat stalled there and never went back to its start.
+    await player.load({ id: 's', title: 's', availableStartMs: 0, availableEndMs: 2000, chunks: run.slice(0, 4) }, 0)
+    await settle()
+    video.paused = false
+    video.dispatchEvent(new Event('timeupdate'))
+    await settle()
+    assert.equal(media.ended, 0, 'still far from the end')
+    video.currentTime = media.buffer.buffered.end(0) - 0.4
+    video.dispatchEvent(new Event('timeupdate'))
+    await settle()
+    assert.equal(media.ended, 1, 'playing into the end of the run ends it')
   } finally {
     player.close()
     globalThis.fetch = oldFetch
@@ -1639,6 +1650,51 @@ test('stepping back out of Live stays in the footage Live holds, and reloads onc
     assert.equal(player.isLive(), false, 'the published footage took over')
     player.close()
   } finally {
+    globalThis.fetch = oldFetch
+    URL.createObjectURL = oldCreate
+    URL.revokeObjectURL = oldRevoke
+  }
+})
+
+test('on Linux a seek WebKitGTK lost is asked for again, and a finished one is not', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const agent = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'X11; Linux x86_64' }, configurable: true })
+  globalThis.window = {}
+  globalThis.MediaSource = FakeMedia
+  const oldFetch = globalThis.fetch
+  const oldCreate = URL.createObjectURL
+  const oldRevoke = URL.revokeObjectURL
+  globalThis.fetch = async () => new Response(bytes(init, fragment(0), fragment(500), fragment(1000)))
+  URL.createObjectURL = () => 'blob:test'
+  URL.revokeObjectURL = () => {}
+  const video = new FakeVideo()
+  const asked = []
+  let now = 0
+  Object.defineProperty(video, 'currentTime', { get: () => now, set: (value) => { now = value; asked.push(value); video.dispatchEvent(new Event('seeking')) } })
+  Object.defineProperty(video, 'buffered', { get: () => media.buffer.buffered })
+  const { TimelinePlayer } = await import('./player.ts')
+  const player = new TimelinePlayer(video)
+  const session = { id: 's', title: 's', availableStartMs: 0, availableEndMs: 1500, chunks: [{ file: 'a', startMs: 0, endMs: 1500, published: true, epoch: 0 }] }
+  try {
+    await player.load(session, 400)
+    video.seeking = true
+    const first = asked.length
+    t.mock.timers.tick(500)
+    assert.equal(asked.length, first + 1, 'the lost seek is repeated')
+    assert.equal(now, 0.4, 'at the same moment')
+    t.mock.timers.tick(500)
+    assert.equal(asked.length, first + 1, 'the second wait is longer')
+    t.mock.timers.tick(500)
+    assert.equal(asked.length, first + 2)
+    video.seeking = false
+    video.dispatchEvent(new Event('seeked'))
+    t.mock.timers.tick(60000)
+    assert.equal(asked.length, first + 2, 'a finished seek is left alone')
+    player.close()
+  } finally {
+    if (agent) Object.defineProperty(globalThis, 'navigator', agent)
+    else delete globalThis.navigator
     globalThis.fetch = oldFetch
     URL.createObjectURL = oldCreate
     URL.revokeObjectURL = oldRevoke

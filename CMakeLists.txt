@@ -27,6 +27,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Automatic update download and silent install are enabled by default, including in unsigned builds by user decision.
 # Turning the switch off returns the product to check-and-notify; test actual release artifacts with Defender.
 option(BUFFRX_AUTO_UPDATE "Download and install updates automatically" ON)
+# A tester build for AMD driver resets at game launch (src/engine/launch_quiet.h). Never on in a release.
+option(BUFFRX_LAUNCH_QUIET "Pause the buffer for the first minute of every new game on AMD" OFF)
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
@@ -68,7 +70,7 @@ else()
     src/platform/linux/wayland_windows.cpp src/platform/linux/game_layer.cpp)
   set(BUFFRX_ENGINE_UNITS app_loop audio_sessions audio_watch displays encode_image hook_files machine_facts media_card pad_reader play_sound
     process_audio_worker program_icon rec_mark sleep_patch toast
-    clipboard desktop desktop_bus graphics_display hotkeys hyprland_keys idle_watch kwin_windows picked_screens platform_window pulse pulse_streams sway_keys tray ui_host
+    clipboard desktop desktop_bus gnome_keys graphics_display hotkeys hyprland_keys idle_watch kwin_windows picked_screens platform_window pulse pulse_streams sway_keys tray ui_host
     clip_player)
   list(TRANSFORM BUFFRX_ENGINE_UNITS PREPEND "src/platform/linux/" OUTPUT_VARIABLE BUFFRX_ENGINE_PLATFORM_SOURCES)
   list(TRANSFORM BUFFRX_ENGINE_PLATFORM_SOURCES APPEND ".cpp")
@@ -185,6 +187,7 @@ add_library(buffrx-imgui STATIC
   ${BUFFRX_IMGUI_ROOT}/misc/cpp/imgui_stdlib.cpp
 )
 target_include_directories(buffrx-imgui PUBLIC "${BUFFRX_IMGUI_ROOT}")
+target_compile_definitions(buffrx-imgui PUBLIC IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
 target_compile_options(buffrx-imgui PRIVATE -w)
 target_link_libraries(buffrx-imgui PUBLIC d3d11 dxgi dcomp d3dcompiler dwmapi imm32 user32 gdi32)
 
@@ -214,7 +217,7 @@ target_link_libraries(buffrx-engine PRIVATE
   buffrx-imgui
   avformat avcodec avutil swscale avfilter
   user32 gdi32 shell32 advapi32 ole32 oleaut32 uuid comdlg32 shlwapi windowscodecs psapi wtsapi32 dxgi mmdevapi
-  d2d1 dwrite winmm crypt32 winhttp bcrypt wintrust version avrt iphlpapi
+  d2d1 dwrite winmm crypt32 winhttp bcrypt wintrust version avrt iphlpapi hid cfgmgr32
 )
 # The engine is a console binary on purpose: --capture-smoke-test and --package-smoke-test print
 # machine-readable results, and the launcher starts it with CREATE_NO_WINDOW so no console flashes.
@@ -222,6 +225,9 @@ target_compile_definitions(buffrx-engine PRIVATE BUFFRX_ENGINE=1)
 # The build switch behind update_policy.h: disabling it returns the build to check-and-notify.
 if(BUFFRX_AUTO_UPDATE)
   target_compile_definitions(buffrx-engine PRIVATE BUFFRX_AUTO_UPDATE=1)
+endif()
+if(BUFFRX_LAUNCH_QUIET)
+  target_compile_definitions(buffrx-engine PRIVATE BUFFRX_LAUNCH_QUIET=1)
 endif()
 
 # ---------------------------------------------------------------- measurement tools
@@ -286,6 +292,9 @@ set(BUFFRX_TEST_SOURCES
   ${BUFFRX_SHARED_SOURCES}
 )
 add_executable(buffrx-tests tests/engine_tests.cpp ${BUFFRX_TEST_SOURCES})
+if(WIN32)
+  target_sources(buffrx-tests PRIVATE src/platform/win/toast.cpp src/platform/win/play_sound.cpp)  # the card draws itself here; on Linux the desktop does
+endif()
 target_include_directories(buffrx-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 # The tests read ui/src/themes.css to hold the editor page to the engine's theme table.
 target_compile_definitions(buffrx-tests PRIVATE BUFFRX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" BUFFRX_TEST_HOOKS)
@@ -448,7 +457,7 @@ target_link_libraries(buffrx-fuzz PRIVATE user32 gdi32 shell32 advapi32 ole32 co
 # ---------------------------------------------------------------- launcher stubs
 # The package entry: tools/package.ps1 copies it to the package root as BuffrX.exe. It checks the package and
 # starts bin/64bit/buffrx-engine.exe --show.
-add_executable(buffrx-launcher src/launcher/main.cpp src/launcher/launcher.rc)
+add_executable(buffrx-launcher src/launcher/main.cpp src/platform/win/fs.cpp src/launcher/launcher.rc)
 # The entry is opened from Explorer and from the registry's Run key, where no console exists to inherit: a
 # console-subsystem entry gets a new console window of its own, which is the flash at launch. It has nothing
 # to print (its WinMain reports through MessageBox), so it is a GUI binary.
@@ -457,7 +466,7 @@ target_include_directories(buffrx-launcher PRIVATE src-tauri/icons)
 # The icon is a binary the resource compiler reads through the .rc; without this a new icon.ico never reached the exes.
 set_source_files_properties(src/engine/engine.rc src/launcher/launcher.rc PROPERTIES OBJECT_DEPENDS
   "${CMAKE_SOURCE_DIR}/src-tauri/icons/icon.ico;${CMAKE_SOURCE_DIR}/src/launcher/launcher.manifest;${CMAKE_SOURCE_DIR}/src/version.h;${CMAKE_SOURCE_DIR}/CMakeLists.txt")
-target_link_libraries(buffrx-launcher PRIVATE user32 shell32)
+target_link_libraries(buffrx-launcher PRIVATE user32 shell32 bcrypt)
 # It runs from the package root, where libc++.dll and libunwind.dll are not (they sit in bin\64bit beside
 # the engine), so its C++ runtime is linked in. Only here: it links no libobs (the -static trap in
 # AGENTS.md is the engine's).

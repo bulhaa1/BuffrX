@@ -24,6 +24,17 @@ inline bool seen_process_plays(const std::string& exe) {
   return !exe.empty() && exe.rfind("pipewire", 0) != 0 && exe.rfind("pulseaudio", 0) != 0;
 }
 
+// Whether BuffrX should make a systemd scope of its own, from /proc/self/cgroup. An older portal (before 1.20) names an app after
+// its unit and remembers the shared screen under that name. A terminal's or an updater's scope would hide the answer from the next
+// start. A service is left alone: systemd stops one whose program walks away.
+inline bool needs_own_scope(std::string unit, const std::string& desktop_id) {
+  while (!unit.empty() && unit.back() == '\n') unit.pop_back();
+  unit.erase(0, unit.find_last_of('/') + 1);
+  const std::string end = ".scope";
+  return unit.size() > end.size() && unit.compare(unit.size() - end.size(), end.size(), end) == 0 &&
+         unit.find(desktop_id) == std::string::npos;
+}
+
 // Lock screens that are a program of their own on Wayland and may tell logind nothing. `comm` as /proc has it.
 inline bool is_screen_locker(const std::string& comm) {
   return comm == "swaylock" || comm == "gtklock" || comm == "waylock" || comm == "hyprlock";

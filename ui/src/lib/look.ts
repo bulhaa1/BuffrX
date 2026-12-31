@@ -1,3 +1,4 @@
+import { tr } from './l10n.ts'
 // A clip's picture settings and the maths behind them. The colour is worked out once, here, into a 3D table:
 // the preview samples it in WebGL and the export hands the same table to FFmpeg's lut3d, so both show one picture.
 
@@ -19,9 +20,9 @@ export interface Look {
 
 export const PLAIN: Look = { exp: 0, con: 0, hi: 0, sh: 0, temp: 0, tint: 0, vib: 0, sat: 0, blur: 0, sharp: 0, vig: 0 }
 
-export const LIGHT_KEYS = [['exp', 'Exposure'], ['con', 'Contrast'], ['hi', 'Highlights'], ['sh', 'Shadows']] as const
-export const COLOR_KEYS = [['temp', 'Warmth'], ['tint', 'Tint'], ['vib', 'Vibrance'], ['sat', 'Saturation']] as const
-export const EFFECT_KEYS = [['blur', 'Smooth motion'], ['sharp', 'Sharpen'], ['vig', 'Vignette']] as const
+export const LIGHT_KEYS = [['exp', tr('Exposure')], ['con', tr('Contrast')], ['hi', tr('Highlights')], ['sh', tr('Shadows')]] as const
+export const COLOR_KEYS = [['temp', tr('Warmth')], ['tint', tr('Tint')], ['vib', tr('Vibrance')], ['sat', tr('Saturation')]] as const
+export const EFFECT_KEYS = [['blur', tr('Smooth motion')], ['sharp', tr('Sharpen')], ['vig', tr('Vignette')]] as const
 
 const KEYS = Object.keys(PLAIN) as (keyof Look)[]
 export const isPlain = (look: Look) => KEYS.every((key) => look[key] === PLAIN[key])

@@ -56,7 +56,7 @@ void pick_screens_again(bool only_failed);
 // and both are back, so the capture is to be made again with the answer that was kept. `ended`: the person stopped it from the desktop.
 // `refused`: the desktop's question was closed without a choice.
 enum class PickedScreens { fine, lost, ended, refused };
-PickedScreens picked_screens_now();
+PickedScreens picked_screens_now(bool locked);  // `locked`: the session is locked, or asleep
 void end_picked_screens();  // before obs_shutdown
 
 }  // namespace bx

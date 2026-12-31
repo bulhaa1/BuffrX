@@ -227,6 +227,11 @@ bool link_page_valid(const std::string& page) {
          page.find_first_of("?#@") == std::string::npos && url_chars(page);
 }
 
+bool link_video(const std::string& extension) {
+  const std::string kind = lower(extension);
+  return kind == ".mp4" || kind == ".mkv" || kind == ".mov" || kind == ".avi" || kind == ".webm";
+}
+
 std::string received_file_name(const std::string& sent) {
   const size_t slash = sent.find_last_of("\\/");
   std::string name = slash == std::string::npos ? sent : sent.substr(slash + 1);
@@ -238,7 +243,7 @@ std::string received_file_name(const std::string& sent) {
   if (dot == std::string::npos) return std::string();
   const std::string extension = name.substr(dot);
   const std::string kind = lower(extension);
-  if (kind != ".mp4" && kind != ".mkv" && kind != ".png" && kind != ".jpg" && kind != ".jpeg") return std::string();
+  if (!link_video(kind) && kind != ".png" && kind != ".jpg" && kind != ".jpeg") return std::string();
   std::string stem = name.substr(0, dot);
   const size_t from = stem.find_first_not_of(" .");
   stem = from == std::string::npos ? std::string() : stem.substr(from, stem.find_last_not_of(" .") - from + 1);

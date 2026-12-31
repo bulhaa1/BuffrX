@@ -17,6 +17,9 @@ struct ClipboardOffer {
   }
 };
 
+// Whether what is on the clipboard is BuffrX's own copy. Window thread only.
+bool clipboard_is_ours();
+
 // A path as the address file managers and browsers read: every byte but the plain ones escaped.
 inline std::string file_address(const std::string& path) {
   std::string out = "file://";

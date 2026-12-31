@@ -11,8 +11,9 @@ import { engine, type MediaItem } from '../lib/api'
 import { onEngine } from '../lib/bridge'
 import { simpleTitle, stampOf, stampText } from '../lib/clip_label'
 import { duration, stem } from '../lib/format'
-import { pathKey, trashName } from '../lib/platform'
+import { pathKey, trashText } from '../lib/platform'
 import { attempt, toast } from '../lib/store'
+import { tr, trf } from '../lib/l10n.ts'
 
 /** What BuffrX has saved of one kind, newest first, kept current while the editor is open. */
 function useLibrary(kind: 'clip' | 'screenshot'): MediaItem[] | null {
@@ -163,11 +164,11 @@ function LibraryRow({ item, state, returnable = false, fresh = false, onPress, o
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-[13px] font-bold leading-tight text-ink">{simpleTitle(item.name)}</span>
-          <span className="num mt-1 block truncate text-[11px] leading-snug text-muted">{state === 'reading' ? 'Reading…' : made ? stampText(made) : ''}</span>
+          <span className="num mt-1 block truncate text-[11px] leading-snug text-muted">{state === 'reading' ? tr('Reading…') : made ? stampText(made) : ''}</span>
         </span>
       </button>
       {added ? (
-        <button type="button" className="library-remove" title="Remove from the edit (the file stays)" aria-label={`Remove ${item.name} from the edit`} onClick={onRemove}>
+        <button type="button" className="library-remove" title={tr('Remove from the edit (the file stays)')} aria-label={trf('Remove {name} from the edit', { name: item.name })} onClick={onRemove}>
           <Icon name="close" size={13} />
         </button>
       ) : (
@@ -227,29 +228,29 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
     const locked = inUse(item)
     const added = taken.has(pathKey(item.file))
     return [
-      { id: 'use', label: item.kind === 'clip' ? (added ? 'Open the sequence' : 'Add to the sequence') : 'Open in the editor', onAction: () => (added ? onReturn() : onAdd([item.file])) },
-      ...(added ? [{ id: 'unuse', label: 'Remove from the sequence', onAction: () => onRemove(item.file) }] : []),
-      { id: 'reveal', label: 'Show in folder', onAction: () => void attempt('The folder did not open', () => engine.reveal(item)) },
-      { id: 'copy', label: 'Copy', onAction: () => void attempt('Not copied', () => engine.copy([item.file])).then((r) => r !== undefined && toast('success', item.kind === 'clip' ? 'Clip copied' : 'Image copied', 'Paste it into Discord, a chat or a folder')) },
-      { id: 'share', label: 'Share', onAction: () => void attempt('The share sheet did not open', () => engine.share(item.file)) },
-      { id: 'rename', label: 'Rename', isDisabled: locked, onAction: () => setRenaming({ item, value: stem(item.file) }) },
-      { id: 'delete', label: 'Delete', isDisabled: locked, onAction: () => setDeleting(item) },
+      { id: 'use', label: item.kind === 'clip' ? (added ? tr('Open the sequence') : tr('Add to the sequence')) : tr('Open in the editor'), onAction: () => (added ? onReturn() : onAdd([item.file])) },
+      ...(added ? [{ id: 'unuse', label: tr('Remove from the sequence'), onAction: () => onRemove(item.file) }] : []),
+      { id: 'reveal', label: tr('Show in folder'), onAction: () => void attempt(tr('The folder did not open'), () => engine.reveal(item)) },
+      { id: 'copy', label: tr('Copy'), onAction: () => void attempt(tr('Not copied'), () => engine.copy([item.file])).then((r) => r !== undefined && toast('success', item.kind === 'clip' ? tr('Clip copied') : tr('Image copied'), tr('Paste it into Discord, a chat or a folder'))) },
+      { id: 'share', label: tr('Share'), onAction: () => void attempt(tr('The share sheet did not open'), () => engine.share(item.file)) },
+      { id: 'rename', label: tr('Rename'), isDisabled: locked, onAction: () => setRenaming({ item, value: stem(item.file) }) },
+      { id: 'delete', label: tr('Delete'), isDisabled: locked, onAction: () => setDeleting(item) },
     ]
   })()
   const rename = async () => {
     const entry = renaming
     setRenaming(null)
     if (!entry || !entry.value.trim() || entry.value.trim() === stem(entry.item.file)) return
-    const done = await attempt('The file was not renamed', () => engine.rename(entry.item, entry.value.trim()))
+    const done = await attempt(tr('The file was not renamed'), () => engine.rename(entry.item, entry.value.trim()))
     if (done !== undefined) void engine.notifyLibrary().catch(() => undefined)
   }
   const remove = async () => {
     const item = deleting
     setDeleting(null)
     if (!item) return
-    const done = await attempt('The file was not deleted', () => engine.trash(item))
+    const done = await attempt(tr('The file was not deleted'), () => engine.trash(item))
     if (done !== undefined) {
-      toast('success', `Moved to the ${trashName()}`, simpleTitle(item.name))
+      toast('success', trashText(tr('Moved to the Trash'), tr('Moved to the Recycle Bin')), simpleTitle(item.name))
       void engine.notifyLibrary().catch(() => undefined)
     }
   }
@@ -257,12 +258,12 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
     <div className="area-rail flex min-h-0 flex-col gap-3">
       <aside className="pane flex min-h-0 flex-[3] flex-col">
         <div className="flex h-11 shrink-0 items-center justify-between px-3 pt-1">
-          <div className="flex items-center gap-2"><h3 className="text-[13px] text-muted">Clips</h3><span className="num bg-raised px-1.5 text-[13px] font-bold leading-[20px] text-accent">{clips?.length ?? 0}</span></div>
-          <Button variant="ghost" icon="folder" className="h-6" title="Import videos or pictures from OBS and other apps (Ctrl+O)" onPress={onBrowse}>Import</Button>
+          <div className="flex items-center gap-2"><h3 className="text-[13px] text-muted">{tr('Clips')}</h3><span className="num bg-raised px-1.5 text-[13px] font-bold leading-[20px] text-accent">{clips?.length ?? 0}</span></div>
+          <Button variant="ghost" icon="folder" className="h-6" title={tr('Import videos or pictures from OBS and other apps (Ctrl+O)')} onPress={onBrowse}>{tr('Import')}</Button>
         </div>
         <div className="min-h-0 flex-1 select-none overflow-y-auto px-2 pb-2">
           {clips === null && <div className="grid h-[80px] place-items-center"><Spinner size={16} /></div>}
-          {clips?.length === 0 && <p className="px-1 pt-2 text-[13px] leading-relaxed text-faint">No clips yet.</p>}
+          {clips?.length === 0 && <p className="px-1 pt-2 text-[13px] leading-relaxed text-faint">{tr('No clips yet.')}</p>}
           {clips?.map((item) => {
             const key = pathKey(item.file)
             const state: RowState = taken.has(key) ? 'added' : reading.has(key) ? 'reading' : 'idle'
@@ -274,12 +275,12 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
 
       <aside className="pane flex min-h-0 flex-[2] flex-col">
         <div className="flex h-11 shrink-0 items-center gap-2 px-3 pt-1">
-          <h3 className="text-[13px] text-muted">Screenshots</h3>
+          <h3 className="text-[13px] text-muted">{tr('Screenshots')}</h3>
           <span className="num bg-raised px-1.5 text-[13px] font-bold leading-[20px] text-accent">{shots?.length ?? 0}</span>
         </div>
         <div className="min-h-0 flex-1 select-none overflow-y-auto px-2 pb-2">
           {shots === null && <div className="grid h-[60px] place-items-center"><Spinner size={16} /></div>}
-          {shots?.length === 0 && <p className="px-1 text-[13px] leading-relaxed text-faint">No screenshots yet.</p>}
+          {shots?.length === 0 && <p className="px-1 text-[13px] leading-relaxed text-faint">{tr('No screenshots yet.')}</p>}
           <div className="grid grid-cols-2 gap-2 p-1">
             {shots?.map((item) => (
               <button
@@ -304,22 +305,22 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
         </div>
       </aside>
 
-      <ContextMenu at={menu ? { x: menu.x, y: menu.y } : null} label={menu ? `Actions for ${simpleTitle(menu.item.name)}` : 'File'} items={menuItems} onClose={() => setMenu(null)} />
+      <ContextMenu at={menu ? { x: menu.x, y: menu.y } : null} label={menu ? trf('Actions for {name}', { name: simpleTitle(menu.item.name) }) : tr('File')} items={menuItems} onClose={() => setMenu(null)} />
       <DialogBox
         isOpen={renaming !== null}
         onClose={() => setRenaming(null)}
-        title="Rename"
+        title={tr('Rename')}
         width={380}
         actions={
           <>
-            <Button variant="ghost" onPress={() => setRenaming(null)}>Cancel</Button>
-            <Button variant="primary" onPress={() => void rename()}>Rename</Button>
+            <Button variant="ghost" onPress={() => setRenaming(null)}>{tr('Cancel')}</Button>
+            <Button variant="primary" onPress={() => void rename()}>{tr('Rename')}</Button>
           </>
         }
       >
         <input
           autoFocus
-          aria-label="New name"
+          aria-label={tr('New name')}
           value={renaming?.value ?? ''}
           onChange={(event) => renaming && setRenaming({ ...renaming, value: event.target.value })}
           onKeyDown={(event) => event.key === 'Enter' && void rename()}
@@ -329,16 +330,16 @@ export function LibraryRail({ taken, loading, warning, openShot, onAdd, onReturn
       <DialogBox
         isOpen={deleting !== null}
         onClose={() => setDeleting(null)}
-        title="Delete this file?"
+        title={tr('Delete this file?')}
         width={380}
         actions={
           <>
-            <Button variant="ghost" onPress={() => setDeleting(null)}>Keep it</Button>
-            <Button variant="danger" onPress={() => void remove()}>Delete</Button>
+            <Button variant="ghost" onPress={() => setDeleting(null)}>{tr('Keep it')}</Button>
+            <Button variant="danger" onPress={() => void remove()}>{tr('Delete')}</Button>
           </>
         }
       >
-        {deleting ? `${deleting.name} goes to the ${trashName()}.` : ''}
+        {deleting ? trashText(trf('{name} goes to the Trash.', { name: deleting.name }), trf('{name} goes to the Recycle Bin.', { name: deleting.name })) : ''}
       </DialogBox>
       {drag.ghost && (
         <div className="pointer-events-none fixed z-[70] max-w-[240px] truncate border-2 border-accent bg-surface px-2 py-1 text-[13px] font-bold" style={{ left: drag.ghost.x + 12, top: drag.ghost.y + 12 }}>
@@ -357,8 +358,8 @@ export function EmptyStage({ hover, onBrowse }: { hover: boolean; onBrowse: () =
         <button
           type="button"
           onClick={onBrowse}
-          title="Import videos or pictures from OBS and other apps (Ctrl+O)"
-          aria-label="Import a video"
+          title={tr('Import videos or pictures from OBS and other apps (Ctrl+O)')}
+          aria-label={tr('Import a video')}
           className={clsx(
             'mb-4 grid h-14 w-14 cursor-pointer place-items-center transition-[transform,background-color,color] [transition-duration:var(--bx-dur-fast)] [transition-timing-function:var(--bx-ease-out)] hover:scale-105 focus-visible:scale-105',
             hover ? 'scale-105 bg-accent text-on-accent' : 'bg-raised text-accent hover:bg-accent hover:text-on-accent',
@@ -366,8 +367,8 @@ export function EmptyStage({ hover, onBrowse }: { hover: boolean; onBrowse: () =
         >
           <Icon name="plus" size={26} />
         </button>
-        <div className="text-[20px] font-extrabold">{hover ? 'Let go to add' : 'Drop clips to edit'}</div>
-        <p className="mt-2 text-[14px] leading-relaxed text-muted">From the library, or click + to import from OBS and other apps.</p>
+        <div className="text-[20px] font-extrabold">{hover ? tr('Let go to add') : tr('Drop clips to edit')}</div>
+        <p className="mt-2 text-[14px] leading-relaxed text-muted">{tr('From the library, or click + to import from OBS and other apps.')}</p>
       </div>
     </div>
   )
@@ -393,23 +394,23 @@ export function Transport({ playing, fullscreen, compare, time, total, scope, ha
   /** Seconds on the preview's own clock. */
   onSeek: (t: number) => void
 }) {
-  const scopeName = scope === 'selection' ? 'Part' : 'All'
+  const at = { time: duration(time), total: duration(total) }
   return (
     <div className="flex shrink-0 items-center gap-3 px-3 pb-1.5 pt-1">
-      <div className="num flex min-w-[120px] items-baseline gap-1.5 whitespace-nowrap" role="timer" aria-label={`${scopeName} preview: ${duration(time)} of ${duration(total)}`} data-scope={scope}>
+      <div className="num flex min-w-[120px] items-baseline gap-1.5 whitespace-nowrap" role="timer" aria-label={scope === 'selection' ? trf('Preview of this part: {time} of {total}', at) : trf('Preview of everything: {time} of {total}', at)} data-scope={scope}>
         <span className="text-[20px] font-bold leading-none text-ink">{duration(time)}</span>
         <span className="text-[12px] text-muted">/ {duration(total)}</span>
       </div>
       <div className="flex flex-1 items-center justify-center gap-1">
-        <IconButton icon="skipBack" label="Previous clip (Up)" onPress={onPrev} />
-        <IconButton size={20} className="!h-9 !w-11" icon={playing ? 'pause' : 'play'} label={playing ? 'Pause (Space)' : 'Play (Space)'} onPress={onToggle} instant />
-        <IconButton icon="skipForward" label="Next clip (Down)" isDisabled={!hasNext} onPress={onNext} />
+        <IconButton icon="skipBack" label={tr('Previous clip (Up)')} onPress={onPrev} />
+        <IconButton size={20} className="!h-9 !w-11" icon={playing ? 'pause' : 'play'} label={playing ? tr('Pause (Space)') : tr('Play (Space)')} onPress={onToggle} instant />
+        <IconButton icon="skipForward" label={tr('Next clip (Down)')} isDisabled={!hasNext} onPress={onNext} />
       </div>
-      {fullscreen && <Slider label="Seek" value={Math.round(Math.min(time, total) * 10)} min={0} max={Math.max(1, Math.round(total * 10))} step={1} onChange={(value) => onSeek(value / 10)} onCommit={(value) => onSeek(value / 10)} instant className="flex-[6]" />}
+      {fullscreen && <Slider label={tr('Seek')} value={Math.round(Math.min(time, total) * 10)} min={0} max={Math.max(1, Math.round(total * 10))} step={1} onChange={(value) => onSeek(value / 10)} onCommit={(value) => onSeek(value / 10)} instant className="flex-[6]" />}
       <div className="flex min-w-[120px] items-center justify-end gap-0.5">
-        <IconButton icon="eye" label={compare ? 'Showing the original (V)' : 'Compare with the original (V)'} active={compare} onPress={onCompare} />
-        <IconButton icon="camera" label="Save this frame as a screenshot (P)" onPress={onSnapshot} />
-        <IconButton icon={fullscreen ? 'compact' : 'expand'} label={fullscreen ? 'Leave full screen (Esc)' : 'Full screen (F)'} onPress={onFullscreen} />
+        <IconButton icon="eye" label={compare ? tr('Showing the original (V)') : tr('Compare with the original (V)')} active={compare} onPress={onCompare} />
+        <IconButton icon="camera" label={tr('Save this frame as a screenshot (P)')} onPress={onSnapshot} />
+        <IconButton icon={fullscreen ? 'compact' : 'expand'} label={fullscreen ? tr('Leave full screen (Esc)') : tr('Full screen (F)')} onPress={onFullscreen} />
       </div>
     </div>
   )

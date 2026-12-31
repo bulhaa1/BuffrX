@@ -38,6 +38,9 @@ public:
                    const std::string& theme, bool fullscreen);
   // Closes the page and its browser, so the memory goes back. Safe to call with nothing open.
   void release();
+  // Sends a transport command ("toggle", "seek-back", "seek-forward", "mute") to the active clip player.
+  void send_control(const std::string& command);
+  bool failed() const;
 
 private:
   struct Session;

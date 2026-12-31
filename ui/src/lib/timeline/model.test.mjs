@@ -1,7 +1,31 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { sessionIdOf } from './model.ts'
+import { moveClipEdge, sessionIdOf, trimClock } from './model.ts'
+
+test('moving a trim handle changes just that end and stops at the available footage', () => {
+  const clip = { inMs: 10000, outMs: 20000 }
+  assert.deepEqual(moveClipEdge(clip, 'in', 12000, 500, 30000, 40), { inMs: 12000, outMs: 20000 })
+  assert.deepEqual(moveClipEdge(clip, 'out', 18000, 500, 30000, 40), { inMs: 10000, outMs: 18000 })
+  assert.deepEqual(moveClipEdge(clip, 'in', -1000, 500, 30000, 40), { inMs: 500, outMs: 20000 })
+  assert.deepEqual(moveClipEdge(clip, 'out', 35000, 500, 30000, 40), { inMs: 10000, outMs: 30000 })
+  assert.deepEqual(clip, { inMs: 10000, outMs: 20000 })
+})
+
+test('trim handles never cross or collapse, even for less than a frame of footage', () => {
+  const clip = { inMs: 100, outMs: 300 }
+  assert.deepEqual(moveClipEdge(clip, 'in', 500, 0, 500, 40), { inMs: 260, outMs: 300 })
+  assert.deepEqual(moveClipEdge(clip, 'out', 0, 0, 500, 40), { inMs: 100, outMs: 140 })
+  const short = { inMs: 100, outMs: 110 }
+  assert.deepEqual(moveClipEdge(short, 'out', 50, 100, 110, 40), short)
+  assert.deepEqual(moveClipEdge(short, 'in', 108, 100, 110, 40), short)
+})
+
+test('the trim readout distinguishes individual frames and carries rounded milliseconds', () => {
+  assert.equal(trimClock(5016.67), '0:05.017')
+  assert.equal(trimClock(59999.9), '1:00.000')
+  assert.equal(trimClock(3600123), '1:00:00.123')
+})
 
 test('a session media folder names its session', () => {
   assert.equal(sessionIdOf('C:\\data\\sessions\\BuffrX 2026-10-18 14-03-22\\media'), 'BuffrX 2026-10-18 14-03-22')

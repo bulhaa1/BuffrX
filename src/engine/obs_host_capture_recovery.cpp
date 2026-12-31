@@ -11,8 +11,8 @@ namespace bx {
 namespace {
 const char* recovery_message() {
   // A Wayland desktop asks the person itself, and there is no picture until they answer.
-  return captures_window_by_id() ? "Capture is unavailable. Check the selected display or window, then retry capture."
-                : "Choose what to record in the window your desktop opened. If it is closed, retry capture.";
+  return captures_window_by_id() ? "Capture is unavailable. Check the selected display or window, then turn the buffer off and on."
+                : "Choose what to record in the window your desktop opened. If it is closed, turn the buffer off and on.";
 }
 
 bool supports_wgc(const char* id) {

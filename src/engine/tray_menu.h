@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "../shared/l10n.h"
 #include "platform_window.h"
 
 namespace bx {
@@ -34,30 +35,30 @@ inline std::vector<TrayRow> tray_rows(const TrayMenuState& state) {
     return rows.back();
   };
   TrayRow& header = add(0, "BuffrX", TrayRow::header);
-  header.right = state.recording                    ? "Rec " + tray_clock(state.running_seconds)
-                 : state.buffer_state == "on"       ? "Buffer on"
-                 : state.buffer_state == "off"      ? "Buffer off"
-                 : state.buffer_state == "waiting"  ? "Waiting for a game"
-                                                    : state.buffer_state;
+  header.right = state.recording                    ? trf("Rec {time}", {{"time", tray_clock(state.running_seconds)}})
+                 : state.buffer_state == "on"       ? tr("Buffer on")
+                 : state.buffer_state == "off"      ? tr("Buffer off")
+                 : state.buffer_state == "waiting"  ? tr("Waiting for a game")
+                                                    : tr(state.buffer_state);
   header.hot = state.recording;
-  add(PlatformWindow::kMenuOpenUi, "Expand BuffrX");
-  add(PlatformWindow::kMenuOpenEditor, "Open editor");
+  add(PlatformWindow::kMenuOpenUi, tr("Expand BuffrX"));
+  add(PlatformWindow::kMenuOpenEditor, tr("Open editor"));
   add(0, "", TrayRow::separator);
-  add(PlatformWindow::kMenuSaveClip, "Save clip");
+  add(PlatformWindow::kMenuSaveClip, tr("Save clip"));
   // No row at all when the buffer is too short for the shortest quick clip: a length it cannot keep would be a lie.
-  if (state.quick_seconds > 0) add(PlatformWindow::kMenuQuickClip, "Quick clip \xC2\xB7 " + std::to_string(state.quick_seconds) + "s");
-  add(PlatformWindow::kMenuScreenshot, "Screenshot");
-  TrayRow& record = add(PlatformWindow::kMenuToggleRecording, state.recording ? "Stop recording" : "Record");
+  if (state.quick_seconds > 0) add(PlatformWindow::kMenuQuickClip, trf("Quick clip \xC2\xB7 {n}s", {{"n", std::to_string(state.quick_seconds)}}));
+  add(PlatformWindow::kMenuScreenshot, tr("Screenshot"));
+  TrayRow& record = add(PlatformWindow::kMenuToggleRecording, state.recording ? tr("Stop recording") : tr("Record"));
   record.live = true;
   record.hot = state.recording;
   if (state.recording) record.right = tray_clock(state.running_seconds);
-  add(PlatformWindow::kMenuTimeline, "Timeline");
+  add(PlatformWindow::kMenuTimeline, tr("Timeline"));
   add(0, "", TrayRow::separator);
-  add(PlatformWindow::kMenuToggleBuffer, "Buffer", TrayRow::toggle).checked =
+  add(PlatformWindow::kMenuToggleBuffer, tr("Buffer"), TrayRow::toggle).checked =
       state.buffer_state == "on" || state.buffer_state == "starting" || state.buffer_state == "waiting";
   add(0, "", TrayRow::separator);
-  add(PlatformWindow::kMenuOpenClipsFolder, "Open clips folder");
-  add(PlatformWindow::kMenuQuit, "Quit");
+  add(PlatformWindow::kMenuOpenClipsFolder, tr("Open clips folder"));
+  add(PlatformWindow::kMenuQuit, tr("Quit"));
   return rows;
 }
 

@@ -248,6 +248,25 @@ static std::string web_root_folder() {
   return dir + fs::kSep + ".." + fs::kSep + "ui" + fs::kSep + "dist";  // missing: the clip picture says it could not be shown
 }
 
+void UiHost::bind_notifications(Toast& toast) {
+  notice_clip_.configure(web_root_folder(), data_root_ + fs::kSep + "webview2", data_root_);
+  notice_clip_.on_close([&toast] { toast.back(); });
+  notice_clip_.on_change([this, &toast] { if (notice_clip_.failed()) toast.preview_failed(); });
+  bind_toast(toast);
+  toast.picture = [this](HWND parent, RECT rect, const std::string& file) {
+    if (!parent) { notice_clip_.release(); return; }
+    const auto& config = store_.config;
+    const std::string clips = config["clips_dir"].as_string();
+    auto recordings = config["recordings_dir"].as_string();
+    if (recordings.empty()) recordings = clips;
+    notice_clip_.show(parent, file, rect, false, {clips, config["screenshots_dir"].as_string(), recordings},
+                      config["theme"].as_string(), false);
+  };
+  toast.picture_control = [this](const std::string& command) {
+    notice_clip_.send_control(command);
+  };
+}
+
 UiHost::UiHost() {
   wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   // Test-only faults for the native probe (ui_present_math.h). Read once here; off unless a probe sets the variable.
@@ -584,7 +603,11 @@ UiWindow* UiHost::open_window(bool tray) {
   ImGuiIO& io = ImGui::GetIO();
   io.IniFilename = nullptr;
   io.LogFilename = nullptr;
-  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+  io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+  io.ConfigNavCursorVisibleAuto = true;
+  io.KeyRepeatDelay = 0.26f;
+  io.KeyRepeatRate = 0.08f;
   ImGui_ImplWin32_Init(window->hwnd);
   ImGui_ImplDX11_Init(device_, context_);
   window->backends = true;
@@ -699,6 +722,8 @@ ClipPicture UiHost::clip_picture(const std::string& file, const PixelRect& place
   // The page wears the panel's own theme: the same id the engine stores, which themes.css keys by.
   return web_clip_.show(main_->hwnd, file, rect, covered, roots, store_.config["theme"].as_string(), panel_.preview_fullscreen);
 }
+
+void UiHost::clip_picture_control(const std::string& command) { web_clip_.send_control(command); }
 
 void UiHost::clip_picture_close() { web_clip_.release(); }
 
@@ -1031,13 +1056,13 @@ void UiHost::start_editor() {
   web_clip_.release();
   if (!launch_editor(files, data_root_, editor_pid_, false, main_->hwnd)) {
     finish_editor();
-    store_.toast(UiToast::error, "The editor did not open", "Try opening the editor again.");
+    store_.toast(UiToast::error, tr("The editor did not open"), tr("Try opening the editor again."));
     return;
   }
   editor_process_ = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, editor_pid_);
   if (!editor_process_) {
     finish_editor();
-    store_.toast(UiToast::error, "The editor did not open", "Its process could not be monitored.");
+    store_.toast(UiToast::error, tr("The editor did not open"), tr("Its process could not be monitored."));
   }
 }
 
@@ -1241,7 +1266,7 @@ bool UiHost::any_visible() const { return windows_visible_.load(std::memory_orde
 bool UiHost::audio_meter_visible() const {
   const bool visible = main_ && main_->visible;
   const bool minimized = visible && IsIconic(main_->hwnd);
-  const bool view = !editor_mode_ && !panel_.preview_open && !panel_.share_open && !panel_.import_open &&
+  const bool view = !editor_mode_ && !panel_.preview_open && !panel_.share_open &&
                     (panel_.settings.empty() || panel_.settings == "audio");
   return audio_meter_wanted(visible, minimized, view, visible && main_->closing);
 }
@@ -1514,7 +1539,7 @@ void UiHost::frame() {
       GetExitCodeProcess(editor_process_, &code);
       const bool returning = editor_returning_;
       finish_editor();
-      if (code != 0 && !returning) store_.toast(UiToast::error, "The editor closed unexpectedly", "Open the editor again to continue.");
+      if (code != 0 && !returning) store_.toast(UiToast::error, tr("The editor closed unexpectedly"), tr("Open the editor again to continue."));
     }
     else {
       size_editor();
@@ -1529,7 +1554,7 @@ void UiHost::frame() {
         editor_end_at_ = at + kEditorKillGraceMs;
         request_editor_close();
         finish_editor();
-        store_.toast(UiToast::error, "The editor did not open", "Try opening the editor again.");
+        store_.toast(UiToast::error, tr("The editor did not open"), tr("Try opening the editor again."));
       }
     }
   }
@@ -1562,9 +1587,13 @@ void UiHost::frame() {
     }
   }
   apply_inputs();
+  sync_pad_nav();
   // A pad press is input like a keystroke: the pass that wakes for it draws it, instead of the edge waiting
-  // for some unrelated repaint. This is what made controller navigation feel late.
-  const bool pad_urgent = pad_pending_.exchange(false);
+  // for some unrelated repaint. While a direction is held, keep waking for its repeat cadence.
+  const int64_t pad_now_ms = static_cast<int64_t>(GetTickCount64());
+  const bool pad_repeat = pad_nav_on_ && pad_nav_dir_ != 0 &&
+                          pad_nav_repeat_due(pad_now_ms, pad_nav_first_ms_, pad_nav_last_ms_);
+  const bool pad_urgent = pad_pending_.exchange(false) || pad_repeat;
   if (pad_urgent) {
     if (main_ && main_->visible) main_->dirty = true;
     if (tray_ && tray_->visible) tray_->dirty = true;
@@ -1749,7 +1778,9 @@ void UiHost::frame() {
     const bool settle = settle_due(window->settle_us, current_us);
     // A game holds a frame like a slow one only while it runs and this window is not the one the user operates (Phase 1.3).
     const bool game_holds = game_running_ && !window->focused;
-    const bool urgent_due = urgent && window_frame_due(window->focused, forced, game_holds, since_present);
+    const bool urgent_due =
+        (urgent && window_frame_due(window->focused, forced, game_holds, since_present)) ||
+        ((pad_urgent || window->input_fresh) && !held);
     // The loop wakes for the gap's end rather than polling at the 20 ms pass.
     if (urgent && !urgent_due) {
       const int64_t gap = window->focused ? kSlowFrameGapUs : kUnfocusedGapUs;
@@ -1768,14 +1799,14 @@ void UiHost::frame() {
     }
     if (window->retry.due_us != 0) wait_hint_ms_ = std::min<uint32_t>(wait_hint_ms_, retry_wait_ms(window->retry, current_us));
     if (urgent_due || ambient_due || retry) {
-      // A pad edge draws at once: one refresh of waiting for the display's slot is a whole press's worth of delay.
-      if (forced || pad_urgent || display_ready(*window, game_holds)) {
+      // A pad or keyboard input draws at once: waiting for the display's next slot adds a full frame of lag.
+      if (forced || pad_urgent || window->input_fresh || display_ready(*window, game_holds)) {
         part = GetTickCount();
         note_reasons(forced, store_changed, window->dirty, window->moving, settle,
                      badge_due ? "update_badge" : animation.name, images_busy, retry);
         if (badge_due) window->update_badge_redraw_us = 0;
         render(*window, false, !game_holds);
-        window->input_fresh = false;        // drawn: the input, if it was one, is answered
+        if (!window->dirty) window->input_fresh = false;  // keep input_fresh when ImGui queued an immediate nav follow-up frame
         if (settle) window->settle_us = 0;  // drawn: the frame that follows the input is answered
         // A render that returned without an attempt (no context or swap chain) leaves a due retry due: move it on, or the loop polls at 4 ms.
         if (retry && retry_pending(window->retry) && window->retry.due_us <= current_us) window->retry = retry_later(window->retry, current_us);
@@ -1793,7 +1824,9 @@ void UiHost::frame() {
     } else if (urgent) {
       window->dirty = true;  // capped while a game runs: the next pass draws it
     }
-    if (!held && window->update_badge_redraw_us != 0) {
+    if (pad_nav_on_ && pad_nav_dir_ != 0) wait_hint_ms_ = std::min<uint32_t>(wait_hint_ms_, 8u);
+    if (window->dirty && window->input_fresh) wait_hint_ms_ = 0u;
+  if (!held && window->update_badge_redraw_us != 0) {
       const auto wait_ms = static_cast<uint32_t>(std::max<int64_t>(1, (window->update_badge_redraw_us - now_us() + 999) / 1000));
       wait_hint_ms_ = std::min(wait_hint_ms_, wait_ms);
     }
@@ -1863,6 +1896,8 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
   ImGui::SetCurrentContext(window.imgui);
   drawing_ = &window;
   const std::string theme = store_.theme();
+  if (window.language != l10n::version()) window.fonts_stale = true;
+  window.language = l10n::version();
   if (window.fonts_stale || window.theme != theme) {
     const float scale = window.scale;
     if (window.fonts_stale || scale != window.scale) {
@@ -1887,53 +1922,61 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
   const Palette palette = palette_for(theme);
   set_theme(&palette, &window.fonts, window.scale);
 
-  window.drag.clear();
-  window.no_drag.clear();
-  const int64_t build_started_us = now_us();
-  inject_pad_nav();
-  ImGui_ImplDX11_NewFrame();
-  ImGui_ImplWin32_NewFrame();
-  ImGui::NewFrame();
-  MONITORINFO monitor{};
-  monitor.cbSize = sizeof(monitor);
-  int display_w = 0, display_h = 0;
-  if (GetMonitorInfoW(MonitorFromWindow(window.hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
-    display_w = static_cast<int>(monitor.rcMonitor.right - monitor.rcMonitor.left);
-    display_h = static_cast<int>(monitor.rcMonitor.bottom - monitor.rcMonitor.top);
-  }
-  const bool just_opened = window.opening;
-  build_view(window, palette, display_w, display_h, for_capture);
-  shift_draw_data(ImGui::GetDrawData(), 0.0f, rise_);
-  if (!for_capture) {
-    std::lock_guard<std::mutex> lock(stats_mutex_);
-    frame_stats_.built(now_us() - build_started_us);
-  }
-
   const float clear[4] = {to_vec(palette.canvas).x, to_vec(palette.canvas).y, to_vec(palette.canvas).z, 1.0f};
-  // Same picture as the one on screen: nothing to draw or present (a pointer over a part of the panel that does not react).
-  // The first frame after a show, a resize or a capture always goes out.
   int64_t digest_us = 0;
-  if (!for_capture) {
-    const int64_t digest_t0 = now_us();
-    const uint64_t digest = draw_digest(ImGui::GetDrawData(), clear);
-    digest_us = now_us() - digest_t0;
-    // Not during a drag or resize: the frame per move is what keeps the compositor fed (see WM_MOVING), and a resize's new buffers are blank.
-    // A moving value is always presented, the pointer's too: the display's pacing (a presented frame) is what holds it at the
-    // refresh rate, and a skipped frame would let the loop spin on a slow fade or hover.
-    const bool same = frame_is_repeat(window.digest_valid, digest, window.digest, just_opened, size_move_started_, window.moving);
-    window.digest = digest;
-    window.digest_valid = true;
-    if (same) {
-      wheel_this_frame_ = false;
-      window.dirty = false;
-      window.last_present_us = now_us();  // the frame was built: the cap and the animations count from now
-      std::lock_guard<std::mutex> lock(stats_mutex_);
-      frame_stats_.skipped(window.last_present_us);
-      drawing_ = nullptr;
-      return;
+  bool nav_followup = false;
+  // Two-pass CPU nav resolution: ImGui evaluates keyboard/controller NavMove requests at EndFrame(),
+  // so the moved focus highlight renders on the next frame. When Pass 0 produces an identical frame
+  // while queuing a nav move, immediately run Pass 1 (~0.25 ms CPU, zero GPU work) so the new focus
+  // presents on THIS exact wake cycle with 0 ms extra delay for both keyboard and controller!
+  for (int nav_pass = 0; nav_pass < 2; ++nav_pass) {
+    window.drag.clear();
+    window.no_drag.clear();
+    const int64_t build_started_us = now_us();
+    if (nav_pass == 0) inject_pad_nav();
+    else panel_.pad = PadFrame{};
+    ImGui_ImplDX11_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+    const bool just_opened = window.opening;
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    int display_w = 0, display_h = 0;
+    if (GetMonitorInfoW(MonitorFromWindow(window.hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+      display_w = static_cast<int>(monitor.rcMonitor.right - monitor.rcMonitor.left);
+      display_h = static_cast<int>(monitor.rcMonitor.bottom - monitor.rcMonitor.top);
     }
-  } else {
-    window.digest_valid = false;
+    build_view(window, palette, display_w, display_h, for_capture);
+    shift_draw_data(ImGui::GetDrawData(), 0.0f, rise_);
+    if (!for_capture) {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      frame_stats_.built(now_us() - build_started_us);
+    }
+
+    if (!for_capture) {
+      const int64_t digest_t0 = now_us();
+      const uint64_t digest = draw_digest(ImGui::GetDrawData(), clear);
+      digest_us = now_us() - digest_t0;
+      const bool same = frame_is_repeat(window.digest_valid, digest, window.digest, just_opened, size_move_started_, window.moving);
+      window.digest = digest;
+      window.digest_valid = true;
+      if (same) {
+        if (nav_pass == 0 && nav_moved_) continue;  // immediately run Pass 1 to paint the resolved focus move!
+        wheel_this_frame_ = false;
+        window.dirty = false;
+        window.last_present_us = now_us();
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        frame_stats_.skipped(window.last_present_us);
+        drawing_ = nullptr;
+        return;
+      }
+      // If Pass 0 changed something AND also queued a nav move (e.g. switched tab + moved focus), schedule 1 crisp follow-up.
+      nav_followup = nav_pass == 0 && nav_queued_;
+      break;
+    } else {
+      window.digest_valid = false;
+      break;
+    }
   }
   const int64_t draw_t0 = now_us();
   context_->OMSetRenderTargets(1, &window.target, nullptr);
@@ -2058,7 +2101,13 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     frame_stats_.present(window.last_present_us);
   }
-  window.dirty = false;
+  if (nav_followup) {
+    window.dirty = true;
+    window.input_fresh = true;
+    wake();
+  } else {
+    window.dirty = false;
+  }
   drawing_ = nullptr;
 }
 
@@ -2535,7 +2584,18 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
         window.dirty = true;
         window.settle_us = now_us() + kSettleUs;
         // A click, a key or the wheel is deliberate. A move on its own or a focus change is an ordinary cause, so it cannot renew a rebuild.
-        if (!window.pointer_only && message != WM_MOUSELEAVE && message != WM_SETFOCUS && message != WM_KILLFOCUS) window.input_fresh = true;
+        if (!window.pointer_only && message != WM_MOUSELEAVE && message != WM_SETFOCUS && message != WM_KILLFOCUS) {
+          window.input_fresh = true;
+          if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+            panel_.kb_active = true;
+            panel_.pad_active = false;
+            kb_nav_acted_ = true;
+            wake();
+          } else if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) {
+            panel_.pad_active = false;
+            panel_.kb_active = false;
+          }
+        }
         note_input(message_kind(message));
       }
     }

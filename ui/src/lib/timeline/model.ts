@@ -1,6 +1,7 @@
 // The Timeline preview's page model: the pure parts of scrubbing and seeking, so the page's rules are
 // testable without a browser. Times are milliseconds on the session's own clock, the numbers
 // `timeline.get` reports.
+import { locale, tr, trf } from '../l10n.ts'
 
 /** One finished segment of a Timeline session (`timeline.get.chunks[]`). */
 export interface TimelineChunk {
@@ -144,12 +145,12 @@ export function markerAtOrAfter(markers: TimelineMarker[], ms: number, direction
  * with the moment the footage stops, instead of after a command that would wait ten seconds to say so.
  */
 export function saveRefusal(selection: Selection, availableStartMs: number, availableEndMs: number): string {
-  if (availableEndMs <= availableStartMs) return 'There is no Timeline footage to save yet.'
+  if (availableEndMs <= availableStartMs) return tr('There is no Timeline footage to save yet.')
   if (selection.outMs > availableEndMs) {
-    return `The newest moment is not saved yet: the footage ends at ${clock(availableEndMs)}.`
+    return trf('The newest moment is not saved yet: the footage ends at {time}.', { time: clock(availableEndMs) })
   }
-  if (selection.inMs < availableStartMs) return 'The range starts before the footage that is kept.'
-  if (selection.outMs <= selection.inMs) return 'The selected range is empty.'
+  if (selection.inMs < availableStartMs) return tr('The range starts before the footage that is kept.')
+  if (selection.outMs <= selection.inMs) return tr('The selected range is empty.')
   return ''
 }
 
@@ -164,7 +165,7 @@ export function saveRefusal(selection: Selection, availableStartMs: number, avai
  */
 export function relativeTime(ms: number): string {
   const seconds = Math.max(0, Math.round(ms / 1000))
-  if (!seconds) return 'NOW'
+  if (!seconds) return tr('NOW')
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor((seconds % 3600) / 60)
   const rest = String(seconds % 60).padStart(2, '0')
@@ -188,7 +189,7 @@ export function spokenSpan(ms: number): string {
   const hours = Math.floor(whole / 3600)
   const minutes = Math.floor((whole % 3600) / 60)
   const seconds = whole % 60
-  const parts = [hours ? `${hours} HR` : '', minutes ? `${minutes} MIN` : '', seconds || !whole ? `${seconds} SEC` : '']
+  const parts = [hours ? trf('{n} HR', { n: hours }) : '', minutes ? trf('{n} MIN', { n: minutes }) : '', seconds || !whole ? trf('{n} SEC', { n: seconds }) : '']
   return parts.filter(Boolean).join(' ')
 }
 
@@ -197,7 +198,7 @@ export function spokenSpan(ms: number): string {
  * "7:51 AGO" read as a clock time, and "BEFORE NOW" as a place rather than a distance.
  */
 export function agoText(behindMs: number): string {
-  return behindMs <= 1000 ? 'NOW' : `${spokenSpan(behindMs)} AGO`
+  return behindMs <= 1000 ? tr('NOW') : trf('{time} AGO', { time: spokenSpan(behindMs) })
 }
 
 /** A distance in whole seconds as the ruler words it: "0:07", "1:05", "1:02:00". */
@@ -217,7 +218,7 @@ export function rulerAge(nowMs: number, startedAtSeconds: number, atMs: number, 
   const behind = startedAtSeconds > 0
     ? Math.max(0, nowMs - (startedAtSeconds * 1000 + atMs))
     : Math.max(0, availableEndMs - atMs)
-  return behind <= 1000 ? 'NOW' : `-${wholeClock(behind)}`
+  return behind <= 1000 ? tr('NOW') : `-${wholeClock(behind)}`
 }
 
 /** How many equal parts the ruler splits one labelled step into for its small ticks: 1 draws none. */
@@ -243,7 +244,7 @@ export function rulerMinors(stepMs: number): number {
 /** Age against the wall clock, including while the writer is stopped; no unknown timestamp becomes NOW. */
 export function footageAge(nowMs: number, startedAtSeconds: number, atMs: number, availableEndMs: number): string {
   return startedAtSeconds > 0 ? agoText(Math.max(0, nowMs - (startedAtSeconds * 1000 + atMs)))
-    : `${spokenSpan(Math.max(0, availableEndMs - atMs))} BEFORE END`
+    : trf('{time} BEFORE END', { time: spokenSpan(Math.max(0, availableEndMs - atMs)) })
 }
 
 /** Session time and retained span use different origins after older footage expires. */
@@ -268,7 +269,7 @@ export function selectionOnSpan(selection: Selection, lo: number, hi: number): {
  */
 export function retentionNotice(previousStartMs: number, startMs: number): string {
   if (startMs <= previousStartMs) return ''
-  return `Older footage expired: the timeline now starts at ${clock(startMs)}.`
+  return trf('Older footage expired: the timeline now starts at {time}.', { time: clock(startMs) })
 }
 
 /**
@@ -378,7 +379,7 @@ export function gapLabel(markers: TimelineMarker[], gap: { startMs: number; endM
   const to = gap.endMs + 2000
   return markers.some((marker) =>
     marker.kind === 'gap' && marker.label === GAME_PAUSED && marker.atMs >= from && marker.atMs <= to)
-    ? 'NO GAME' : 'NO FOOTAGE'
+    ? tr('NO GAME') : tr('NO FOOTAGE')
 }
 
 /**
@@ -418,26 +419,23 @@ export function clipAround(playheadMs: number, lo: number, hi: number, lengthMs 
 
 /** The clip's length, which is what the band says: the bar already shows where it sits. */
 export function clipLabel(selection: Selection): string {
-  return `CLIP ${clock(selection.outMs - selection.inMs)}`
+  return trf('CLIP {time}', { time: clock(selection.outMs - selection.inMs) })
 }
 
-/**
- * I and O: the clip's start or end set to the playhead, which is how a clip is cut while watching.
- * With no clip, the other end follows at the usual length. With one, the far end stays where it was,
- * unless the playhead passes it: then the clip keeps its length and moves, instead of turning empty.
- */
-export function markEdge(selection: Selection | undefined, which: 'in' | 'out', atMs: number, lo: number, hi: number, lengthMs = CLIP_DEFAULT_MS): Selection {
-  const at = Math.min(Math.max(atMs, lo), hi)
-  const length = selection ? Math.max(1, selection.outMs - selection.inMs) : Math.min(lengthMs, Math.max(0, hi - lo))
-  let next: Selection
-  if (which === 'in') {
-    next = !selection || at >= selection.outMs ? { inMs: at, outMs: at + length } : { inMs: at, outMs: selection.outMs }
-    if (next.outMs > hi) next = { inMs: Math.max(lo, hi - length), outMs: hi }
-  } else {
-    next = !selection || at <= selection.inMs ? { inMs: at - length, outMs: at } : { inMs: selection.inMs, outMs: at }
-    if (next.inMs < lo) next = { inMs: lo, outMs: Math.min(hi, lo + length) }
-  }
-  return selectionClamp(next.inMs, next.outMs, lo, hi)
+/** Keep the other handle fixed and at least one frame selected, including at the live edge. */
+export function moveClipEdge(clip: Selection, edge: 'in' | 'out', atMs: number, lo: number, hi: number, frameMs: number): Selection {
+  const { inMs, outMs } = selectionClamp(clip.inMs, clip.outMs, lo, hi)
+  const minimum = Math.min(outMs - inMs, Math.max(1, frameMs))
+  return edge === 'in'
+    ? { inMs: Math.max(lo, Math.min(atMs, outMs - minimum)), outMs }
+    : { inMs, outMs: Math.min(hi, Math.max(atMs, inMs + minimum)) }
+}
+
+/** A frame nudge must be visible even when the ordinary clock reads in whole seconds. */
+export function trimClock(ms: number): string {
+  const rounded = Math.round(Math.max(0, ms))
+  const whole = Math.floor(rounded / 1000) * 1000
+  return `${clock(whole).replace(/\.0$/, '')}.${String(rounded - whole).padStart(3, '0')}`
 }
 
 /**
@@ -597,9 +595,9 @@ export function nextWindow(currentMs: number): number {
 
 /** The window button's text: ALL, or the span in minutes (seconds under two minutes). */
 export function windowLabel(spanMs: number, all: boolean): string {
-  if (all) return 'ALL'
+  if (all) return tr('ALL')
   const seconds = Math.round(spanMs / 1000)
-  return seconds < 120 ? `${seconds} S` : `${Math.round(seconds / 60)} MIN`
+  return seconds < 120 ? trf('{n} S', { n: seconds }) : trf('{n} MIN', { n: Math.round(seconds / 60) })
 }
 
 /** Whether the view shows less than the whole footage. */
@@ -632,14 +630,14 @@ export function rulerStep(spanMs: number, widthPx: number, minPx = 90): number {
  * `startedAt` and `nowSeconds` are Unix seconds; the day is the viewer's own.
  */
 export function sessionLabel(summary: Pick<TimelineSessionSummary, 'startedAt' | 'title'>, nowSeconds: number): string {
-  if (!summary.startedAt) return summary.title || 'Session'
+  if (!summary.startedAt) return summary.title || tr('Session')
   const start = new Date(summary.startedAt * 1000)
   const now = new Date(nowSeconds * 1000)
   const dayOf = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
   const days = Math.round((dayOf(now) - dayOf(start)) / 86400000)
-  const day = days === 0 ? 'Today' : days === 1 ? 'Yesterday' : start.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+  const day = days === 0 ? tr('Today') : days === 1 ? tr('Yesterday') : start.toLocaleDateString(locale.length ? locale : 'en-GB', { day: 'numeric', month: 'short' })
   const time = `${String(start.getHours()).padStart(2, '0')}:${String(start.getMinutes()).padStart(2, '0')}`
-  return `${day} ${time} · ${summary.title || 'Desktop'}`
+  return `${day} ${time} · ${summary.title || tr('Desktop')}`
 }
 
 /** One chunk's sound as the engine reports it: a level byte (0..255) per bucket, from `startMs` on the session clock. */

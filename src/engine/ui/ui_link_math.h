@@ -99,8 +99,8 @@ inline float link_life_share(int64_t full, int64_t expires, int64_t now) {
 }
 
 inline std::string link_activity(int watching, int viewers) {
-  if (watching > 0) return std::to_string(watching) + " watching";
-  return std::to_string(viewers) + (viewers == 1 ? " download" : " downloads");
+  if (watching > 0) return trn("{n} watching", "{n} watching", watching);
+  return trn("{n} download", "{n} downloads", viewers);
 }
 
 inline size_t link_step(size_t index, size_t count, int delta) {

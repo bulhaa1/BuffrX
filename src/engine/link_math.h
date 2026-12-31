@@ -68,10 +68,13 @@ bool link_page_valid(const std::string& page);
 // setting is empty or malformed. Never empty, so a share is always an https:// link.
 std::string link_page_or_default(const std::string& page);
 
+// The videos the library lists: an imported one can be sent like any other.
+bool link_video(const std::string& extension);
+
 // The name a received file is saved under. The sender chose it, so it is treated as hostile: no path,
 // no characters Windows forbids, no device names, no leading or trailing dots and spaces, at most 100
-// bytes before the extension (never splitting a UTF-8 character), and only the extensions BuffrX makes
-// (.mp4, .mkv, .png, .jpg, .jpeg). "" when the extension is anything else.
+// bytes before the extension (never splitting a UTF-8 character), and only link_video's extensions and
+// .png, .jpg, .jpeg. "" when the extension is anything else.
 std::string received_file_name(const std::string& sent);
 
 // The sharer's PC decides when a link has expired. This PC turns a link away by itself only when it is

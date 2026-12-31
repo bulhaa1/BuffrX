@@ -32,12 +32,23 @@ void draw_mark(ImDrawList* draw, ImVec2 center, float size, ImU32 accent);  // t
 // The mark's sampled bitmap, made once with the interface's device (UiHost::ensure_device). Until it exists the mark is
 // drawn from its triangles.
 void set_mark_texture(ImTextureID texture);
-// The mark in the text colour, `size` units square, exactly as the editor's titlebar draws it.
-void draw_app_icon(ImDrawList* draw, ImVec2 center, float size);
+// The mark in the text colour (or an explicit tint), `size` units square, sampled from the antialiased bitmap.
+void draw_app_icon(ImDrawList* draw, ImVec2 center, float size, ImU32 tint = 0);
 void spinner(ImDrawList* draw, ImVec2 center, float radius, ImU32 color);
 
+// Every text goes through these, never straight to ImGui: they join Arabic letters, order right-to-left runs, break Chinese and
+// Japanese lines and give Turkish its capitals (ui_script.h). In the scripts ImGui sets right they are ImGui's own calls.
+ImVec2 text_size(ImFont* font, float size, float wrap, const char* value, const char* end = nullptr);
+void put_text(ImDrawList* draw, ImFont* font, float size, ImVec2 at, ImU32 color, const char* value, const char* end = nullptr, float wrap = 0);
+std::vector<std::string> text_lines(ImFont* font, float size, const std::string& value, float width);  // where a text breaks at `width`; put_text() draws each
+std::string drawn(const std::string& value);  // one line in the current font, for an ImGui call that draws a text itself
+void render_ellipsis(ImDrawList* draw, ImVec2 min, ImVec2 max, float right, const std::string& value);
+void unformatted_wrapped(const std::string& value, float width);
+void set_tooltip(const std::string& value);
 void text(ImFont* font, ImU32 color, const std::string& value);
 // hover_tip false: the caller draws its own hover card, so the plain tooltip would stack under it.
+// Centred in the box, set smaller when it is too long for it and cut when that is not enough; true when it was cut.
+bool put_fitted(ImDrawList* draw, ImFont* font, ImVec2 min, ImVec2 max, ImU32 color, const std::string& value);
 void text_ellipsis(ImFont* font, ImU32 color, const std::string& value, float max_width, bool hover_tip = true);
 void text_wrapped(ImFont* font, ImU32 color, const std::string& value, float width);
 // A field label: small, lower case. `color` 0 keeps it muted; the width drawn is returned so a control can sit beside it.
@@ -60,6 +71,18 @@ void end_pane(float trim_bottom = 0.0f);
 // The same frame drawn around a box the caller laid out itself.
 void draw_pane(ImDrawList* draw, ImVec2 min, ImVec2 max, const std::string& title, bool focused = false,
                const std::string& aside = std::string());
+// Escape, or B on a controller, for the dialog being drawn. Not while a list is open over it, nor in the frame that press closed the list.
+// Ask on every frame.
+bool cancel_pressed();
+// One of two columns that stand side by side, as a child window. Up and down stay in the column they started in: ImGui counts a
+// step to the side as nearly free, so down from the clip filters used to land on Save clip in the other column. Left and right
+// cross to the nearest row of the other one: ImGui only crosses to a row at exactly the same height.
+void begin_nav_column(const char* id, ImVec2 size, ImGuiChildFlags child, ImGuiWindowFlags flags);
+void end_nav_column();
+// Use for paint only. ImGui remembers the last click for shortcuts after the navigation cursor hides.
+bool item_focus_visible();
+// Unmistakable animated 2 px Omarchy accent focus cursor around any focused control (keyboard or controller).
+void draw_focus_ring(ImDrawList* draw, ImVec2 min, ImVec2 max, bool focused);
 // Cell meters: `count` cells lit from the start up to `value` (0..1). The vertical one is a level meter
 // (ok, then warn, then danger in its top eighth).
 void cells(float width, float value, int count, float height = 8, ImU32 color = 0);

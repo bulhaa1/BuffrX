@@ -7,8 +7,10 @@
 #include <set>
 #include <vector>
 
+#include "../../shared/l10n.h"
 #include "../themes.h"
 #include "ui_format.h"
+#include "ui_script.h"
 #include "ui_system_font.h"
 
 namespace bx::ui {
@@ -125,7 +127,7 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
 
   // Latin, Latin-1, Latin Extended-A, Greek, Cyrillic, general punctuation (… · – " "), arrows, the
   // replacement character: what Inter covers and the interface's own words use.
-  static const ImWchar base_ranges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x04FF, 0x2000, 0x206F,
+  static const ImWchar base_ranges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x04FF, 0x1E00, 0x1EFF, 0x2000, 0x206F,
                                         0x2190, 0x21FF, 0x2300, 0x23FF, 0xFFFD, 0xFFFD, 0};
   // The extra characters, as a range list ImGui reads (pairs, zero-terminated). The caller keeps it alive
   // as long as the atlas, which reads it again whenever it rebuilds.
@@ -135,6 +137,12 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
     extra_ranges.push_back(c);
   }
   extra_ranges.push_back(0);
+  // The interface's own words in a script JetBrains Mono does not have, and the languages' names in the list of them.
+  std::vector<std::string> own;
+  if (!l10n::folder().empty())
+    for (const std::string& name : {l10n::language(), std::string("names")})
+      if (const std::string file = l10n::folder() + fs::kSep + "fonts" + fs::kSep + name + ".ttf"; fs::exists(file)) own.push_back(file);
+  static const ImWchar every[] = {0x00A0, 0xFFFD, 0};
   std::vector<std::string> fallbacks;
   if (!extra.empty()) {
     for (const SystemFace face : fallback_faces(extra)) {
@@ -156,6 +164,12 @@ bool build_fonts(ImFontAtlas* atlas, const std::string& font_dir, float scale, c
     config.OversampleH = 2;
     config.OversampleV = 1;
     ImFont* font = from_memory(path, size, config, base_ranges);
+    for (const std::string& file : own) {
+      ImFontConfig merge;
+      merge.MergeMode = true;
+      merge.OversampleH = merge.OversampleV = 1;
+      if (font) from_memory(file, size, merge, every);
+    }
     if (font && !extra.empty()) {
       for (const std::string& fallback : fallbacks) {
         ImFontConfig merge;
@@ -192,7 +206,7 @@ void capitalise_glyphs(ImFontAtlas* atlas, const ImFont* keep_case) {
   // needs no built atlas.
   for (ImFont* font : atlas->Fonts) {
     if (font == keep_case) continue;
-    for (unsigned c = 'a'; c <= 0x45F; ++c) {
+    for (unsigned c = 'a'; c <= kLastCased; ++c) {
       const unsigned upper = upper_codepoint(c);
       if (upper != c) font->AddRemapChar(static_cast<ImWchar>(c), static_cast<ImWchar>(upper));
     }

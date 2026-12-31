@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "../../shared/l10n.h"
+
 namespace bx::ui {
 
 enum class LibrarySort { newest, oldest, largest, longest, name };
@@ -98,24 +100,24 @@ inline const char* library_sort_id(LibrarySort sort) {
 
 inline const char* library_sort_label(LibrarySort sort) {
   switch (sort) {
-    case LibrarySort::oldest: return "oldest first";
-    case LibrarySort::largest: return "largest first";
-    case LibrarySort::longest: return "longest first";
-    case LibrarySort::name: return "name (a to z)";
+    case LibrarySort::oldest: return tr("oldest first");
+    case LibrarySort::largest: return tr("largest first");
+    case LibrarySort::longest: return tr("longest first");
+    case LibrarySort::name: return tr("name (a to z)");
     case LibrarySort::newest:
-    default: return "newest first";
+    default: return tr("newest first");
   }
 }
 
 // A short name for the sort combo when the filter rail has no room for the full phrase.
 inline const char* library_sort_compact_label(LibrarySort sort) {
   switch (sort) {
-    case LibrarySort::oldest: return "oldest";
-    case LibrarySort::largest: return "largest";
-    case LibrarySort::longest: return "longest";
-    case LibrarySort::name: return "a to z";
+    case LibrarySort::oldest: return tr("oldest");
+    case LibrarySort::largest: return tr("largest");
+    case LibrarySort::longest: return tr("longest");
+    case LibrarySort::name: return tr("a to z");
     case LibrarySort::newest:
-    default: return "newest";
+    default: return tr("newest");
   }
 }
 
@@ -213,6 +215,81 @@ inline void favorite_remove(std::set<std::string>& favorites, const std::string&
 #ifndef _WIN32
   favorites.erase(legacy_backslash_key(file));
 #endif
+}
+
+// ---------------------------------------------------------------- multi-select
+// Selection in the library rail uses exact file paths from the current filtered list. Pure helpers
+// keep range selection, pruning and totals deterministic and unit-tested.
+
+// Reserve the actions first. In a narrow panel the count can lose its label, then the total.
+template <class Measure>
+std::string selection_count_label(size_t selected, size_t total, float width, Measure measure) {
+  const std::string count = std::to_string(selected);
+  const std::string full = trf("{n} of {total} selected", {{"n", count}, {"total", std::to_string(total)}});
+  if (measure(full) <= width) return full;
+  const std::string fraction = count + " / " + std::to_string(total);
+  return measure(fraction) <= width ? fraction : count;
+}
+
+inline bool selection_has(const std::set<std::string>& selected, const std::string& file) {
+  return !file.empty() && selected.count(file) != 0;
+}
+
+inline bool selection_toggle(std::set<std::string>& selected, const std::string& file) {
+  if (file.empty()) return false;
+  const auto it = selected.find(file);
+  if (it != selected.end()) {
+    selected.erase(it);
+    return false;
+  }
+  selected.insert(file);
+  return true;
+}
+
+template <class T>
+void selection_select_range(std::set<std::string>& selected, const std::vector<T>& items,
+                            const std::string& anchor, const std::string& target) {
+  if (target.empty()) return;
+  int a = -1, b = -1;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (items[i].file == anchor) a = static_cast<int>(i);
+    if (items[i].file == target) b = static_cast<int>(i);
+  }
+  if (b < 0) return;
+  if (a < 0) {
+    selected.insert(target);
+    return;
+  }
+  const int lo = a < b ? a : b;
+  const int hi = a < b ? b : a;
+  for (int i = lo; i <= hi; ++i) selected.insert(items[static_cast<size_t>(i)].file);
+}
+
+template <class T>
+void selection_select_all(std::set<std::string>& selected, const std::vector<T>& items) {
+  for (const T& item : items) {
+    if (!item.file.empty()) selected.insert(item.file);
+  }
+}
+
+template <class T>
+void selection_prune(std::set<std::string>& selected, const std::vector<T>& items) {
+  if (selected.empty()) return;
+  std::set<std::string> present;
+  for (const T& item : items) present.insert(item.file);
+  for (auto it = selected.begin(); it != selected.end();) {
+    if (present.count(*it) == 0) it = selected.erase(it);
+    else ++it;
+  }
+}
+
+template <class T>
+int64_t selection_total_bytes(const std::set<std::string>& selected, const std::vector<T>& items) {
+  int64_t total = 0;
+  for (const T& item : items) {
+    if (selected.count(item.file) != 0) total += item.size;
+  }
+  return total;
 }
 
 }  // namespace bx::ui

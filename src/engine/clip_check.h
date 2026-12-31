@@ -20,7 +20,8 @@ struct ClipCheck {
   bool has_keyframe = false;
 };
 
-// Matroska (mkv) and MP4 (mp4, mov) are the containers the engine can write.
+// Matroska (mkv) and MP4 (mp4, mov) are the containers the engine can write. An AVI from somewhere else is never `ok`, but its
+// `has_video_track` says whether it can be shown.
 ClipCheck check_clip_file(const std::string& path);
 
 // True only for a small fragmented MP4 that declares a video track and has fragments, none of them video: a

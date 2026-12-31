@@ -436,9 +436,15 @@ def run_readonly_folder(root, engine, runtime):
         stop_server(server)
 
 
-def run_bad_new_image(root, engine, runtime):
+def run_new_image_dies_later(root, engine, runtime):
+    # It says that it runs, and is gone a second after.
+    marker = shlex.quote(str(root / "data" / "engine.running"))
+    run_bad_new_image(root, engine, runtime, ["{ echo $$; echo '0 running'; } > " + marker, "sleep 1"])
+
+
+def run_bad_new_image(root, engine, runtime, first=()):
     bad_started = root / "bad.started"
-    asset = shell_script([f"echo started > {shlex.quote(str(bad_started))}", "exit 1"])
+    asset = shell_script([f"echo started > {shlex.quote(str(bad_started))}", *first, "exit 1"])
     server, base = start_server(asset)
     case = setup_case(root, engine, runtime, "appimage")
     client = None
@@ -467,6 +473,91 @@ def run_bad_new_image(root, engine, runtime):
         time.sleep(0.5)
         assert len(case["old_started"].read_text("utf-8").splitlines()) == 1, "the old image was restarted in a loop"
     finally:
+        if client is not None:
+            client.close()
+        stop_engine(case)
+        stop_server(server)
+
+
+def run_symlink_update(root, engine, runtime):
+    new_started = root / "new.started"
+    asset = shell_script([
+        f"echo $$ > {shlex.quote(str(new_started))}",
+        "{ echo $$; echo '0 running'; } > " + shlex.quote(str(root / "data" / "engine.running")),
+        "exec sleep 60",
+    ])
+    server, base = start_server(asset)
+    case = setup_case(root, engine, runtime, "appimage")
+    client = None
+    try:
+        real = case["image"]
+        alias = case["image_dir"] / "buffrx"
+        alias.symlink_to(real.name)
+        case["image"] = alias  # APPIMAGE handed over through a symlink
+        process = start_engine(case, base)
+        client = connect_engine(case)
+        assert client.ask("update.check", {"force": True}).get("ok")
+        ready = wait_update(client, "ready")
+        assert ready["state"] == "ready", ready
+        accepted = client.ask("update.install")
+        assert accepted.get("ok") and accepted["data"].get("accepted"), accepted
+        client.close()
+        client = None
+        assert process.wait(timeout=20) == 0, "old engine exited badly"
+        started = wait_for(20, lambda: new_started.exists() and real.read_bytes() == asset and
+                           not (case["data"] / "update" / "pending.json").exists(), 0.1)
+        assert started, "the AppImage behind the symlink was not updated and started"
+        assert alias.is_symlink() and os.readlink(alias) == real.name, "the symlink was replaced"
+        assert stat.S_IMODE(real.stat().st_mode) == 0o755, "mode changed"
+        assert not hidden_leftovers(case), hidden_leftovers(case)
+    finally:
+        if client is not None:
+            client.close()
+        stop_engine(case)
+        kill_recorded(new_started)
+        stop_server(server)
+
+
+def run_two_engines_update(root, engine, runtime):
+    asset = shell_script(["sleep 2", "exit 1"])
+    server, base = start_server(asset)
+    case = setup_case(root, engine, runtime, "appimage")
+    client = None
+    dummy = None
+    try:
+        old = case["image"].read_bytes()
+        process = start_engine(case, base)
+        client = connect_engine(case)
+        assert client.ask("update.check", {"force": True}).get("ok")
+        wait_update(client, "ready")
+        # Another engine is running: its marker must not make the failed new image look started.
+        marker = case["data"] / "engine.running"
+        dummy_code = ("import os, sys, time\n"
+                      "path = sys.argv[1]\n"
+                      "pid = os.getpid()\n"
+                      "while True:\n"
+                      "    open(path, 'w').write(str(pid) + '\\n0 running\\n')\n"
+                      "    time.sleep(0.02)\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BUFFRX_UPDATE_TOKEN")}
+        dummy = subprocess.Popen([sys.executable, "-c", dummy_code, str(marker)], env=env)
+        accepted = client.ask("update.install")
+        assert accepted.get("ok") and accepted["data"].get("accepted"), accepted
+        client.close()
+        client = None
+        assert process.wait(timeout=20) == 0, "old engine exited badly"
+        assert wait_for(20, lambda: case["old_started"].exists(), 0.1), "old image was not restored and started"
+        assert case["image"].read_bytes() == old, "failed new image stayed in place"
+        pending = read_pending(case)
+        assert pending is not None and "did not start" in pending.get("error", ""), pending
+        assert not hidden_leftovers(case), hidden_leftovers(case)
+    finally:
+        if dummy is not None:
+            dummy.terminate()
+            try:
+                dummy.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                dummy.kill()
+                dummy.wait(timeout=5)
         if client is not None:
             client.close()
         stop_engine(case)
@@ -521,10 +612,13 @@ def run_windows_only(root, engine, runtime):
 
 CASES = [
     ("good update", run_good_update),
+    ("update through symlink", run_symlink_update),
     ("wrong hash", run_wrong_hash),
     ("cut download", run_cut_download),
     ("read-only folder", run_readonly_folder),
     ("new image does not start", run_bad_new_image),
+    ("new image dies a second after it started", run_new_image_dies_later),
+    ("second engine during update", run_two_engines_update),
     ("archive install only notifies", run_archive_notify),
     ("release for Windows alone", run_windows_only),
 ]
