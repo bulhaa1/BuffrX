@@ -224,15 +224,15 @@
 
   // ---------------------------------------------------------------- the help sheet: library
   {"Open the panel.", "打开面板。"},
-  {"Use Alt+X or the tray icon. The library is on the right, with CLIPS and SCREENSHOTS tabs.", "使用 Alt+X 或托盘图标。素材库在右侧，包含片段和截图两个标签页。"},
+  {"Use Alt+X or the tray icon. The library is on the right: CLIPS, RECORDINGS, SCREENSHOTS, TIMELINE and SHARED.", "按 Alt+X 或点击托盘图标。右侧的素材库包含片段、录制、截图、时间轴和共享。"},
   {"Preview a card.", "预览卡片。"},
-  {"Click a card or press Enter. Clips open in the preview window; screenshots open in the panel's preview.", "点击卡片或按 Enter。片段在预览窗口中打开；截图在面板的预览中打开。"},
+  {"Click a card or press Enter. Clips and recordings open in the preview window; screenshots open here. Click a card's star to keep it in Favorites.", "点击卡片或按 Enter。片段和录制在预览窗口中打开，截图在当前面板中打开。点击卡片上的星标即可收藏。"},
   {"Manage a card.", "管理卡片。"},
   {"E edits, S shares, C copies and F shows the file. F2 renames the selected card and Del deletes it.", "E 编辑，S 分享，C 复制，F 显示文件。F2 重命名所选卡片，Del 删除。"},
   {"Move around.", "移动浏览。"},
   {"Tab walks the deck and the library, the arrows move between cards, and Esc steps back.", "Tab 在操作列表和素材库之间切换，方向键在卡片间移动，Esc 返回。"},
   {"View and manage saves.", "查看和管理已保存内容。"},
-  {"The library is every clip and screenshot BuffrX saved. Clips and screenshots have their own tab.", "素材库包含 BuffrX 保存的所有片段和截图。片段和截图各有自己的标签页。"},
+  {"The library is every clip, recording and screenshot BuffrX saved. Clips, recordings, screenshots, Timeline and Shared each have a tab, and favorites filter any of them.", "素材库包含 BuffrX 保存的所有片段、录制和截图。片段、录制、截图、时间轴和共享各有一个标签页，每个页面都可以按收藏筛选。"},
   {"The quick panel lists the newest saves and has the same two tabs. Every card's menu has the same actions.", "快速面板列出最新的保存内容，也有相同的两个标签页。每张卡片的菜单都有相同的操作。"},
 
   // ---------------------------------------------------------------- the help sheet: editor
@@ -256,7 +256,7 @@
   {"Post to Discord.", "发布到 Discord。"},
   {"Choose Discord, paste a channel webhook, and tick Shrink for Discord if the file is too large. Post sends it.", "选择 Discord，粘贴频道 Webhook；文件过大时勾选「为 Discord 压缩」。发布即可发送。"},
   {"Receive a link.", "接收链接。"},
-  {"Open a buffrx:// link and accept the clip. It is checked, then appears in Shared with me.", "打开 buffrx:// 链接并接受片段。校验后会出现在「与我分享」中。"},
+  {"Open a buffrx:// link and accept the clip. It is checked, then appears in Received.", "打开 buffrx:// 链接并接受片段。校验通过后，片段会保存在 Received 文件夹，并显示在“共享”中。"},
   {"Share clips and links.", "分享片段和链接。"},
   {"Share sends a clip without cloud storage. A BuffrX link goes app to app, and Discord gets a webhook post.", "分享无需云存储即可发送片段。BuffrX 链接在应用之间直传，Discord 则通过 Webhook 发布。"},
   {"Links carry no IP address and expire on their own. The LIVE LINK pane shows who is watching or downloading.", "链接不含 IP 地址，并会自动过期。「实时链接」面板显示谁在观看或下载。"},
@@ -294,7 +294,7 @@
   {"controller", "手柄"},
   {"unset", "未设置"},
   {"Click a row in Settings > Hotkeys to change a hotkey.", "在设置 > 快捷键中点击一行即可更改快捷键。"},
-  {"deck, clips, screenshots", "操作列表、片段、截图"},
+  {"deck, clips, recordings, screenshots, timeline, shared", "操作列表、片段、录制、截图、时间轴、共享"},
   {"the other way", "反向切换"},
   {"the deck's actions", "操作列表中的动作"},
   {"press the action", "执行该动作"},

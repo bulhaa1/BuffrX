@@ -170,6 +170,8 @@ namespace bx::i18n
       {"Off.", "已关闭。"},
       {"Recording the desktop", "正在录制桌面"},
       {"Recording {0}", "正在录制 {0}"},
+      {"Keeping {0} on the disk. Sound and microphone are included unless muted.",
+       "磁盘上保留{0}的画面。除非静音，否则会录下声音和麦克风输入。"},
       {"Keeping {0} on the disk. Desktop and microphone sound are included unless muted.",
        "正在磁盘上保留{0}。桌面和麦克风声音会包含在内（静音除外）。"},
       {"Nothing is recording yet.", "还没有开始录制。"},

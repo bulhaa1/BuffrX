@@ -534,8 +534,8 @@ TimelineStatus timeline_status(const std::string& state, const std::string& game
   const std::string kept = minutes > 0 ? i18n::trf("the last {0}", {timeline_length_label(minutes)}) : i18n::tr("recent play");
   if (state == "writing") {
     status.tone = 1;
-    status.headline = game.empty() ? "Recording the desktop" : "Recording " + game;
-    status.detail = "Keeping " + kept + " on the disk. Sound and microphone are included unless muted.";
+    status.headline = game.empty() ? i18n::tr("Recording the desktop") : i18n::trf("Recording {0}", {game});
+    status.detail = i18n::trf("Keeping {0} on the disk. Sound and microphone are included unless muted.", {kept});
   } else if (state == "paused_no_game") {
     status.tone = 2;
     status.headline = i18n::tr("Waiting for a game");

@@ -2624,9 +2624,10 @@ void keybinds_sheet(ViewEnv& env) {
   auto nav_row = [&](const Bind& bind, float x, float& y) {
     const float text_x = x + key_w + px(8);
     const float wrap_w = std::max(0.0f, col_w - key_w - px(16));
-    const float text_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, wrap_w, bind.what).y;
+    const char* description = i18n::tr(bind.what);
+    const float text_h = fonts().small->CalcTextSizeA(fonts().small->LegacySize, FLT_MAX, wrap_w, description).y;
     draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(x + px(8), y + px(4)), p.accent, bind.key);
-    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(text_x, y + px(4)), p.muted, bind.what, nullptr, wrap_w);
+    draw->AddText(fonts().small, fonts().small->LegacySize, ImVec2(text_x, y + px(4)), p.muted, description, nullptr, wrap_w);
     y += std::max(nav_h, text_h + px(8));
     draw->AddLine(ImVec2(x, y), ImVec2(x + col_w, y), with_alpha(p.line, 0.35f), 1.0f);
   };
