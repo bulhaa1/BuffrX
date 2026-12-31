@@ -1,6 +1,8 @@
 // How numbers read in the interface. Rewind's conventions: "0:42", "12:46 PM" today / "Oct 12" before,
 // sizes in lowercase kb / mb / gb.
 
+import { language, t, tf } from './i18n.core.ts'
+
 export function duration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '0:00'
   const total = Math.round(seconds)
@@ -22,10 +24,10 @@ export function timecode(seconds: number): string {
 /** Seconds as a length a person says: "45s", "2m", "1m 30s". */
 export function span(seconds: number): string {
   const s = Math.max(0, Math.round(seconds))
-  if (s < 60) return `${s}s`
+  if (s < 60) return tf('{0}s', { 0: s })
   const minutes = Math.floor(s / 60)
   const rest = s % 60
-  return rest ? `${minutes}m ${rest}s` : `${minutes}m`
+  return rest ? tf('{0}m {1}s', { 0: minutes, 1: rest }) : tf('{0}m', { 0: minutes })
 }
 
 export function bytes(value: number): string {
@@ -40,20 +42,21 @@ export function day(unixSeconds: number): string {
   if (!unixSeconds) return ''
   const date = new Date(unixSeconds * 1000)
   const now = new Date()
-  if (date.toDateString() === now.toDateString()) return 'Today'
+  if (date.toDateString() === now.toDateString()) return t('Today')
   const yesterday = new Date(now)
   yesterday.setDate(now.getDate() - 1)
-  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday'
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  if (date.toDateString() === yesterday.toDateString()) return t('Yesterday')
+  return date.toLocaleDateString(language(), { month: 'short', day: 'numeric' })
 }
 
 export function when(unixSeconds: number): string {
   if (!unixSeconds) return ''
-  const date = day(unixSeconds)
-  // Today's files are named by the clock, everything older by its day.
-  return date === 'Today'
-    ? new Date(unixSeconds * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-    : date
+  const date = new Date(unixSeconds * 1000)
+  // Today's files are named by the clock, everything older by its day. The day is judged on the dates
+  // themselves, never on `day()`'s display text, which changes with the language.
+  return date.toDateString() === new Date().toDateString()
+    ? date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    : day(unixSeconds)
 }
 
 export function folderOf(path: string): string {

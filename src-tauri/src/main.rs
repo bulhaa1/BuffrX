@@ -383,6 +383,30 @@ fn hand_over_to_engine() {
 
 /// A failed start must not be a line in a log file only. The panel has already stepped aside for the editor, so a box is
 /// the one thing a person will still see. `BUFFRX_TEST_NO_DIALOGS=1` answers at once, so a probe never waits on a click.
+/// Whether the app's interface language is Chinese. The editor and the Timeline are separate processes, so
+/// they read the setting the engine writes, and fall back to Windows' display language when it is "auto" or
+/// when no config exists yet (a failed start before the engine has written one).
+fn interface_is_chinese() -> bool {
+    if let Ok(text) = std::fs::read_to_string(data_root().join("config.json")) {
+        if let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) {
+            match config.get("language").and_then(|value| value.as_str()) {
+                Some("zh-CN") => return true,
+                Some("en") => return false,
+                _ => {}
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        return unsafe { (GetUserDefaultUILanguage() & 0x3ff) == 0x04 };
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 fn start_failed(title: &str, text: &str) {
     let _ = (title, text);
     #[cfg(windows)]
@@ -537,7 +561,13 @@ fn main() {
                 .map(|monitor| editor_sizes((monitor.work_area().size.width, monitor.work_area().size.height), monitor.scale_factor()))
                 .unwrap_or((EDITOR_SIZE, EDITOR_MIN, EDITOR_MAX));
             let mut editor = WebviewWindowBuilder::new(app, "editor", WebviewUrl::App("index.html".into()))
-                .title(if launch.view == "preview" { "BuffrX Preview" } else { "BuffrX Editor" })
+                .title(if interface_is_chinese() {
+                    if launch.view == "preview" { "BuffrX 预览" } else { "BuffrX 编辑器" }
+                } else if launch.view == "preview" {
+                    "BuffrX Preview"
+                } else {
+                    "BuffrX Editor"
+                })
                 .inner_size(start.0, start.1)
                 .maximizable(false)
                 .decorations(false)
@@ -601,10 +631,17 @@ fn main() {
             // The engine hid its panel for this window, so the box is the only way the person learns why it never came.
             start_failed(
                 "BuffrX",
-                &format!(
-                    "The editor did not open.\n\nRecording, clips, screenshots and the panel keep working.\n\nThe details are in this file:\n{}",
-                    data_root().join("logs").join("engine.log").display()
-                ),
+                &if interface_is_chinese() {
+                    format!(
+                        "编辑器未能打开。\n\n录制、片段、截图和面板仍可正常使用。\n\n详细信息见：\n{}",
+                        data_root().join("logs").join("engine.log").display()
+                    )
+                } else {
+                    format!(
+                        "The editor did not open.\n\nRecording, clips, screenshots and the panel keep working.\n\nThe details are in this file:\n{}",
+                        data_root().join("logs").join("engine.log").display()
+                    )
+                },
             );
         }
     }
@@ -642,7 +679,7 @@ fn run_timeline(launch: Launch) {
             app.manage(pipe.clone());
             pipe.start();
             let mut preview = WebviewWindowBuilder::new(app, "timeline", WebviewUrl::App("timeline.html".into()))
-                .title("BuffrX Timeline")
+                .title(if interface_is_chinese() { "BuffrX 时间轴" } else { "BuffrX Timeline" })
                 .inner_size(1440.0, 900.0)
                 // The slide preview: no frame, no shadow (an undecorated window keeps 8 white pixels around the page),
                 // always above the game, out of the taskbar. Created hidden; timeline_window shows it where it belongs.
@@ -688,10 +725,17 @@ fn run_timeline(launch: Launch) {
             pipe::write_log(&data_root(), &format!("timeline preview could not start: {e}"));
             start_failed(
                 "BuffrX",
-                &format!(
-                    "The Timeline preview did not open.\n\nFootage and recording keep working.\n\nThe details are in this file:\n{}",
-                    data_root().join("logs").join("engine.log").display()
-                ),
+                &if interface_is_chinese() {
+                    format!(
+                        "时间轴预览未能打开。\n\n录像和录制仍可正常使用。\n\n详细信息见：\n{}",
+                        data_root().join("logs").join("engine.log").display()
+                    )
+                } else {
+                    format!(
+                        "The Timeline preview did not open.\n\nFootage and recording keep working.\n\nThe details are in this file:\n{}",
+                        data_root().join("logs").join("engine.log").display()
+                    )
+                },
             );
         }
     }
@@ -1033,6 +1077,13 @@ fn open_dialog(filter: &str, title: &str, folder: &str) -> Result<Vec<String>, S
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
     const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+    let chinese = interface_is_chinese();
+    let filter = if chinese {
+        filter.replace("Videos and pictures", "视频和图片").replace("All files", "所有文件").replace("Music", "音乐")
+    } else { filter.to_owned() };
+    let title = if chinese {
+        match title { "Choose music\0" => "选择音乐\0", "Choose files\0" => "选择文件\0", _ => title }
+    } else { title };
     let filter: Vec<u16> = filter.encode_utf16().collect();
     let title: Vec<u16> = title.encode_utf16().collect();
     // These buttons are for files that are not in BuffrX's library, which the editor already lists: start in the

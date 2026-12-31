@@ -8,6 +8,7 @@ import { audioLayout, audioRoleFromEngine, elementGain, extraGain, extraTracks, 
 import { videoColorFromEngine, type VideoColor } from '../lib/convert'
 
 import { cancelEngine, runEngine } from '../lib/media'
+import { t } from '../lib/i18n'
 import clsx from 'clsx'
 import { dragCrop, type Crop } from '../lib/sequence'
 
@@ -191,7 +192,7 @@ export function CropOverlay({ frame, crop, onCrop, ratio }: {
       <div
         role="group"
         tabIndex={0}
-        aria-label="Move crop"
+        aria-label={t("Move crop")}
         className="absolute cursor-move border border-white/80 focus-visible:border-accent"
         style={{
           left: pct(crop.x, frame.width),
@@ -481,7 +482,7 @@ export function useTrackMix(
           ids.push(id)
           const answer = (await runEngine(['--media-audio', path, String(track), file], id)) as { ok: boolean; error?: string }
           if (gone) return
-          if (!answer.ok) throw new Error(answer.error ?? 'the track could not be read')
+          if (!answer.ok) throw new Error(answer.error ?? t('the track could not be read'))
           const audio = new Audio()
           audio.crossOrigin = 'anonymous'
           audio.preload = 'auto'
@@ -559,11 +560,11 @@ export function useTrackMix(
  *  numbers and froze the window. */
 export async function blobBase64(canvas: HTMLCanvasElement, type: 'image/png' | 'image/jpeg'): Promise<string> {
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, 0.95))
-  if (!blob) throw new Error('the image could not be encoded')
+  if (!blob) throw new Error(t('the image could not be encoded'))
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''))
-    reader.onerror = () => reject(reader.error ?? new Error('the image could not be read'))
+    reader.onerror = () => reject(reader.error ?? new Error(t('the image could not be read')))
     reader.readAsDataURL(blob)
   })
 }

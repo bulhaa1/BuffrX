@@ -20,14 +20,14 @@
     <div id="top">
       <div id="title">
         <b id="brand" aria-hidden="true">//</b>
-        <strong id="timeline-title">Timeline <small>beta</small></strong>
+        <strong id="timeline-title"><span data-i18n="Timeline">Timeline</span> <small data-i18n="beta">beta</small></strong>
         <span id="hdr" hidden>HDR</span>
         <span id="state" role="status" hidden></span>
         <span id="span"></span>
       </div>
       <div id="tools">
-        <button id="viewclips" title="Open the saved clips and screenshots here" aria-pressed="false">View clips</button>
-        <button id="close" title="Back to the game (Esc, Alt+4)">Back to game</button>
+        <button id="viewclips" title="Open the saved clips and screenshots here" data-i18n-title="Open the saved clips and screenshots here" aria-pressed="false" data-i18n="View clips">View clips</button>
+        <button id="close" title="Back to the game (Esc, Alt+4)" data-i18n-title="Back to the game (Esc, Alt+4)" data-i18n="Back to game">Back to game</button>
       </div>
     </div>
 
@@ -40,48 +40,48 @@
               <span id="time" aria-live="off"></span>
             </div>
           </div>
-          <button id="live" title="Play the newest footage (L)" aria-pressed="false">Show live</button>
-          <div id="clip-guide" hidden title="Drag the ends, play the clip to check it, then save it">
+          <button id="live" title="Play the newest footage (L)" data-i18n-title="Play the newest footage (L)" aria-pressed="false" data-i18n="Show live">Show live</button>
+          <div id="clip-guide" hidden title="Drag the ends, play the clip to check it, then save it" data-i18n-title="Drag the ends, play the clip to check it, then save it">
             <strong id="clip-length"></strong>
             <span id="clip-range"></span>
             <span id="clip-details" hidden></span>
           </div>
         </div>
         <div id="transport">
-          <button id="back10" title="Back 10 seconds (Shift+Left)" aria-label="Back 10 seconds"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 19 2 12l9-7v14Zm11 0-9-7 9-7v14Z" /></svg><small>10</small></button>
+          <button id="back10" title="Back 10 seconds (Shift+Left)" data-i18n-title="Back 10 seconds (Shift+Left)" aria-label="Back 10 seconds"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 19 2 12l9-7v14Zm11 0-9-7 9-7v14Z" /></svg><small>10</small></button>
           <button id="play" title="Play (Space)" aria-label="Play">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path id="playicon" d="M8 5v14l11-7L8 5Z" /></svg>
           </button>
-          <button id="fwd10" title="Forward 10 seconds (Shift+Right)" aria-label="Forward 10 seconds"><small>10</small><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5v14l9-7-9-7Zm-11 0v14l9-7-9-7Z" /></svg></button>
+          <button id="fwd10" title="Forward 10 seconds (Shift+Right)" data-i18n-title="Forward 10 seconds (Shift+Right)" aria-label="Forward 10 seconds"><small>10</small><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5v14l9-7-9-7Zm-11 0v14l9-7-9-7Z" /></svg></button>
         </div>
         <div id="right">
-          <div id="quick" role="group" aria-label="Clip the last seconds">
-            <span>Last</span>
+          <div id="quick" role="group" aria-label="Clip the last seconds" data-i18n-aria-label="Clip the last seconds">
+            <span data-i18n="Last">Last</span>
             <button data-seconds="15">15s</button>
             <button data-seconds="30">30s</button>
             <button data-seconds="60">60s</button>
           </div>
-          <button id="clip" class="primary cta" title="Clip the 30 seconds before the playhead (C). I and O set its start and end at the playhead">
+          <button id="clip" class="primary cta" title="Clip the 30 seconds before the playhead (C). I and O set its start and end at the playhead" data-i18n-title="Clip the 30 seconds before the playhead (C). I and O set its start and end at the playhead">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="7" r="2.5" /><circle cx="6" cy="17" r="2.5" /><path d="M8 8.5 20 17M8 15.5 20 7" /></svg>
-            Clip
+            <span data-i18n="Clip">Clip</span>
           </button>
           <div id="clipbar" hidden>
-            <button id="cancelclip" title="Cancel the clip (Esc)">Cancel</button>
-            <button id="previewclip" title="Play the selected clip on repeat" aria-pressed="false">Play clip</button>
-            <button id="trimclip" title="Pause and zoom in to adjust clip handles">Adjust clip</button>
+            <button id="cancelclip" title="Cancel the clip (Esc)" data-i18n-title="Cancel the clip (Esc)" data-i18n="Cancel">Cancel</button>
+            <button id="previewclip" title="Play the selected clip on repeat" data-i18n-title="Play the selected clip on repeat" aria-pressed="false" data-i18n="Play clip">Play clip</button>
+            <button id="trimclip" title="Pause and zoom in to adjust clip handles" data-i18n-title="Pause and zoom in to adjust clip handles" data-i18n="Adjust clip">Adjust clip</button>
             <div id="savegroup">
-              <button id="saveclip" class="primary cta" title="Save the clip (Enter)">Save clip</button>
-              <button id="savemenu" class="primary cta" title="More ways to save" aria-label="More ways to save" aria-haspopup="menu" aria-expanded="false">
+              <button id="saveclip" class="primary cta" title="Save the clip (Enter)" data-i18n-title="Save the clip (Enter)" data-i18n="Save clip">Save clip</button>
+              <button id="savemenu" class="primary cta" title="More ways to save" data-i18n-title="More ways to save" aria-label="More ways to save" data-i18n-aria-label="More ways to save" aria-haspopup="menu" aria-expanded="false">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
               </button>
               <div id="menu" role="menu" hidden>
-              <span class="menuhead">Save</span>
-              <button role="menuitem" data-then="stay">Save clip<kbd>Enter</kbd></button>
-              <button role="menuitem" data-then="game">Save and back to game<kbd>Shift+Enter</kbd></button>
-              <button role="menuitem" data-then="edit">Save and edit<kbd>E</kbd></button>
-              <span class="menuhead">Share</span>
-              <button role="menuitem" data-then="copy">Save and copy<kbd>Ctrl+C</kbd></button>
-              <button role="menuitem" data-then="share">Save and share<kbd>Shift+S</kbd></button>
+              <span class="menuhead" data-i18n="Save">Save</span>
+              <button role="menuitem" data-then="stay"><span data-i18n="Save clip">Save clip</span><kbd>Enter</kbd></button>
+              <button role="menuitem" data-then="game"><span data-i18n="Save and back to game">Save and back to game</span><kbd>Shift+Enter</kbd></button>
+              <button role="menuitem" data-then="edit"><span data-i18n="Save and edit">Save and edit</span><kbd>E</kbd></button>
+              <span class="menuhead" data-i18n="Share">Share</span>
+              <button role="menuitem" data-then="copy"><span data-i18n="Save and copy">Save and copy</span><kbd>Ctrl+C</kbd></button>
+              <button role="menuitem" data-then="share"><span data-i18n="Save and share">Save and share</span><kbd>Shift+S</kbd></button>
             </div>
             </div>
           </div>
@@ -89,9 +89,9 @@
       </div>
 
       <div id="range">
-        <div id="rulers" aria-label="Time before now"><span id="ruler-ticks"></span><span id="ruler"></span></div>
-        <div id="markertrack" aria-label="Timeline markers"><span id="markers"></span></div>
-        <div id="bar" role="slider" tabindex="0" aria-label="Playhead" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+        <div id="rulers" aria-label="Time before now" data-i18n-aria-label="Time before now"><span id="ruler-ticks"></span><span id="ruler"></span></div>
+        <div id="markertrack" aria-label="Timeline markers" data-i18n-aria-label="Timeline markers"><span id="markers"></span></div>
+        <div id="bar" role="slider" tabindex="0" aria-label="Playhead" data-i18n-aria-label="Playhead" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
           <div id="film" aria-hidden="true"></div>
           <div id="cells"></div>
           <div id="gaps"></div>
@@ -100,9 +100,9 @@
           <div id="shade"></div>
           <div id="strip"></div>
           <div id="head"></div>
-          <div id="cut" aria-label="Clip selection" title="Drag the selection or its ends; I and O set the ends."></div>
+          <div id="cut" aria-label="Clip selection" data-i18n-aria-label="Clip selection" title="Drag the selection or its ends; I and O set the ends." data-i18n-title="Drag the selection or its ends; I and O set the ends."></div>
         </div>
-        <div id="overview" hidden title="The whole session: drag the window to scroll along it">
+        <div id="overview" hidden title="The whole session: drag the window to scroll along it" data-i18n-title="The whole session: drag the window to scroll along it">
           <div id="ovcells"></div>
           <div id="ovgaps"></div>
           <div id="ovview"></div>
@@ -111,21 +111,21 @@
       </div>
 
       <div id="left">
-        <button id="addmark" title="Add a marker at the playhead (M)" aria-label="Add marker">
+        <button id="addmark" title="Add a marker at the playhead (M)" data-i18n-title="Add a marker at the playhead (M)" aria-label="Add marker">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6-5.6-6-10.5a6 6 0 0 1 12 0C18 15.4 12 21 12 21Z" /><path d="M12 8v5M9.5 10.5h5" /></svg>
         </button>
-        <button id="mute" title="Mute (Shift+M)" aria-label="Mute" aria-pressed="false">
+        <button id="mute" title="Mute (Shift+M)" data-i18n-title="Mute (Shift+M)" aria-label="Mute" data-i18n-aria-label="Mute" aria-pressed="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z" /><path id="wave" d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11" /></svg>
         </button>
-        <input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" title="Volume" />
-        <button id="speed" data-rate="1" title="Playback speed: [ slower, ] faster" aria-label="Playback speed">1&times;</button>
+        <input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" data-i18n-aria-label="Volume" title="Volume" data-i18n-title="Volume" />
+        <button id="speed" data-rate="1" title="Playback speed: [ slower, ] faster" data-i18n-title="Playback speed: [ slower, ] faster" aria-label="Playback speed" data-i18n-aria-label="Playback speed">1&times;</button>
         <span id="zoom-rule" aria-hidden="true"></span>
         <div id="zoom">
-          <button id="zoomout" title="Zoom out (-)" aria-label="Zoom out">&minus;</button>
-          <button id="zoomwin" title="Length of the bar: click for 1, 5, 15, 60 minutes, all (0: back to 5 minutes)">5 MIN</button>
-          <button id="zoomin" title="Zoom in (+, Ctrl+wheel)" aria-label="Zoom in">+</button>
+          <button id="zoomout" title="Zoom out (-)" data-i18n-title="Zoom out (-)" aria-label="Zoom out" data-i18n-aria-label="Zoom out">&minus;</button>
+          <button id="zoomwin" title="Length of the bar: click for 1, 5, 15, 60 minutes, all (0: back to 5 minutes)" data-i18n-title="Length of the bar: click for 1, 5, 15, 60 minutes, all (0: back to 5 minutes)">5 MIN</button>
+          <button id="zoomin" title="Zoom in (+, Ctrl+wheel)" data-i18n-title="Zoom in (+, Ctrl+wheel)" aria-label="Zoom in" data-i18n-aria-label="Zoom in">+</button>
         </div>
-        <button id="removemark" disabled hidden title="Select a marker to remove it">Remove marker</button>
+        <button id="removemark" disabled hidden title="Select a marker to remove it" data-i18n-title="Select a marker to remove it" data-i18n="Remove marker">Remove marker</button>
       </div>
     </div>
     </div>
@@ -138,15 +138,15 @@
           <img id="still" alt="" hidden src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
         </div>
       </div>
-      <button id="stage-play" hidden aria-label="Play" title="Play (Space)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg></button>
+      <button id="stage-play" hidden aria-label="Play" data-i18n-aria-label="Play" title="Play (Space)" data-i18n-title="Play (Space)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg></button>
       <span id="rewind-age" hidden></span>
       <div id="empty" hidden>
-        <span id="emptyline">Nothing recorded yet</span>
-        <span id="emptysub">The buffer fills while it runs.</span>
+        <span id="emptyline" data-i18n="Nothing recorded yet">Nothing recorded yet</span>
+        <span id="emptysub" data-i18n="The buffer fills while it runs.">The buffer fills while it runs.</span>
       </div>
       <div id="fail">
-        <span id="failtext">There is no Timeline footage to play.</span>
-        <button id="retry" hidden>Retry</button>
+        <span id="failtext" data-i18n="There is no Timeline footage to play.">There is no Timeline footage to play.</span>
+        <button id="retry" hidden data-i18n="Retry">Retry</button>
       </div>
     </div>
 

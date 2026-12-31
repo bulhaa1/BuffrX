@@ -9,6 +9,7 @@ import { Icon, Mark } from './icons'
 import { IconButton, Tip } from './ui'
 import { close, minimise, titlebarMouseDown, toggleMaximise } from '../lib/window'
 import { dismiss, useApp } from '../lib/store'
+import { t } from '../lib/i18n'
 
 export function Titlebar({ children, title, maximise = true, onClose = close }: {
   children?: ReactNode
@@ -39,17 +40,17 @@ export function WindowKeys({ maximise = true, onClose = close }: { maximise?: bo
   return (
     <>
       <div className="mx-1.5 h-4 w-px bg-line" />
-      <IconButton icon="minus" label="Minimise" className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} onPress={() => void minimise()} />
-      {maximise && <IconButton icon="square" label="Maximise" className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} size={13} onPress={() => void toggleMaximise()} />}
+      <IconButton icon="minus" label={t("Minimise")} className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} onPress={() => void minimise()} />
+      {maximise && <IconButton icon="square" label={t("Maximise")} className={window.__BUFFRX_EMBEDDED ? '!w-9' : undefined} size={13} onPress={() => void toggleMaximise()} />}
       {window.__BUFFRX_EMBEDDED ? (
-        <Tip label="Back">
-          <AriaButton aria-label="Back" onPress={onClose} className="flex h-8 min-w-16 items-center justify-center px-3 text-[14px] font-bold text-muted outline-none data-[hovered]:bg-raised data-[hovered]:text-ink data-[focus-visible]:outline data-[focus-visible]:outline-2 data-[focus-visible]:outline-accent">
-            <Icon name="chevronLeft" size={14} />BACK
+        <Tip label={t("Back")}>
+          <AriaButton aria-label={t("Back")} onPress={onClose} className="flex h-8 min-w-16 items-center justify-center px-3 text-[14px] font-bold text-muted outline-none data-[hovered]:bg-raised data-[hovered]:text-ink data-[focus-visible]:outline data-[focus-visible]:outline-2 data-[focus-visible]:outline-accent">
+            <Icon name="chevronLeft" size={14} />{t("Back")}
           </AriaButton>
         </Tip>
       ) : (
-        <Tip label="Close">
-          <AriaButton aria-label="Close" onPress={onClose} className="icon-btn data-[hovered]:!bg-danger data-[hovered]:!text-on-accent">
+        <Tip label={t('Close')}>
+          <AriaButton aria-label={t('Close')} onPress={onClose} className="icon-btn data-[hovered]:!bg-danger data-[hovered]:!text-on-accent">
             <Icon name="close" size={15} />
           </AriaButton>
         </Tip>
@@ -72,7 +73,7 @@ export function Toasts() {
           style={toast.leaving ? { opacity: 0 } : undefined}
         >
           <span className={clsx('mt-px shrink-0 px-1.5 text-[13px] font-bold leading-[18px]', toast.kind === 'error' ? 'bg-warn text-canvas' : 'bg-accent text-on-accent')}>
-            {toast.kind === 'error' ? 'alert' : toast.kind === 'success' ? 'done' : 'info'}
+            {toast.kind === 'error' ? t('alert') : toast.kind === 'success' ? t('done') : t('info')}
           </span>
           <div className="min-w-0 flex-1">
             <div className="text-[14px] font-bold text-ink">{toast.title}</div>
@@ -81,7 +82,7 @@ export function Toasts() {
               <AriaButton onPress={toast.action.run} className="mt-1.5 text-[14px] font-bold text-accent data-[hovered]:underline">{toast.action.label}</AriaButton>
             )}
           </div>
-          <AriaButton aria-label="Dismiss" onPress={() => dismiss(toast.id)} className="text-faint data-[hovered]:text-ink">
+          <AriaButton aria-label={t('Dismiss')} onPress={() => dismiss(toast.id)} className="text-faint data-[hovered]:text-ink">
             <Icon name="close" size={13} />
           </AriaButton>
         </div>

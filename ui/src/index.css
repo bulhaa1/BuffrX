@@ -65,9 +65,9 @@
   --color-warn: var(--bx-warn);
   --color-warn-soft: color-mix(in srgb, var(--bx-warn) 12%, transparent);
   --color-rec: var(--bx-rec);
-  --font-display: 'JetBrains Mono', ui-monospace, Consolas, monospace;
-  --font-sans: 'JetBrains Mono', ui-monospace, Consolas, monospace;
-  --font-mono: 'JetBrains Mono', ui-monospace, Consolas, monospace;
+  --font-display: 'JetBrains Mono', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', ui-monospace, Consolas, monospace;
+  --font-sans: 'JetBrains Mono', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', ui-monospace, Consolas, monospace;
+  --font-mono: 'JetBrains Mono', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', ui-monospace, Consolas, monospace;
   --shadow-pop: none;
   --shadow-glow: none;
 }

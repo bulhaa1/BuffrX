@@ -78,6 +78,22 @@ $compilerSignature = Get-AuthenticodeSignature -LiteralPath $iscc
 if ($compilerSignature.Status -ne 'Valid' -or $compilerSignature.SignerCertificate.Subject -notlike 'CN=Pyrsys B.V.,*') {
   throw 'the staged Inno compiler does not have a valid Pyrsys signature'
 }
+# Inno's Simplified Chinese language file is distributed separately from the compiler.
+$language = Join-Path $files 'ChineseSimplified.isl'
+$languageSha = '7d544b9bb1d142cfa11f2e5d3cc8abe2e55f8e066c5124e3772675aa236e1278'
+if (-not (Test-Path -LiteralPath $language)) {
+  $url = 'https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl'
+  & curl.exe -fL --retry 3 --silent --show-error $url -o "$language.partial"
+  if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath "$language.partial" -Algorithm SHA256).Hash -ne $languageSha) {
+    throw 'Could not obtain the pinned Simplified Chinese installer language file.'
+  }
+  Move-Item -LiteralPath "$language.partial" -Destination $language
+}
+if ((Get-FileHash -LiteralPath $language -Algorithm SHA256).Hash -ne $languageSha) {
+  throw 'ChineseSimplified.isl hash mismatch'
+}
+Copy-Item -LiteralPath $language -Destination (Join-Path (Split-Path $iscc) 'Languages\ChineseSimplified.isl') -Force
+
 # CI and the installer tests only need the compiler.
 if ($StageToolsOnly) { return }
 

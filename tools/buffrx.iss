@@ -60,9 +60,24 @@ SetupIconFile=..\src-tauri\icons\icon.ico
 CloseApplications=yes
 RestartApplications=no
 
+[Languages]
+; Inno picks the language from Windows' display language; the person can change it on the first page.
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+
+[CustomMessages]
+english.CreateStartMenuIcon=Create a &Start Menu shortcut
+chinesesimplified.CreateStartMenuIcon=创建开始菜单快捷方式(&S)
+english.CreateDesktopIcon=Create a &desktop shortcut
+chinesesimplified.CreateDesktopIcon=创建桌面快捷方式(&D)
+english.WebView2StartFailed=The WebView2 installer could not be started.
+chinesesimplified.WebView2StartFailed=无法启动 WebView2 安装程序。
+english.WebView2InstallFailed=WebView2 could not be installed. Connect to the internet and try again.
+chinesesimplified.WebView2InstallFailed=WebView2 安装失败。请连接网络后重试。
+
 [Tasks]
-Name: "startmenuicon"; Description: "Create a Start Menu shortcut"; GroupDescription: "Additional icons:"; Flags: checkedonce
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: checkedonce
+Name: "startmenuicon"; Description: "{cm:CreateStartMenuIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
 ; manifest.json and SHA256SUMS.txt verify a zip download; nothing reads them from an installed copy.
@@ -74,7 +89,7 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: startmenuicon
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 ; A silent update passes /relaunch=1 so BuffrX comes back; a quiet install from anywhere else leaves it closed.
 Filename: "{app}\{#AppExe}"; Flags: nowait skipifnotsilent; Check: RelaunchAfterSilent
 
@@ -107,8 +122,8 @@ begin
   if WebView2Missing then begin
     ExtractTemporaryFile('MicrosoftEdgeWebView2Setup.exe');
     if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebView2Setup.exe'), '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-      Result := 'The WebView2 installer could not be started.'
+      Result := ExpandConstant('{cm:WebView2StartFailed}')
     else if (ExitCode <> 0) or WebView2Missing then
-      Result := 'WebView2 could not be installed. Connect to the internet and try again.';
+      Result := ExpandConstant('{cm:WebView2InstallFailed}');
   end;
 end;

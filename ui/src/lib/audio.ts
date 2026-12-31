@@ -1,3 +1,4 @@
+import { t, tf } from './i18n.core.ts'
 // What a clip's audio tracks are, and how the preview and the export treat them.
 //
 // The engine reads a recording's own sidecar (`<file>.buffrx-audio.json`) and reports each track's role
@@ -217,22 +218,26 @@ export function extraTracks(mode: MonitorMode, tracks: number): number[] {
  *  The mix is the output a person hears, so it is called Combined rather than after the writer's own
  *  "Mix" label; a file with no sidecar keeps its fallback Track names. */
 export function trackName(track: AudioTrack | undefined, index: number): string {
-  if (!track) return `Track ${index + 1}`
-  if (track.role === 'mix') return 'Combined'
-  if (track.sources.length === 1 && track.sources[0] === BACKUP_SOURCE) return 'Backup copy'
+  if (!track) return tf('Track {0}', { 0: index + 1 })
+  if (track.role === 'mix') return t('Combined')
+  if (track.sources.length === 1 && track.sources[0] === BACKUP_SOURCE) return t('Backup copy')
   const title = (track.title ?? '').replace(/^BuffrX\s+/i, '').trim()
   // A combined track whose only title is the writer's ordinal placeholder is the combined output, not
   // a source called "Track 3"; a real title on it still wins.
-  if (track.role === 'combined' && (!title || /^Track \d+$/i.test(title))) return 'Combined'
+  if (track.role === 'combined' && (!title || /^Track \d+$/i.test(title))) return t('Combined')
   // The Desktop group is called Sound wherever a person reads it; older clips carry the old title.
-  if (title) return track.role === 'desktop' && /^desktop$/i.test(title) ? 'Sound' : title
+  if (title) {
+    if (track.role === 'desktop' && /^(desktop|sound)$/i.test(title)) return t('Sound')
+    if (track.role === 'microphone' && /^microphone$/i.test(title)) return t('Microphone')
+    return title
+  }
   switch (track.role) {
-    case 'desktop': return 'Sound'
-    case 'microphone': return 'Microphone'
-    case 'application': return 'Application'
-    case 'combined': return 'Combined'
-    case 'empty': return 'Empty'
-    default: return `Track ${index + 1}`
+    case 'desktop': return t('Sound')
+    case 'microphone': return t('Microphone')
+    case 'application': return t('Application')
+    case 'combined': return t('Combined')
+    case 'empty': return t('Empty')
+    default: return tf('Track {0}', { 0: index + 1 })
   }
 }
 
@@ -251,7 +256,7 @@ export function trackIsLocked(layout: AudioLayout): boolean {
 /** Why an aggregate mix cannot be levelled, shown where the lock is, or '' when it is not locked. */
 export function mixLockReason(layout: AudioLayout): string {
   return trackIsLocked(layout)
-    ? "Levels are locked for this file: its mix holds sound no single track carries. Record it with separate tracks to mix it here. Playing and saving still work."
+    ? t('Levels are locked for this file: its mix holds sound no single track carries. Record it with separate tracks to mix it here. Playing and saving still work.')
     : ''
 }
 
@@ -374,9 +379,9 @@ export function whenPlayable(source: PlayableSource, timeoutMs = 12000, signal?:
       else resolve()
     }
     const ready = () => finish()
-    const failed = () => finish(source.error?.message || 'the track could not be played')
-    const cancelled = () => finish('the readiness wait was cancelled')
-    const timer = setTimeout(() => finish('the track did not become playable in time'), timeoutMs)
+    const failed = () => finish(source.error?.message || t('the track could not be played'))
+    const cancelled = () => finish(t('the readiness wait was cancelled'))
+    const timer = setTimeout(() => finish(t('the track did not become playable in time')), timeoutMs)
     source.addEventListener('canplay', ready)
     source.addEventListener('error', failed)
     signal?.addEventListener('abort', cancelled)

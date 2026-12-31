@@ -4,6 +4,7 @@
 
 import { useSyncExternalStore } from 'react'
 import { engine, onEvent, type Config, type Hello, type Status } from './api'
+import { setLanguage } from './i18n.core.ts'
 import { themeId, type ThemeId } from './themes'
 
 export interface Toast {
@@ -84,6 +85,7 @@ export async function refreshConfig() {
   const config = await engine.config()
   set({ config })
   applyTheme()
+  setLanguage(config.effectiveLanguage || config.language)
   return config
 }
 

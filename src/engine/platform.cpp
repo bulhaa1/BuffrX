@@ -24,6 +24,7 @@
 #include "elevation_policy.h"
 #include "themes.h"
 #include "webview.h"
+#include "../shared/i18n.h"
 
 namespace bx {
 namespace {
@@ -133,12 +134,12 @@ bool parse_chord(const std::string& chord, UINT& modifiers, UINT& virtual_key, s
   }
   if (!current.empty()) tokens.push_back(current);
   else if (!tokens.empty()) {
-    problem = "a hotkey needs a key after the separator";
+    problem = i18n::tr("a hotkey needs a key after the separator");
     return false;
   }
   // One token is a key on its own: allowed only for the keys lone_key_allowed names, judged below.
   if (tokens.empty()) {
-    problem = "a hotkey needs a key";
+    problem = i18n::tr("a hotkey needs a key");
     return false;
   }
   for (size_t i = 0; i < tokens.size() - 1; ++i) {
@@ -149,18 +150,18 @@ bool parse_chord(const std::string& chord, UINT& modifiers, UINT& virtual_key, s
     else if (token == "SHIFT") modifiers |= MOD_SHIFT;
     else if (token == "WIN") modifiers |= MOD_WIN;
     else {
-      problem = "unknown modifier: " + tokens[i];
+      problem = i18n::trf("unknown modifier: {0}", {tokens[i]});
       return false;
     }
   }
   bool ok = false;
   virtual_key = virtual_key_from_name(tokens.back(), ok);
   if (!ok) {
-    problem = "unknown key: " + tokens.back();
+    problem = i18n::trf("unknown key: {0}", {tokens.back()});
     return false;
   }
   if (modifiers == 0 && !lone_key_allowed(virtual_key)) {
-    problem = "a lone key needs Ctrl, Alt or Shift";
+    problem = i18n::tr("a lone key needs Ctrl, Alt or Shift");
     return false;
   }
   modifiers |= MOD_NOREPEAT;
@@ -237,8 +238,8 @@ bool webview2_available() {
 
 void notice_editor_needs_webview2() {
   fatal_notice(
-      "The editor needs a free Microsoft part called WebView2, and this PC does not have it.\n\n"
-      "Everything else still works: buffering, clips, screenshots and the panel.",
+      i18n::tr("The editor needs a free Microsoft part called WebView2, and this PC does not have it.\n\n"
+               "Everything else still works: buffering, clips, screenshots and the panel."),
       "https://go.microsoft.com/fwlink/p/?LinkId=2124703");
 }
 
@@ -728,16 +729,21 @@ void PlatformWindow::show_tray_menu() {
   }
   if (menu_font_) DeleteObject(menu_font_);
   if (menu_bold_) DeleteObject(menu_bold_);
+  // Chinese is set in the system's own UI face: JetBrains Mono has no ideographs, and letting GDI link one in
+  // would give the menu two different heights per row.
+  const bool chinese_menu = i18n::chinese();
+  const wchar_t* menu_face = chinese_menu ? L"Microsoft YaHei UI" : L"JetBrains Mono NL";
+  const DWORD menu_pitch = chinese_menu ? (DEFAULT_PITCH | FF_DONTCARE) : (FIXED_PITCH | FF_MODERN);
   menu_font_ = CreateFontW(-scaled(12), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"JetBrains Mono NL");
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, menu_pitch, menu_face);
   menu_bold_ = CreateFontW(-scaled(12), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"JetBrains Mono NL");
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, menu_pitch, menu_face);
 
   const auto entry = [&](int command, const std::string& text, const std::string& action = std::string(), int kind = 0) {
     MenuEntry e;
     e.command = command;
     e.kind = kind;
-    e.text = upper(wide_path(text));
+    e.text = upper(wide_path(i18n::tr(text)));
     if (!action.empty()) e.right = upper(wide_path(chord_of(action)));
     return e;
   };
@@ -758,7 +764,7 @@ void PlatformWindow::show_tray_menu() {
   menu_entries_.push_back(entry(kMenuSaveClip, "Save clip"));
   // No row at all when the buffer is too short for the shortest quick clip: a length it cannot keep would be a lie.
   if (state.quick_seconds > 0) {
-    menu_entries_.push_back(entry(kMenuQuickClip, "Quick clip \xC2\xB7 " + std::to_string(state.quick_seconds) + "s"));
+    menu_entries_.push_back(entry(kMenuQuickClip, i18n::trf("Quick clip \xC2\xB7 {0}s", {std::to_string(state.quick_seconds)})));
   }
   menu_entries_.push_back(entry(kMenuScreenshot, "Screenshot"));
   MenuEntry record = entry(kMenuToggleRecording, running ? "Stop recording" : "Record");
@@ -951,11 +957,11 @@ void fatal_notice(const std::string& text, const std::string& url) {
   // A probe answers for itself: a box it never clicks would hang the run.
   if (GetEnvironmentVariableA("BUFFRX_TEST_NO_DIALOGS", nullptr, 0) != 0) return;
   if (url.empty()) {
-    MessageBoxA(nullptr, text.c_str(), "BuffrX", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+    MessageBoxW(nullptr, wide_path(text).c_str(), L"BuffrX", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
     return;
   }
-  const std::string message = text + "\n\nOpen the download page now?";
-  if (MessageBoxA(nullptr, message.c_str(), "BuffrX", MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND) == IDYES) {
+  const std::string message = text + "\n\n" + i18n::tr("Open the download page now?");
+  if (MessageBoxW(nullptr, wide_path(message).c_str(), L"BuffrX", MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND) == IDYES) {
     shell_open_async("open", url, std::string());
   }
 }

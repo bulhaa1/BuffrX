@@ -1,6 +1,7 @@
 // Notification sounds on the Theme page: the set cards with their waveform and preview sweep, then
 // one row per notice with its own play, file pick and undo.
 #include "ui_sounds.h"
+#include "../../shared/i18n.h"
 
 #include <algorithm>
 #include <array>
@@ -196,7 +197,7 @@ void choose_sound(UiStore* store, SoundEvent event, bool* busy, const std::strin
   const std::string key = sound_event_key(event);
   Json pick = Json::object();
   pick.set("kind", Json("sound"));
-  pick.set("title", Json("Choose a sound for " + label));
+  pick.set("title", Json(i18n::trf("Choose a sound for {0}", {i18n::tr(label)})));
   store->bridge_call("app.pick_file", std::move(pick),
                      [store, key, busy](bool ok, const Json& data, const std::string& error) {
                        if (!ok) {
@@ -277,7 +278,7 @@ void sounds_section(ViewEnv& env) {
   ImDrawList* draw = ImGui::GetWindowDrawList();
 
   // Start from a set: clicking a card uses it for every sound; the play button only previews it.
-  text(fonts().small, pal().muted, "Start from a set");
+  text(fonts().small, pal().muted, i18n::tr("Start from a set"));
   const float avail = ImGui::GetContentRegionAvail().x;
   const float gap = px(8);
   const int columns = avail > px(600) ? 3 : 2;
@@ -308,11 +309,11 @@ void sounds_section(ViewEnv& env) {
     // The description is the title: no separate set name above it.
     draw->PushClipRect(ImVec2(min.x + px(10), min.y), ImVec2(play_min.x - px(6), max.y), true);
     draw->AddText(fonts().strong, fonts().strong->LegacySize, ImVec2(min.x + px(10), min.y + px(8)), pal().ink,
-                  info.name);
+                  i18n::tr(info.name));
     if (sound_set_is_default(info)) {
-      const float name_w = text_width(fonts().strong, info.name);
+      const float name_w = text_width(fonts().strong, i18n::tr(info.name));
       draw->AddText(fonts().label, fonts().label->LegacySize,
-                    ImVec2(min.x + px(10) + name_w + px(6), min.y + px(9)), pal().muted, "(default)");
+                    ImVec2(min.x + px(10) + name_w + px(6), min.y + px(9)), pal().muted, i18n::tr("(default)"));
     }
     draw->PopClipRect();
 
@@ -345,11 +346,11 @@ void sounds_section(ViewEnv& env) {
     }
 
     if (!over_play) {
-      tooltip_rect(min, max, std::string("Use ") + sound_set_label(info) + " for every sound. Your own files stay.");
+      tooltip_rect(min, max, i18n::trf("Use {0} for every sound. Your own files stay.", {i18n::tr(info.name)}));
     }
 
     ImGui::SetCursorScreenPos(play_min);
-    const std::string tip = std::string("Preview ") + sound_set_label(info);
+    const std::string tip = i18n::trf("Preview {0}", {i18n::tr(info.name)});
     const bool play_pressed = icon_button("##play_set", "play", tip, playing_this, 24, 12);
     if (play_pressed) {
       request_preview(store, SoundEvent::saved, info.id, env.now_ms, false);
@@ -368,14 +369,14 @@ void sounds_section(ViewEnv& env) {
 
   // Each sound: one row per event with its set picker and its own waveform preview.
   ImGui::Dummy(ImVec2(0, px(10)));
-  text(fonts().small, pal().muted, "Each sound");
+  text(fonts().small, pal().muted, i18n::tr("Each sound"));
   const ImVec2 rows_origin = ImGui::GetCursorScreenPos();
   const float row_w = ImGui::GetContentRegionAvail().x;
   const float row_h = px(52);
   for (int index = 0; index < kSoundEventCount; ++index) {
     const SoundEvent event = static_cast<SoundEvent>(index);
     const std::string key = sound_event_key(event);
-    const std::string label = sound_event_label(event);
+    const std::string label = i18n::tr(sound_event_label(event));
     const std::string leaf = sound_leaf_for(config, key);
     bool* busy = &g_import_busy[index];
     const ImVec2 row_min(rows_origin.x, rows_origin.y + static_cast<float>(index) * row_h);
@@ -463,9 +464,9 @@ void sounds_section(ViewEnv& env) {
 
     std::vector<std::string> items;
     items.reserve(sets.size() + 2);
-    for (const SoundSetInfo& info : sets) items.push_back(sound_set_label(info));
+    for (const SoundSetInfo& info : sets) items.push_back(i18n::tr(info.name) + std::string(sound_set_is_default(info) ? " " + std::string(i18n::tr("(default)")) : ""));
     const bool has_file = !leaf.empty();
-    if (has_file) items.push_back("File: " + custom_display_name(leaf, key));
+    if (has_file) items.push_back(i18n::trf("File: {0}", {custom_display_name(leaf, key)}));
     const int own_index = static_cast<int>(items.size());
     items.push_back("Your own file\xE2\x80\xA6");
     std::vector<bool> emphasis(items.size(), false);

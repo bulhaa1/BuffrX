@@ -16,6 +16,7 @@
 
 #include "../../shared/files.h"
 #include "../../shared/log.h"
+#include "../../shared/i18n.h"
 #include "../audio_meter.h"
 #include "../platform.h"
 #include "../screenshot.h"
@@ -1694,7 +1695,7 @@ void UiHost::check_update(bool force) {
     if (!ok) {
       // A check that could not reach GitHub says so and keeps the answer it already had: a laptop that
       // opened offline must not lose the update it was already told about.
-      panel_.update_error = error.empty() ? "GitHub could not be reached." : error;
+      panel_.update_error = error.empty() ? i18n::tr("GitHub could not be reached.") : error;
     } else {
       // A check GitHub did not answer keeps the release it already knew.
       if (data["found"].as_bool()) {
@@ -1950,7 +1951,16 @@ void UiHost::apply_inputs() {
       io.AddMouseWheelEvent(0.0f, static_cast<float>(args["wheel"].as_double()));
       wheel_this_frame_ = true;
     }
-    if (args.has("text")) io.AddInputCharactersUTF8(args["text"].as_string().c_str());
+    if (args.has("text")) {
+      const std::string text = args["text"].as_string();
+      bool grew = false;
+      collect_glyphs(text, glyphs_, grew);
+      if (grew) {
+        if (main_) main_->fonts_stale = true;
+        if (tray_) tray_->fonts_stale = true;
+      }
+      io.AddInputCharactersUTF8(text.c_str());
+    }
     ImGui::SetCurrentContext(previous);
     // An injected move on its own is the pointer alone, like a real one; anything else is drawn at the display's rate.
     window->pointer_only = args.has("move") && !args.has("click") && !args.has("keys") && !args.has("wheel") && !args.has("text") && !args.has("chord");
@@ -2248,6 +2258,14 @@ void UiHost::frame() {
   }
   time_part(frame_report_, "image uploads", part);
 
+  // The language decides the atlas too: English needs only the language picker glyphs, Chinese needs the one the
+  // library's own names may have already asked for. A revision bump marks both windows for a rebuild;
+  // the library's set is kept apart, so switching back to English drops the translated UI glyphs.
+  if (i18n::revision() != i18n_revision_) {
+    i18n_revision_ = i18n::revision();
+    if (main_) main_->fonts_stale = true;
+    if (tray_) tray_->fonts_stale = true;
+  }
   // The library's characters decide the font atlas: a new one (a game folder in Japanese) rebuilds it.
   // Read only when a list arrives or the capture target changes, never on every pass.
   bool grew = false;
@@ -2496,7 +2514,20 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
       const uint32_t fonts_started = GetTickCount();
       window.scale = scale;
       ImGui_ImplDX11_InvalidateDeviceObjects();
-      if (!build_fonts(ImGui::GetIO().Fonts, font_dir_, window.scale, glyphs_, window.glyph_ranges, window.fonts)) {
+      // The interface's words and the library's names share one atlas: a Chinese label may need the CJK
+      // face even when no clip name does, and English must not pay for it.
+      std::set<ImWchar> atlas_glyphs = glyphs_;
+      // The language picker always shows the native name, even in English.
+      if (!i18n::chinese()) {
+        bool grew = false;
+        collect_glyphs("简体中文", atlas_glyphs, grew);
+      }
+      if (i18n::chinese()) {
+        for (unsigned codepoint : i18n::glyphs()) {
+          if (codepoint >= 0x20 && codepoint <= 0xFFFF) atlas_glyphs.insert(static_cast<ImWchar>(codepoint));
+        }
+      }
+      if (!build_fonts(ImGui::GetIO().Fonts, font_dir_, window.scale, atlas_glyphs, window.glyph_ranges, window.fonts)) {
         BX_LOG_WARN("the interface fonts were not found in %s; using ImGui's own", font_dir_.c_str());
         ImGui::GetIO().Fonts->Clear();
         ImFont* fallback = ImGui::GetIO().Fonts->AddFontDefault();
@@ -2591,10 +2622,10 @@ void UiHost::render(UiWindow& window, bool for_capture, bool vsync) {
     draw->AddRectFilled(ImVec2(0, 0), size, with_alpha(palette.canvas, 0.82f));
     const ImVec2 center(size.x * 0.5f, size.y * 0.5f - px(12));
     spinner(draw, center, px(10), palette.accent);
-    const char* label = "LOADING EDITOR...";
-    const ImVec2 text_size = window.fonts.body->CalcTextSizeA(window.fonts.body->LegacySize, FLT_MAX, 0, label);
+    const std::string label = i18n::tr("LOADING EDITOR...");
+    const ImVec2 text_size = window.fonts.body->CalcTextSizeA(window.fonts.body->LegacySize, FLT_MAX, 0, label.c_str());
     draw->AddText(window.fonts.body, window.fonts.body->LegacySize,
-                  ImVec2(center.x - text_size.x * 0.5f, center.y + px(24)), palette.ink, label);
+                  ImVec2(center.x - text_size.x * 0.5f, center.y + px(24)), palette.ink, label.c_str());
   }
   if (!for_capture) {
     window.update_badge_redraw_us = env.update_badge_redraw_ms ? now_us() + 1000LL * env.update_badge_redraw_ms : 0;
@@ -3211,6 +3242,14 @@ LRESULT UiHost::handle(UiWindow& window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_SYSCHAR:
     case WM_CHAR:
       if (capturing_keys_) return 0;
+      // IME commits arrive as UTF-16 WM_CHAR messages. A new name may use a
+      // character that neither the library nor the translation table has seen.
+      if (message == WM_CHAR && wparam >= 0x2e80 && wparam <= 0xffff &&
+          (!i18n::chinese() || !i18n::glyphs().count(static_cast<unsigned>(wparam))) &&
+          glyphs_.insert(static_cast<ImWchar>(wparam)).second) {
+        if (main_) main_->fonts_stale = true;
+        if (tray_) tray_->fonts_stale = true;
+      }
       break;
     case WM_ERASEBKGND:
       return 1;

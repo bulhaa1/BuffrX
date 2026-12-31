@@ -247,6 +247,7 @@ private:
   std::set<ImWchar> glyphs_;     // characters the library needs beyond the base set
   int glyphs_library_version_ = -1;
   std::string glyphs_target_;
+  unsigned i18n_revision_ = 0;   // the language revision the atlas was last built for
 
   // Placement, remembered in ui.json.
   RECT panel_rect_{0, 0, 0, 0};

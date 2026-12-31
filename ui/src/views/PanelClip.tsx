@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { onShell, setMediaRoots, shell, type MediaRoot } from '../lib/bridge'
 import { themeId } from '../lib/themes'
 import { previewCommand } from '../lib/preview'
+import { t } from '../lib/i18n'
 import { ClipView, type Control } from './Preview'
 
 // The clip the panel plays: this page runs in WebView2 inside the engine's own window, so there is no window of its
@@ -90,7 +91,7 @@ export function PanelClip() {
 
   const onState = report
 
-  if (!path) return failed ? <div className="preview-root"><div className="preview-notice preview-glass">This clip could not be shown here.</div></div> : null
+  if (!path) return failed ? <div className="preview-root"><div className="preview-notice preview-glass">{t('This clip could not be shown here.')}</div></div> : null
   return (
     <ClipView
       key={path}

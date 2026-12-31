@@ -1015,6 +1015,7 @@ Json config_to_json(const Config& input) {
   json.set("screenshots_dir", Json(c.screenshots_dir));
   json.set("recordings_dir", Json(c.recordings_dir));
   json.set("theme", Json(c.theme));
+  json.set("language", Json(c.language));
   json.set("ui_scale_percent", Json(c.ui_scale_percent));
   json.set("filename_format", Json(c.filename_format));
   json.set("screenshot_format", Json(c.screenshot_format));
@@ -1282,6 +1283,11 @@ void config_from_json(const Json& j, Config& c) {
     const std::string theme = j["theme"].as_string(c.theme);
     const bool cockpit = theme == "auto" || theme == "green" || theme == "red" || theme == "blue";
     if (is_theme_id(theme) || cockpit) c.theme = theme;
+  }
+  if (j.has("language")) {
+    // Three values only: a hand-edited file gets the default, never a language no dictionary covers.
+    const std::string language = j["language"].as_string(c.language);
+    if (language == "auto" || language == "en" || language == "zh-CN") c.language = language;
   }
   if (j.has("ui_scale_percent")) {
     c.ui_scale_percent = static_cast<int>(std::clamp<int64_t>(j["ui_scale_percent"].as_int(c.ui_scale_percent), 75, 150));

@@ -1,3 +1,4 @@
+import { t, tf } from '../lib/i18n'
 // The sequence's timeline in two parts. On top, the order: every kept part of every clip as a block, dragged to any
 // place. Under it, the clip under the playhead in its own time: a trim lane with a grip on each end of each kept part,
 // and one lane for each sound track.
@@ -380,21 +381,23 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
       <div className="relative flex shrink-0 flex-col gap-1">
         {ruler('', axis, 'seek', <RulerMarks start={0} span={total} width={width} />)}
         {row(
-          name('Sequence'),
+          name(t('Sequence')),
           <>
             {blocks.map((block, i) => {
               const entry = clips[block.clip]
               const here = block.clip === active
               const chosen = here && block.part === part
               const pixels = block.length * perSecond
-              if (carry?.from === i) return <div key={`${entry.id}-${block.part}`} aria-hidden="true" className="editor-block editor-gap" style={place(i)}>Drop here</div>
+              if (carry?.from === i) return <div key={`${entry.id}-${block.part}`} aria-hidden="true" className="editor-block editor-gap" style={place(i)}>{t("Drop here")}</div>
               return (
                 <div
                   key={`${entry.id}-${block.part}`}
                   role="button"
                   tabIndex={0}
-                  aria-label={`Clip ${block.clip + 1}${entry.parts.length > 1 ? `, part ${block.part + 1}` : ''}: ${entry.name}`}
-                  title={carry ? undefined : `${entry.name} · ${duration(block.length)} · drag to move`}
+                  aria-label={entry.parts.length > 1
+                    ? tf('Clip {0}, part {1}: {2}', { 0: block.clip + 1, 1: block.part + 1, 2: entry.name })
+                    : tf('Clip {0}: {1}', { 0: block.clip + 1, 1: entry.name })}
+                  title={carry ? undefined : tf('{0} · {1} · drag to move', { 0: entry.name, 1: duration(block.length) })}
                   className="editor-block cursor-grab px-[2px]"
                   style={place(i)}
                   onPointerDown={(event) => {
@@ -424,20 +427,20 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
               )
             })}
             {!carry && clips.slice(1).map((entry, i) => {
-              const t = clipStart(clips, i + 1)
+              const seamTime = clipStart(clips, i + 1)
               if (perSecond * sequenceLength([clips[i]]) < 70) return null
               return (
                 <button
                   key={`seam-${entry.id}`}
                   type="button"
-                  aria-label={`Transition into clip ${i + 2}: ${entry.transition}. Change it`}
-                  title="Transition: cut, fade through black, or flash"
+                  aria-label={`Transition into clip ${i + 2}: ${t(entry.transition)}. Change it`}
+                  title={t("Transition: cut, fade through black, or flash")}
                   className={clsx('absolute bottom-1 z-20 h-[16px] -translate-x-1/2 border border-line-strong px-1 text-[10px] font-bold uppercase', entry.transition === 'cut' ? 'bg-canvas text-muted hover:text-ink' : 'bg-accent text-on-accent')}
-                  style={{ left: `${(t / total) * 100}%` }}
+                  style={{ left: `${(seamTime / total) * 100}%` }}
                   onPointerDown={(event) => event.stopPropagation()}
                   onClick={() => onTransition(i + 1)}
                 >
-                  {entry.transition}
+                  {t(entry.transition)}
                 </button>
               )
             })}
@@ -450,7 +453,7 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
 
       {/* The clip under the playhead, whole: what is kept is bright, what is cut stays in its place, dimmed. */}
       <div className="relative mt-1 flex min-h-0 flex-col gap-1" onDoubleClick={() => onView({ start: 0, span: length })}>
-        {ruler('Clip time', sourceAxis, 'source', (
+        {ruler(t('Clip time'), sourceAxis, 'source', (
           <>
             <RulerMarks start={view.start} span={view.span} width={sourceWidth} />
             {(keyframes ?? []).filter((t) => t >= view.start && t <= view.start + view.span && view.span < 30).map((t) => (
@@ -459,7 +462,7 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
           </>
         ))}
         {row(
-          name('Trim'),
+          name(t('Trim')),
           <div
             className="absolute inset-0 cursor-pointer"
             onPointerDown={(event) => {
@@ -476,7 +479,7 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
                 key={index}
                 className={clsx('editor-kept absolute inset-y-0', room ? 'cursor-grab' : 'cursor-pointer', index === part && 'is-chosen')}
                 style={span(from, to)}
-                title={room ? 'Drag to slide this part through the clip' : undefined}
+                title={room ? t('Drag to slide this part through the clip') : undefined}
                 onPointerDown={(event) => {
                   if (event.button !== 0) return
                   event.preventDefault()
@@ -501,7 +504,7 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
                     key={`${edge}-${index}`}
                     role="slider"
                     tabIndex={0}
-                    aria-label={`${edge === 'in' ? 'Start' : 'End'} of part ${index + 1}`}
+                    aria-label={tf('{0} of part {1}', { 0: t(edge === 'in' ? 'Start' : 'End'), 1: index + 1 })}
                     aria-valuemin={0}
                     aria-valuemax={length}
                     aria-valuenow={at}
@@ -541,10 +544,10 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
             return (
               <div key={index} className="flex h-11 min-h-[20px] gap-2">
                 <div data-lane={index + 1} className="flex shrink-0 items-center gap-1 border-l-2 bg-canvas pl-2 pr-1.5" style={{ width: GUTTER - 8, borderColor: color }}>
-                  <button type="button" aria-label={`${label}. Show it in the mixer`} className="flex min-w-0 flex-1 text-left" onClick={() => onSelectTrack(index)}>
+                  <button type="button" aria-label={tf('{0}. Show it in the mixer', { 0: label })} className="flex min-w-0 flex-1 text-left" onClick={() => onSelectTrack(index)}>
                     <span title={label} className={clsx('truncate text-[12px] font-bold', muted ? 'text-warn' : selectedTrack === index ? 'text-accent' : 'text-ink')}>{label}</span>
                   </button>
-                  <span className={clsx('num shrink-0 text-[11px]', muted ? 'text-warn' : 'text-muted')}>{muted ? 'off' : Math.round((clip?.volumes[index] ?? 1) * 100)}</span>
+                  <span className={clsx('num shrink-0 text-[11px]', muted ? 'text-warn' : 'text-muted')}>{muted ? t('off') : Math.round((clip?.volumes[index] ?? 1) * 100)}</span>
                 </div>
                 <div
                   className="editor-lane relative min-w-0 flex-1 cursor-pointer overflow-hidden bg-canvas"
@@ -556,9 +559,9 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
                 >
                   {values && !unreadable && clip
                     ? <Wave values={values} from={view.start} to={view.start + view.span} seconds={length} pixels={sourceWidth} gain={gain} scale={scale} color={gain === 0 ? 'var(--bx-muted)' : color} />
-                    : <span className={clsx('absolute left-1 top-1/2 -translate-y-1/2 whitespace-nowrap text-[11px]', unreadable ? 'text-warn' : 'text-faint')}>{unreadable ? 'Sound could not be read' : clip && index < clip.audio.length ? 'Reading sound' : 'No sound'}</span>}
+                    : <span className={clsx('absolute left-1 top-1/2 -translate-y-1/2 whitespace-nowrap text-[11px]', unreadable ? 'text-warn' : 'text-faint')}>{unreadable ? t('Sound could not be read') : clip && index < clip.audio.length ? t('Reading sound') : t('No sound')}</span>}
                   {cut.map(([from, to]) => <div key={from} className="editor-cut pointer-events-none absolute inset-y-0" style={span(from, to)} />)}
-                  {gain === 0 && <span className="sr-only">Muted</span>}
+                  {gain === 0 && <span className="sr-only">{t("Muted")}</span>}
                 </div>
               </div>
             )
@@ -568,17 +571,17 @@ export function Timeline({ clips, active, part, time, sourceTime, view, probes, 
       </div>
 
       <div className="flex h-7 shrink-0 gap-2">
-        <div className="flex shrink-0 items-center border-l-2 border-muted bg-canvas pl-2 text-[12px] font-bold text-ink" style={{ width: GUTTER - 8 }}>Music</div>
+        <div className="flex shrink-0 items-center border-l-2 border-muted bg-canvas pl-2 text-[12px] font-bold text-ink" style={{ width: GUTTER - 8 }}>{t("Music")}</div>
         <div className="flex min-w-0 flex-1 items-center gap-2 bg-canvas px-2">
           {music ? (
             <>
               <span className="min-w-0 flex-1 truncate text-[12px] text-ink" title={music.path}>{fileName(music.path)}</span>
-              <Slider label="Music level" value={Math.round(music.volume * 100)} min={0} max={100} step={5} onCommit={(value) => onMusic({ ...music, volume: value / 100 })} className="w-[120px]" />
+              <Slider label={t("Music level")} value={Math.round(music.volume * 100)} min={0} max={100} step={5} onCommit={(value) => onMusic({ ...music, volume: value / 100 })} className="w-[120px]" />
               <span className="num w-8 text-right text-[11px] text-muted">{Math.round(music.volume * 100)}</span>
-              <button type="button" className="editor-tool !h-6" aria-label="Remove the music" onClick={() => onMusic(null)}>Remove</button>
+              <button type="button" className="editor-tool !h-6" aria-label={t("Remove the music")} onClick={() => onMusic(null)}>{t("Remove")}</button>
             </>
           ) : (
-            <button type="button" className="editor-tool !h-6" title="One song under the whole video" onClick={onPickMusic}>+ Add a music file</button>
+            <button type="button" className="editor-tool !h-6" title={t("One song under the whole video")} onClick={onPickMusic}>{t('+ Add a music file')}</button>
           )}
         </div>
       </div>
@@ -671,8 +674,8 @@ export function ZoomedTimeline({ handle, tools, ...timeline }: Omit<Parameters<t
     <>
       <div className="editor-toolbar flex h-8 shrink-0 items-center gap-1.5">
         {tools}
-        <span className="ml-3 mr-2 text-[11px] text-muted">Zoom</span>
-        <Slider label="Clip zoom" value={Math.round(zoom * 100)} min={0} max={100} step={1} onChange={(value) => setZoom(value / 100)} onCommit={(value) => setZoom(value / 100)} className="w-[140px]" />
+        <span className="ml-3 mr-2 text-[11px] text-muted">{t("Zoom")}</span>
+        <Slider label={t("Clip zoom")} value={Math.round(zoom * 100)} min={0} max={100} step={1} onChange={(value) => setZoom(value / 100)} onCommit={(value) => setZoom(value / 100)} className="w-[140px]" />
       </div>
       <Timeline {...timeline} view={view} onView={set} />
     </>

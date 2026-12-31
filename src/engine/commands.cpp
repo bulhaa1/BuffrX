@@ -27,6 +27,7 @@
 
 #include "../shared/files.h"
 #include "../shared/log.h"
+#include "../shared/i18n.h"
 #include "audio_layout.h"
 #include "audio_mixer.h"
 #include "audio_routing.h"
@@ -1367,6 +1368,7 @@ Json Protocol::apply_patch(const Json& patch, std::string& error) {
     BX_LOG_WARN("settings could not be written: %s", error.c_str());
     error.clear();
   }
+  if (patch.has("language")) i18n::set(config_.language);
   // Every configuration change comes through here, whoever asked for it: the panel, a hotkey, a
   // profile switch, another client on the pipe. The interface is told, because a settings page that
   // shows the old values after a profile switch is how "changing the preset does nothing" happens.
@@ -1394,7 +1396,7 @@ void Protocol::check_capture_target() {
   }
   BX_LOG_INFO("the capture target closed: capturing the display instead");
   if (notifier) {
-    notifier("The game closed", "Capturing the display until you pick another");
+    notifier(i18n::tr("The game closed"), i18n::tr("Capturing the display until you pick another"));
   }
 }
 
@@ -2470,7 +2472,7 @@ void Protocol::poll_game_capture(uint32_t now_ms) {
       BX_LOG_INFO("game %s: capturing \"%s\" (%s), switched in %u ms", was_capturing ? "hand-over" : "detected",
                   sample.title.c_str(), exe.c_str(), GetTickCount() - started);
       mark("game.capture", sample.title);
-      if (notifier) notifier("Capturing " + media_folder_name(sample.title), "Clips go to its own folder");
+      if (notifier) notifier(i18n::trf("Capturing {0}", {media_folder_name(sample.title)}), i18n::tr("Clips go to its own folder"));
     }
   } else if (config_.game_only) {
     // Games only: the desktop is never captured, not even for the few seconds before the pause. The capture stays on the
@@ -3005,7 +3007,7 @@ buffrx::GameOnlyAction Protocol::game_only_tick(uint32_t now_ms) {
       const auto stats = host_.stats();
       if (stats.buffer_active && stats.capture_ready) {
         game_only_notice_pending_ = false;
-        if (notifier) notifier("Capturing " + media_folder_name(game_capture_.active_title), "Replay buffer is running");
+        if (notifier) notifier(i18n::trf("Capturing {0}", {media_folder_name(game_capture_.active_title)}), i18n::tr("Replay buffer is running"));
       }
     }
   }
@@ -3514,7 +3516,11 @@ Json Protocol::handle_command(const std::string& command, const Json& args, std:
     return data;
   }
   if (command == "status.get") return status_json();
-  if (command == "config.get") return config_json();
+  if (command == "config.get") {
+    Json config = config_json();
+    config.set("effective_language", Json(i18n::code()));
+    return config;
+  }
   // {patch:{...}} as docs/protocol.md specifies; a bare object of fields is still accepted (older
   // clients and the acceptance harness send that).
   if (command == "config.set") return apply_patch(args["patch"].is_object() ? args["patch"] : args, error);

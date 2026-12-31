@@ -12,6 +12,8 @@
 // Frames stay exactly as the engine sends them here; lib/api.ts is the single place their field
 // names are translated.
 
+import { tf } from './i18n.core.ts'
+
 export type Transport = 'tauri' | 'dev' | 'mock' | 'webview'
 export type Json = Record<string, unknown>
 
@@ -64,7 +66,7 @@ function webviewFrame(data: unknown) {
 function webviewRequest<T>(cmd: string, args: Json): Promise<T> {
   const id = `ui-${++sequence}`
   return new Promise<T>((resolve, reject) => {
-    awaiting.set(id, (reply) => (reply.ok ? resolve(reply.data as T) : reject(new EngineError(reply.error || `${cmd} failed`))))
+    awaiting.set(id, (reply) => (reply.ok ? resolve(reply.data as T) : reject(new EngineError(reply.error || tf('{0} failed', { 0: cmd })))))
     window.chrome!.webview!.postMessage(JSON.stringify({ id, cmd, args }))
   })
 }
@@ -135,7 +137,7 @@ export async function call<T = unknown>(cmd: string, args: Json = {}): Promise<T
     return mockRequest(cmd, args) as Promise<T>
   }
   const reply = JSON.parse(text) as { ok?: boolean; data?: T; error?: string }
-  if (!reply.ok) throw new EngineError(reply.error || `${cmd} failed`)
+  if (!reply.ok) throw new EngineError(reply.error || tf('{0} failed', { 0: cmd }))
   return reply.data as T
 }
 
@@ -156,7 +158,7 @@ export async function shell<T = unknown>(cmd: string, args: Json = {}): Promise<
   if (transport === 'dev') {
     const response = await fetch('/__shell/invoke', { method: 'POST', body: JSON.stringify({ cmd, args }) })
     const reply = (await response.json()) as { ok: boolean; data?: T; error?: string }
-    if (!reply.ok) throw new Error(reply.error || `${cmd} failed`)
+    if (!reply.ok) throw new Error(reply.error || tf('{0} failed', { 0: cmd }))
     return reply.data as T
   }
   const { mockShell } = await import('./mock')

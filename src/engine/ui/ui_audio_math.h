@@ -15,6 +15,7 @@
 #include "../audio_router.h"
 #include "../audio_routing.h"
 #include "../../shared/json.h"
+#include "../../shared/i18n.h"
 
 namespace bx::ui {
 
@@ -95,14 +96,14 @@ inline StripState audio_strip_state(bool enabled, bool muted, bool recorded, con
 
 inline const char* audio_strip_label(StripState state) {
   switch (state) {
-    case StripState::off: return "Off";
-    case StripState::muted: return "Muted";
-    case StripState::saved: return "Saved";
-    case StripState::failed: return "Failed";
-    case StripState::recording: return "Recording";
-    case StripState::ready: return "Ready";
-    case StripState::shared: return "Shared";
-    case StripState::waiting: return "Waiting";
+    case StripState::off: return i18n::tr("Off");
+    case StripState::muted: return i18n::tr("Muted");
+    case StripState::saved: return i18n::tr("Saved");
+    case StripState::failed: return i18n::tr("Failed");
+    case StripState::recording: return i18n::tr("Recording");
+    case StripState::ready: return i18n::tr("Ready");
+    case StripState::shared: return i18n::tr("Shared");
+    case StripState::waiting: return i18n::tr("Waiting");
   }
   return "";
 }
@@ -495,7 +496,7 @@ inline std::string audio_uncaptured_name(const Json& entry) {
   const std::string name = entry["name"].as_string();
   if (!name.empty()) return name;
   const std::string exe = entry["exe"].as_string();
-  return exe.empty() ? std::string("An app") : exe;
+  return exe.empty() ? std::string(i18n::tr("An app")) : exe;
 }
 // The engine's own sentence without its "Not captured: " lead, because the row already says that.
 inline std::string audio_uncaptured_reason(const Json& entry) {
@@ -503,9 +504,9 @@ inline std::string audio_uncaptured_reason(const Json& entry) {
   const std::string lead = "Not captured: ";
   if (error.rfind(lead, 0) == 0) error = error.substr(lead.size());
   if (!error.empty()) return error;
-  if (entry["state"].as_string() == "unsupported") return "Process audio is not supported on this PC";
-  if (entry["state"].as_string() == "blocked") return "Its process tree holds a program that is not captured";
-  return "Audio capture failed";
+  if (entry["state"].as_string() == "unsupported") return i18n::tr("Process audio is not supported on this PC");
+  if (entry["state"].as_string() == "blocked") return i18n::tr("Its process tree holds a program that is not captured");
+  return i18n::tr("Audio capture failed");
 }
 // At most `limit` of them, in the engine's order and without one name twice.
 inline std::vector<AutoWarning> audio_uncaptured_warnings(const Json& audio_status, size_t limit) {
@@ -550,7 +551,7 @@ inline std::string audio_lane_key(const Json& lane) {
 inline std::string audio_lane_title(const Json& lane) {
   const std::string name = lane["name"].as_string();
   if (!name.empty()) return name;
-  return audio_lane_other(lane) ? std::string("Other audio") : audio_exe_key(lane["exe"].as_string());
+  return audio_lane_other(lane) ? std::string(i18n::tr("Other audio")) : audio_exe_key(lane["exe"].as_string());
 }
 
 // The rows' order: the engine's, frozen while a hand is in the mixer so a stream that appears cannot move
@@ -742,10 +743,10 @@ inline AutoAudioState audio_auto_state(const Json& audio_status, bool capturing)
 // The calm line for that state; empty while there are rows to show.
 inline const char* audio_auto_line(AutoAudioState state) {
   switch (state) {
-    case AutoAudioState::idle: return "Start the buffer or recording to detect app audio.";
-    case AutoAudioState::waiting: return "Nothing playing";
-    case AutoAudioState::unsupported: return "App audio cannot be captured on this PC. Desktop sound can be recorded instead.";
-    case AutoAudioState::error: return "App audio could not start.";
+    case AutoAudioState::idle: return i18n::tr("Start the buffer or recording to detect app audio.");
+    case AutoAudioState::waiting: return i18n::tr("Nothing playing");
+    case AutoAudioState::unsupported: return i18n::tr("App audio cannot be captured on this PC. Desktop sound can be recorded instead.");
+    case AutoAudioState::error: return i18n::tr("App audio could not start.");
     case AutoAudioState::active: return "";
   }
   return "";
@@ -1255,16 +1256,16 @@ inline std::string audio_device_short(const std::string& name) {
 
 // The badge hover: the others that are recording, by short name.
 inline std::string audio_extra_hint(const std::vector<AudioExtraSource>& extras, const std::string& note = std::string()) {
-  std::string out = "Also recording";
+  std::string out = i18n::tr("Also recording");
   size_t on = 0;
   for (const AudioExtraSource& extra : extras) {
     if (!extra.enabled) continue;
     out += "\n" + audio_device_short(extra.name);
     ++on;
   }
-  if (on == 0) out += "\nNothing else";
-  if (!note.empty()) out += "\n" + note;
-  return out + "\nPress to manage";
+  if (on == 0) out += "\n" + std::string(i18n::tr("Nothing else"));
+  if (!note.empty()) out += "\n" + i18n::tr(note);
+  return out + "\n" + i18n::tr("Press to manage");
 }
 
 // What a strip says about the device it records. The chip is short ("Default" or the device's own name, "Not
@@ -1283,9 +1284,9 @@ inline std::string audio_device_line(const Json& devices, bool is_input, const s
     for (const Json& device : devices[is_input ? "inputs" : "outputs"].items()) {
       const std::string name = device["name"].as_string();
       if (!now.empty() && audio_router_detail::ascii_lower(device["id"].as_string()) == now && !name.empty())
-        return "Default: " + audio_device_short(name);
+        return i18n::trf("Default: {0}", {audio_device_short(name)});
     }
-    return "Windows default";
+    return i18n::tr("Windows default");
   }
   return audio_device_chip_label(devices, is_input, id);
 }
@@ -1373,8 +1374,8 @@ inline bool audio_source_needs_attention(const AudioSourceState& state) {
 // The line under a source's name: its state, and a fault only when there is one. Tracks and routing notes
 // live in Advanced, where routing is chosen.
 inline std::string audio_source_state_line(const AudioSourceState& state) {
-  std::string out = audio_source_state_label(audio_source_state_kind(state.state));
-  if (!state.problem.empty()) out += " \xC2\xB7 " + state.problem;
+  std::string out = i18n::tr(audio_source_state_label(audio_source_state_kind(state.state)));
+  if (!state.problem.empty()) out += " \xC2\xB7 " + i18n::tr(state.problem);
   return out;
 }
 

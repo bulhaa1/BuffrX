@@ -1,4 +1,4 @@
-﻿// BuffrX engine entry point.
+// BuffrX engine entry point.
 //
 // Owns the process lifetime: data root, config, libobs, tray, hotkeys, the protocol server and the
 // 250 ms tick. It deliberately knows nothing about windows except the hidden message window it needs
@@ -33,6 +33,8 @@
 #include "update_policy.h"
 #include "../shared/json.h"
 #include "../shared/log.h"
+#include "../shared/i18n.h"
+#include "../shared/files.h"
 #include "crash_log.h"
 #include "crash_ring.h"
 #include "libobs_guard.h"
@@ -211,8 +213,9 @@ int main(int argc, char** argv) {
     // Before the log exists, and started by a launcher that opens no console: a message box is the only
     // channel there is, and a launch that shows nothing at all is the worst failure this app can have.
     std::fprintf(stderr, "BuffrX: no writable data directory\n");
-    fatal_notice("BuffrX cannot save its settings here.\n\n" + data_root +
-                 "\n\nMove BuffrX to a folder you can save in, such as your Documents folder, then start it again.");
+    fatal_notice(i18n::trf("BuffrX cannot save its settings here.\n\n{0}\n\nMove BuffrX to a folder you can save in, such as "
+                           "your Documents folder, then start it again.",
+                           {data_root}));
     return 2;
   }
   // Tests and development runs keep their state out of the user's real profile.
@@ -820,6 +823,9 @@ int main(int argc, char** argv) {
                                "BuffrX could not read its settings, so it started with the defaults. The old file is kept as config.json.unreadable.");
   }
   Config& config = protocol.config();
+  // The interface's language is known before anything can say a word: the startup notes below, the tray
+  // menu, the panel and the notification cards all read the same resolved setting.
+  i18n::initialise(config.language);
   // Every entry point reaches this check, including Windows startup and buffrx:// links which start
   // the engine directly. A second launch was handed to the existing instance before this point.
   const bool utility = package_smoke || capture_smoke || has_argument(argc, argv, "--benchmark-seconds") || has_argument(argc, argv, "--compat-report");
@@ -829,8 +835,8 @@ int main(int argc, char** argv) {
     const DWORD result = relaunch_as_administrator();
     if (result != ERROR_SUCCESS && result != ERROR_CANCELLED) {
       BX_LOG_ERROR("administrator launch failed: Windows error %lu", static_cast<unsigned long>(result));
-      fatal_notice("BuffrX could not start as administrator.\n\nWindows error " + std::to_string(result) +
-                   ".\n\nTry launching BuffrX again.");
+      fatal_notice(i18n::trf("BuffrX could not start as administrator.\n\nWindows error {0}.\n\nTry launching BuffrX again.",
+                             {std::to_string(result)}));
     }
     return result == ERROR_SUCCESS || result == ERROR_CANCELLED ? 0 : 2;
   }
@@ -916,11 +922,14 @@ int main(int argc, char** argv) {
     // A full machine is not a broken package: the person is told the RAM looks full, in the words of memory_policy.h. The probe
     // variable that fakes the reading (BUFFRX_TEST_FREE_MB) skips the box so a test never waits on a click.
     if (host.memory_full()) {
-      if (GetEnvironmentVariableA("BUFFRX_TEST_FREE_MB", nullptr, 0) == 0) MessageBoxA(nullptr, error.c_str(), "BuffrX", MB_ICONWARNING);
+      if (GetEnvironmentVariableA("BUFFRX_TEST_FREE_MB", nullptr, 0) == 0) {
+        MessageBoxW(nullptr, wide_path(i18n::tr(error)).c_str(), L"BuffrX", MB_ICONWARNING);
+      }
       return 4;
     }
     // A packaged build that cannot start libobs is a broken package; report it plainly.
-    MessageBoxA(nullptr, ("BuffrX could not start its capture engine.\n\n" + error).c_str(), "BuffrX", MB_ICONERROR);
+    MessageBoxW(nullptr, wide_path(i18n::trf("BuffrX could not start its capture engine.\n\n{0}", {error})).c_str(), L"BuffrX",
+                MB_ICONERROR);
     return 4;
   }
   // FFmpeg's messages become the engine's, under one prefix, and its per-file chatter is said once.
@@ -1231,9 +1240,9 @@ int main(int argc, char** argv) {
                     // to name it only sends that command down the slower lane.
                     [](const std::string& payload) { return payload.find("\"timeline.save\"") != std::string::npos; })) {
     BX_LOG_ERROR("protocol server could not start");
-    fatal_notice("Another copy of BuffrX may already be running.\n\nLook for it in the tray, next to the clock. "
-                 "To start this copy instead, right-click that icon, choose Quit, then open BuffrX again.\n\nDetails are in: " +
-                 data_root + "\\logs\\engine.log");
+    fatal_notice(i18n::trf("Another copy of BuffrX may already be running.\n\nLook for it in the tray, next to the clock. "
+                           "To start this copy instead, right-click that icon, choose Quit, then open BuffrX again.\n\nDetails are in: {0}",
+                           {data_root + "\\logs\\engine.log"}));
     return 5;
   }
   BX_LOG_INFO("protocol listening on %s", pipe_name().c_str());
@@ -1605,8 +1614,8 @@ int main(int argc, char** argv) {
         // The box stays here on the window thread; the stops it agrees to take the engine lock and libobs, so they
         // are queued for the action worker, which the shutdown below waits for.
         if (buffrx::quit_needs_confirm(host.recording_busy(), host.timeline_writer_active())) {
-          const int answer = MessageBoxA(nullptr, "BuffrX is still writing.\n\nStop it and quit?", "BuffrX",
-                                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
+          const int answer = MessageBoxW(nullptr, wide_path(i18n::tr("BuffrX is still writing.\n\nStop it and quit?")).c_str(),
+                                         L"BuffrX", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
           if (answer != IDYES) break;
         }
         queue_action("quit_now");
@@ -1652,8 +1661,8 @@ int main(int argc, char** argv) {
     BX_LOG_ERROR("message window could not be created");
     // Without this window the tray icon and every hotkey are gone: say so instead of leaving a process
     // with no interface and no capture.
-    fatal_notice("BuffrX could not finish starting.\n\nRestart BuffrX. If it happens again, restart your PC.\n\nDetails are in: " +
-                 data_root + "\\logs\\engine.log");
+    fatal_notice(i18n::trf("BuffrX could not finish starting.\n\nRestart BuffrX. If it happens again, restart your PC.\n\nDetails are in: {0}",
+                           {data_root + "\\logs\\engine.log"}));
     return 3;
   }
   window.set_menu_font_dir(runtime_root + "\\data\\buffrx\\fonts");
@@ -1667,7 +1676,7 @@ int main(int argc, char** argv) {
   // the display power GUIDs and queues the same capture recheck, once now and once four seconds later.
   g_display_wake_replan = [queue_action] { queue_action("display_replan"); };
   if (!start_display_power_watcher()) BX_LOG_WARN("display power notifications are unavailable: a monitor power-off will not recheck the capture");
-  window.add_tray_icon("BuffrX - buffering");
+  window.add_tray_icon(i18n::tr("BuffrX - buffering"));
   // A click on a notification brings BuffrX forward.
   if (!toast.create([&] { show_ui("main"); }, runtime_root + "\\data\\buffrx\\fonts")) {
     BX_LOG_WARN("notification window could not be created");
@@ -2361,8 +2370,8 @@ int main(int argc, char** argv) {
     }
     ui_host.set_buffer_active(stats.buffer_active);
     if (send) emit(Protocol::make_event("status", status));
-    std::string tooltip = stats.buffer_active ? "BuffrX - buffering" : game_wait ? "BuffrX - waiting for a game" : "BuffrX - buffer stopped";
-    if (stats.recording) tooltip += " + recording";
+    std::string tooltip = i18n::tr(stats.buffer_active ? "BuffrX - buffering" : game_wait ? "BuffrX - waiting for a game" : "BuffrX - buffer stopped");
+    if (stats.recording) tooltip += i18n::tr(" + recording");
     tooltip += " | " + std::to_string(static_cast<int>(stats.capture_fps)) + " fps";
     if (stats.dropped_frames > 0) tooltip += " | " + std::to_string(stats.dropped_frames) + " dropped";
     window.update_tray_tooltip(tooltip);
@@ -2524,9 +2533,10 @@ int main(int argc, char** argv) {
       const int64_t floor = static_cast<int64_t>(std::max(1, min_free_gb)) * 1024 * 1024 * 1024;
       if (free_bytes > 0 && free_bytes < floor && !low_disk_warned) {
         low_disk_warned = true;
-        char detail[96];
-        std::snprintf(detail, sizeof(detail), "%.1f GB left on the drive with your clips", free_bytes / 1073741824.0);
-        notify(ToastKind::warning, "Low disk space", detail, ToastChime::alert);
+        char size[32];
+        std::snprintf(size, sizeof(size), "%.1f", static_cast<double>(free_bytes) / 1073741824.0);
+        notify(ToastKind::warning, "Low disk space", i18n::trf("{0} GB left on the drive with your clips", {size}),
+               ToastChime::alert);
       } else if (free_bytes > floor + 1073741824LL) {
         low_disk_warned = false;
       }

@@ -1,3 +1,4 @@
+import { t, tf } from '../lib/i18n'
 // What each tab of the editor's inspector holds. Edit, Color and Effects change the clips; Export sets how
 // the sequence is saved and shows the save's progress. Sound is in the mixer pane (Mixer.tsx).
 
@@ -22,7 +23,7 @@ export interface LookPatch {
 
 /** Shown in every tab while there is no clip to change. */
 export function NothingToEdit() {
-  return <p className="p-4 text-[13px] leading-relaxed text-faint">Add a clip to edit it.</p>
+  return <p className="p-4 text-[13px] leading-relaxed text-faint">{t('Add a clip to edit it.')}</p>
 }
 
 export function Section({ title, aside, children }: { title: string; aside?: React.ReactNode; children: React.ReactNode }) {
@@ -49,8 +50,8 @@ export function Tiles<T extends string>({ label, value, onChange, options }: {
       {options.map((option) => (
         <button type="button" key={option.value} role="radio" aria-checked={option.value === value} className="editor-tile" onClick={() => onChange(option.value)}>
           <span className="grid h-7 place-items-center">{option.art}</span>
-          <b>{option.label}</b>
-          {option.hint && <span>{option.hint}</span>}
+          <b>{t(option.label)}</b>
+          {option.hint && <span>{t(option.hint)}</span>}
         </button>
       ))}
     </div>
@@ -74,17 +75,17 @@ export function EditTab({ clip, look, update }: {
   const retimed = clip.speed !== 1
   return (
     <div className="editor-sections">
-      <Section title="Crop · all clips" aside={<span className="num text-[12px] text-muted">{cropping ? `${clip.crop.width}×${clip.crop.height}` : `${clip.width}×${clip.height}`}</span>}>
+      <Section title={t("Crop · all clips")} aside={<span className="num text-[12px] text-muted">{cropping ? `${clip.crop.width}×${clip.crop.height}` : `${clip.width}×${clip.height}`}</span>}>
         <Tiles
-          label="Crop shape"
+          label={t("Crop shape")}
           value={clip.aspect}
           onChange={(value) => look({ aspect: value, ratio: ASPECTS.find((a) => a.value === value)?.ratio ?? null })}
-          options={ASPECTS.map((a) => ({ value: a.value, label: a.label, art: <Shape ratio={a.ratio ?? (clip.width / clip.height || 16 / 9)} dashed={a.ratio === null} /> }))}
+          options={ASPECTS.map((a) => ({ value: a.value, label: t(a.label), art: <Shape ratio={a.ratio ?? (clip.width / clip.height || 16 / 9)} dashed={a.ratio === null} /> }))}
         />
-        {cropOn && <div className="mt-2 text-[12px] text-muted">Drag the frame on the picture.</div>}
+        {cropOn && <div className="mt-2 text-[12px] text-muted">{t('Drag the frame on the picture.')}</div>}
       </Section>
-      <Section title="Speed" aside={<span className="num text-[12px] text-muted">{duration(keptLength(clip.parts))}{retimed && <b className="text-accent"> → {duration(clipOutputLength(clip))}</b>}</span>}>
-        <Segmented label="Speed" className="editor-chips" value={String(clip.speed)} onChange={(value) => update({ speed: Number(value) })} options={SPEEDS.map((value) => ({ value: String(value), label: `${value}×` }))} />
+      <Section title={t("Speed")} aside={<span className="num text-[12px] text-muted">{duration(keptLength(clip.parts))}{retimed && <b className="text-accent"> → {duration(clipOutputLength(clip))}</b>}</span>}>
+        <Segmented label={t("Speed")} className="editor-chips" value={String(clip.speed)} onChange={(value) => update({ speed: Number(value) })} options={SPEEDS.map((value) => ({ value: String(value), label: `${value}×` }))} />
       </Section>
     </div>
   )
@@ -96,7 +97,7 @@ export type Scope = 'one' | 'all'
 function ScopeChoice({ scope, onScope }: { scope: Scope; onScope: (scope: Scope) => void }) {
   return (
     <div className="inspector-section !pb-0">
-      <Segmented label="Apply to" className="editor-chips" value={scope} onChange={onScope} options={[{ value: 'all', label: 'All clips' }, { value: 'one', label: 'This clip' }]} />
+      <Segmented label={t("Apply to")} className="editor-chips" value={scope} onChange={onScope} options={[{ value: 'all', label: t('All clips') }, { value: 'one', label: t('This clip') }]} />
     </div>
   )
 }
@@ -116,11 +117,11 @@ function LookSliders({ keys, clip, min, look }: { keys: readonly (readonly [keyo
       {keys.map(([key, name]) => (
         <div key={key} onDoubleClick={() => look({ look: { [key]: 0 } })}>
           <div className="flex items-baseline justify-between">
-            <span className={clsx('text-[12px] font-bold', clip.look[key] ? 'text-ink' : 'text-muted')}>{name}</span>
+            <span className={clsx('text-[12px] font-bold', clip.look[key] ? 'text-ink' : 'text-muted')}>{t(name)}</span>
             <span className={clsx('num text-[12px] font-bold', clip.look[key] ? 'text-accent' : 'text-faint')}>{min < 0 && clip.look[key] > 0 ? `+${clip.look[key]}` : clip.look[key]}</span>
           </div>
           <Slider
-            label={name}
+            label={t(name)}
             value={clip.look[key]}
             min={min}
             max={100}
@@ -143,7 +144,6 @@ interface LookTab {
   onScope: (scope: Scope) => void
 }
 
-const HDR_NOTE = <p className="mt-3 text-[12px] leading-relaxed text-muted">An HDR clip with a look saves in SDR.</p>
 const isHdr = (clip: SequenceClip) => ['hdr', 'pq', 'hlg'].includes(clipVideoColor(clip).classification)
 
 export function ColorTab({ clip, look, scope, onScope }: LookTab) {
@@ -151,12 +151,12 @@ export function ColorTab({ clip, look, scope, onScope }: LookTab) {
   return (
     <div className="editor-sections">
       <ScopeChoice scope={scope} onScope={onScope} />
-      <Section title="Light">
+      <Section title={t("Light")}>
         <LookSliders keys={LIGHT_KEYS} clip={clip} min={-100} look={look} />
       </Section>
-      <Section title="Color" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!hasColor(clip.look)} onPress={() => look({ look: Object.fromEntries(reset) })}>Reset</Button>}>
+      <Section title={t("Color")} aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!hasColor(clip.look)} onPress={() => look({ look: Object.fromEntries(reset) })}>{t("Reset")}</Button>}>
         <LookSliders keys={COLOR_KEYS} clip={clip} min={-100} look={look} />
-        {isHdr(clip) && HDR_NOTE}
+        {isHdr(clip) && <p className="mt-3 text-[12px] leading-relaxed text-muted">{t('An HDR clip with a look saves in SDR.')}</p>}
       </Section>
     </div>
   )
@@ -167,7 +167,7 @@ export function EffectsTab({ clip, look, scope, onScope }: LookTab) {
   return (
     <div className="editor-sections">
       <ScopeChoice scope={scope} onScope={onScope} />
-      <Section title="Effects" aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!set} onPress={() => look({ look: Object.fromEntries(EFFECT_KEYS.map(([key]) => [key, 0])) })}>Reset</Button>}>
+      <Section title={t("Effects")} aside={<Button variant="ghost" icon="refresh" className="h-6" isDisabled={!set} onPress={() => look({ look: Object.fromEntries(EFFECT_KEYS.map(([key]) => [key, 0])) })}>{t("Reset")}</Button>}>
         <LookSliders keys={EFFECT_KEYS} clip={clip} min={0} look={look} />
       </Section>
     </div>
@@ -222,9 +222,9 @@ export function ExportTab(p: ExportPanel) {
   return (
     <div className="editor-sections flex min-h-full flex-col">
       <div inert={p.replacing} className="flex-1">
-        <Section title="Make it for">
+        <Section title={t("Make it for")}>
           <Tiles
-            label="Make it for"
+            label={t("Make it for")}
             value={p.makeFor}
             onChange={p.onMakeFor}
             options={([['original', 'Original', 'film', 'As edited'], ['discord', 'Discord', 'share', 'Under 10 MB'], ['shorts', 'Shorts', 'crop', '9:16 tall']] as [MakeFor, string, IconName, string][])
@@ -232,17 +232,17 @@ export function ExportTab(p: ExportPanel) {
           />
         </Section>
         {p.makeFor !== 'discord' && (
-          <Section title="Quality">
-            <Select label="Quality" value={p.quality} onChange={p.onQuality} options={QUALITY.map((q) => ({ value: q.value, label: q.label, hint: q.hint }))} className="w-full" />
+          <Section title={t("Quality")}>
+            <Select label={t("Quality")} value={p.quality} onChange={p.onQuality} options={QUALITY.map((q) => ({ value: q.value, label: t(q.label), hint: t(q.hint) }))} className="w-full" />
           </Section>
         )}
-        {p.makeFor === 'original' && <Section title="Size">
+        {p.makeFor === 'original' && <Section title={t("Size")}>
           <Select
-            label="Output size"
+            label={t('Output size')}
             value={p.resolution}
             onChange={(value) => p.onResolution(String(value))}
             options={[
-              { value: 'original', label: `Original (${p.frameWidth}×${p.frameHeight})` },
+              { value: 'original', label: tf('Original ({0}×{1})', { 0: p.frameWidth, 1: p.frameHeight }) },
               ...[1440, 1080, 720].filter((h) => h < p.frameHeight).map((h) => ({ value: String(h), label: `${h}p` })),
             ]}
             className="w-full"
@@ -250,9 +250,9 @@ export function ExportTab(p: ExportPanel) {
           {p.clips > 1 && (
             <p
               className="mt-2 text-[12px] leading-snug text-muted"
-              title="Every clip is re-encoded to the first one's shape, with its own crop, colour, speed and levels."
+              title={t("Every clip is re-encoded to the first one's shape, with its own crop, colour, speed and levels.")}
             >
-              {p.clips} clips, joined in order.
+              {tf('{0} clips, joined in order.', { 0: p.clips })}
             </p>
           )}
         </Section>}
@@ -264,18 +264,18 @@ export function ExportTab(p: ExportPanel) {
               onChange={(value) => p.onHdrChoice(value as HdrExportChoice)}
               isDisabled={!p.hdr.keepAllowed}
               options={[
-                { value: 'keep', label: 'Keep HDR', hint: '10-bit HDR, best on HDR screens and YouTube' },
-                { value: 'sdr', label: 'SDR', hint: 'Plays the same everywhere' },
+                { value: 'keep', label: t('Keep HDR'), hint: t('10-bit HDR, best on HDR screens and YouTube') },
+                { value: 'sdr', label: 'SDR', hint: t('Plays the same everywhere') },
               ]}
               className="w-full"
             />
-            {p.hdr.note && <p className="mt-2 text-[12px] leading-snug text-muted">{p.hdr.note}</p>}
+            {p.hdr.note && <p className="mt-2 text-[12px] leading-snug text-muted">{t(p.hdr.note)}</p>}
           </Section>
         )}
-        <Section title="File name">
+        <Section title={t("File name")}>
           <input
             id="export-name"
-            aria-label="File name of the saved copy"
+            aria-label={t('File name of the saved copy')}
             className="field w-full"
             value={p.name}
             onChange={(event) => p.onName(event.target.value)}
@@ -286,7 +286,7 @@ export function ExportTab(p: ExportPanel) {
           />
           {p.nameError
             ? <p id="export-name-error" className="mt-2 text-[13px] leading-snug text-warn">{p.nameError}</p>
-            : <p id="export-name-hint" className="mt-2 text-[12px] leading-snug text-faint" title=".mp4 is added when it is left off.">Saved beside the original as .mp4</p>}
+            : <p id="export-name-hint" className="mt-2 text-[12px] leading-snug text-faint" title={t(".mp4 is added when it is left off.")}>{t('Saved beside the original as .mp4')}</p>}
         </Section>
         {p.warning && <p className="px-3 py-3 text-[13px] leading-snug text-warn">{p.warning}</p>}
       </div>
@@ -296,8 +296,8 @@ export function ExportTab(p: ExportPanel) {
             {p.progress.map((entry) => (
               <div key={entry.id} className="mb-2 last:mb-0">
                 <div className="flex items-center justify-between text-[14px] font-bold text-accent">
-                  <span>Saving… {Math.round(entry.value * 100)}%</span>
-                  <button type="button" onClick={() => p.onCancel(entry.id)} className="text-[13px] text-muted hover:text-ink">Cancel</button>
+                  <span>{tf('Saving… {0}%', { 0: Math.round(entry.value * 100) })}</span>
+                  <button type="button" onClick={() => p.onCancel(entry.id)} className="text-[13px] text-muted hover:text-ink">{t('Cancel')}</button>
                 </div>
                 <div className="cells mt-2 h-[8px] overflow-hidden">
                   {/* G11: the bar moves by scaleX, eased on the base token (a transform, not a width). */}
@@ -308,24 +308,24 @@ export function ExportTab(p: ExportPanel) {
           </div>
         ) : (
           <>
-            <button type="button" className="editor-save justify-center" disabled={!p.exportable || p.busy || !!p.nameError} title="Save a copy (Ctrl+S)" onClick={() => p.onSave(false)}><Icon name="save" size={15} />Save a copy{p.estimate > 0 && <span className="num opacity-70" title="About this large. Easy footage comes out smaller.">≈ {sizeText(p.estimate)}</span>}</button>
-            <button type="button" className="editor-tool is-outline justify-center" disabled={!p.exportable || p.busy || !!p.nameError} onClick={() => p.onSave(true)}><Icon name="share" size={15} />Save &amp; share</button>
-            {p.canReplace && <Button variant="ghost" isDisabled={!p.exportable || p.busy} onPress={p.onReplace}>Replace original…</Button>}
-            {!p.clipsDir && <div className="text-[13px] text-warn">The clips folder is unavailable. Check the engine connection.</div>}
+            <button type="button" className="editor-save justify-center" disabled={!p.exportable || p.busy || !!p.nameError} title={t("Save a copy (Ctrl+S)")} onClick={() => p.onSave(false)}><Icon name="save" size={15} />{t("Save a copy")}{p.estimate > 0 && <span className="num opacity-70" title={t("About this large. Easy footage comes out smaller.")}>≈ {sizeText(p.estimate)}</span>}</button>
+            <button type="button" className="editor-tool is-outline justify-center" disabled={!p.exportable || p.busy || !!p.nameError} onClick={() => p.onSave(true)}><Icon name="share" size={15} />{t('Save & share')}</button>
+            {p.canReplace && <Button variant="ghost" isDisabled={!p.exportable || p.busy} onPress={p.onReplace}>{t("Replace original…")}</Button>}
+            {!p.clipsDir && <div className="text-[13px] text-warn">{t("The clips folder is unavailable. Check the engine connection.")}</div>}
           </>
         )}
         {p.done && (
           <div className="border border-line bg-canvas p-3 text-[13px]">
             <div className="flex items-center gap-2">
               {/* G11: completion pops a check from 0.6 to 1 (bx-check-pop). */}
-              <span className="bx-check-pop inline-flex items-center gap-1 bg-accent px-1.5 text-[13px] font-bold leading-[18px] text-on-accent"><Icon name="check" size={12} />saved</span>
+              <span className="bx-check-pop inline-flex items-center gap-1 bg-accent px-1.5 text-[13px] font-bold leading-[18px] text-on-accent"><Icon name="check" size={12} />{t('saved')}</span>
               <span className="truncate font-bold text-ink" title={p.done}>{fileName(p.done)}</span>
             </div>
-            {p.doneStale && <div className="mt-2 text-muted">Your edit has changed since this save.</div>}
+            {p.doneStale && <div className="mt-2 text-muted">{t('Your edit has changed since this save.')}</div>}
             <div className="mt-2 flex flex-wrap gap-1">
-              {p.doneShareable && <Button icon="share" variant="ghost" isDisabled={!p.shareable} onPress={p.onShare}>Share</Button>}
-              <Button icon="folder" variant="ghost" onPress={p.onShow}>Show</Button>
-              <Button icon="copy" variant="ghost" onPress={p.onCopy}>Copy</Button>
+              {p.doneShareable && <Button icon="share" variant="ghost" isDisabled={!p.shareable} onPress={p.onShare}>{t('Share')}</Button>}
+              <Button icon="folder" variant="ghost" onPress={p.onShow}>{t('Show')}</Button>
+              <Button icon="copy" variant="ghost" onPress={p.onCopy}>{t('Copy')}</Button>
             </div>
           </div>
         )}

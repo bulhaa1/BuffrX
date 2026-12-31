@@ -41,6 +41,7 @@ add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-paramet
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 set(BUFFRX_SHARED_SOURCES
+  src/shared/i18n.cpp
   src/shared/json.h
   src/shared/log.h
   src/shared/pipe.h
@@ -356,7 +357,7 @@ target_link_libraries(buffrx-fuzz PRIVATE user32 gdi32 shell32 advapi32 ole32 co
 # ---------------------------------------------------------------- launcher stubs
 # The package entry: tools/package.ps1 copies it to the package root as BuffrX.exe. It checks the package and
 # starts bin/64bit/buffrx-engine.exe --show.
-add_executable(buffrx-launcher src/launcher/main.cpp src/launcher/launcher.rc)
+add_executable(buffrx-launcher src/launcher/main.cpp src/shared/i18n.cpp src/launcher/launcher.rc)
 # The entry is opened from Explorer and from the registry's Run key, where no console exists to inherit: a
 # console-subsystem entry gets a new console window of its own, which is the flash at launch. It has nothing
 # to print (its WinMain reports through MessageBox), so it is a GUI binary.
